@@ -3,13 +3,16 @@
 use spider_core::types::io::TaskOutput;
 use tokio::sync::Mutex;
 use tokio::sync::MutexGuard;
+use tokio::task::JoinError;
 
-use crate::cache::error::ChildPreparationError;
+use crate::cache::error::CacheError;
+use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::task::PreparedChild;
 use crate::cache::tree::ChildJobUsage;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::JobSubmissionError;
+use crate::job_submission::ValidatedJobSubmission;
 use crate::limits::MAX_CHILDREN_PER_JOB;
 use crate::limits::MAX_JOB_CHILDREN_DECOMPRESSED_SIZE;
 use crate::limits::MAX_JOB_CHILDREN_SIZE;
@@ -114,6 +117,55 @@ impl CheckedChildren {
     pub(super) const fn is_empty(&self) -> bool {
         self.children.is_empty()
     }
+
+    /// Decodes and validates the children in report order, stopping at the first invalid child.
+    ///
+    /// The children decoded so far count with the children of the job's succeeded tasks, which
+    /// decompress to `committed_decompressed_size` bytes, against
+    /// [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`].
+    ///
+    /// # Returns
+    ///
+    /// The validated submissions of the children, in report order, on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`ReportRejection::JobChildrenDecompressedTooLarge`] if the children with the committed
+    ///   ones decompress to more than [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`] bytes.
+    /// * [`ReportRejection::InvalidChild`] if [`ValidatedJobSubmission::create_bounded`] fails
+    ///   otherwise for a child.
+    fn validate(
+        self,
+        committed_decompressed_size: u64,
+    ) -> Result<Vec<ValidatedJobSubmission>, ReportRejection> {
+        let mut decompressed_size = committed_decompressed_size;
+        let mut validated_submissions = Vec::with_capacity(self.children.len());
+        for (index, child) in self.children.into_iter().enumerate() {
+            let CompressedJobSubmission {
+                compressed_serialized_task_graph,
+                compressed_serialized_job_inputs,
+            } = child;
+            let validated_submission = ValidatedJobSubmission::create_bounded(
+                compressed_serialized_task_graph,
+                compressed_serialized_job_inputs,
+                MAX_JOB_CHILDREN_DECOMPRESSED_SIZE.saturating_sub(decompressed_size),
+            )
+            .map_err(|source| match source {
+                JobSubmissionError::DecompressedTooLarge { .. } => {
+                    ReportRejection::JobChildrenDecompressedTooLarge {
+                        limit: MAX_JOB_CHILDREN_DECOMPRESSED_SIZE,
+                    }
+                }
+                source => ReportRejection::InvalidChild { index, source },
+            })?;
+            decompressed_size =
+                decompressed_size.saturating_add(validated_submission.decompressed_size());
+            validated_submissions.push(validated_submission);
+        }
+        Ok(validated_submissions)
+    }
 }
 
 /// The child job quota of one job, which counts the children of the job's succeeded tasks against
@@ -159,8 +211,8 @@ pub(super) struct ChildJobQuotaGuard<'quota> {
 }
 
 impl<'quota> ChildJobQuotaGuard<'quota> {
-    /// Checks `checked_children` against the job's per-job child limits, then decodes and builds
-    /// every child.
+    /// Checks `checked_children` against the job's per-job child limits, then decodes, validates
+    /// and builds every child.
     ///
     /// # Returns
     ///
@@ -172,15 +224,15 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
     ///
     /// * [`ReportRejection::JobChildrenTooLarge`] if the children of the job's succeeded tasks
     ///   leave no room for `checked_children`.
-    /// * [`ReportRejection::JobChildrenDecompressedTooLarge`] if the children of the job's
-    ///   succeeded tasks with `checked_children` decompress to more than
-    ///   [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`] bytes.
-    /// * [`ReportRejection::InvalidChild`] if [`PreparedChild::create`] fails otherwise for a
-    ///   child.
+    /// * [`CacheError::ServiceStopping`] if the runtime shuts down before the children are
+    ///   validated.
+    /// * [`InternalError::ChildValidationPanicked`] if validating the children panics.
+    /// * Forwards [`CheckedChildren::validate`]'s return values on failure.
+    /// * Forwards [`PreparedChild::create`]'s return values on failure.
     pub(super) async fn prepare_children(
         self,
         checked_children: CheckedChildren,
-    ) -> Result<PreparedChildren<'quota>, ReportRejection> {
+    ) -> Result<PreparedChildren<'quota>, CacheError> {
         let usage = self.committed_children.usage + checked_children.usage;
         if !usage.is_within_job_limits() {
             return Err(ReportRejection::JobChildrenTooLarge {
@@ -188,30 +240,22 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
                 size: usage.size,
                 count_limit: MAX_CHILDREN_PER_JOB,
                 size_limit: MAX_JOB_CHILDREN_SIZE,
-            });
+            }
+            .into());
         }
-        let mut decompressed_size = self.committed_children.decompressed_size;
-        let mut children = Vec::with_capacity(checked_children.children.len());
-        for (index, child) in checked_children.children.into_iter().enumerate() {
+        let committed_decompressed_size = self.committed_children.decompressed_size;
+        let validated_submissions = tokio::task::spawn_blocking(move || {
+            checked_children.validate(committed_decompressed_size)
+        })
+        .await
+        .map_err(validation_join_error_to_cache_error)??;
+        let mut children = Vec::with_capacity(validated_submissions.len());
+        for validated_submission in validated_submissions {
             // Building a child is CPU-bound and its awaits complete immediately, so without this
             // yield, a report of many children would hold its runtime worker until all are built.
             tokio::task::yield_now().await;
-            let prepared_child = Box::pin(PreparedChild::create(
-                child,
-                MAX_JOB_CHILDREN_DECOMPRESSED_SIZE.saturating_sub(decompressed_size),
-            ))
-            .await
-            .map_err(|source| match source {
-                ChildPreparationError::Submission(JobSubmissionError::DecompressedTooLarge {
-                    ..
-                }) => ReportRejection::JobChildrenDecompressedTooLarge {
-                    limit: MAX_JOB_CHILDREN_DECOMPRESSED_SIZE,
-                },
-                source => ReportRejection::InvalidChild { index, source },
-            })?;
-            decompressed_size =
-                decompressed_size.saturating_add(prepared_child.decompressed_size());
-            children.push(prepared_child);
+            let prepared_child_future = Box::pin(PreparedChild::create(validated_submission));
+            children.push(prepared_child_future.await?);
         }
         Ok(PreparedChildren {
             quota_guard: self,
@@ -259,4 +303,19 @@ impl PreparedChildren<'_> {
 struct CommittedChildren {
     usage: ChildJobUsage,
     decompressed_size: u64,
+}
+
+/// # Returns
+///
+/// The cache error of `join_error`, the failure of the blocking task that validates a report's
+/// children:
+///
+/// * [`CacheError::ServiceStopping`] if the task was cancelled.
+/// * [`InternalError::ChildValidationPanicked`] if the task panicked.
+fn validation_join_error_to_cache_error(join_error: JoinError) -> CacheError {
+    if join_error.is_cancelled() {
+        CacheError::ServiceStopping
+    } else {
+        InternalError::ChildValidationPanicked(join_error).into()
+    }
 }

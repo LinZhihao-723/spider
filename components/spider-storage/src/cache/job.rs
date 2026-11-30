@@ -808,7 +808,7 @@ impl<
     ///   children that arrived earlier to end. It waits holding no other lock.
     /// * The report is admitted if its task instance can still succeed with it.
     /// * The children are checked against the job's per-job child limits.
-    /// * Every child is decoded and built.
+    /// * The children are decoded and validated on the blocking pool, then built.
     ///
     /// # Returns
     ///
@@ -858,9 +858,9 @@ impl<
             Some(task_instance_id),
         )
         .await?;
-        Ok(child_job_quota_guard
+        child_job_quota_guard
             .prepare_children(checked_children)
-            .await?)
+            .await
     }
 
     /// Marks the task instance as succeeded with `task_outputs`, and stores `prepared_children`, if

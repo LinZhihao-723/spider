@@ -2,6 +2,7 @@ use spider_core::job::JobState;
 use spider_core::task::TaskState;
 use spider_core::types::id::JobId;
 use spider_utils::wire::WireError;
+use tokio::task::JoinError;
 
 use crate::db::DbError;
 use crate::job_submission::JobSubmissionError;
@@ -132,6 +133,9 @@ pub enum InternalError {
     #[error("spawned handler body failed: {0}")]
     HandlerBodyFailed(String),
 
+    #[error("validating the child jobs of a success report panicked: {0}")]
+    ChildValidationPanicked(JoinError),
+
     #[cfg(feature = "test-hooks")]
     #[error("injected fault: {0}")]
     InjectedFault(String),
@@ -213,16 +217,6 @@ pub enum StaleStateError {
     JobNotSucceeded(JobState),
 }
 
-/// Enums for all errors that can occur while preparing a child job of a task's success report.
-#[derive(thiserror::Error, Debug)]
-pub enum ChildPreparationError {
-    #[error(transparent)]
-    Submission(#[from] JobSubmissionError),
-
-    #[error(transparent)]
-    TaskGraph(#[from] InternalError),
-}
-
 /// Reasons to reject a task's success report. The rejection's message is the failure message of the
 /// task instance that the report fails.
 #[derive(thiserror::Error, Debug)]
@@ -260,6 +254,6 @@ pub enum ReportRejection {
     InvalidChild {
         index: usize,
         #[source]
-        source: ChildPreparationError,
+        source: JobSubmissionError,
     },
 }
