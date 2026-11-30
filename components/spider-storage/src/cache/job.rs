@@ -27,6 +27,7 @@ use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
 use crate::cache::task::PreparedChild;
+use crate::cache::task::SharedTaskControlBlock;
 use crate::cache::task::TaskGraph;
 use crate::cache::tree::Lane;
 use crate::cache::tree::TreeControlBlock;
@@ -461,6 +462,8 @@ impl<
     ///
     /// Returns an error if:
     ///
+    /// * [`InternalError::TaskIndexOutOfBound`] if the task index is out of range.
+    /// * Forwards [`JobExecutionStateHandle::read_running`]'s return values on failure.
     /// * Forwards [`Self::prepare_children`]'s return values on failure.
     /// * Forwards [`Self::commit_task_instance_success`]'s return values on failure.
     pub async fn succeed_task_instance(
@@ -469,27 +472,25 @@ impl<
         task_index: TaskIndex,
         report: CheckedSuccessReport,
     ) -> Result<JobState, CacheError> {
+        let tcb = self
+            .inner
+            .job_execution_state
+            .read_running()
+            .await?
+            .task_graph
+            .get_task_control_block(task_index)
+            .ok_or(InternalError::TaskIndexOutOfBound)?;
         let (task_outputs, reported_children) = report.into_parts();
         let prepared_children = if reported_children.is_empty() {
             None
         } else {
             Some(
-                self.prepare_children(
-                    task_instance_id,
-                    task_index,
-                    &task_outputs,
-                    reported_children,
-                )
-                .await?,
+                self.prepare_children(task_instance_id, &tcb, &task_outputs, reported_children)
+                    .await?,
             )
         };
-        self.commit_task_instance_success(
-            task_instance_id,
-            task_index,
-            task_outputs,
-            prepared_children,
-        )
-        .await
+        self.commit_task_instance_success(task_instance_id, &tcb, task_outputs, prepared_children)
+            .await
     }
 
     /// Marks the commit task instance as succeeded and transitions the job to
@@ -806,7 +807,8 @@ impl<
     ///
     /// * The report locks the job's child job quota, waiting for the job's other reports with
     ///   children that arrived earlier to end. It waits holding no other lock.
-    /// * The report is admitted if its task instance can still succeed with it.
+    /// * The report is admitted if the job is still running and the task instance can still succeed
+    ///   with it.
     /// * The children are checked against the job's per-job child limits.
     /// * The children are decoded on the blocking pool, then built.
     ///
@@ -819,7 +821,6 @@ impl<
     /// Returns an error if:
     ///
     /// * [`ReportRejection::TooDeep`] if the children would be deeper than [`MAX_DEPTH`].
-    /// * [`InternalError::TaskIndexOutOfBound`] if the task index is out of range.
     /// * Forwards [`JobExecutionStateHandle::read_running`]'s return values on failure.
     /// * Forwards [`SharedTaskControlBlock::ensure_task_instance_succeedable`]'s return values on
     ///   failure.
@@ -831,7 +832,7 @@ impl<
     async fn prepare_children(
         &self,
         task_instance_id: TaskInstanceId,
-        task_index: TaskIndex,
+        tcb: &SharedTaskControlBlock,
         task_outputs: &[TaskOutput],
         reported_children: ReportedChildren,
     ) -> Result<PreparedChildren<'_>, CacheError> {
@@ -845,14 +846,10 @@ impl<
             .into());
         }
         let child_job_quota_guard = jcb.child_job_quota.lock().await;
-        jcb.job_execution_state
-            .read_running()
-            .await?
-            .task_graph
-            .get_task_control_block(task_index)
-            .ok_or(InternalError::TaskIndexOutOfBound)?
-            .ensure_task_instance_succeedable(task_instance_id, task_outputs.len())
+        let job = jcb.job_execution_state.read_running().await?;
+        tcb.ensure_task_instance_succeedable(task_instance_id, task_outputs.len())
             .await?;
+        drop(job);
         jcb.hit_hook(
             HookPoint::TaskSuccessBeforeChildrenBuild,
             Some(task_instance_id),
@@ -875,7 +872,6 @@ impl<
     ///
     /// Returns an error if:
     ///
-    /// * [`InternalError::TaskIndexOutOfBound`] if the task index is out of range.
     /// * [`InternalError::TaskGraphCorrupted`] if:
     ///   * The job's count of incomplete tasks is already 0.
     ///   * No incomplete tasks remain while new ready tasks are generated.
@@ -888,22 +884,18 @@ impl<
     async fn commit_task_instance_success(
         &self,
         task_instance_id: TaskInstanceId,
-        task_index: TaskIndex,
+        tcb: &SharedTaskControlBlock,
         task_outputs: Vec<TaskOutput>,
         prepared_children: Option<PreparedChildren<'_>>,
     ) -> Result<JobState, CacheError> {
         let jcb = &self.inner;
         let job = jcb.job_execution_state.read_running().await?;
-        let tcb = job
-            .task_graph
-            .get_task_control_block(task_index)
-            .ok_or(InternalError::TaskIndexOutOfBound)?;
         let (ready_task_indices, partial_mutation_guard) = tcb
             .succeed_task_instance(
                 task_instance_id,
                 task_outputs,
                 prepared_children,
-                || jcb.partial_mutation_guard(TaskId::Index(task_index), task_instance_id),
+                || jcb.partial_mutation_guard(TaskId::Index(tcb.index()), task_instance_id),
                 &jcb.hooks,
                 || jcb.hook_context(Some(task_instance_id)),
             )
