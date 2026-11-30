@@ -22,7 +22,7 @@ use crate::limits::MAX_TASK_CHILDREN_SIZE;
 /// A success report of a task instance that is within the limits of one report.
 pub struct CheckedSuccessReport {
     task_outputs: Vec<TaskOutput>,
-    checked_children: CheckedChildren,
+    reported_children: ReportedChildren,
 }
 
 impl CheckedSuccessReport {
@@ -81,7 +81,7 @@ impl CheckedSuccessReport {
         }
         Ok(Self {
             task_outputs,
-            checked_children: CheckedChildren {
+            reported_children: ReportedChildren {
                 usage: ChildJobUsage {
                     count: children.len(),
                     size: children_size,
@@ -98,19 +98,19 @@ impl CheckedSuccessReport {
     /// A tuple containing:
     ///
     /// * The report's task outputs.
-    /// * The report's checked children.
-    pub(super) fn into_parts(self) -> (Vec<TaskOutput>, CheckedChildren) {
-        (self.task_outputs, self.checked_children)
+    /// * The report's children.
+    pub(super) fn into_parts(self) -> (Vec<TaskOutput>, ReportedChildren) {
+        (self.task_outputs, self.reported_children)
     }
 }
 
-/// The children of a [`CheckedSuccessReport`], with their usage.
-pub(super) struct CheckedChildren {
+/// The children that a [`CheckedSuccessReport`] submits, still compressed, with their usage.
+pub(super) struct ReportedChildren {
     children: Vec<CompressedJobSubmission>,
     usage: ChildJobUsage,
 }
 
-impl CheckedChildren {
+impl ReportedChildren {
     /// # Returns
     ///
     /// Whether the report has no children.
@@ -118,7 +118,8 @@ impl CheckedChildren {
         self.children.is_empty()
     }
 
-    /// Decodes and validates the children in report order, stopping at the first invalid child.
+    /// Decompresses each child in report order and validates it into a [`ValidatedJobSubmission`],
+    /// stopping at the first invalid child.
     ///
     /// # Returns
     ///
@@ -132,7 +133,7 @@ impl CheckedChildren {
     ///   `max_decompressed_size` bytes.
     /// * [`ReportRejection::InvalidChild`] if [`ValidatedJobSubmission::create_bounded`] fails
     ///   otherwise for a child.
-    fn validate(
+    fn decode(
         self,
         max_decompressed_size: u64,
     ) -> Result<Vec<ValidatedJobSubmission>, ReportRejection> {
@@ -206,8 +207,8 @@ pub(super) struct ChildJobQuotaGuard<'quota> {
 }
 
 impl<'quota> ChildJobQuotaGuard<'quota> {
-    /// Checks `checked_children` against the job's per-job child limits, then decodes, validates
-    /// and builds every child.
+    /// Checks `reported_children` against the job's per-job child limits, then decodes and builds
+    /// every child.
     ///
     /// # Returns
     ///
@@ -218,17 +219,16 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
     /// Returns an error if:
     ///
     /// * [`ReportRejection::JobChildrenTooLarge`] if the children of the job's succeeded tasks
-    ///   leave no room for `checked_children`.
-    /// * [`CacheError::ServiceStopping`] if the runtime shuts down before the children are
-    ///   validated.
-    /// * [`InternalError::ChildValidationPanicked`] if validating the children panics.
-    /// * Forwards [`CheckedChildren::validate`]'s return values on failure.
+    ///   leave no room for `reported_children`.
+    /// * [`CacheError::ServiceStopping`] if the runtime shuts down before the children are decoded.
+    /// * [`InternalError::ChildDecodingPanicked`] if decoding the children panics.
+    /// * Forwards [`ReportedChildren::decode`]'s return values on failure.
     /// * Forwards [`PreparedChild::create`]'s return values on failure.
     pub(super) async fn prepare_children(
         self,
-        checked_children: CheckedChildren,
+        reported_children: ReportedChildren,
     ) -> Result<PreparedChildren<'quota>, CacheError> {
-        let usage = *self.committed_usage + checked_children.usage;
+        let usage = *self.committed_usage + reported_children.usage;
         if !usage.is_within_job_limits() {
             return Err(ReportRejection::JobChildrenTooLarge {
                 count: usage.count,
@@ -239,10 +239,10 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
             .into());
         }
         let validated_submissions = tokio::task::spawn_blocking(move || {
-            checked_children.validate(MAX_CHILD_JOB_DECOMPRESSED_SIZE)
+            reported_children.decode(MAX_CHILD_JOB_DECOMPRESSED_SIZE)
         })
         .await
-        .map_err(validation_join_error_to_cache_error)??;
+        .map_err(decoding_join_error_to_cache_error)??;
         let mut children = Vec::with_capacity(validated_submissions.len());
         for validated_submission in validated_submissions {
             // Building a child is CPU-bound and its awaits complete immediately, so without this
@@ -288,15 +288,15 @@ impl PreparedChildren<'_> {
 
 /// # Returns
 ///
-/// The cache error of `join_error`, the failure of the blocking task that validates a report's
+/// The cache error of `join_error`, the failure of the blocking task that decodes a report's
 /// children:
 ///
 /// * [`CacheError::ServiceStopping`] if the task was cancelled.
-/// * [`InternalError::ChildValidationPanicked`] if the task panicked.
-fn validation_join_error_to_cache_error(join_error: JoinError) -> CacheError {
+/// * [`InternalError::ChildDecodingPanicked`] if the task panicked.
+fn decoding_join_error_to_cache_error(join_error: JoinError) -> CacheError {
     if join_error.is_cancelled() {
         CacheError::ServiceStopping
     } else {
-        InternalError::ChildValidationPanicked(join_error).into()
+        InternalError::ChildDecodingPanicked(join_error).into()
     }
 }
