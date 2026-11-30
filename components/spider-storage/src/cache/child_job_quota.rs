@@ -120,9 +120,6 @@ impl CheckedChildren {
 
     /// Decodes and validates the children in report order, stopping at the first invalid child.
     ///
-    /// Each child's task graph and job inputs may decompress to at most `max_decompressed_size`
-    /// bytes, whatever the other children decompress to.
-    ///
     /// # Returns
     ///
     /// The validated submissions of the children, in report order, on success.
@@ -139,29 +136,30 @@ impl CheckedChildren {
         self,
         max_decompressed_size: u64,
     ) -> Result<Vec<ValidatedJobSubmission>, ReportRejection> {
-        let mut validated_submissions = Vec::with_capacity(self.children.len());
-        for (index, child) in self.children.into_iter().enumerate() {
-            let CompressedJobSubmission {
-                compressed_serialized_task_graph,
-                compressed_serialized_job_inputs,
-            } = child;
-            let validated_submission = ValidatedJobSubmission::create_bounded(
-                compressed_serialized_task_graph,
-                compressed_serialized_job_inputs,
-                max_decompressed_size,
-            )
-            .map_err(|source| match source {
-                JobSubmissionError::DecompressedTooLarge { .. } => {
-                    ReportRejection::ChildDecompressedTooLarge {
-                        index,
-                        limit: max_decompressed_size,
+        self.children
+            .into_iter()
+            .enumerate()
+            .map(|(index, child)| {
+                let CompressedJobSubmission {
+                    compressed_serialized_task_graph,
+                    compressed_serialized_job_inputs,
+                } = child;
+                ValidatedJobSubmission::create_bounded(
+                    compressed_serialized_task_graph,
+                    compressed_serialized_job_inputs,
+                    max_decompressed_size,
+                )
+                .map_err(|source| match source {
+                    JobSubmissionError::DecompressedTooLarge { .. } => {
+                        ReportRejection::ChildDecompressedTooLarge {
+                            index,
+                            limit: max_decompressed_size,
+                        }
                     }
-                }
-                source => ReportRejection::InvalidChild { index, source },
-            })?;
-            validated_submissions.push(validated_submission);
-        }
-        Ok(validated_submissions)
+                    source => ReportRejection::InvalidChild { index, source },
+                })
+            })
+            .collect()
     }
 }
 
