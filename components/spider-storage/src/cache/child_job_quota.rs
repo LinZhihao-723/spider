@@ -13,8 +13,8 @@ use crate::cache::tree::ChildJobUsage;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::JobSubmissionError;
 use crate::job_submission::ValidatedJobSubmission;
+use crate::limits::MAX_CHILD_JOB_DECOMPRESSED_SIZE;
 use crate::limits::MAX_CHILDREN_PER_JOB;
-use crate::limits::MAX_JOB_CHILDREN_DECOMPRESSED_SIZE;
 use crate::limits::MAX_JOB_CHILDREN_SIZE;
 use crate::limits::MAX_REPORT_OUTPUTS_SIZE;
 use crate::limits::MAX_TASK_CHILDREN_SIZE;
@@ -120,9 +120,8 @@ impl CheckedChildren {
 
     /// Decodes and validates the children in report order, stopping at the first invalid child.
     ///
-    /// The children decoded so far count with the children of the job's succeeded tasks, which
-    /// decompress to `committed_decompressed_size` bytes, against
-    /// [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`].
+    /// Each child's task graph and job inputs may decompress to at most `max_decompressed_size`
+    /// bytes, whatever the other children decompress to.
     ///
     /// # Returns
     ///
@@ -132,15 +131,14 @@ impl CheckedChildren {
     ///
     /// Returns an error if:
     ///
-    /// * [`ReportRejection::JobChildrenDecompressedTooLarge`] if the children with the committed
-    ///   ones decompress to more than [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`] bytes.
+    /// * [`ReportRejection::ChildDecompressedTooLarge`] if a child decompresses to more than
+    ///   `max_decompressed_size` bytes.
     /// * [`ReportRejection::InvalidChild`] if [`ValidatedJobSubmission::create_bounded`] fails
     ///   otherwise for a child.
     fn validate(
         self,
-        committed_decompressed_size: u64,
+        max_decompressed_size: u64,
     ) -> Result<Vec<ValidatedJobSubmission>, ReportRejection> {
-        let mut decompressed_size = committed_decompressed_size;
         let mut validated_submissions = Vec::with_capacity(self.children.len());
         for (index, child) in self.children.into_iter().enumerate() {
             let CompressedJobSubmission {
@@ -150,18 +148,17 @@ impl CheckedChildren {
             let validated_submission = ValidatedJobSubmission::create_bounded(
                 compressed_serialized_task_graph,
                 compressed_serialized_job_inputs,
-                MAX_JOB_CHILDREN_DECOMPRESSED_SIZE.saturating_sub(decompressed_size),
+                max_decompressed_size,
             )
             .map_err(|source| match source {
                 JobSubmissionError::DecompressedTooLarge { .. } => {
-                    ReportRejection::JobChildrenDecompressedTooLarge {
-                        limit: MAX_JOB_CHILDREN_DECOMPRESSED_SIZE,
+                    ReportRejection::ChildDecompressedTooLarge {
+                        index,
+                        limit: max_decompressed_size,
                     }
                 }
                 source => ReportRejection::InvalidChild { index, source },
             })?;
-            decompressed_size =
-                decompressed_size.saturating_add(validated_submission.decompressed_size());
             validated_submissions.push(validated_submission);
         }
         Ok(validated_submissions)
@@ -169,7 +166,7 @@ impl CheckedChildren {
 }
 
 /// The child job quota of one job, which counts the children of the job's succeeded tasks against
-/// the job's per-job child limits and [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`].
+/// the job's per-job child limits.
 ///
 /// A success report with children holds the quota's lock from before its admission until its task
 /// instance succeeds, or until the report ends otherwise:
@@ -182,7 +179,7 @@ impl CheckedChildren {
 /// A report without children never takes the lock.
 #[derive(Default)]
 pub(super) struct ChildJobQuota {
-    committed_children: Mutex<CommittedChildren>,
+    committed_usage: Mutex<ChildJobUsage>,
 }
 
 impl ChildJobQuota {
@@ -193,7 +190,7 @@ impl ChildJobQuota {
     /// The guard of the quota's lock.
     pub(super) async fn lock(&self) -> ChildJobQuotaGuard<'_> {
         ChildJobQuotaGuard {
-            committed_children: self.committed_children.lock().await,
+            committed_usage: self.committed_usage.lock().await,
         }
     }
 }
@@ -207,7 +204,7 @@ impl ChildJobQuota {
 /// * `'quota` - The lifetime of the locked quota.
 #[must_use = "dropping the guard unlocks the quota"]
 pub(super) struct ChildJobQuotaGuard<'quota> {
-    committed_children: MutexGuard<'quota, CommittedChildren>,
+    committed_usage: MutexGuard<'quota, ChildJobUsage>,
 }
 
 impl<'quota> ChildJobQuotaGuard<'quota> {
@@ -233,7 +230,7 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
         self,
         checked_children: CheckedChildren,
     ) -> Result<PreparedChildren<'quota>, CacheError> {
-        let usage = self.committed_children.usage + checked_children.usage;
+        let usage = *self.committed_usage + checked_children.usage;
         if !usage.is_within_job_limits() {
             return Err(ReportRejection::JobChildrenTooLarge {
                 count: usage.count,
@@ -243,9 +240,8 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
             }
             .into());
         }
-        let committed_decompressed_size = self.committed_children.decompressed_size;
         let validated_submissions = tokio::task::spawn_blocking(move || {
-            checked_children.validate(committed_decompressed_size)
+            checked_children.validate(MAX_CHILD_JOB_DECOMPRESSED_SIZE)
         })
         .await
         .map_err(validation_join_error_to_cache_error)??;
@@ -286,23 +282,10 @@ impl PreparedChildren<'_> {
     ///
     /// The prepared children, in report order, for the task to store.
     pub(super) fn commit(mut self) -> Vec<PreparedChild> {
-        let committed_children = &mut *self.quota_guard.committed_children;
-        committed_children.usage = committed_children.usage + ChildJobUsage::of(&self.children);
-        committed_children.decompressed_size = self
-            .children
-            .iter()
-            .fold(committed_children.decompressed_size, |size, child| {
-                size.saturating_add(child.decompressed_size())
-            });
+        *self.quota_guard.committed_usage =
+            *self.quota_guard.committed_usage + ChildJobUsage::of(&self.children);
         self.children
     }
-}
-
-/// The children of a job's succeeded tasks.
-#[derive(Default)]
-struct CommittedChildren {
-    usage: ChildJobUsage,
-    decompressed_size: u64,
 }
 
 /// # Returns
