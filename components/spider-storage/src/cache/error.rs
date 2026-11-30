@@ -1,7 +1,6 @@
 use spider_core::job::JobState;
 use spider_core::task::TaskState;
 use spider_core::types::id::JobId;
-use spider_core::types::id::TaskInstanceId;
 use spider_utils::wire::WireError;
 
 use crate::db::DbError;
@@ -20,9 +19,6 @@ pub enum CacheError {
 
     #[error("storage service is shutting down")]
     ServiceStopping,
-
-    #[error("task outputs length mismatch: expected {expected}, got {actual}")]
-    TaskOutputsLengthMismatch { expected: usize, actual: usize },
 
     #[error(transparent)]
     ReportRejected(#[from] ReportRejection),
@@ -99,8 +95,9 @@ pub enum InternalError {
     #[error("job {0:?} is cancelled, but it is not the root of its tree")]
     NonRootCancelled(JobId),
 
-    /// A broken invariant: [`SharedJobControlBlock::succeed_task_instance`] counts every report's
-    /// children against the limits of one job before it stores them.
+    /// A broken invariant: [`SharedJobControlBlock::succeed_task_instance`] checks every report's
+    /// children against the limits of one job, and counts them as it stores them, while no other
+    /// report with children of the job is in flight.
     ///
     /// [`SharedJobControlBlock::succeed_task_instance`]:
     ///     crate::cache::job::SharedJobControlBlock::succeed_task_instance
@@ -115,9 +112,6 @@ pub enum InternalError {
         count: usize,
         size: u64,
     },
-
-    #[error("the child job reservation of task instance {0:?} was lost before its commit")]
-    ChildJobReservationLost(TaskInstanceId),
 
     #[error("task index out of bound")]
     TaskIndexOutOfBound,
@@ -194,9 +188,6 @@ pub enum StaleStateError {
     #[error("the task instance ID is not valid")]
     InvalidTaskInstanceId,
 
-    #[error("a copy of the success report of the task instance is in flight")]
-    TaskReportInFlight,
-
     #[error("job no longer running")]
     JobNoLongerRunning,
 
@@ -236,6 +227,9 @@ pub enum ChildPreparationError {
 /// task instance that the report fails.
 #[derive(thiserror::Error, Debug)]
 pub enum ReportRejection {
+    #[error("task outputs length mismatch: expected {expected}, got {actual}")]
+    OutputsLengthMismatch { expected: usize, actual: usize },
+
     #[error("task outputs of {size} bytes exceed the limit of {limit} bytes")]
     OutputsTooLarge { size: u64, limit: u64 },
 
@@ -258,6 +252,9 @@ pub enum ReportRejection {
         count_limit: usize,
         size_limit: u64,
     },
+
+    #[error("child jobs would bring the job to more than {limit} decompressed bytes per job")]
+    JobChildrenDecompressedTooLarge { limit: u64 },
 
     #[error("child job {index} is invalid: {source}")]
     InvalidChild {

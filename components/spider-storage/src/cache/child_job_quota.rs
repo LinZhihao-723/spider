@@ -1,31 +1,28 @@
-//! Success reports of a job's tasks, and the child job quota that their children reserve room in.
+//! Success reports of a job's tasks, and the child job quota that their children count against.
 
-use std::collections::HashMap;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
-use std::sync::PoisonError;
-
-use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::TaskOutput;
-use tokio::sync::Notify;
-use tokio::sync::futures::OwnedNotified;
+use tokio::sync::Mutex;
+use tokio::sync::MutexGuard;
 
-use crate::cache::error::InternalError;
+use crate::cache::error::ChildPreparationError;
 use crate::cache::error::ReportRejection;
+use crate::cache::task::PreparedChild;
 use crate::cache::tree::ChildJobUsage;
 use crate::job_submission::CompressedJobSubmission;
-use crate::limits::MAX_REPORT_CHILDREN_SIZE;
+use crate::job_submission::JobSubmissionError;
+use crate::limits::MAX_CHILDREN_PER_JOB;
+use crate::limits::MAX_JOB_CHILDREN_DECOMPRESSED_SIZE;
+use crate::limits::MAX_JOB_CHILDREN_SIZE;
 use crate::limits::MAX_REPORT_OUTPUTS_SIZE;
+use crate::limits::MAX_TASK_CHILDREN_SIZE;
 
 /// A success report of a task instance that is within the limits of one report.
-pub struct CheckedReport {
+pub struct CheckedSuccessReport {
     task_outputs: Vec<TaskOutput>,
     checked_children: CheckedChildren,
 }
 
-impl CheckedReport {
+impl CheckedSuccessReport {
     /// Factory function.
     ///
     /// Checks a success report of a task instance against the limits of one report that don't
@@ -41,11 +38,11 @@ impl CheckedReport {
     ///
     /// * [`ReportRejection::OutputsTooLarge`] if the outputs exceed [`MAX_REPORT_OUTPUTS_SIZE`].
     /// * [`ReportRejection::ChildTooLarge`] if a child exceeds `max_child_size`.
-    /// * [`ReportRejection::ChildrenTooLarge`] if the children exceed [`MAX_REPORT_CHILDREN_SIZE`].
+    /// * [`ReportRejection::ChildrenTooLarge`] if the children exceed [`MAX_TASK_CHILDREN_SIZE`].
     ///
     /// # Panics
     ///
-    /// Panics if the length of a task output doesn't fit in `u64`.
+    /// Panics if an output's length doesn't fit in `u64`.
     pub fn create(
         task_outputs: Vec<TaskOutput>,
         children: Vec<CompressedJobSubmission>,
@@ -53,7 +50,7 @@ impl CheckedReport {
     ) -> Result<Self, ReportRejection> {
         let outputs_size: u64 = task_outputs
             .iter()
-            .map(|output| u64::try_from(output.len()).expect("`usize` always fits in `u64`"))
+            .map(|output| u64::try_from(output.len()).expect("`usize` should fit in `u64`"))
             .sum();
         if outputs_size > MAX_REPORT_OUTPUTS_SIZE {
             return Err(ReportRejection::OutputsTooLarge {
@@ -73,10 +70,10 @@ impl CheckedReport {
             });
         }
         let children_size: u64 = children.iter().map(CompressedJobSubmission::size).sum();
-        if children_size > MAX_REPORT_CHILDREN_SIZE {
+        if children_size > MAX_TASK_CHILDREN_SIZE {
             return Err(ReportRejection::ChildrenTooLarge {
                 size: children_size,
-                limit: MAX_REPORT_CHILDREN_SIZE,
+                limit: MAX_TASK_CHILDREN_SIZE,
             });
         }
         Ok(Self {
@@ -104,7 +101,7 @@ impl CheckedReport {
     }
 }
 
-/// The children of a [`CheckedReport`], with their usage.
+/// The children of a [`CheckedSuccessReport`], with their usage.
 pub(super) struct CheckedChildren {
     children: Vec<CompressedJobSubmission>,
     usage: ChildJobUsage,
@@ -113,286 +110,153 @@ pub(super) struct CheckedChildren {
 impl CheckedChildren {
     /// # Returns
     ///
-    /// The usage of the children.
-    pub(super) const fn usage(&self) -> ChildJobUsage {
-        self.usage
-    }
-
-    /// # Returns
-    ///
     /// Whether the report has no children.
     pub(super) const fn is_empty(&self) -> bool {
         self.children.is_empty()
     }
-
-    /// # Returns
-    ///
-    /// The children, in report order.
-    pub(super) fn into_children(self) -> Vec<CompressedJobSubmission> {
-        self.children
-    }
 }
 
-/// The child job quota of one job, which counts the job's children against its per-job child
-/// limits: the children of its succeeded tasks, and the children of its success reports in flight.
+/// The child job quota of one job, which counts the children of the job's succeeded tasks against
+/// the job's per-job child limits and [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`].
 ///
-/// A success report with children reserves room for them before it builds them, and commits the
-/// reservation once its task instance succeeds:
+/// A success report with children holds the quota's lock from before its admission until its task
+/// instance succeeds, or until the report ends otherwise:
 ///
-/// * Only the children of succeeded tasks can make a report fail its task instance.
-/// * A report that only the reports in flight leave no room for waits until one of them ends.
-/// * A copy of a report in flight is turned away.
+/// * No other report with children of the job is in flight, so the report is checked against the
+///   exact usage of the job's children.
+/// * Only one report's children of the job are decoded and built at a time.
+/// * Waiting reports proceed in arrival order.
 ///
-/// The quota isn't fair: a report that arrives later may take the room that a waiting report waits
-/// for. A waiting report is delayed by the reports in flight, never failed by them.
+/// A report without children never takes the lock.
 #[derive(Default)]
 pub(super) struct ChildJobQuota {
-    state: Mutex<QuotaState>,
-    released: Arc<Notify>,
+    committed_children: Mutex<CommittedChildren>,
 }
 
 impl ChildJobQuota {
-    /// Reserves room for `children_usage`, the children of a success report of the task instance
-    /// `task_instance_id`.
+    /// Waits for the job's other reports with children that arrived earlier to end.
     ///
     /// # Returns
     ///
-    /// * [`Reservation::InFlight`] if a copy of the report holds a reservation.
-    /// * [`Reservation::OverLimits`] if the children of the job's succeeded tasks leave no room for
-    ///   the report's.
-    /// * [`Reservation::Wait`] if only the reports in flight leave no room for the report's
-    ///   children.
-    /// * [`Reservation::Reserved`] otherwise.
-    pub(super) fn reserve(
-        self: &Arc<Self>,
-        task_instance_id: TaskInstanceId,
-        children_usage: ChildJobUsage,
-    ) -> Reservation {
-        let mut state = self.lock();
-        if state.in_flight.contains_key(&task_instance_id) {
-            return Reservation::InFlight;
+    /// The guard of the quota's lock.
+    pub(super) async fn lock(&self) -> ChildJobQuotaGuard<'_> {
+        ChildJobQuotaGuard {
+            committed_children: self.committed_children.lock().await,
         }
-        let committed_usage = state.committed + children_usage;
-        if !committed_usage.is_within_job_limits() {
-            return Reservation::OverLimits(committed_usage);
-        }
-        if !(committed_usage + state.in_flight_total).is_within_job_limits() {
-            let mut notified = Box::pin(Arc::clone(&self.released).notified_owned());
-            notified.as_mut().enable();
-            drop(state);
-            return Reservation::Wait(RoomWait { notified });
-        }
-        let reservation_id = state.next_reservation_id;
-        state.next_reservation_id = ReservationId {
-            value: reservation_id.value.wrapping_add(1),
-        };
-        state.in_flight.insert(
-            task_instance_id,
-            InFlightReport {
-                reservation_id,
-                children_usage,
-            },
-        );
-        state.in_flight_total = state.in_flight_total + children_usage;
-        state.debug_assert_invariant();
-        drop(state);
-        Reservation::Reserved(ChildJobReservation {
-            child_job_quota: Some(Arc::clone(self)),
-            task_instance_id,
-            reservation_id,
-            children_usage,
-        })
-    }
-
-    /// Releases the reservation of the report of the task instance `task_instance_id`, if any,
-    /// whose instance has left its task's instance pool.
-    pub(super) fn release(&self, task_instance_id: TaskInstanceId) {
-        let mut state = self.lock();
-        if state.release(task_instance_id) {
-            self.released.notify_waiters();
-        }
-        drop(state);
-    }
-
-    /// Releases the reservation `reservation_id` of the report of the task instance
-    /// `task_instance_id`, if the quota still holds it.
-    fn release_reservation(&self, task_instance_id: TaskInstanceId, reservation_id: ReservationId) {
-        let mut state = self.lock();
-        if state.release_reservation(task_instance_id, reservation_id) {
-            self.released.notify_waiters();
-        }
-        drop(state);
-    }
-
-    fn lock(&self) -> MutexGuard<'_, QuotaState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// The outcome of [`ChildJobQuota::reserve`].
-pub(super) enum Reservation {
-    /// The report holds room for its children.
-    Reserved(ChildJobReservation),
-
-    /// A copy of the report holds a reservation, so the report is stale.
-    InFlight,
-
-    /// The children of the job's succeeded tasks leave no room for the report's, which would bring
-    /// the job's children to this usage.
-    OverLimits(ChildJobUsage),
-
-    /// Only the reports in flight leave no room for the report's children, so the report waits for
-    /// one of them to end, then tries again.
-    Wait(RoomWait),
-}
-
-/// The room that a success report's reservation holds for its children in its job's child job
-/// quota.
+/// The lock of a job's [`ChildJobQuota`], held by a success report with children.
 ///
-/// Dropping the reservation releases the room.
-#[must_use = "dropping the reservation releases the room for the report's children"]
-pub(super) struct ChildJobReservation {
-    child_job_quota: Option<Arc<ChildJobQuota>>,
-    task_instance_id: TaskInstanceId,
-    reservation_id: ReservationId,
-    children_usage: ChildJobUsage,
+/// Dropping the guard unlocks the quota with nothing counted.
+///
+/// # Type Parameters
+///
+/// * `'quota` - The lifetime of the locked quota.
+#[must_use = "dropping the guard unlocks the quota"]
+pub(super) struct ChildJobQuotaGuard<'quota> {
+    committed_children: MutexGuard<'quota, CommittedChildren>,
 }
 
-impl ChildJobReservation {
+impl<'quota> ChildJobQuotaGuard<'quota> {
+    /// Checks `checked_children` against the job's per-job child limits, then decodes and builds
+    /// every child.
+    ///
     /// # Returns
     ///
-    /// The ID of the task instance whose report holds the reservation.
-    pub(super) const fn task_instance_id(&self) -> TaskInstanceId {
-        self.task_instance_id
-    }
-
-    /// Commits the reservation of a report whose task instance has succeeded, so that its children
-    /// count against the job's limits for as long as the job lives.
+    /// The prepared children, which keep the quota locked, on success.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     ///
-    /// * [`InternalError::ChildJobReservationLost`] if the quota no longer holds the reservation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the reservation no longer refers to its quota.
-    pub(super) fn commit(mut self) -> Result<(), InternalError> {
-        let child_job_quota = self
-            .child_job_quota
-            .take()
-            .expect("a reservation should hold its quota until it is committed or dropped");
-        let mut state = child_job_quota.lock();
-        if !state.release_reservation(self.task_instance_id, self.reservation_id) {
-            return Err(InternalError::ChildJobReservationLost(
-                self.task_instance_id,
-            ));
+    /// * [`ReportRejection::JobChildrenTooLarge`] if the children of the job's succeeded tasks
+    ///   leave no room for `checked_children`.
+    /// * [`ReportRejection::JobChildrenDecompressedTooLarge`] if the children of the job's
+    ///   succeeded tasks with `checked_children` decompress to more than
+    ///   [`MAX_JOB_CHILDREN_DECOMPRESSED_SIZE`] bytes.
+    /// * [`ReportRejection::InvalidChild`] if [`PreparedChild::create`] fails otherwise for a
+    ///   child.
+    pub(super) async fn prepare_children(
+        self,
+        checked_children: CheckedChildren,
+    ) -> Result<PreparedChildren<'quota>, ReportRejection> {
+        let usage = self.committed_children.usage + checked_children.usage;
+        if !usage.is_within_job_limits() {
+            return Err(ReportRejection::JobChildrenTooLarge {
+                count: usage.count,
+                size: usage.size,
+                count_limit: MAX_CHILDREN_PER_JOB,
+                size_limit: MAX_JOB_CHILDREN_SIZE,
+            });
         }
-        state.committed = state.committed + self.children_usage;
-        state.debug_assert_invariant();
-        child_job_quota.released.notify_waiters();
-        drop(state);
-        Ok(())
-    }
-}
-
-impl Drop for ChildJobReservation {
-    fn drop(&mut self) {
-        if let Some(child_job_quota) = self.child_job_quota.take() {
-            child_job_quota.release_reservation(self.task_instance_id, self.reservation_id);
+        let mut decompressed_size = self.committed_children.decompressed_size;
+        let mut children = Vec::with_capacity(checked_children.children.len());
+        for (index, child) in checked_children.children.into_iter().enumerate() {
+            // Building a child is CPU-bound and its awaits complete immediately, so without this
+            // yield, a report of many children would hold its runtime worker until all are built.
+            tokio::task::yield_now().await;
+            let prepared_child = Box::pin(PreparedChild::create(
+                child,
+                MAX_JOB_CHILDREN_DECOMPRESSED_SIZE.saturating_sub(decompressed_size),
+            ))
+            .await
+            .map_err(|source| match source {
+                ChildPreparationError::Submission(JobSubmissionError::DecompressedTooLarge {
+                    ..
+                }) => ReportRejection::JobChildrenDecompressedTooLarge {
+                    limit: MAX_JOB_CHILDREN_DECOMPRESSED_SIZE,
+                },
+                source => ReportRejection::InvalidChild { index, source },
+            })?;
+            decompressed_size =
+                decompressed_size.saturating_add(prepared_child.decompressed_size());
+            children.push(prepared_child);
         }
+        Ok(PreparedChildren {
+            quota_guard: self,
+            children,
+        })
     }
 }
 
-/// A wait of a success report for the reports in flight in its job's child job quota to end.
-#[must_use = "a report that doesn't wait for room should not try to reserve again"]
-pub(super) struct RoomWait {
-    notified: Pin<Box<OwnedNotified>>,
+/// The children that a success report prepared within its job's per-job child limits, with the lock
+/// of the job's [`ChildJobQuota`].
+///
+/// Dropping the prepared children unlocks the quota with nothing counted.
+///
+/// # Type Parameters
+///
+/// * `'quota` - The lifetime of the locked quota.
+#[must_use = "dropping the prepared children unlocks the quota"]
+pub(super) struct PreparedChildren<'quota> {
+    quota_guard: ChildJobQuotaGuard<'quota>,
+    children: Vec<PreparedChild>,
 }
 
-impl RoomWait {
-    /// Waits until a report in flight in the quota ends, by releasing or committing its
-    /// reservation, after the reservation attempt that returned this wait.
-    pub(super) async fn wait(self) {
-        self.notified.await;
+impl PreparedChildren<'_> {
+    /// Counts the children of a report whose task instance has succeeded against the job's limits
+    /// for as long as the job lives, and unlocks the quota.
+    ///
+    /// # Returns
+    ///
+    /// The prepared children, in report order, for the task to store.
+    pub(super) fn commit(mut self) -> Vec<PreparedChild> {
+        let committed_children = &mut *self.quota_guard.committed_children;
+        committed_children.usage = committed_children.usage + ChildJobUsage::of(&self.children);
+        committed_children.decompressed_size = self
+            .children
+            .iter()
+            .fold(committed_children.decompressed_size, |size, child| {
+                size.saturating_add(child.decompressed_size())
+            });
+        self.children
     }
 }
 
-/// The identity of one reservation in a job's child job quota, which no other reservation of the
-/// quota shares while it is in flight.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ReservationId {
-    value: u64,
-}
-
-/// A success report in flight in a job's child job quota.
-struct InFlightReport {
-    reservation_id: ReservationId,
-    children_usage: ChildJobUsage,
-}
-
+/// The children of a job's succeeded tasks.
 #[derive(Default)]
-struct QuotaState {
-    committed: ChildJobUsage,
-    in_flight: HashMap<TaskInstanceId, InFlightReport>,
-    in_flight_total: ChildJobUsage,
-    next_reservation_id: ReservationId,
-}
-
-impl QuotaState {
-    /// Removes the reservation of the report of the task instance `task_instance_id`, if any, from
-    /// the reports in flight.
-    ///
-    /// # Returns
-    ///
-    /// Whether the quota held a reservation of the report.
-    fn release(&mut self, task_instance_id: TaskInstanceId) -> bool {
-        let Some(in_flight_report) = self.in_flight.remove(&task_instance_id) else {
-            return false;
-        };
-        self.in_flight_total = self.in_flight_total - in_flight_report.children_usage;
-        self.debug_assert_invariant();
-        true
-    }
-
-    /// Removes the reservation `reservation_id` of the report of the task instance
-    /// `task_instance_id` from the reports in flight, if the quota still holds it.
-    ///
-    /// # Returns
-    ///
-    /// Whether the quota held the reservation.
-    fn release_reservation(
-        &mut self,
-        task_instance_id: TaskInstanceId,
-        reservation_id: ReservationId,
-    ) -> bool {
-        let is_held = self
-            .in_flight
-            .get(&task_instance_id)
-            .is_some_and(|in_flight_report| in_flight_report.reservation_id == reservation_id);
-        is_held && self.release(task_instance_id)
-    }
-
-    /// Asserts, in debug builds, that the job's committed and in-flight children stay within the
-    /// limits of one job, and that the in-flight total is the sum of the reports in flight.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if either assertion fails.
-    fn debug_assert_invariant(&self) {
-        debug_assert!(
-            (self.committed + self.in_flight_total).is_within_job_limits(),
-            "the job's committed and in-flight children should stay within the limits of one job"
-        );
-        debug_assert_eq!(
-            self.in_flight_total,
-            self.in_flight
-                .values()
-                .fold(ChildJobUsage::default(), |total, in_flight_report| {
-                    total + in_flight_report.children_usage
-                }),
-            "the in-flight total should be the sum of the reports in flight"
-        );
-    }
+struct CommittedChildren {
+    usage: ChildJobUsage,
+    decompressed_size: u64,
 }
