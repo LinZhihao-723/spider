@@ -56,7 +56,7 @@ pub struct ValidatedJobSubmission {
 }
 
 impl ValidatedJobSubmission {
-    /// Creates a new validated job submission from its compressed serializations.
+    /// Creates a new validated job submission from `compressed_job_submission`.
     ///
     /// The compressed task graph and job inputs are deserialized in place, then validated for
     /// consistency. The compressed buffers are retained verbatim for the database to persist.
@@ -71,17 +71,12 @@ impl ValidatedJobSubmission {
     ///
     /// * Forwards [`Self::create_bounded`]'s return values on failure.
     pub fn create(
-        compressed_serialized_task_graph: Vec<u8>,
-        compressed_serialized_job_inputs: Vec<u8>,
+        compressed_job_submission: CompressedJobSubmission,
     ) -> Result<Self, JobSubmissionError> {
-        Self::create_bounded(
-            compressed_serialized_task_graph,
-            compressed_serialized_job_inputs,
-            u64::MAX,
-        )
+        Self::create_bounded(compressed_job_submission, u64::MAX)
     }
 
-    /// Creates a new validated job submission from its compressed serializations, whose task graph
+    /// Creates a new validated job submission from `compressed_job_submission`, whose task graph
     /// and job inputs decompress to at most `max_decompressed_size` bytes in total.
     ///
     /// The compressed task graph and job inputs are deserialized in place, then validated for
@@ -111,10 +106,13 @@ impl ValidatedJobSubmission {
     ///
     /// Panics if the number of decompressed bytes doesn't fit in `u64`.
     pub fn create_bounded(
-        compressed_serialized_task_graph: Vec<u8>,
-        compressed_serialized_job_inputs: Vec<u8>,
+        compressed_job_submission: CompressedJobSubmission,
         max_decompressed_size: u64,
     ) -> Result<Self, JobSubmissionError> {
+        let CompressedJobSubmission {
+            compressed_serialized_task_graph,
+            compressed_serialized_job_inputs,
+        } = compressed_job_submission;
         let too_large = || JobSubmissionError::DecompressedTooLarge {
             max_size: max_decompressed_size,
         };

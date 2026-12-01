@@ -322,7 +322,7 @@ impl TaskGraph {
 }
 
 /// A child job that a task's success report asks to create, validated and built into a task graph
-/// before the report reaches its job.
+/// after the report is admitted, while it holds the lock of its job's child job quota.
 pub struct PreparedChild {
     graph: TaskGraph,
     num_tasks: usize,
@@ -484,7 +484,10 @@ impl SharedTaskControlBlock {
     }
 
     /// Checks that the task instance `instance_id` can still succeed with a report of
-    /// `num_task_outputs` outputs, without changing the control block.
+    /// `num_task_outputs` outputs, and removes the instance from the instance pool if the task has
+    /// already terminated.
+    ///
+    /// The control block is otherwise left unchanged.
     ///
     /// # Errors
     ///
@@ -492,13 +495,14 @@ impl SharedTaskControlBlock {
     ///
     /// * [`ReportRejection::OutputsLengthMismatch`] if `num_task_outputs` doesn't match the number
     ///   of outputs of the task.
-    /// * Forwards [`TaskControlBlockBase::ensure_succeedable`]'s return values on failure.
-    pub(super) async fn ensure_task_instance_succeedable(
+    /// * Forwards [`TaskControlBlockBase::ensure_succeedable_or_remove_if_terminated`]'s return
+    ///   values on failure.
+    pub(super) async fn ensure_task_instance_succeedable_or_remove_if_terminated(
         &self,
         instance_id: TaskInstanceId,
         num_task_outputs: usize,
     ) -> Result<(), CacheError> {
-        let tcb = self.inner.lock().await;
+        let mut tcb = self.inner.lock().await;
         if num_task_outputs != tcb.outputs.len() {
             return Err(ReportRejection::OutputsLengthMismatch {
                 expected: tcb.outputs.len(),
@@ -506,7 +510,8 @@ impl SharedTaskControlBlock {
             }
             .into());
         }
-        tcb.base.ensure_succeedable(instance_id)
+        tcb.base
+            .ensure_succeedable_or_remove_if_terminated(instance_id)
     }
 
     /// Marks a task instance as succeeded, stores the children that its report prepared, if any,
@@ -566,7 +571,7 @@ impl SharedTaskControlBlock {
         // NOTE: The following execution can only fail due to internal errors because the cache
         // state has already been updated.
         tcb.write_outputs(task_outputs).await?;
-        tcb.prepared_children = prepared_children.map_or_else(Vec::new, PreparedChildren::commit);
+        tcb.prepared_children = prepared_children.map_or_else(Vec::new, PreparedChildren::apply);
         hooks
             .hit(HookPoint::TaskSuccessBeforeSuccessorLock, context)
             .await?;
@@ -1018,7 +1023,10 @@ impl TaskControlBlockBase {
         self.state = TaskState::Running;
     }
 
-    /// Ensures that a task instance can succeed, without changing the control block.
+    /// Ensures that a task instance can succeed, and removes it from the instance pool if the task
+    /// has already terminated, as [`Self::succeed_task_instance`] does.
+    ///
+    /// The control block is otherwise left unchanged.
     ///
     /// # Errors
     ///
@@ -1028,11 +1036,15 @@ impl TaskControlBlockBase {
     ///   instance pool.
     /// * [`StaleStateError::TaskAlreadyTerminated`] if the task is already in a terminal state.
     /// * [`InternalError::TaskNotRunning`] if the task is not in the running state.
-    fn ensure_succeedable(&self, instance_id: TaskInstanceId) -> Result<(), CacheError> {
+    fn ensure_succeedable_or_remove_if_terminated(
+        &mut self,
+        instance_id: TaskInstanceId,
+    ) -> Result<(), CacheError> {
         if !self.instance_pool.contains(instance_id) {
             return Err(StaleStateError::InvalidTaskInstanceId.into());
         }
         if self.state.is_terminal() {
+            self.instance_pool.remove(instance_id);
             return Err(StaleStateError::TaskAlreadyTerminated(self.state.clone()).into());
         }
         if self.state != TaskState::Running {

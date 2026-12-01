@@ -810,6 +810,8 @@ impl<
     ///   order they reach it.
     /// * The report is admitted if the job is still running and the task instance can still succeed
     ///   with it.
+    /// * If the task has already terminated, the task instance is removed from the instance pool,
+    ///   as it is for a report without children.
     /// * The children are checked against the job's per-job child limits.
     /// * The children are decoded on the blocking pool, then built.
     ///
@@ -823,8 +825,9 @@ impl<
     ///
     /// * [`ReportRejection::TooDeep`] if the children would be deeper than [`MAX_DEPTH`].
     /// * Forwards [`JobExecutionStateHandle::read_running`]'s return values on failure.
-    /// * Forwards [`SharedTaskControlBlock::ensure_task_instance_succeedable`]'s return values on
-    ///   failure.
+    /// * Forwards
+    ///   [`SharedTaskControlBlock::ensure_task_instance_succeedable_or_remove_if_terminated`]'s
+    ///   return values on failure.
     /// * Forwards [`JobControlBlock::hit_hook`]'s return values on failure.
     /// * Forwards [`ChildJobQuotaGuard::prepare_children`]'s return values on failure.
     ///
@@ -848,8 +851,11 @@ impl<
         }
         let child_job_quota_guard = jcb.child_job_quota.lock().await;
         let job = jcb.job_execution_state.read_running().await?;
-        tcb.ensure_task_instance_succeedable(task_instance_id, task_outputs.len())
-            .await?;
+        tcb.ensure_task_instance_succeedable_or_remove_if_terminated(
+            task_instance_id,
+            task_outputs.len(),
+        )
+        .await?;
         drop(job);
         jcb.hit_hook(
             HookPoint::TaskSuccessBeforeChildrenBuild,
