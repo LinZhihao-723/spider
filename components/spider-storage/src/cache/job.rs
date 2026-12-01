@@ -805,8 +805,9 @@ impl<
     ///
     /// The preparation proceeds as follows:
     ///
-    /// * The report locks the job's child job quota, waiting for the job's other reports with
-    ///   children that arrived earlier to end. It waits holding no other lock.
+    /// * The report locks the job's child job quota. It waits holding no other lock.
+    /// * The job's reports with children are serialized once they reach the quota's lock, in the
+    ///   order they reach it.
     /// * The report is admitted if the job is still running and the task instance can still succeed
     ///   with it.
     /// * The children are checked against the job's per-job child limits.
