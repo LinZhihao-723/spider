@@ -1,10 +1,10 @@
 //! The shared end-to-end test driver that submits jobs to a live Spider deployment and drives them
 //! to a terminal state.
 //!
-//! The driver is a lazily initialized process-wide singleton. It reads its Spider endpoint and
-//! concurrency configuration from environment variables and serializes access to the underlying
-//! client so that shared scenarios run concurrently up to a configured limit while exclusive
-//! scenarios run in isolation.
+//! The driver is a lazily initialized process-wide singleton. It reads its Spider endpoint,
+//! concurrency and submission mode from environment variables and serializes access to the
+//! underlying client so that shared scenarios run concurrently up to a configured limit while
+//! exclusive scenarios run in isolation.
 
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -26,7 +26,7 @@ use crate::types::TerminationResult;
 pub struct SpiderTestDriver {
     client: RwLock<SpiderClient>,
     concurrency_limiter: Semaphore,
-    submission_mode: SubmissionMode,
+    submit_in_one_rpc: bool,
 }
 
 impl SpiderTestDriver {
@@ -61,7 +61,7 @@ impl SpiderTestDriver {
         let client = client_guard.clone();
         let result = run_scenario(
             client,
-            driver.submission_mode,
+            driver.submit_in_one_rpc,
             job_submission,
             timeout,
             async |_job_id: JobId| -> anyhow::Result<()> { Ok(()) },
@@ -100,7 +100,7 @@ impl SpiderTestDriver {
         let client = client_guard.clone();
         let result = run_scenario(
             client,
-            driver.submission_mode,
+            driver.submit_in_one_rpc,
             job_submission,
             timeout,
             failure_injection,
@@ -141,7 +141,7 @@ impl SpiderTestDriver {
     ///   Unicode.
     /// * [`Endpoint::from_shared`]'s errors, if the endpoint value isn't a valid URI.
     /// * [`read_concurrency`]'s errors.
-    /// * [`read_submission_mode`]'s errors.
+    /// * [`read_submit_in_one_rpc`]'s errors.
     /// * [`spider_client::SpiderClientBuilder::connect`]'s errors.
     async fn init() -> anyhow::Result<Self> {
         const ENDPOINT_ENV_VAR: &str = "SPIDER_ENDPOINT";
@@ -149,7 +149,7 @@ impl SpiderTestDriver {
             .with_context(|| format!("{ENDPOINT_ENV_VAR} is not set"))?;
         let endpoint = Endpoint::from_shared(endpoint_string).context("invalid spider endpoint")?;
         let concurrency = read_concurrency()?;
-        let submission_mode = read_submission_mode()?;
+        let submit_in_one_rpc = read_submit_in_one_rpc()?;
         let client = SpiderClient::builder(endpoint)
             .pool_size(concurrency)
             .connect()
@@ -157,18 +157,9 @@ impl SpiderTestDriver {
         Ok(Self {
             client: RwLock::new(client),
             concurrency_limiter: Semaphore::new(concurrency.get()),
-            submission_mode,
+            submit_in_one_rpc,
         })
     }
-}
-
-/// How the driver submits and starts a job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SubmissionMode {
-    /// `SubmitJob` and `StartJob`, as two RPCs.
-    TwoRpcs,
-    /// A single `SubmitJob`-and-start RPC.
-    SingleRpc,
 }
 
 /// Runs a single job scenario: submits and starts the job, drives it to a terminal state while
@@ -193,7 +184,7 @@ enum SubmissionMode {
 /// * `outcome_assertion`'s errors.
 async fn run_scenario<FailureInjectionType, OutcomeAssertionType>(
     client: SpiderClient,
-    submission_mode: SubmissionMode,
+    submit_in_one_rpc: bool,
     job_submission: JobSubmission,
     timeout: Duration,
     failure_injection: FailureInjectionType,
@@ -202,7 +193,7 @@ async fn run_scenario<FailureInjectionType, OutcomeAssertionType>(
 where
     FailureInjectionType: AsyncFnOnce(JobId) -> anyhow::Result<()>,
     OutcomeAssertionType: AsyncFnOnce(JobId, TerminationResult) -> anyhow::Result<()>, {
-    let job_id = submit_and_start_job(&client, submission_mode, job_submission).await?;
+    let job_id = submit_and_start_job(&client, submit_in_one_rpc, job_submission).await?;
     let result = match tokio::time::timeout(timeout, async {
         let ((), termination) = tokio::try_join!(
             failure_injection(job_id),
@@ -218,7 +209,8 @@ where
     outcome_assertion(job_id, result).await
 }
 
-/// Resolves the job's resource group, then submits and starts the described job as `mode` says.
+/// Resolves the job's resource group, then submits and starts the described job, in one RPC if
+/// `submit_in_one_rpc` is set, or in two otherwise.
 ///
 /// # Returns
 ///
@@ -229,12 +221,12 @@ where
 /// ## Forwarded from calls
 ///
 /// * [`SpiderClient::add_or_verify_resource_group`]'s errors.
-/// * [`SpiderClient::submit_job`]'s errors, in [`SubmissionMode::TwoRpcs`].
-/// * [`SpiderClient::start_job`]'s errors, in [`SubmissionMode::TwoRpcs`].
-/// * [`SpiderClient::submit_and_start_job`]'s errors, in [`SubmissionMode::SingleRpc`].
+/// * [`SpiderClient::submit_job`]'s errors, if `submit_in_one_rpc` is not set.
+/// * [`SpiderClient::start_job`]'s errors, if `submit_in_one_rpc` is not set.
+/// * [`SpiderClient::submit_and_start_job`]'s errors, if `submit_in_one_rpc` is set.
 async fn submit_and_start_job(
     client: &SpiderClient,
-    mode: SubmissionMode,
+    submit_in_one_rpc: bool,
     job_submission: JobSubmission,
 ) -> anyhow::Result<JobId> {
     let JobSubmission {
@@ -245,25 +237,22 @@ async fn submit_and_start_job(
     let resource_group_id = client
         .add_or_verify_resource_group(resource_group_credentials)
         .await?;
-    match mode {
-        SubmissionMode::TwoRpcs => {
-            let job_id = client
-                .submit_job(resource_group_id, &task_graph, &task_graph_input)
-                .await?;
-            client.start_job(job_id).await?;
-            Ok(job_id)
-        }
-        SubmissionMode::SingleRpc => {
-            let submitted = client
-                .submit_and_start_job(
-                    resource_group_id,
-                    &task_graph,
-                    &task_graph_input,
-                    SubmissionToken::generate(),
-                )
-                .await?;
-            Ok(submitted.job_id)
-        }
+    if submit_in_one_rpc {
+        let submitted = client
+            .submit_and_start_job(
+                resource_group_id,
+                &task_graph,
+                &task_graph_input,
+                SubmissionToken::generate(),
+            )
+            .await?;
+        Ok(submitted.job_id)
+    } else {
+        let job_id = client
+            .submit_job(resource_group_id, &task_graph, &task_graph_input)
+            .await?;
+        client.start_job(job_id).await?;
+        Ok(job_id)
     }
 }
 
@@ -338,12 +327,12 @@ fn read_concurrency() -> anyhow::Result<NonZeroUsize> {
     }
 }
 
-/// Reads the submission mode from the environment.
+/// Reads whether jobs are submitted in one RPC from the environment.
 ///
 /// # Returns
 ///
-/// [`SubmissionMode::SingleRpc`] if `SPIDER_SUBMIT_AND_START` is `1` or `true`, and
-/// [`SubmissionMode::TwoRpcs`] if it is unset, `0` or `false`.
+/// `true` if `SPIDER_SUBMIT_AND_START` is `1` or `true`, and `false` if it is unset, `0` or
+/// `false`, on success.
 ///
 /// # Errors
 ///
@@ -354,21 +343,21 @@ fn read_concurrency() -> anyhow::Result<NonZeroUsize> {
 /// ## Forwarded from calls
 ///
 /// * [`std::env::var`]'s errors, except [`std::env::VarError::NotPresent`], which it handles by
-///   falling back to [`SubmissionMode::TwoRpcs`].
-fn read_submission_mode() -> anyhow::Result<SubmissionMode> {
-    const SUBMISSION_MODE_ENV_VAR: &str = "SPIDER_SUBMIT_AND_START";
+///   falling back to `false`.
+fn read_submit_in_one_rpc() -> anyhow::Result<bool> {
+    const SUBMIT_IN_ONE_RPC_ENV_VAR: &str = "SPIDER_SUBMIT_AND_START";
 
-    match std::env::var(SUBMISSION_MODE_ENV_VAR) {
+    match std::env::var(SUBMIT_IN_ONE_RPC_ENV_VAR) {
         Ok(value) => match value.as_str() {
-            "1" | "true" => Ok(SubmissionMode::SingleRpc),
-            "0" | "false" => Ok(SubmissionMode::TwoRpcs),
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
             _ => anyhow::bail!(
-                "{SUBMISSION_MODE_ENV_VAR} must be 0, 1, false or true, got {value:?}"
+                "{SUBMIT_IN_ONE_RPC_ENV_VAR} must be 0, 1, false or true, got {value:?}"
             ),
         },
-        Err(std::env::VarError::NotPresent) => Ok(SubmissionMode::TwoRpcs),
+        Err(std::env::VarError::NotPresent) => Ok(false),
         Err(error) => {
-            Err(error).with_context(|| format!("{SUBMISSION_MODE_ENV_VAR} is not valid unicode"))
+            Err(error).with_context(|| format!("{SUBMIT_IN_ONE_RPC_ENV_VAR} is not valid unicode"))
         }
     }
 }

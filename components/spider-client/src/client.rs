@@ -17,16 +17,7 @@ use tonic::transport::Endpoint;
 use crate::error::ClientError;
 use crate::grpc::job::JobOrchestrationClient;
 use crate::grpc::resource_group::ResourceGroupManagementClient;
-
-/// A job created by [`SpiderClient::submit_and_start_job`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubmittedJob {
-    /// The job's ID.
-    pub job_id: JobId,
-    /// The job's state when the storage server answered: [`JobState::Running`] for a newly created
-    /// job, and its current state for a repeated submission token.
-    pub state: JobState,
-}
+use crate::job::SubmittedJob;
 
 /// User-facing client for the Spider storage gRPC services.
 #[derive(Debug, Clone)]
@@ -101,9 +92,6 @@ impl SpiderClient {
     ///
     /// * [`ClientError::Serialization`] if the task graph or task graph input cannot be serialized
     ///   or compressed.
-    /// * [`ClientError::JobNotFound`] if the storage server reports a missing job.
-    /// * [`ClientError::InvalidJobState`] if the storage server rejects the request on a failed
-    ///   precondition.
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
     ///   graph input.
     /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.

@@ -10,8 +10,9 @@
 pub mod client;
 pub mod error;
 pub(crate) mod grpc;
+mod job;
 
 pub use client::SpiderClient;
 pub use client::SpiderClientBuilder;
-pub use client::SubmittedJob;
+pub use job::SubmittedJob;
 pub use spider_utils::grpc::retry::RetryConfig;

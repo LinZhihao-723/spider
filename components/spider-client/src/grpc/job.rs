@@ -21,9 +21,9 @@ use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
-use crate::client::SubmittedJob;
 use crate::error::ClientError;
 use crate::error::to_transport_error;
+use crate::job::SubmittedJob;
 
 /// gRPC client for the storage server's job-orchestration service.
 #[derive(Debug, Clone)]
@@ -124,7 +124,7 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`job_state_response_to_result`]'s errors.
+    /// * [`job_state_from_proto`]'s errors.
     /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
@@ -164,9 +164,7 @@ impl JobOrchestrationClient {
         .map_err(|status| job_status_to_error(&status))?
         .into_inner();
 
-        let state = job_state_response_to_result(storage::JobStateResponse {
-            state: response.state,
-        })?;
+        let state = job_state_from_proto(response.state)?;
         Ok(SubmittedJob {
             job_id: JobId::from(response.job_id),
             state,
@@ -183,7 +181,7 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`job_state_response_to_result`]'s errors.
+    /// * [`job_state_from_proto`]'s errors.
     /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
@@ -205,7 +203,7 @@ impl JobOrchestrationClient {
         .map_err(|status| job_status_to_error(&status))?
         .into_inner();
 
-        job_state_response_to_result(response)
+        job_state_from_proto(response.state)
     }
 
     /// Cancels a job.
@@ -218,7 +216,7 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`job_state_response_to_result`]'s errors.
+    /// * [`job_state_from_proto`]'s errors.
     /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
@@ -240,7 +238,7 @@ impl JobOrchestrationClient {
         .map_err(|status| job_status_to_error(&status))?
         .into_inner();
 
-        job_state_response_to_result(response)
+        job_state_from_proto(response.state)
     }
 
     /// Gets the current state of a job.
@@ -253,7 +251,7 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`job_state_response_to_result`]'s errors.
+    /// * [`job_state_from_proto`]'s errors.
     /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
@@ -275,7 +273,7 @@ impl JobOrchestrationClient {
         .map_err(|status| job_status_to_error(&status))?
         .into_inner();
 
-        job_state_response_to_result(response)
+        job_state_from_proto(response.state)
     }
 
     /// Gets a job's task outputs.
@@ -351,11 +349,11 @@ impl JobOrchestrationClient {
     }
 }
 
-/// Converts a [`storage::JobStateResponse`] into a [`JobState`].
+/// Converts a protobuf job state value into a [`JobState`].
 ///
 /// # Returns
 ///
-/// The [`JobState`] carried by `response` on success.
+/// The [`JobState`] that `state` encodes on success.
 ///
 /// # Errors
 ///
@@ -364,12 +362,10 @@ impl JobOrchestrationClient {
 /// * [`JobState::try_from`]'s errors, mapped into [`ClientError::UnspecifiedJobState`] if the
 ///   server reports an unspecified job state, and into [`ClientError::Transport`] for any other
 ///   conversion error.
-/// * [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`], if `response` carries
-///   an unrecognized job state.
-fn job_state_response_to_result(
-    response: storage::JobStateResponse,
-) -> Result<JobState, ClientError> {
-    let proto_state = storage::JobState::try_from(response.state)
+/// * [`storage::JobState::try_from`]'s errors, as [`ClientError::Transport`], if `state` is an
+///   unrecognized job state.
+fn job_state_from_proto(state: i32) -> Result<JobState, ClientError> {
+    let proto_state = storage::JobState::try_from(state)
         .map_err(|error| ClientError::Transport(error.to_string()))?;
     JobState::try_from(proto_state).map_err(|error| match error {
         ProtoError::JobStateUnspecified => ClientError::UnspecifiedJobState,

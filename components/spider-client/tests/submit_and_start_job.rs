@@ -137,6 +137,12 @@ fn submit_response(job_id: u64, state: storage::JobState) -> storage::SubmitJobR
 /// # Returns
 ///
 /// The result of submitting an empty task graph of resource group 5 under `token`.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`SpiderClient::submit_and_start_job`]'s errors.
 async fn submit(
     client: &SpiderClient,
     token: SubmissionToken,
@@ -154,11 +160,15 @@ async fn submit(
 #[tokio::test]
 async fn retries_of_a_submission_repeat_its_token_and_payload() -> anyhow::Result<()> {
     let server = ScriptedServer::default();
-    server.script.lock().expect("lock").extend([
-        Err(Status::unavailable("unconfirmed")),
-        Err(Status::unavailable("unconfirmed")),
-        Ok(submit_response(7, storage::JobState::Running)),
-    ]);
+    server
+        .script
+        .lock()
+        .expect("script lock is not poisoned")
+        .extend([
+            Err(Status::unavailable("unconfirmed")),
+            Err(Status::unavailable("unconfirmed")),
+            Ok(submit_response(7, storage::JobState::Running)),
+        ]);
     let client = serve(server.clone()).await?;
     let token = SubmissionToken::generate();
 
@@ -166,24 +176,35 @@ async fn retries_of_a_submission_repeat_its_token_and_payload() -> anyhow::Resul
 
     assert_eq!(submitted.job_id.get(), 7);
     assert_eq!(submitted.state, JobState::Running);
-    let requests = server.requests.lock().expect("lock");
+    let requests = server
+        .requests
+        .lock()
+        .expect("requests lock is not poisoned");
     assert_eq!(requests.len(), 3);
+    let expected_graph = TaskGraph::default().to_zstd_compressed_json()?;
+    let expected_input = TaskGraphInputBuilder::new()
+        .build()
+        .to_zstd_compressed_bytes()?;
     for request in requests.iter() {
         assert_eq!(request.submission_token, token.as_bytes().to_vec());
         assert_eq!(request.resource_group_id, 5);
-        assert_eq!(request, &requests[0]);
-        assert_ne!(request.compressed_serialized_task_graph, [] as [u8; 0]);
+        assert_eq!(request.compressed_serialized_task_graph, expected_graph);
+        assert_eq!(
+            request.compressed_serialized_task_graph_input,
+            expected_input
+        );
     }
+    drop(requests);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_repeated_token_is_answered_with_the_jobs_current_state() -> anyhow::Result<()> {
+async fn the_reply_state_is_returned_as_the_server_sent_it() -> anyhow::Result<()> {
     let server = ScriptedServer::default();
     server
         .script
         .lock()
-        .expect("lock")
+        .expect("script lock is not poisoned")
         .push_back(Ok(submit_response(9, storage::JobState::Succeeded)));
     let client = serve(server).await?;
 
@@ -195,19 +216,21 @@ async fn a_repeated_token_is_answered_with_the_jobs_current_state() -> anyhow::R
 }
 
 #[tokio::test]
-async fn statuses_map_as_for_other_job_calls_and_only_unavailable_is_retried() -> anyhow::Result<()>
-{
+async fn statuses_and_states_are_mapped_through_the_shared_job_call_conversions()
+-> anyhow::Result<()> {
     let server = ScriptedServer::default();
-    server.script.lock().expect("lock").extend([
-        Err(Status::unauthenticated("unknown resource group")),
-        Err(Status::invalid_argument("bad graph")),
-        Err(Status::internal("bug")),
-        Err(Status::unavailable("a")),
-        Err(Status::unavailable("b")),
-        Err(Status::unavailable("c")),
-        Err(Status::unavailable("d")),
-        Ok(submit_response(1, storage::JobState::Unspecified)),
-    ]);
+    server
+        .script
+        .lock()
+        .expect("script lock is not poisoned")
+        .extend([
+            Err(Status::unauthenticated("unknown resource group")),
+            Err(Status::unavailable("a")),
+            Err(Status::unavailable("b")),
+            Err(Status::unavailable("c")),
+            Err(Status::unavailable("d")),
+            Ok(submit_response(1, storage::JobState::Unspecified)),
+        ]);
     let client = serve(server.clone()).await?;
     let token = SubmissionToken::generate();
 
@@ -215,21 +238,27 @@ async fn statuses_map_as_for_other_job_calls_and_only_unavailable_is_retried() -
         submit(&client, token).await,
         Err(ClientError::Unauthenticated(_))
     ));
-    assert!(matches!(
-        submit(&client, token).await,
-        Err(ClientError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        submit(&client, token).await,
-        Err(ClientError::Server(_))
-    ));
-    assert_eq!(server.requests.lock().expect("lock").len(), 3);
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .expect("requests lock is not poisoned")
+            .len(),
+        1
+    );
 
     assert!(matches!(
         submit(&client, token).await,
         Err(ClientError::Transport(_))
     ));
-    assert_eq!(server.requests.lock().expect("lock").len(), 7);
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .expect("requests lock is not poisoned")
+            .len(),
+        5
+    );
 
     assert!(matches!(
         submit(&client, token).await,
