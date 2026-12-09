@@ -208,6 +208,9 @@ impl SubmissionToken {
         Self { bytes }
     }
 
+    /// # Returns
+    ///
+    /// The token's bytes, for example to persist the token or to send it in a request.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.bytes

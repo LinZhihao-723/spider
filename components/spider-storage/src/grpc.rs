@@ -1075,9 +1075,6 @@ impl<
 
 /// # Returns
 ///
-/// A [`storage::JobStateResponse`] carrying the given job state.
-/// # Returns
-///
 /// Whether `error`, the failure of a job submission, leaves the submission unconfirmed, so that the
 /// client must retry it with its submission token to learn its outcome:
 ///
@@ -1124,6 +1121,9 @@ const fn is_unconfirmed_submission(error: &StorageServerError) -> bool {
     }
 }
 
+/// # Returns
+///
+/// A [`storage::JobStateResponse`] carrying the given job state.
 fn make_job_state_response(
     state: spider_core::job::JobState,
 ) -> Response<storage::JobStateResponse> {
@@ -1171,6 +1171,7 @@ mod tests {
     use crate::state::StorageServerError;
     use crate::state::test_utils::MockDbConnector;
     use crate::state::test_utils::MockInboundQueueSender;
+    use crate::state::test_utils::MockSubmission;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
     use crate::state::test_utils::create_test_task_graph_input;
     use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
@@ -1320,6 +1321,54 @@ mod tests {
             .await
             .expect_err("a submission token of another length must be rejected");
         assert_eq!(status.code(), Code::InvalidArgument);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_job_answers_a_corrupted_read_of_its_tokens_job_as_internal_and_fatal()
+    -> anyhow::Result<()> {
+        let db = MockDbConnector::default();
+        let shutdown_handle = ShutdownHandle::new();
+        let grpc = create_test_grpc_service_with_db(db.clone(), shutdown_handle.clone());
+        let resource_group_id = grpc
+            .inner
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                "grpc-corrupted-submission-test".to_owned(),
+                b"test-password".to_vec(),
+            ))
+            .await?;
+        let token = SubmissionToken::generate();
+        let job_id = JobId::from(1);
+        db.states.insert(job_id, JobState::Running);
+        db.submissions.insert(
+            token,
+            MockSubmission {
+                job_id,
+                resource_group_id,
+            },
+        );
+        db.injected_state_errors
+            .lock()
+            .expect("the injected state errors' mutex should not be poisoned")
+            .push_back(DbError::CorruptedDbState("corrupted".to_owned()));
+
+        let status = grpc
+            .submit_job(Request::new(storage::SubmitJobRequest {
+                resource_group_id: resource_group_id.get(),
+                compressed_serialized_task_graph: compress_task_graph(
+                    &create_test_task_graph_with_termination_tasks(None, None),
+                ),
+                compressed_serialized_task_graph_input: compress_job_inputs(
+                    &create_test_task_graph_input(),
+                ),
+                submission_token: token.as_bytes().to_vec(),
+            }))
+            .await
+            .expect_err("a corrupted read of the token's job must fail the submission");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(shutdown_handle.is_fatal());
+        assert_eq!(db.states.len(), 1);
+        assert_eq!(db.submissions.len(), 1);
         Ok(())
     }
 
@@ -1485,9 +1534,19 @@ mod tests {
     ///
     /// A [`TestGrpcServiceState`] over mocks that shuts down through `shutdown_handle`.
     fn create_test_grpc_service(shutdown_handle: ShutdownHandle) -> TestGrpcServiceState {
+        create_test_grpc_service_with_db(MockDbConnector::default(), shutdown_handle)
+    }
+
+    /// # Returns
+    ///
+    /// A [`TestGrpcServiceState`] over `db` and mocks that shuts down through `shutdown_handle`.
+    fn create_test_grpc_service_with_db(
+        db: MockDbConnector,
+        shutdown_handle: ShutdownHandle,
+    ) -> TestGrpcServiceState {
         let (_inbound_queue_sender_handle, inbound_queue_receiver_handle) = create_inbound_queue();
         let service_state = ServiceState::new(ServiceStateParams {
-            db: MockDbConnector::default(),
+            db,
             session_id: 0,
             job_cache: JobCache::new(),
             inbound_queue_sender: MockInboundQueueSender,

@@ -227,6 +227,10 @@ pub struct MockDbConnector {
     /// check or write anything.
     pub injected_write_errors: Arc<Mutex<VecDeque<DbError>>>,
 
+    /// The errors that the next reads of a job's state return, in order, before they read
+    /// anything.
+    pub injected_state_errors: Arc<Mutex<VecDeque<DbError>>>,
+
     /// The errors that the next reads of a job's state and parent return, in order, before they
     /// read anything.
     pub injected_state_and_parent_errors: Arc<Mutex<VecDeque<DbError>>>,
@@ -440,6 +444,14 @@ impl ExternalJobOrchestration for MockDbConnector {
 
     async fn get_state(&self, job_id: JobId) -> Result<JobState, DbError> {
         self.start_job_read(MockDbCall::GetState).await;
+        let injected_error = self
+            .injected_state_errors
+            .lock()
+            .expect("the injected state errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            return Err(error);
+        }
         self.states
             .get(&job_id)
             .map(|v| *v)
@@ -900,6 +912,7 @@ impl Default for MockDbConnector {
             injected_reservation_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_open_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_write_errors: Arc::new(Mutex::new(VecDeque::new())),
+            injected_state_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_state_and_parent_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_register_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_root_creation_open_errors: Arc::new(Mutex::new(VecDeque::new())),
