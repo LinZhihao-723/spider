@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spider_core::job::JobState;
+use spider_core::task::TaskIndex;
 use spider_core::task::TdlContext;
 use spider_core::task::TerminationTaskDescriptor;
 use spider_core::types::id::JobId;
@@ -16,6 +17,7 @@ use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use crate::cache::job::SharedJobControlBlock;
+use crate::cache::job::Visibility;
 use crate::cache::task::PreparedChild;
 use crate::cache::tree::Lane;
 use crate::cache::tree::Pending;
@@ -26,6 +28,7 @@ use crate::cache::tree::TreeEventKind;
 use crate::cache::tree::TreeEventOutcome;
 use crate::cache::tree::TreeEventReply;
 use crate::db::DbError;
+use crate::inbound_queue::InboundQueueEntry;
 use crate::inbound_queue::InboundQueueSender;
 use crate::job_submission::create_validated_submission;
 use crate::state::JobCache;
@@ -77,9 +80,31 @@ pub(super) struct TestTree<InboundQueueSenderType: InboundQueueSender + 'static>
 impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueueSenderType> {
     /// Factory function.
     ///
+    /// Spawns a tree as [`Self::spawn_with_job_creation`] does, without early publication.
+    ///
+    /// # Returns
+    ///
+    /// The tree.
+    pub(super) async fn spawn(
+        has_commit: bool,
+        has_cleanup: bool,
+        inbound_queue_sender: InboundQueueSenderType,
+    ) -> Self {
+        Self::spawn_with_job_creation(
+            has_commit,
+            has_cleanup,
+            inbound_queue_sender,
+            JobCreationConfig::default(),
+        )
+        .await
+    }
+
+    /// Factory function.
+    ///
     /// Registers a one-task root job as [`JobState::Ready`] in a mock database and a job cache,
     /// with a commit task if `has_commit` and a cleanup task if `has_cleanup`, and spawns the
-    /// committer of its tree, which publishes through `inbound_queue_sender`.
+    /// committer of its tree, which creates jobs as `job_creation` configures and publishes through
+    /// `inbound_queue_sender`.
     ///
     /// # Returns
     ///
@@ -88,10 +113,11 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
     /// # Panics
     ///
     /// Panics if the root's control block cannot be created or cached.
-    pub(super) async fn spawn(
+    pub(super) async fn spawn_with_job_creation(
         has_commit: bool,
         has_cleanup: bool,
         inbound_queue_sender: InboundQueueSenderType,
+        job_creation: JobCreationConfig,
     ) -> Self {
         let owner_id = ResourceGroupId::random();
         let db = MockDbConnector::default();
@@ -135,7 +161,7 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
                     shutdown_handle.clone(),
                     hooks.clone(),
                 ),
-                job_creation: JobCreationConfig::default(),
+                job_creation,
                 inbound_queue_sender,
                 shutdown_handle: shutdown_handle.clone(),
                 hooks: hooks.clone(),
@@ -202,6 +228,39 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
             ),
             (JobState::Running, Some(parent_id), depth, self.owner_id)
         );
+    }
+
+    /// # Returns
+    ///
+    /// The IDs of the jobs in the tree's job cache, in ascending order, each with its visibility.
+    pub(super) async fn cached_jobs(&self) -> Vec<(JobId, Visibility)> {
+        let mut cached_jobs: Vec<(JobId, Visibility)> = self
+            .job_cache
+            .snapshot()
+            .await
+            .iter()
+            .map(|jcb| (jcb.id(), jcb.visibility()))
+            .collect();
+        cached_jobs.sort_unstable_by_key(|(job_id, _)| job_id.get());
+        cached_jobs
+    }
+
+    /// # Returns
+    ///
+    /// The inbound queue entry of the first task of each of `job_ids`, jobs of the tree's owner, in
+    /// order.
+    pub(super) fn first_task_entries(
+        &self,
+        job_ids: &[JobId],
+    ) -> Vec<InboundQueueEntry<TaskIndex>> {
+        job_ids
+            .iter()
+            .map(|job_id| InboundQueueEntry {
+                resource_group_id: self.owner_id,
+                job_id: *job_id,
+                task_kind: 0,
+            })
+            .collect()
     }
 
     /// Waits until the tree's committer exits.

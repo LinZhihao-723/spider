@@ -12,9 +12,12 @@
 //!
 //! 1. Plans the events against the tree's structure.
 //! 2. Allocates the IDs of the children that the plan registers, then writes the plan, with those
-//!    children, to the database in one transaction.
+//!    children, to the database in one transaction. With early publication, the children are cached
+//!    as provisional and their ready tasks are published once the transaction is open, before the
+//!    plan is written.
 //! 3. Applies the plan to the cached jobs and the structure, adds the registered children to the
-//!    tree and the job cache, and enqueues newly terminal jobs for cache GC.
+//!    tree and the job cache (with early publication, marks them committed), and enqueues newly
+//!    terminal jobs for cache GC.
 //! 4. Replies to the planned events. The events that the plan defers go back to the front of the
 //!    pending queue for the next round.
 //! 5. Publishes the ready work.

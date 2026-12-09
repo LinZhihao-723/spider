@@ -130,9 +130,9 @@ impl<
 
     /// Factory function.
     ///
-    /// Creates the control block of a child of `parent` from its prepared child: a committed
-    /// [`JobState::Running`] job one level below `parent`, owned by `parent`'s owner, in `parent`'s
-    /// tree.
+    /// Creates the control block of a child of `parent` from its prepared child: a
+    /// [`JobState::Running`] job with `visibility`, one level below `parent`, owned by `parent`'s
+    /// owner, in `parent`'s tree.
     ///
     /// # Returns
     ///
@@ -141,6 +141,7 @@ impl<
         id: JobId,
         parent: &Self,
         prepared_child: PreparedChild,
+        visibility: Visibility,
     ) -> Self {
         let parent_jcb = &parent.inner;
         let parent_execution_state = parent_jcb.job_execution_state.read().await;
@@ -162,7 +163,7 @@ impl<
                 owner_id: parent_jcb.owner_id,
                 parent_id: Some(parent_jcb.id),
                 depth: parent.child_depth(),
-                is_committed: AtomicBool::new(true),
+                is_committed: AtomicBool::new(visibility == Visibility::Committed),
                 child_job_quota: ChildJobQuota::default(),
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
@@ -2209,6 +2210,7 @@ mod tests {
             CHILD_ID,
             &parent,
             create_test_prepared_child(0).await,
+            Visibility::Provisional,
         )
         .await;
         let grandchild = SharedJobControlBlock::from_prepared_child(
@@ -2218,6 +2220,7 @@ mod tests {
                 create_test_child_submission_with_independent_tasks(2),
             )
             .await,
+            Visibility::Committed,
         )
         .await;
 
@@ -2229,9 +2232,11 @@ mod tests {
             (grandchild.id(), grandchild.parent_id(), grandchild.depth()),
             (GRANDCHILD_ID, Some(CHILD_ID), 2)
         );
-        for (job, num_tasks, ready_task_indices) in
-            [(&child, 1, vec![0]), (&grandchild, 2, vec![0, 1])]
-        {
+        for (job, visibility, num_tasks, ready_task_indices) in [
+            (&child, Visibility::Provisional, 1, vec![0]),
+            (&grandchild, Visibility::Committed, 2, vec![0, 1]),
+        ] {
+            assert_eq!(job.visibility(), visibility);
             assert_eq!(job.owner_id(), parent.owner_id());
             assert_eq!(job.state().await, JobState::Running);
             let _reply = job.inner.tree.submit(TreeEvent {
@@ -2347,6 +2352,7 @@ mod tests {
                 create_test_child_submission_with_independent_tasks(2),
             )
             .await,
+            Visibility::Committed,
         )
         .await;
 

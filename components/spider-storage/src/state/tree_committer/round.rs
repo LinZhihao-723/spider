@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use spider_core::job::JobState;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::job::SharedJobControlBlock;
 use crate::cache::job::Visibility;
-use crate::cache::task::PreparedChild;
 use crate::cache::tree::EventReceivers;
 use crate::cache::tree::Pending;
 use crate::cache::tree::Plan;
 use crate::cache::tree::Publication;
+use crate::cache::tree::TreeNode;
 use crate::cache::tree::TreeStructure;
 use crate::db::ChildJobInsertion;
 use crate::db::InternalJobOrchestration;
@@ -112,9 +113,13 @@ impl<
     /// 1. Plans the events in their order.
     /// 2. Prepares the planned state changes and the registered child jobs for the database,
     ///    allocates the IDs of the registered child jobs, then opens the round's database
-    ///    transaction and writes the state changes and the child jobs in it.
+    ///    transaction. With early publication, builds the registered child jobs, caches them as
+    ///    provisional and publishes their ready tasks. Then writes the state changes and the child
+    ///    jobs in the open transaction.
     /// 3. Updates the numbers of active children in the tree's structure, then applies the state
-    ///    changes to the cache, deepest job first and root last.
+    ///    changes to the cache, deepest job first and root last, and adds the registered child jobs
+    ///    to the tree: with early publication, marks them committed; otherwise, builds and caches
+    ///    them.
     /// 4. Answers each planned event and publishes the ready work.
     ///
     /// On return, `in_flight` holds the events that the committer puts back at the front of the
@@ -123,7 +128,8 @@ impl<
     /// * Normally, the events that the round deferred.
     /// * If the database rejected a job's outputs or a registered child job as too large, every
     ///   event of the round, with that job's event replaced by the job's failure (see
-    ///   [`PlannedRound::fail_job_with_oversized_payload`]). Nothing was allocated or written.
+    ///   [`PlannedRound::fail_job_with_oversized_payload`]). Nothing was allocated, cached,
+    ///   published or written.
     ///
     /// # Errors
     ///
@@ -134,10 +140,13 @@ impl<
     /// * [`PlannedRound::fail_job_with_oversized_payload`]'s errors.
     /// * [`JobIdAllocator::allocate`](crate::state::JobIdAllocator::allocate)'s errors.
     /// * [`InternalJobOrchestration::open_tree_transition`]'s errors.
+    /// * [`Self::build_registered_children`]'s errors.
+    /// * [`Self::publish_registered_children`]'s errors.
     /// * [`InternalJobOrchestration::write_tree_transition`]'s errors.
     /// * [`TreeStructure::apply_num_active_children`]'s errors.
     /// * [`Self::apply_to_cache`]'s errors.
     /// * [`Self::insert_registered_children_into_tree`]'s errors.
+    /// * [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s errors.
     /// * [`Self::publish`]'s errors.
     pub(super) async fn run_round(
         &mut self,
@@ -180,6 +189,18 @@ impl<
                 .db
                 .open_tree_transition(prepared, &child_ids)
                 .await?;
+            let published_child_sets =
+                if self.env.job_creation.early_publication && round.has_child_registration() {
+                    let child_sets = self
+                        .build_registered_children(&mut round, &child_ids, Visibility::Provisional)
+                        .await?;
+                    self.publish_registered_children(&child_sets).await?;
+                    self.hit_hook(HookPoint::CommitterRoundAfterEarlyPublication, &transitions)
+                        .await;
+                    Some(child_sets)
+                } else {
+                    None
+                };
             self.env.db.write_tree_transition(open).await?;
             self.hit_hook(HookPoint::CommitterRoundAfterDbWrite, &transitions)
                 .await;
@@ -190,11 +211,23 @@ impl<
             for transition in transitions {
                 self.apply_to_cache(transition).await?;
             }
-            if round.has_child_registration() {
-                let publications_of_registered_child_jobs = self
-                    .insert_registered_children_into_tree(&mut round, &child_ids)
+            if let Some(child_sets) = published_child_sets {
+                for child in self.insert_registered_children_into_tree(child_sets)? {
+                    child.jcb.mark_committed();
+                }
+            } else if round.has_child_registration() {
+                let child_sets = self
+                    .build_registered_children(&mut round, &child_ids, Visibility::Committed)
                     .await?;
-                publications.extend(publications_of_registered_child_jobs);
+                let children = self.insert_registered_children_into_tree(child_sets)?;
+                self.env
+                    .job_cache
+                    .insert_many(children.iter().map(|child| child.jcb.clone()).collect())
+                    .await?;
+                publications.extend(children.into_iter().map(|child| Publication::Ready {
+                    job_id: child.jcb.id(),
+                    task_indices: child.ready_task_indices,
+                }));
             }
         }
 
@@ -272,15 +305,15 @@ impl<
             .collect()
     }
 
-    /// Inserts the children that the registering events of `round` carry, which the round has
-    /// allocated the IDs `child_ids` for and inserted into the database under them, in the order of
-    /// [`Self::child_insertions`], into the in-memory tree: takes each registering event's children
-    /// out of it, inserts them into the structure (see [`Self::insert_child_set_into_structure`])
-    /// and adds them to the committer and the job cache.
+    /// Builds the children that the registering events of `round` carry, which the round has
+    /// allocated the IDs `child_ids` for, in the order of [`Self::child_insertions`]: takes each
+    /// registering event's children out of it and builds each child's control block, with
+    /// `visibility`, and its node in the tree.
     ///
     /// # Returns
     ///
-    /// The publication of each child's ready tasks, in the order of `child_ids`, on success.
+    /// The built children of each registering event, in the order of
+    /// [`PlannedRound::registered_child_sets`], on success.
     ///
     /// # Errors
     ///
@@ -288,95 +321,147 @@ impl<
     ///
     /// * [`InternalError::RegistrationMismatch`] if a registering event carries more children than
     ///   `child_ids` has left.
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`Self::insert_child_set_into_structure`]'s errors.
-    /// * [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s errors.
-    async fn insert_registered_children_into_tree(
-        &mut self,
-        round: &mut PlannedRound<'_>,
-        child_ids: &[JobId],
-    ) -> Result<Vec<Publication>, CacheError> {
-        let num_children = round.num_registered_children();
-        debug_assert_eq!(
-            child_ids.len(),
-            num_children,
-            "the database should have checked the child job ID count when the round opened its \
-             transaction"
-        );
-        let mut jcbs = Vec::with_capacity(num_children);
-        let mut publications = Vec::with_capacity(num_children);
-        let mut remaining_child_ids = child_ids;
-        for (parent_id, prepared_children) in round.take_registered_child_sets() {
-            let (child_set_ids, rest) = remaining_child_ids
-                .split_at_checked(prepared_children.len())
-                .ok_or(InternalError::RegistrationMismatch(parent_id))?;
-            remaining_child_ids = rest;
-            self.insert_child_set_into_structure(
-                parent_id,
-                child_set_ids,
-                prepared_children,
-                &mut jcbs,
-                &mut publications,
-            )
-            .await?;
-        }
-        self.jcbs
-            .extend(jcbs.iter().map(|jcb| (jcb.id(), jcb.clone())));
-        self.env.job_cache.insert_many(jcbs).await?;
-        Ok(publications)
-    }
-
-    /// Inserts `prepared_children`, the children of `parent_id` that the round has inserted into
-    /// the database under the IDs `child_ids`, in order, into the structure: builds each child's
-    /// control block and appends it to `jcbs`, and appends the publication of each child's ready
-    /// tasks to `publications`, in the order of `child_ids`.
-    ///
-    /// `child_ids` and `prepared_children` must have the same length.
-    ///
-    /// # Errors
-    ///
-    /// ## Returned directly
-    ///
     /// * [`InternalError::TaskGraphCorrupted`], as [`CacheError::Internal`], if a registered child
     ///   has no ready task.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
-    /// * [`TreeStructure::insert_children`]'s errors.
-    async fn insert_child_set_into_structure(
-        &mut self,
-        parent_id: JobId,
+    async fn build_registered_children(
+        &self,
+        round: &mut PlannedRound<'_>,
         child_ids: &[JobId],
-        prepared_children: Vec<PreparedChild>,
-        jcbs: &mut Vec<
-            SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
-        >,
-        publications: &mut Vec<Publication>,
-    ) -> Result<(), CacheError> {
-        let parent = self.jcb(parent_id).clone();
-        let mut nodes = Vec::with_capacity(child_ids.len());
-        for (&child_id, prepared_child) in child_ids.iter().zip(prepared_children) {
-            let jcb =
-                SharedJobControlBlock::from_prepared_child(child_id, &parent, prepared_child).await;
-            let task_indices = jcb.get_ready_task_indices().await?;
-            if task_indices.is_empty() {
-                return Err(InternalError::TaskGraphCorrupted(format!(
-                    "the registered child {child_id:?} has no ready task"
-                ))
-                .into());
+        visibility: Visibility,
+    ) -> Result<
+        Vec<RegisteredChildSet<InboundQueueSenderType, TaskInstancePoolConnectorType>>,
+        CacheError,
+    > {
+        debug_assert_eq!(
+            child_ids.len(),
+            round.num_registered_children(),
+            "the database should have checked the child job ID count when the round opened its \
+             transaction"
+        );
+        let mut child_sets = Vec::new();
+        let mut remaining_child_ids = child_ids;
+        for (parent_id, prepared_children) in round.take_registered_child_sets() {
+            let (child_set_ids, rest) = remaining_child_ids
+                .split_at_checked(prepared_children.len())
+                .ok_or(InternalError::RegistrationMismatch(parent_id))?;
+            remaining_child_ids = rest;
+            let parent = self.jcb(parent_id);
+            let mut children = Vec::with_capacity(child_set_ids.len());
+            let mut nodes = Vec::with_capacity(child_set_ids.len());
+            for (&child_id, prepared_child) in child_set_ids.iter().zip(prepared_children) {
+                let jcb = SharedJobControlBlock::from_prepared_child(
+                    child_id,
+                    parent,
+                    prepared_child,
+                    visibility,
+                )
+                .await;
+                let ready_task_indices = jcb.get_ready_task_indices().await?;
+                if ready_task_indices.is_empty() {
+                    return Err(InternalError::TaskGraphCorrupted(format!(
+                        "the registered child {child_id:?} has no ready task"
+                    ))
+                    .into());
+                }
+                nodes.push((child_id, jcb.tree_node().await));
+                children.push(RegisteredChild {
+                    jcb,
+                    ready_task_indices,
+                });
             }
-            nodes.push((child_id, jcb.tree_node().await));
-            jcbs.push(jcb);
-            publications.push(Publication::Ready {
-                job_id: child_id,
-                task_indices,
+            child_sets.push(RegisteredChildSet {
+                parent_id,
+                children,
+                nodes,
             });
         }
-        self.structure.insert_children(parent_id, nodes)?;
+        Ok(child_sets)
+    }
+
+    /// Publishes the built children of `child_sets` before the database write that inserts them:
+    /// caches every child, then sends each child's ready tasks to its lane of the inbound queue, in
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s errors.
+    /// * [`InboundQueueSender::send_task_ready`]'s errors.
+    async fn publish_registered_children(
+        &self,
+        child_sets: &[RegisteredChildSet<InboundQueueSenderType, TaskInstancePoolConnectorType>],
+    ) -> Result<(), CacheError> {
+        self.env
+            .job_cache
+            .insert_many(
+                child_sets
+                    .iter()
+                    .flat_map(|child_set| &child_set.children)
+                    .map(|child| child.jcb.clone())
+                    .collect(),
+            )
+            .await?;
+        for child_set in child_sets {
+            for child in &child_set.children {
+                self.env
+                    .inbound_queue_sender
+                    .send_task_ready(
+                        child.jcb.owner_id(),
+                        child.jcb.id(),
+                        child.ready_task_indices.clone(),
+                    )
+                    .await?;
+            }
+            tracing::info!(
+                parent_job_id = ? child_set.parent_id,
+                first_child_job_id = ? child_set.children.first().map(|child| child.jcb.id()),
+                num_children = child_set.children.len(),
+                "Child jobs published."
+            );
+        }
         Ok(())
+    }
+
+    /// Inserts the built children of `child_sets`, which the round has written to the database,
+    /// into the structure, under their parents, and adds their control blocks to the committer.
+    ///
+    /// # Returns
+    ///
+    /// The inserted children, in the order of `child_sets`, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TreeStructure::insert_children`]'s errors.
+    fn insert_registered_children_into_tree(
+        &mut self,
+        child_sets: Vec<RegisteredChildSet<InboundQueueSenderType, TaskInstancePoolConnectorType>>,
+    ) -> Result<
+        Vec<RegisteredChild<InboundQueueSenderType, TaskInstancePoolConnectorType>>,
+        CacheError,
+    > {
+        let mut inserted_children = Vec::new();
+        for RegisteredChildSet {
+            parent_id,
+            children,
+            nodes,
+        } in child_sets
+        {
+            self.structure.insert_children(parent_id, nodes)?;
+            self.jcbs.extend(
+                children
+                    .iter()
+                    .map(|child| (child.jcb.id(), child.jcb.clone())),
+            );
+            inserted_children.extend(children);
+        }
+        Ok(inserted_children)
     }
 
     /// Sends `publication` to its lane of the inbound queue, for the resource group that owns its
@@ -485,6 +570,35 @@ impl<
             })
             .await;
     }
+}
+
+/// A child job that a round registers, built for the cache.
+///
+/// # Type Parameters
+///
+/// * `InboundQueueSenderType` - The type of the inbound queue sender.
+/// * `TaskInstancePoolConnectorType` - The type of the task instance pool connector.
+struct RegisteredChild<
+    InboundQueueSenderType: InboundQueueSender,
+    TaskInstancePoolConnectorType: TaskInstancePoolConnector,
+> {
+    jcb: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+    ready_task_indices: Vec<TaskIndex>,
+}
+
+/// The child jobs that a round registers for one parent, built for the cache and the tree.
+///
+/// # Type Parameters
+///
+/// * `InboundQueueSenderType` - The type of the inbound queue sender.
+/// * `TaskInstancePoolConnectorType` - The type of the task instance pool connector.
+struct RegisteredChildSet<
+    InboundQueueSenderType: InboundQueueSender,
+    TaskInstancePoolConnectorType: TaskInstancePoolConnector,
+> {
+    parent_id: JobId,
+    children: Vec<RegisteredChild<InboundQueueSenderType, TaskInstancePoolConnectorType>>,
+    nodes: Vec<(JobId, TreeNode)>,
 }
 
 /// The state change of one job that a round applies after its write.

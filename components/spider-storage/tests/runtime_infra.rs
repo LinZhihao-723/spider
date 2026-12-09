@@ -899,6 +899,22 @@ impl TestEnv {
 
     /// # Returns
     ///
+    /// The ID and the visibility of each cached child of `parent_id`, by ascending ID.
+    pub async fn cached_children(&self, parent_id: JobId) -> Vec<(JobId, Visibility)> {
+        let mut children: Vec<(JobId, Visibility)> = self
+            .service
+            .cached_jobs()
+            .await
+            .into_iter()
+            .filter(|jcb| jcb.parent_id() == Some(parent_id))
+            .map(|jcb| (jcb.id(), jcb.visibility()))
+            .collect();
+        children.sort_unstable_by_key(|(job_id, _)| job_id.get());
+        children
+    }
+
+    /// # Returns
+    ///
     /// A hook that observes every hit of `point` that `filter` matches.
     #[must_use]
     pub fn observe(&self, point: HookPoint, filter: HookFilter) -> ArmedHook {
