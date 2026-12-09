@@ -55,8 +55,17 @@ use crate::task_graph_builder::SubmittedTaskGraph;
 use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
 
-const NUM_WARMUP: usize = 50;
-const NUM_MEASURED: usize = 300;
+fn env_count(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn num_warmup() -> usize {
+    env_count("SPIDER_BENCH_WARMUP", 50)
+}
+
+fn num_measured() -> usize {
+    env_count("SPIDER_BENCH_MEASURED", 300)
+}
 const SHAPES: [usize; 2] = [1, 607];
 const TASK_INPUT_BYTES: usize = 300;
 const MAX_CLOCK_STEP_US: f64 = 500.0;
@@ -207,7 +216,7 @@ async fn settle_tree(env: &TestEnv, root_id: JobId) {
 async fn measure_m1(env: &TestEnv, clock: &Clock, rows: &mut Vec<Row>) {
     for k in SHAPES {
         let job = search_like_job(k);
-        for iteration in 0..(NUM_WARMUP + NUM_MEASURED) {
+        for iteration in 0..(num_warmup() + num_measured()) {
             for is_submit in [false, true] {
                 tokio::time::sleep(ITERATION_PERIOD).await;
                 let poller = spawn_poller(env);
@@ -241,11 +250,11 @@ async fn measure_m1(env: &TestEnv, clock: &Clock, rows: &mut Vec<Row>) {
                 let (t_first, first_job_id) = poller.await.expect("poller should join");
                 let offset_after = clock.offset_us();
                 assert_eq!(first_job_id, job_id, "the first lane entry should be this job's");
-                if iteration >= NUM_WARMUP {
+                if iteration >= num_warmup() {
                     rows.push(Row {
                         cell: if is_submit { "M1b" } else { "M1a" },
                         k,
-                        iteration: iteration - NUM_WARMUP,
+                        iteration: iteration - num_warmup(),
                         accepted: (offset_after - offset_before).abs() <= MAX_CLOCK_STEP_US,
                         t_first_us: Some(us(t_first.saturating_duration_since(t0))),
                         t_ret_us: us(t_ret.duration_since(t0)),
@@ -263,7 +272,7 @@ async fn measure_m2(env: &TestEnv, clock: &Clock, rows: &mut Vec<Row>) {
     let root = search_like_job(1);
     for k in SHAPES {
         let child = search_like_job(k);
-        for iteration in 0..(NUM_WARMUP + NUM_MEASURED) {
+        for iteration in 0..(num_warmup() + num_measured()) {
             tokio::time::sleep(ITERATION_PERIOD).await;
             let root_id = env
                 .service
@@ -292,11 +301,11 @@ async fn measure_m2(env: &TestEnv, clock: &Clock, rows: &mut Vec<Row>) {
             let offset_after = clock.offset_us();
             assert_eq!(state, JobState::BlockingOnChildren);
             assert_ne!(first_job_id, root_id);
-            if iteration >= NUM_WARMUP {
+            if iteration >= num_warmup() {
                 rows.push(Row {
                     cell: "M2",
                     k,
-                    iteration: iteration - NUM_WARMUP,
+                    iteration: iteration - num_warmup(),
                     accepted: (offset_after - offset_before).abs() <= MAX_CLOCK_STEP_US,
                     t_first_us: Some(us(t_first.saturating_duration_since(t0))),
                     t_ret_us: us(t_ret.duration_since(t0)),
@@ -369,7 +378,7 @@ impl TaskInstancePoolConnector for NullPool {
 }
 
 fn build_rows(cell: &'static str, k: usize, samples: Vec<f64>, rows: &mut Vec<Row>) {
-    for (iteration, sample) in samples.into_iter().skip(NUM_WARMUP).enumerate() {
+    for (iteration, sample) in samples.into_iter().skip(num_warmup()).enumerate() {
         rows.push(Row {
             cell,
             k,
@@ -394,7 +403,7 @@ async fn measure_build(env: &TestEnv, rows: &mut Vec<Row>) {
         let mut task_graph_us = Vec::new();
         let mut jcb_create_us = Vec::new();
         let mut jcb_started_us = Vec::new();
-        for _ in 0..(NUM_WARMUP + NUM_MEASURED) {
+        for _ in 0..(num_warmup() + num_measured()) {
             let submission = copy();
             let t0 = Instant::now();
             let validated = ValidatedJobSubmission::create(submission).expect("validation");
