@@ -7,6 +7,7 @@ use spider_core::job::JobState;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
@@ -16,6 +17,16 @@ use tonic::transport::Endpoint;
 use crate::error::ClientError;
 use crate::grpc::job::JobOrchestrationClient;
 use crate::grpc::resource_group::ResourceGroupManagementClient;
+
+/// A job created by [`SpiderClient::submit_and_start_job`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmittedJob {
+    /// The job's ID.
+    pub job_id: JobId,
+    /// The job's state when the storage server answered: [`JobState::Running`] for a newly created
+    /// job, and its current state for a repeated submission token.
+    pub state: JobState,
+}
 
 /// User-facing client for the Spider storage gRPC services.
 #[derive(Debug, Clone)]
@@ -70,6 +81,53 @@ impl SpiderClient {
     ) -> Result<JobId, ClientError> {
         self.job_orchestration
             .submit_job(resource_group_id, task_graph, task_graph_input)
+            .await
+    }
+
+    /// Registers and starts a job in one RPC.
+    ///
+    /// The caller draws `submission_token` once per logical submission, for example with
+    /// [`SubmissionToken::generate`]. Every automatic retry sends the same token, and the caller
+    /// can repeat the call with it after any error: the storage server creates at most one job per
+    /// token, and answers an already created job with its current state.
+    ///
+    /// # Returns
+    ///
+    /// The [`SubmittedJob`] on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::Serialization`] if the task graph or task graph input cannot be serialized
+    ///   or compressed.
+    /// * [`ClientError::JobNotFound`] if the storage server reports a missing job.
+    /// * [`ClientError::InvalidJobState`] if the storage server rejects the request on a failed
+    ///   precondition.
+    /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
+    ///   graph input.
+    /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
+    /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
+    ///   the server is unavailable (including an unconfirmed submission after the retries ran out),
+    ///   or the server reports an unrecognized job state.
+    /// * [`ClientError::Server`] for any other error status, including a client-side transport
+    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
+    pub async fn submit_and_start_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        task_graph: &TaskGraph,
+        task_graph_input: &TaskGraphInput,
+        submission_token: SubmissionToken,
+    ) -> Result<SubmittedJob, ClientError> {
+        self.job_orchestration
+            .submit_and_start_job(
+                resource_group_id,
+                task_graph,
+                task_graph_input,
+                submission_token,
+            )
             .await
     }
 
@@ -388,12 +446,19 @@ fn assert_client_futures_send(
     client: &SpiderClient,
     resource_group_id: ResourceGroupId,
     job_id: JobId,
+    submission_token: SubmissionToken,
     task_graph: &TaskGraph,
     task_graph_input: &TaskGraphInput,
     credentials: ExternalResourceGroupCredentials,
 ) {
     const fn assert_send<FutureType: Send>(_: &FutureType) {}
     assert_send(&client.submit_job(resource_group_id, task_graph, task_graph_input));
+    assert_send(&client.submit_and_start_job(
+        resource_group_id,
+        task_graph,
+        task_graph_input,
+        submission_token,
+    ));
     assert_send(&client.start_job(job_id));
     assert_send(&client.cancel_job(job_id));
     assert_send(&client.get_job_state(job_id));

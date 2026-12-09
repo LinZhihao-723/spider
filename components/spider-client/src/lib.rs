@@ -13,4 +13,5 @@ pub(crate) mod grpc;
 
 pub use client::SpiderClient;
 pub use client::SpiderClientBuilder;
+pub use client::SubmittedJob;
 pub use spider_utils::grpc::retry::RetryConfig;

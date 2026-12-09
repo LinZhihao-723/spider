@@ -6,6 +6,7 @@ use spider_core::job::JobState;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskOutput;
@@ -20,6 +21,7 @@ use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
+use crate::client::SubmittedJob;
 use crate::error::ClientError;
 use crate::error::to_transport_error;
 
@@ -108,6 +110,67 @@ impl JobOrchestrationClient {
         .into_inner();
 
         Ok(JobId::from(response.job_id))
+    }
+
+    /// Serializes and zstd-compresses the task graph and task graph input, then registers and
+    /// starts the job in one RPC, sending `submission_token` on every attempt.
+    ///
+    /// # Returns
+    ///
+    /// The [`SubmittedJob`] the storage server created, or, if `submission_token` already named a
+    /// committed job of `resource_group_id`, that job with its current state, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`job_state_response_to_result`]'s errors.
+    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`JobOrchestrationServiceClient::submit_job`]'s errors, mapped by their gRPC status code
+    ///   into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`TaskGraph::to_zstd_compressed_json`]'s errors, as [`ClientError::Serialization`].
+    /// * [`TaskGraphInput::to_zstd_compressed_bytes`]'s errors, as [`ClientError::Serialization`].
+    pub async fn submit_and_start_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        task_graph: &TaskGraph,
+        task_graph_input: &TaskGraphInput,
+        submission_token: SubmissionToken,
+    ) -> Result<SubmittedJob, ClientError> {
+        let compressed_serialized_task_graph = task_graph
+            .to_zstd_compressed_json()
+            .map_err(|error| ClientError::Serialization(error.to_string()))?;
+        let compressed_serialized_task_graph_input = task_graph_input
+            .to_zstd_compressed_bytes()
+            .map_err(|error| ClientError::Serialization(error.to_string()))?;
+        let pool = self.connection_pool.clone();
+        let response = call_with_retry(self.retry_config, move || {
+            let mut client = pool.get_client();
+            let request = storage::SubmitJobRequest {
+                resource_group_id: resource_group_id.get(),
+                compressed_serialized_task_graph: compressed_serialized_task_graph.clone(),
+                compressed_serialized_task_graph_input: compressed_serialized_task_graph_input
+                    .clone(),
+                submission_token: submission_token.as_bytes().to_vec(),
+            };
+            async move { client.submit_job(request).await }
+        })
+        .await
+        .map_err(|status| job_status_to_error(&status))?
+        .into_inner();
+
+        let state = job_state_response_to_result(storage::JobStateResponse {
+            state: response.state,
+        })?;
+        Ok(SubmittedJob {
+            job_id: JobId::from(response.job_id),
+            state,
+        })
     }
 
     /// Starts a registered job.

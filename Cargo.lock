@@ -1955,6 +1955,7 @@ dependencies = [
 name = "spider-client"
 version = "0.1.0-dev"
 dependencies = [
+ "anyhow",
  "spider-core",
  "spider-proto-rust",
  "spider-utils",
