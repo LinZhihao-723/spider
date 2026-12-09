@@ -82,6 +82,12 @@ pub enum DbError {
         limit: u64,
     },
 
+    #[error("{num_child_ids} child job IDs were given for {num_children} child insertions")]
+    ChildIdCountMismatch {
+        num_child_ids: usize,
+        num_children: usize,
+    },
+
     #[error("job ID range reservation failed: {0}")]
     JobIdReservationFailed(#[source] JobIdReservationError),
 

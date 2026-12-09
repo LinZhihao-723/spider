@@ -109,8 +109,9 @@ impl<
     /// Runs one round over the events in `in_flight`:
     ///
     /// 1. Plans the events in their order.
-    /// 2. Allocates the IDs of the registered child jobs, then writes the planned state changes and
-    ///    the registered child jobs to the database, in one transaction.
+    /// 2. Prepares the planned state changes and the registered child jobs for the database,
+    ///    allocates the IDs of the registered child jobs, then opens the round's database
+    ///    transaction and writes the state changes and the child jobs in it.
     /// 3. Updates the numbers of active children in the tree's structure, then applies the state
     ///    changes to the cache, deepest job first and root last.
     /// 4. Answers each planned event and publishes the ready work.
@@ -121,21 +122,18 @@ impl<
     /// * Normally, the events that the round deferred.
     /// * If the database rejected a job's outputs or a registered child job as too large, every
     ///   event of the round, with that job's event replaced by the job's failure (see
-    ///   [`PlannedRound::fail_job_with_oversized_payload`]). Nothing was written.
+    ///   [`PlannedRound::fail_job_with_oversized_payload`]). Nothing was allocated or written.
     ///
     /// # Errors
-    ///
-    /// ## Returned directly
-    ///
-    /// * [`InternalError::ChildIdCountMismatch`], as [`CacheError`], if the allocator returns a
-    ///   number of child job IDs other than the number of registered children. Nothing was written.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`TreeStructure::plan_events`]'s errors.
     /// * [`PlannedRound::new`]'s errors.
-    /// * [`JobIdAllocator::allocate`](crate::state::JobIdAllocator::allocate)'s errors.
     /// * [`PlannedRound::fail_job_with_oversized_payload`]'s errors.
+    /// * [`JobIdAllocator::allocate`](crate::state::JobIdAllocator::allocate)'s errors.
+    /// * [`InternalJobOrchestration::open_tree_transition`]'s errors.
+    /// * [`InternalJobOrchestration::write_prepared_tree_transition`]'s errors.
     /// * [`TreeStructure::apply_num_active_children`]'s errors.
     /// * [`Self::apply_to_cache`]'s errors.
     /// * [`Self::insert_registered_children_into_tree`]'s errors.
@@ -161,31 +159,27 @@ impl<
             // jobs changed and others not yet. Applying each job after its descendants means a
             // reader that sees a job's new state also sees the new states of the jobs below it.
             transitions.sort_by_key(|transition| Reverse(self.jcb(transition.job_id).depth()));
+            let prepared = match self.env.db.prepare_tree_transition(TreeTransition {
+                updates,
+                child_insertions: self.child_insertions(&round),
+            }) {
+                Ok(prepared) => prepared,
+                Err(error) => return round.fail_job_with_oversized_payload(error),
+            };
             let child_ids = if round.has_child_registration() {
-                let num_children = round.num_registered_children();
-                let child_ids = self.env.job_id_allocator.allocate(num_children).await?;
-                if child_ids.len() != num_children {
-                    return Err(InternalError::ChildIdCountMismatch {
-                        num_child_ids: child_ids.len(),
-                        num_children,
-                    }
-                    .into());
-                }
-                child_ids
+                self.env
+                    .job_id_allocator
+                    .allocate(round.num_registered_children())
+                    .await?
             } else {
                 Vec::new()
             };
-            if let Err(error) = self
+            let open = self
                 .env
                 .db
-                .apply_tree_transition(TreeTransition {
-                    updates,
-                    child_insertions: self.child_insertions(&round, &child_ids),
-                })
-                .await
-            {
-                return round.fail_job_with_oversized_payload(error);
-            }
+                .open_tree_transition(prepared, &child_ids)
+                .await?;
+            self.env.db.write_prepared_tree_transition(open).await?;
             self.hit_hook(HookPoint::CommitterRoundAfterDbWrite, &transitions)
                 .await;
             for (job_id, new_num_active_children) in num_active_children {
@@ -244,43 +238,28 @@ impl<
         Ok(())
     }
 
-    /// # Type Parameters
-    ///
-    /// * `'round_lifetime` - The lifetime of the borrowed round, whose events the insertions
-    ///   borrow.
-    ///
     /// # Returns
     ///
     /// The database insertions of the children that the registering events of `round` carry, in the
-    /// order of [`PlannedRound::registered_child_sets`] and, within each event, in order, under the
-    /// IDs of `child_ids` in that order. Each child is inserted under its registering job, one
-    /// level below it in the committer's tree, and in the registering job's resource group.
-    fn child_insertions<'round_lifetime>(
-        &self,
-        round: &'round_lifetime PlannedRound<'_>,
-        child_ids: &[JobId],
-    ) -> Vec<ChildJobInsertion<'round_lifetime>> {
+    /// order of [`PlannedRound::registered_child_sets`] and, within each event, in order. Each
+    /// child is inserted under its registering job, one level below it in the committer's tree, and
+    /// in the registering job's resource group, and shares its compressed submission with its
+    /// event.
+    fn child_insertions(&self, round: &PlannedRound<'_>) -> Vec<ChildJobInsertion> {
         let root_id = self.structure.root_id();
         round
             .registered_child_sets()
             .flat_map(|(parent_id, children)| {
                 let parent = self.jcb(parent_id);
                 let (depth, resource_group_id) = (parent.child_depth(), parent.owner_id());
-                children
-                    .iter()
-                    .map(move |child| (parent_id, depth, resource_group_id, child))
-            })
-            .zip(child_ids)
-            .map(
-                |((parent_id, depth, resource_group_id, child), &id)| ChildJobInsertion {
-                    id,
+                children.iter().map(move |child| ChildJobInsertion {
                     parent_id,
                     root_id,
                     depth,
                     resource_group_id,
-                    compressed_job_submission: child.submission(),
-                },
-            )
+                    compressed_job_submission: Arc::clone(child.submission()),
+                })
+            })
             .collect()
     }
 
@@ -314,7 +293,8 @@ impl<
         debug_assert_eq!(
             child_ids.len(),
             num_children,
-            "the round should have checked its child job ID count before its write"
+            "the database should have checked the child job ID count when the round opened its \
+             transaction"
         );
         let mut jcbs = Vec::with_capacity(num_children);
         let mut publications = Vec::with_capacity(num_children);

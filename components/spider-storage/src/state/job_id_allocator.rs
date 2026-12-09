@@ -252,7 +252,7 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
     ///
     /// # Returns
     ///
-    /// A tuple of:
+    /// A tuple containing:
     ///
     /// * A receiver of the outcome of the reservation in flight.
     /// * The reservation that this call started, to spawn with [`ReservationGuard::spawn`], or

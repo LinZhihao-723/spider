@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -249,37 +250,30 @@ impl JobStateUpdate {
     }
 }
 
-/// One child job row to insert as `id` in [`JobState::Running`] in a tree transition, under
-/// `parent_id` at `depth` in the tree of `root_id`. Its compressed job submission is stored
-/// verbatim.
-///
-/// # Type Parameters
-///
-/// * `'buffer_lifetime` - The lifetime of the compressed job submission that the insertion borrows.
+/// One child job row to insert in [`JobState::Running`] in a tree transition, under `parent_id` at
+/// `depth` in the tree of `root_id`. Its compressed job submission is stored verbatim.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ChildJobInsertion<'buffer_lifetime> {
-    pub id: JobId,
+pub struct ChildJobInsertion {
     pub parent_id: JobId,
     pub root_id: JobId,
     pub depth: u32,
     pub resource_group_id: ResourceGroupId,
-    pub compressed_job_submission: &'buffer_lifetime ValidatedCompressedJobSubmission,
+    pub compressed_job_submission: Arc<ValidatedCompressedJobSubmission>,
 }
 
-impl ChildJobInsertion<'_> {
+impl ChildJobInsertion {
     /// # Returns
     ///
     /// The total size of the child's compressed serialized task graph and job inputs.
     #[must_use]
-    pub const fn payload_size(&self) -> u64 {
+    pub fn payload_size(&self) -> u64 {
         self.compressed_job_submission.size()
     }
 }
 
-impl std::fmt::Debug for ChildJobInsertion<'_> {
+impl std::fmt::Debug for ChildJobInsertion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChildJobInsertion")
-            .field("id", &self.id)
             .field("parent_id", &self.parent_id)
             .field("root_id", &self.root_id)
             .field("depth", &self.depth)
@@ -304,17 +298,12 @@ impl std::fmt::Debug for ChildJobInsertion<'_> {
 
 /// The database part of one tree state transaction: every job row it updates and every child row it
 /// inserts.
-///
-/// # Type Parameters
-///
-/// * `'buffer_lifetime` - The lifetime of the compressed job submissions that its child insertions
-///   borrow.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TreeTransition<'buffer_lifetime> {
+pub struct TreeTransition {
     /// At most one update per job.
     pub updates: Vec<JobStateUpdate>,
 
-    pub child_insertions: Vec<ChildJobInsertion<'buffer_lifetime>>,
+    pub child_insertions: Vec<ChildJobInsertion>,
 }
 
 /// A range of consecutive job IDs that the database has reserved for one storage service, which
@@ -564,43 +553,134 @@ pub trait JobIdRangeReservation: Clone + Send + Sync {
 /// Defines the internal storage interface for job storage in the database.
 #[async_trait]
 pub trait InternalJobOrchestration: JobIdRangeReservation {
-    /// Writes one tree transition in a single fenced database transaction.
-    ///
-    /// Every update is guarded by its exact `from` state, and every child is inserted under its
-    /// allocated ID in [`JobState::Running`] after every update. Nothing is written unless every
-    /// update matches its row and every child is inserted.
+    /// A tree transition that [`Self::prepare_tree_transition`] has checked and cut into its
+    /// statements, ready to be opened. It owns everything it writes.
+    type PreparedTreeTransition: Send;
+
+    /// A prepared tree transition that [`Self::open_tree_transition`] has bound to its child job
+    /// IDs and, unless it writes in one autocommit statement, to an open, fenced database
+    /// transaction, ready to be written.
+    type OpenTreeTransition: Send;
+
+    /// Checks a tree transition against the database's payload limits and cuts it into the
+    /// statements that write it, without any I/O.
     ///
     /// # Parameters
     ///
     /// * `transition` - The updates and the child insertions to write.
+    ///
+    /// # Returns
+    ///
+    /// The prepared transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::OutputsTooLarge`] if an update's serialized outputs and error message together
+    ///   are too large for one statement.
+    /// * [`DbError::ErrorMessageTooLarge`] if an update's error message alone is too large for one
+    ///   statement.
+    /// * [`DbError::ChildTooLarge`] if a child insertion's payload is too large for one statement.
+    /// * [`DbError::ValueSerializationFailure`] if an update's outputs fail to serialize.
+    /// * [`DbError::CorruptedDbState`] if a child insertion's depth doesn't fit in the database.
+    fn prepare_tree_transition(
+        &self,
+        transition: TreeTransition,
+    ) -> Result<Self::PreparedTreeTransition, DbError>;
+
+    /// Binds the child insertions of a prepared tree transition to their job IDs and, unless the
+    /// transition writes in one autocommit statement, opens a database transaction that holds this
+    /// storage session's fence until it ends. Nothing is written.
+    ///
+    /// # Parameters
+    ///
+    /// * `prepared` - The prepared transition to open.
+    /// * `child_ids` - The ID of each child insertion of the transition, in order.
+    ///
+    /// # Returns
+    ///
+    /// The open transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ChildIdCountMismatch`] if `child_ids` doesn't have exactly one ID per child
+    ///   insertion. Nothing is sent to the database then.
+    /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
+    /// * [`DbError::CorruptedDbState`] if the storage fence row does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn open_tree_transition(
+        &self,
+        prepared: Self::PreparedTreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<Self::OpenTreeTransition, DbError>;
+
+    /// Writes an open tree transition and commits it.
+    ///
+    /// Every update is guarded by its exact `from` state, and every child is inserted under its ID
+    /// in [`JobState::Running`] after every update. Nothing is written unless every update matches
+    /// its row and every child is inserted.
+    ///
+    /// # Parameters
+    ///
+    /// * `open` - The open transition to write.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
-    /// * [`DbError::OutputsTooLarge`] if an update's serialized outputs and error message together
-    ///   are too large for one statement. Nothing is sent to the database then.
-    /// * [`DbError::ErrorMessageTooLarge`] if an update's error message alone is too large for one
-    ///   statement. Nothing is sent to the database then.
-    /// * [`DbError::ChildTooLarge`] if a child insertion's payload is too large for one statement.
-    ///   Nothing is sent to the database then.
     /// * [`DbError::PayloadRejected`] if the database rejects a child insertion's payload as too
     ///   large, including by breaking the connection while the payload is sent.
-    /// * [`DbError::ValueSerializationFailure`] if an update's outputs fail to serialize.
     /// * [`DbError::CorruptedDbState`] if:
     ///   * An update's row is missing or not in its `from` state.
     ///   * The storage fence row does not exist.
     ///   * A child's ID is the ID of an existing job.
     ///   * The database inserts a different number of child rows than it was asked to insert.
     /// * [`DbError::Sql`] if a DB operation fails.
-    async fn apply_tree_transition(&self, transition: TreeTransition<'_>) -> Result<(), DbError>;
+    async fn write_prepared_tree_transition(
+        &self,
+        open: Self::OpenTreeTransition,
+    ) -> Result<(), DbError>;
+
+    /// Writes one tree transition in a single fenced database transaction: prepares it, opens it
+    /// and writes it.
+    ///
+    /// # Parameters
+    ///
+    /// * `transition` - The updates and the child insertions to write.
+    /// * `child_ids` - The ID of each child insertion of `transition`, in order.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::prepare_tree_transition`]'s errors.
+    /// * [`Self::open_tree_transition`]'s errors.
+    /// * [`Self::write_prepared_tree_transition`]'s errors.
+    async fn apply_tree_transition(
+        &self,
+        transition: TreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<(), DbError> {
+        let prepared = self.prepare_tree_transition(transition)?;
+        let open = self.open_tree_transition(prepared, child_ids).await?;
+        self.write_prepared_tree_transition(open).await
+    }
 
     /// # Returns
     ///
-    /// The maximum payload of one statement of [`Self::apply_tree_transition`], which also bounds
-    /// the compressed serialized size of one child job.
+    /// The maximum payload of one statement of a tree transition, which also bounds the compressed
+    /// serialized size of one child job.
     fn max_statement_payload(&self) -> u64;
+
+    /// # Returns
+    ///
+    /// The maximum payload of one row that a tree transition writes: of one child job's compressed
+    /// serialized submission, and of one job's serialized outputs and error message together.
+    fn max_row_payload(&self) -> u64;
 
     /// Deletes all expired terminated jobs.
     ///

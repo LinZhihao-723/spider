@@ -2,6 +2,7 @@
 //! the IDs of an older binary, and reservations and allocations while the counter's row is locked.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use spider_core::job::JobState;
@@ -165,14 +166,17 @@ async fn a_job_id_handed_out_twice_is_corruption_and_writes_nothing() -> anyhow:
     let parent_id = register_job(&storage, resource_group_id, submission.compressed()).await?;
     let taken_id = register_job(&storage, resource_group_id, submission.compressed()).await?;
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: vec![JobStateUpdate::new(
-                parent_id,
-                JobState::Ready,
-                JobState::Running,
-            )],
-            child_insertions: Vec::new(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: vec![JobStateUpdate::new(
+                    parent_id,
+                    JobState::Ready,
+                    JobState::Running,
+                )],
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
         .await?;
 
     let result = storage
@@ -183,21 +187,23 @@ async fn a_job_id_handed_out_twice_is_corruption_and_writes_nothing() -> anyhow:
         "a registration under a taken ID gave {result:?}"
     );
     let result = storage
-        .apply_tree_transition(TreeTransition {
-            updates: vec![JobStateUpdate::new(
-                parent_id,
-                JobState::Running,
-                JobState::BlockingOnChildren,
-            )],
-            child_insertions: vec![ChildJobInsertion {
-                id: taken_id,
-                parent_id,
-                root_id: parent_id,
-                depth: 1,
-                resource_group_id,
-                compressed_job_submission: submission.compressed(),
-            }],
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: vec![JobStateUpdate::new(
+                    parent_id,
+                    JobState::Running,
+                    JobState::BlockingOnChildren,
+                )],
+                child_insertions: vec![ChildJobInsertion {
+                    parent_id,
+                    root_id: parent_id,
+                    depth: 1,
+                    resource_group_id,
+                    compressed_job_submission: Arc::new(submission.into_parts().2),
+                }],
+            },
+            &[taken_id],
+        )
         .await;
     assert!(
         matches!(result, Err(DbError::CorruptedDbState(_))),

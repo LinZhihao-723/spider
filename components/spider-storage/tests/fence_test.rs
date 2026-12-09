@@ -47,13 +47,16 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
     let expired_job_id = register_job(&older, rg_id, job_submission.compressed()).await?;
     start(&older, &[running_job_id, expired_job_id]).await?;
     older
-        .apply_tree_transition(TreeTransition {
-            updates: vec![JobStateUpdate {
-                error_message: Some("expired".to_owned()),
-                ..JobStateUpdate::new(expired_job_id, JobState::Running, JobState::Failed)
-            }],
-            child_insertions: Vec::new(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: vec![JobStateUpdate {
+                    error_message: Some("expired".to_owned()),
+                    ..JobStateUpdate::new(expired_job_id, JobState::Running, JobState::Failed)
+                }],
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
         .await?;
     sqlx::query("UPDATE `jobs` SET `ended_at` = NOW() - INTERVAL 1 HOUR WHERE `id` = ?;")
         .bind(expired_job_id)
@@ -91,7 +94,7 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         ),
         (
             "apply_tree_transition",
-            older.apply_tree_transition(transition.clone()).await,
+            older.apply_tree_transition(transition.clone(), &[]).await,
         ),
         (
             "delete_expired_terminated_jobs",
@@ -116,7 +119,7 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         ],
         "{config:?}"
     );
-    newer.apply_tree_transition(transition).await?;
+    newer.apply_tree_transition(transition, &[]).await?;
     assert_eq!(
         newer.delete_expired_terminated_jobs(60).await?,
         vec![expired_job_id],
@@ -638,7 +641,7 @@ async fn a_tree_transition_issued_while_the_fence_bump_is_queued_is_fenced() -> 
             child_insertions: Vec::new(),
         };
         transitions.push(tokio::spawn(async move {
-            storage.apply_tree_transition(transition).await
+            storage.apply_tree_transition(transition, &[]).await
         }));
     }
     tokio::time::timeout_at(
@@ -962,13 +965,16 @@ async fn wait_for_reissued_statement(pool: &MySqlPool, statement_pattern: &str) 
 /// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
 async fn start(storage: &MariaDbStorageConnector, job_ids: &[JobId]) -> Result<(), DbError> {
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: job_ids
-                .iter()
-                .map(|job_id| JobStateUpdate::new(*job_id, JobState::Ready, JobState::Running))
-                .collect(),
-            child_insertions: Vec::new(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: job_ids
+                    .iter()
+                    .map(|job_id| JobStateUpdate::new(*job_id, JobState::Ready, JobState::Running))
+                    .collect(),
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
         .await?;
     Ok(())
 }

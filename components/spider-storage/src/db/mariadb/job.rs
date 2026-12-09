@@ -28,6 +28,8 @@ use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::tree_transition::OpenTreeTransition;
+use crate::db::mariadb::tree_transition::PreparedTreeTransition;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
@@ -227,12 +229,38 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for MariaDbStorageConnector {
-    async fn apply_tree_transition(&self, transition: TreeTransition<'_>) -> Result<(), DbError> {
-        self.write_tree_transition(transition).await
+    type OpenTreeTransition = OpenTreeTransition;
+    type PreparedTreeTransition = PreparedTreeTransition;
+
+    fn prepare_tree_transition(
+        &self,
+        transition: TreeTransition,
+    ) -> Result<PreparedTreeTransition, DbError> {
+        PreparedTreeTransition::new(transition, self.max_statement_payload, self.max_row_payload)
+    }
+
+    async fn open_tree_transition(
+        &self,
+        prepared: PreparedTreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<OpenTreeTransition, DbError> {
+        self.open_prepared_tree_transition(prepared, child_ids)
+            .await
+    }
+
+    async fn write_prepared_tree_transition(
+        &self,
+        open: OpenTreeTransition,
+    ) -> Result<(), DbError> {
+        self.write_open_tree_transition(open).await
     }
 
     fn max_statement_payload(&self) -> u64 {
         self.max_statement_payload
+    }
+
+    fn max_row_payload(&self) -> u64 {
+        self.max_row_payload
     }
 
     async fn delete_expired_terminated_jobs(

@@ -330,7 +330,7 @@ impl TaskGraph {
 pub struct PreparedChild {
     graph: TaskGraph,
     num_tasks: usize,
-    submission: ValidatedCompressedJobSubmission,
+    submission: Arc<ValidatedCompressedJobSubmission>,
 }
 
 impl PreparedChild {
@@ -357,15 +357,15 @@ impl PreparedChild {
         Ok(Self {
             graph,
             num_tasks,
-            submission,
+            submission: Arc::new(submission),
         })
     }
 
     /// # Returns
     ///
-    /// A reference to the child's validated compressed submission.
+    /// A reference to the child's shared validated compressed submission.
     #[must_use]
-    pub const fn submission(&self) -> &ValidatedCompressedJobSubmission {
+    pub const fn submission(&self) -> &Arc<ValidatedCompressedJobSubmission> {
         &self.submission
     }
 

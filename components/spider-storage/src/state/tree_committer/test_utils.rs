@@ -169,20 +169,6 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
         })
     }
 
-    /// Makes the next tree transition of the mock database return `error` before it checks or
-    /// writes anything.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the mutex of the injected errors is poisoned.
-    pub(super) fn inject_transition_error(&self, error: DbError) {
-        self.db
-            .injected_transition_errors
-            .lock()
-            .expect("the injected transition errors' mutex should not be poisoned")
-            .push_back(error);
-    }
-
     /// Checks that `child_id` is a running child of `parent_id` at `depth`, both in the job cache
     /// and as a child row of the mock database in the tree's root and in the root's resource group.
     ///

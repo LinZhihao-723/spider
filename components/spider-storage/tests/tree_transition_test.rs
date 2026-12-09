@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
@@ -38,6 +39,28 @@ fn updates(job_ids: &[JobId], from: JobState, to: JobState) -> Vec<JobStateUpdat
         .collect()
 }
 
+/// Writes `updates` as one tree transition without child insertions.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
+async fn apply_updates(
+    storage: &MariaDbStorageConnector,
+    updates: Vec<JobStateUpdate>,
+) -> Result<(), DbError> {
+    storage
+        .apply_tree_transition(
+            TreeTransition {
+                updates,
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
+        .await
+}
+
 #[tokio::test]
 #[ignore = "requires MariaDB"]
 async fn guard_miss_is_corruption_and_rolls_back_every_earlier_statement() -> anyhow::Result<()> {
@@ -50,16 +73,15 @@ async fn guard_miss_is_corruption_and_rolls_back_every_earlier_statement() -> an
     let resource_group_id = create_test_resource_group(&storage).await;
     let job_ids = register_jobs(&storage, resource_group_id, NUM_OUTPUT_JOBS + 2).await;
 
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(
-                &job_ids[..=NUM_OUTPUT_JOBS],
-                JobState::Ready,
-                JobState::Running,
-            ),
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(
+            &job_ids[..=NUM_OUTPUT_JOBS],
+            JobState::Ready,
+            JobState::Running,
+        ),
+    )
+    .await?;
     let mut tree_updates = job_ids[..NUM_OUTPUT_JOBS]
         .iter()
         .map(|job_id| JobStateUpdate {
@@ -72,12 +94,7 @@ async fn guard_miss_is_corruption_and_rolls_back_every_earlier_statement() -> an
         JobState::Running,
         JobState::Cancelled,
     ));
-    let result = storage
-        .apply_tree_transition(TreeTransition {
-            updates: tree_updates,
-            child_insertions: Vec::new(),
-        })
-        .await;
+    let result = apply_updates(&storage, tree_updates).await;
 
     assert!(
         matches!(result, Err(DbError::CorruptedDbState(_))),
@@ -126,12 +143,11 @@ async fn outputs_larger_than_one_statement_payload_are_all_written() -> anyhow::
     let pool = create_raw_pool(&config).await;
     let resource_group_id = create_test_resource_group(&storage).await;
     let job_ids = register_jobs(&storage, resource_group_id, 3).await;
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&job_ids, JobState::Ready, JobState::Running),
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(&job_ids, JobState::Ready, JobState::Running),
+    )
+    .await?;
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(0);
     let job_outputs: Vec<Vec<TaskOutput>> = job_ids
@@ -164,12 +180,7 @@ async fn outputs_larger_than_one_statement_payload_are_all_written() -> anyhow::
             ..JobStateUpdate::new(*job_id, JobState::Running, JobState::Succeeded)
         })
         .collect();
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: tree_updates,
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(&storage, tree_updates).await?;
 
     for (job_id, outputs) in job_ids.iter().zip(job_outputs) {
         assert_eq!(storage.get_outputs(*job_id).await?, outputs);
@@ -191,27 +202,25 @@ async fn only_terminal_states_set_the_end_timestamp() -> anyhow::Result<()> {
     let job_ids = register_jobs(&storage, resource_group_id, 2).await;
     let (committing, failing) = (job_ids[0], job_ids[1]);
 
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&job_ids, JobState::Ready, JobState::Running),
-            child_insertions: Vec::new(),
-        })
-        .await?;
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: vec![
-                JobStateUpdate {
-                    outputs: Some(vec![vec![7]]),
-                    ..JobStateUpdate::new(committing, JobState::Running, JobState::CommitReady)
-                },
-                JobStateUpdate {
-                    error_message: Some("failed on purpose".to_owned()),
-                    ..JobStateUpdate::new(failing, JobState::Running, JobState::Failed)
-                },
-            ],
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(&job_ids, JobState::Ready, JobState::Running),
+    )
+    .await?;
+    apply_updates(
+        &storage,
+        vec![
+            JobStateUpdate {
+                outputs: Some(vec![vec![7]]),
+                ..JobStateUpdate::new(committing, JobState::Running, JobState::CommitReady)
+            },
+            JobStateUpdate {
+                error_message: Some("failed on purpose".to_owned()),
+                ..JobStateUpdate::new(failing, JobState::Running, JobState::Failed)
+            },
+        ],
+    )
+    .await?;
     let ended: Vec<bool> = sqlx::query_scalar(
         "SELECT `ended_at` IS NOT NULL FROM `jobs` WHERE `resource_group_id` = ? ORDER BY `id`;",
     )
@@ -221,12 +230,11 @@ async fn only_terminal_states_set_the_end_timestamp() -> anyhow::Result<()> {
     assert_eq!(ended, vec![false, true]);
     assert_eq!(storage.get_error(failing).await?, "failed on purpose");
 
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&[committing], JobState::CommitReady, JobState::Succeeded),
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(&[committing], JobState::CommitReady, JobState::Succeeded),
+    )
+    .await?;
     let has_ended_at: bool =
         sqlx::query_scalar("SELECT `ended_at` IS NOT NULL FROM `jobs` WHERE `id` = ?;")
             .bind(committing)
@@ -251,37 +259,37 @@ async fn child_insertions_are_written_under_their_ids_across_chunks() -> anyhow:
     let pool = create_raw_pool(&config).await;
     let resource_group_id = create_test_resource_group(&storage).await;
     let parent_id = register_jobs(&storage, resource_group_id, 1).await[0];
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&[parent_id], JobState::Ready, JobState::Running),
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(&[parent_id], JobState::Ready, JobState::Running),
+    )
+    .await?;
     let job_submissions: Vec<_> = (0..NUM_CHILDREN)
-        .map(|index| submission_with_input(&index.to_le_bytes()))
+        .map(|index| Arc::new(submission_with_input(&index.to_le_bytes()).into_parts().2))
         .collect();
     let child_ids = reserve_job_ids(&storage, NUM_CHILDREN).await?;
 
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(
-                &[parent_id],
-                JobState::Running,
-                JobState::BlockingOnChildren,
-            ),
-            child_insertions: job_submissions
-                .iter()
-                .zip(&child_ids)
-                .map(|(job_submission, &id)| ChildJobInsertion {
-                    id,
-                    parent_id,
-                    root_id: parent_id,
-                    depth: 1,
-                    resource_group_id,
-                    compressed_job_submission: job_submission.compressed(),
-                })
-                .collect(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: updates(
+                    &[parent_id],
+                    JobState::Running,
+                    JobState::BlockingOnChildren,
+                ),
+                child_insertions: job_submissions
+                    .iter()
+                    .map(|job_submission| ChildJobInsertion {
+                        parent_id,
+                        root_id: parent_id,
+                        depth: 1,
+                        resource_group_id,
+                        compressed_job_submission: Arc::clone(job_submission),
+                    })
+                    .collect(),
+            },
+            &child_ids,
+        )
         .await?;
 
     let rows = sqlx::query(
@@ -307,14 +315,8 @@ async fn child_insertions_are_written_under_their_ids_across_chunks() -> anyhow:
         job_submissions
             .iter()
             .map(|job_submission| (
-                job_submission
-                    .compressed()
-                    .compressed_serialized_task_graph()
-                    .to_vec(),
-                job_submission
-                    .compressed()
-                    .compressed_serialized_job_inputs()
-                    .to_vec(),
+                job_submission.compressed_serialized_task_graph().to_vec(),
+                job_submission.compressed_serialized_job_inputs().to_vec(),
             ))
             .collect::<Vec<_>>()
     );
@@ -356,37 +358,37 @@ async fn recoverable_jobs_carry_their_tree_and_child_rows_are_counted_by_state_a
     let storage = MariaDbStorageConnector::connect(&config).await?;
     let resource_group_id = create_test_resource_group(&storage).await;
     let parent_ids = register_jobs(&storage, resource_group_id, NUM_PARENTS).await;
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&parent_ids, JobState::Ready, JobState::Running),
-            child_insertions: Vec::new(),
-        })
-        .await?;
-    let job_submission = submission_with_input(&[1]);
+    apply_updates(
+        &storage,
+        updates(&parent_ids, JobState::Ready, JobState::Running),
+    )
+    .await?;
+    let compressed_job_submission = Arc::new(submission_with_input(&[1]).into_parts().2);
     let child_ids = reserve_job_ids(&storage, 2 * NUM_PARENTS).await?;
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&parent_ids, JobState::Running, JobState::BlockingOnChildren)
-                .into_iter()
-                .map(|update| JobStateUpdate {
-                    outputs: Some(vec![vec![7]]),
-                    ..update
-                })
-                .collect(),
-            child_insertions: parent_ids
-                .iter()
-                .flat_map(|parent_id| [*parent_id; 2])
-                .zip(&child_ids)
-                .map(|(parent_id, &id)| ChildJobInsertion {
-                    id,
-                    parent_id,
-                    root_id: parent_id,
-                    depth: 1,
-                    resource_group_id,
-                    compressed_job_submission: job_submission.compressed(),
-                })
-                .collect(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: updates(&parent_ids, JobState::Running, JobState::BlockingOnChildren)
+                    .into_iter()
+                    .map(|update| JobStateUpdate {
+                        outputs: Some(vec![vec![7]]),
+                        ..update
+                    })
+                    .collect(),
+                child_insertions: parent_ids
+                    .iter()
+                    .flat_map(|parent_id| [*parent_id; 2])
+                    .map(|parent_id| ChildJobInsertion {
+                        parent_id,
+                        root_id: parent_id,
+                        depth: 1,
+                        resource_group_id,
+                        compressed_job_submission: Arc::clone(&compressed_job_submission),
+                    })
+                    .collect(),
+            },
+            &child_ids,
+        )
         .await?;
     let child_states = [
         JobState::Running,
@@ -400,12 +402,7 @@ async fn recoverable_jobs_carry_their_tree_and_child_rows_are_counted_by_state_a
         .filter(|(_, state)| **state != JobState::Running)
         .map(|(child_id, state)| JobStateUpdate::new(*child_id, JobState::Running, *state))
         .collect();
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: child_updates,
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(&storage, child_updates).await?;
 
     let mut expected_recoverable_jobs: Vec<_> = parent_ids
         .iter()
@@ -458,12 +455,11 @@ async fn a_grandchild_carries_its_parent_root_and_depth_and_a_childs_children_ar
     let storage = MariaDbStorageConnector::connect(&config).await?;
     let resource_group_id = create_test_resource_group(&storage).await;
     let root_id = register_jobs(&storage, resource_group_id, 1).await[0];
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&[root_id], JobState::Ready, JobState::Running),
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(&[root_id], JobState::Ready, JobState::Running),
+    )
+    .await?;
     let blocking_updates = |job_ids: &[JobId]| {
         updates(job_ids, JobState::Running, JobState::BlockingOnChildren)
             .into_iter()
@@ -473,42 +469,45 @@ async fn a_grandchild_carries_its_parent_root_and_depth_and_a_childs_children_ar
             })
             .collect()
     };
-    let job_submission = submission_with_input(&[1]);
-    let child_insertion = |id, parent_id, depth| ChildJobInsertion {
-        id,
+    let compressed_job_submission = Arc::new(submission_with_input(&[1]).into_parts().2);
+    let child_insertion = |parent_id, depth| ChildJobInsertion {
         parent_id,
         root_id,
         depth,
         resource_group_id,
-        compressed_job_submission: job_submission.compressed(),
+        compressed_job_submission: Arc::clone(&compressed_job_submission),
     };
     let child_ids = reserve_job_ids(&storage, 2).await?;
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: blocking_updates(&[root_id]),
-            child_insertions: child_ids
-                .iter()
-                .map(|&id| child_insertion(id, root_id, 1))
-                .collect(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: blocking_updates(&[root_id]),
+                child_insertions: child_ids
+                    .iter()
+                    .map(|_| child_insertion(root_id, 1))
+                    .collect(),
+            },
+            &child_ids,
+        )
         .await?;
     let grandchild_ids = reserve_job_ids(&storage, 4).await?;
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: blocking_updates(&child_ids),
-            child_insertions: [child_ids[0], child_ids[0], child_ids[0], child_ids[1]]
-                .into_iter()
-                .zip(&grandchild_ids)
-                .map(|(parent_id, &id)| child_insertion(id, parent_id, 2))
-                .collect(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: blocking_updates(&child_ids),
+                child_insertions: [child_ids[0], child_ids[0], child_ids[0], child_ids[1]]
+                    .into_iter()
+                    .map(|parent_id| child_insertion(parent_id, 2))
+                    .collect(),
+            },
+            &grandchild_ids,
+        )
         .await?;
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&grandchild_ids[2..3], JobState::Running, JobState::Failed),
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(&grandchild_ids[2..3], JobState::Running, JobState::Failed),
+    )
+    .await?;
 
     let lineage = |parent_id| Some(JobLineage { parent_id, root_id });
     let (blocking, running) = (JobState::BlockingOnChildren, JobState::Running);
@@ -558,12 +557,11 @@ async fn a_child_insertion_over_the_row_payload_is_too_large_and_writes_nothing(
     let resource_group_id = create_test_resource_group(&storage).await;
     let job_ids = register_jobs(&storage, resource_group_id, 1).await;
     let parent_id = job_ids[0];
-    storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(&job_ids, JobState::Ready, JobState::Running),
-            child_insertions: Vec::new(),
-        })
-        .await?;
+    apply_updates(
+        &storage,
+        updates(&job_ids, JobState::Ready, JobState::Running),
+    )
+    .await?;
     let max_allowed_packet: u64 = sqlx::query_scalar("SELECT @@max_allowed_packet;")
         .fetch_one(&pool)
         .await?;
@@ -577,25 +575,26 @@ async fn a_child_insertion_over_the_row_payload_is_too_large_and_writes_nothing(
     );
 
     let result = storage
-        .apply_tree_transition(TreeTransition {
-            updates: updates(
-                &[parent_id],
-                JobState::Running,
-                JobState::BlockingOnChildren,
-            ),
-            child_insertions: [&fitting, &oversized]
-                .into_iter()
-                .zip(&child_ids)
-                .map(|(job_submission, &id)| ChildJobInsertion {
-                    id,
-                    parent_id,
-                    root_id: parent_id,
-                    depth: 1,
-                    resource_group_id,
-                    compressed_job_submission: job_submission.compressed(),
-                })
-                .collect(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: updates(
+                    &[parent_id],
+                    JobState::Running,
+                    JobState::BlockingOnChildren,
+                ),
+                child_insertions: [fitting, oversized]
+                    .into_iter()
+                    .map(|job_submission| ChildJobInsertion {
+                        parent_id,
+                        root_id: parent_id,
+                        depth: 1,
+                        resource_group_id,
+                        compressed_job_submission: Arc::new(job_submission.into_parts().2),
+                    })
+                    .collect(),
+            },
+            &child_ids,
+        )
         .await;
 
     assert!(

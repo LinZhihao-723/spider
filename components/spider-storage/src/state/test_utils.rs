@@ -117,6 +117,18 @@ impl InboundQueueSender for MockInboundQueueSender {
     }
 }
 
+/// A tree transition that [`MockDbConnector`] has prepared.
+pub struct MockPreparedTreeTransition {
+    transition: TreeTransition,
+}
+
+/// A tree transition that [`MockDbConnector`] has opened, with the ID of each of its child
+/// insertions, in order.
+pub struct MockOpenTreeTransition {
+    transition: TreeTransition,
+    child_ids: Vec<JobId>,
+}
+
 /// A mock DB connector for testing that implements [`DbStorage`].
 #[derive(Clone)]
 pub struct MockDbConnector {
@@ -140,9 +152,13 @@ pub struct MockDbConnector {
     /// anything.
     pub injected_reservation_errors: Arc<Mutex<VecDeque<DbError>>>,
 
-    /// The errors that the next tree transitions return, in order, before they check or write
-    /// anything.
-    pub injected_transition_errors: Arc<Mutex<VecDeque<DbError>>>,
+    /// The errors that the next opens of a prepared tree transition return, in order, before they
+    /// check anything.
+    pub injected_open_errors: Arc<Mutex<VecDeque<DbError>>>,
+
+    /// The errors that the next writes of an open tree transition return, in order, before they
+    /// check or write anything.
+    pub injected_write_errors: Arc<Mutex<VecDeque<DbError>>>,
 
     /// The errors that the next reads of a job's state and parent return, in order, before they
     /// read anything.
@@ -170,6 +186,31 @@ impl MockDbConnector {
         self.injected_reservation_errors
             .lock()
             .expect("the injected reservation errors' mutex should not be poisoned")
+            .push_back(error);
+    }
+
+    /// Makes the next open of a prepared tree transition return `error` before it checks anything.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the injected errors is poisoned.
+    pub fn inject_open_error(&self, error: DbError) {
+        self.injected_open_errors
+            .lock()
+            .expect("the injected open errors' mutex should not be poisoned")
+            .push_back(error);
+    }
+
+    /// Makes the next write of an open tree transition return `error` before it checks or writes
+    /// anything.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the injected errors is poisoned.
+    pub fn inject_write_error(&self, error: DbError) {
+        self.injected_write_errors
+            .lock()
+            .expect("the injected write errors' mutex should not be poisoned")
             .push_back(error);
     }
 
@@ -264,15 +305,13 @@ impl JobIdRangeReservation for MockDbConnector {
 
 #[async_trait::async_trait]
 impl InternalJobOrchestration for MockDbConnector {
-    async fn apply_tree_transition(&self, transition: TreeTransition<'_>) -> Result<(), DbError> {
-        let injected_error = self
-            .injected_transition_errors
-            .lock()
-            .expect("the injected transition errors' mutex should not be poisoned")
-            .pop_front();
-        if let Some(error) = injected_error {
-            return Err(error);
-        }
+    type OpenTreeTransition = MockOpenTreeTransition;
+    type PreparedTreeTransition = MockPreparedTreeTransition;
+
+    fn prepare_tree_transition(
+        &self,
+        transition: TreeTransition,
+    ) -> Result<MockPreparedTreeTransition, DbError> {
         for update in &transition.updates {
             let size: u64 = update
                 .outputs
@@ -299,6 +338,51 @@ impl InternalJobOrchestration for MockDbConnector {
                 limit: MOCK_MAX_CHILD_SIZE,
             });
         }
+        Ok(MockPreparedTreeTransition { transition })
+    }
+
+    async fn open_tree_transition(
+        &self,
+        prepared: MockPreparedTreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<MockOpenTreeTransition, DbError> {
+        let injected_error = self
+            .injected_open_errors
+            .lock()
+            .expect("the injected open errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            return Err(error);
+        }
+        let num_children = prepared.transition.child_insertions.len();
+        if child_ids.len() != num_children {
+            return Err(DbError::ChildIdCountMismatch {
+                num_child_ids: child_ids.len(),
+                num_children,
+            });
+        }
+        Ok(MockOpenTreeTransition {
+            transition: prepared.transition,
+            child_ids: child_ids.to_vec(),
+        })
+    }
+
+    async fn write_prepared_tree_transition(
+        &self,
+        open: MockOpenTreeTransition,
+    ) -> Result<(), DbError> {
+        let injected_error = self
+            .injected_write_errors
+            .lock()
+            .expect("the injected write errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            return Err(error);
+        }
+        let MockOpenTreeTransition {
+            transition,
+            child_ids,
+        } = open;
         for update in &transition.updates {
             let current = self.states.get(&update.job_id).map(|state| *state);
             if current != Some(update.from) {
@@ -317,18 +401,21 @@ impl InternalJobOrchestration for MockDbConnector {
                 self.errors.insert(update.job_id, error_message);
             }
         }
-        for insertion in &transition.child_insertions {
-            self.insert_job(insertion.id, JobState::Running)?;
-            self.parents.insert(insertion.id, insertion.parent_id);
-            self.roots.insert(insertion.id, insertion.root_id);
-            self.child_owner_ids
-                .insert(insertion.id, insertion.resource_group_id);
+        for (insertion, id) in transition.child_insertions.iter().zip(child_ids) {
+            self.insert_job(id, JobState::Running)?;
+            self.parents.insert(id, insertion.parent_id);
+            self.roots.insert(id, insertion.root_id);
+            self.child_owner_ids.insert(id, insertion.resource_group_id);
         }
         Ok(())
     }
 
     fn max_statement_payload(&self) -> u64 {
         MOCK_MAX_STATEMENT_PAYLOAD
+    }
+
+    fn max_row_payload(&self) -> u64 {
+        MOCK_MAX_CHILD_SIZE
     }
 
     async fn delete_expired_terminated_jobs(
@@ -542,7 +629,8 @@ impl Default for MockDbConnector {
             child_owner_ids: Arc::new(DashMap::new()),
             next_job_id: Arc::new(AtomicU64::new(MOCK_FIRST_JOB_ID)),
             injected_reservation_errors: Arc::new(Mutex::new(VecDeque::new())),
-            injected_transition_errors: Arc::new(Mutex::new(VecDeque::new())),
+            injected_open_errors: Arc::new(Mutex::new(VecDeque::new())),
+            injected_write_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_state_and_parent_errors: Arc::new(Mutex::new(VecDeque::new())),
             recoverable_jobs: Arc::new(Mutex::new(Vec::new())),
             resource_groups: Arc::new(DashMap::new()),

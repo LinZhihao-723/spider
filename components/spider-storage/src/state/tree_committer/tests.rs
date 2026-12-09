@@ -1,5 +1,6 @@
 //! Unit tests for the tree committer's loop.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use spider_core::job::JobState;
@@ -337,7 +338,7 @@ async fn a_rejected_payload_poisons_the_tree_with_or_without_a_registration() ->
     for children in [Vec::new(), create_test_prepared_children(1).await] {
         let tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
         reply(tree.submit(start())).await?;
-        tree.inject_transition_error(payload_rejected());
+        tree.db.inject_write_error(payload_rejected());
 
         let event_reply = reply(tree.submit(registration(children))).await;
         assert!(
@@ -361,7 +362,8 @@ async fn a_rejected_payload_poisons_the_tree_with_or_without_a_registration() ->
 async fn a_transient_error_of_a_registration_poisons_the_tree() -> anyhow::Result<()> {
     let tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
     reply(tree.submit(start())).await?;
-    tree.inject_transition_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+    tree.db
+        .inject_write_error(DbError::Sql(sqlx::Error::PoolTimedOut));
 
     let children = create_test_prepared_children(1).await;
     let registration = reply(tree.submit(registration(children))).await;
@@ -412,6 +414,50 @@ async fn a_failed_child_id_allocation_poisons_the_tree_before_any_write() -> any
         assert!(
             tree.db.parents.is_empty(),
             "a round whose ID allocation fails with {error_message} should insert no child"
+        );
+        tree.wait_for_exit().await;
+        assert!(tree.shutdown_handle.is_fatal());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_before_any_write()
+-> anyhow::Result<()> {
+    for error in [
+        DbError::Sql(sqlx::Error::PoolTimedOut),
+        DbError::Fenced {
+            current: 1,
+            newer: 2,
+        },
+    ] {
+        let tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
+        reply(tree.submit(start())).await?;
+        let error_message = error.to_string();
+        tree.db.inject_open_error(error);
+
+        let children = create_test_prepared_children(2).await;
+        let registration = reply(tree.submit(registration(children))).await;
+        assert!(
+            matches!(
+                registration,
+                Err(CacheError::Internal(InternalError::TreePoisoned))
+            ),
+            "a registration whose transaction fails to open with {error_message} gave \
+             {registration:?}"
+        );
+        assert!(
+            tree.db.next_job_id.load(Ordering::Relaxed) > MOCK_FIRST_JOB_ID,
+            "a round should allocate its child job IDs before it opens its transaction"
+        );
+        assert_eq!(
+            tree.db.states.get(&ROOT_ID).map(|state| *state),
+            Some(JobState::Running),
+            "a round whose transaction fails to open with {error_message} should write nothing"
+        );
+        assert!(
+            tree.db.parents.is_empty(),
+            "a round whose transaction fails to open with {error_message} should insert no child"
         );
         tree.wait_for_exit().await;
         assert!(tree.shutdown_handle.is_fatal());
@@ -948,6 +994,11 @@ mod hooked {
         assert!(
             tree.db.parents.is_empty(),
             "a registration of a child too large should insert no child"
+        );
+        assert_eq!(
+            tree.db.next_job_id.load(Ordering::Relaxed),
+            MOCK_FIRST_JOB_ID,
+            "a registration of a child too large should allocate no child job ID"
         );
         assert_eq!(tree.jcb.state().await, JobState::Failed);
         assert_eq!(tree.gc_receiver.try_recv(), Ok(ROOT_ID));

@@ -263,10 +263,13 @@ async fn fail_trees<DbConnectorType: InternalJobOrchestration>(
         );
         updates.extend(tree_updates);
     }
-    db.apply_tree_transition(TreeTransition {
-        updates,
-        child_insertions: Vec::new(),
-    })
+    db.apply_tree_transition(
+        TreeTransition {
+            updates,
+            child_insertions: Vec::new(),
+        },
+        &[],
+    )
     .await?;
     Ok(())
 }

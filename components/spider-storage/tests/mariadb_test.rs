@@ -105,10 +105,13 @@ async fn is_scheduler_registered(
 /// Panics if the tree transition fails.
 async fn apply_update(storage: &MariaDbStorageConnector, update: JobStateUpdate) {
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: vec![update],
-            child_insertions: Vec::new(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: vec![update],
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
         .await
         .expect("apply_tree_transition should succeed");
 }

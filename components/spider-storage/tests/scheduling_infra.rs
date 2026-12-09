@@ -186,11 +186,30 @@ impl JobIdRangeReservation for NoopDbConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for NoopDbConnector {
-    async fn apply_tree_transition(&self, _transition: TreeTransition<'_>) -> Result<(), DbError> {
+    type OpenTreeTransition = ();
+    type PreparedTreeTransition = ();
+
+    fn prepare_tree_transition(&self, _transition: TreeTransition) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn open_tree_transition(
+        &self,
+        _prepared: (),
+        _child_ids: &[JobId],
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn write_prepared_tree_transition(&self, _open: ()) -> Result<(), DbError> {
         Ok(())
     }
 
     fn max_statement_payload(&self) -> u64 {
+        4 * 1024 * 1024
+    }
+
+    fn max_row_payload(&self) -> u64 {
         4 * 1024 * 1024
     }
 
