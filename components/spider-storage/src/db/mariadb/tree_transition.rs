@@ -88,8 +88,7 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`ensure_no_child_ids`]'s errors.
-    /// * [`bind_child_ids`]'s errors.
+    /// * [`PreparedWrite::bind_child_ids`]'s errors.
     /// * [`sqlx::Pool::begin`]'s errors.
     /// * [`Self::check_fence`]'s errors.
     pub(super) async fn open_prepared_tree_transition(
@@ -97,23 +96,12 @@ impl MariaDbStorageConnector {
         prepared: PreparedTreeTransition,
         child_ids: &[JobId],
     ) -> Result<OpenTreeTransition, DbError> {
-        let write = match prepared.write {
-            PreparedWrite::SingleRowUpdate(statement) => {
-                ensure_no_child_ids(child_ids)?;
-                OpenWrite::SingleRowUpdate(statement)
-            }
-            PreparedWrite::Transaction {
-                statements,
-                insert_chunks,
-            } => {
-                let insert_chunks = bind_child_ids(insert_chunks, child_ids)?;
+        let write = match prepared.write.bind_child_ids(child_ids)? {
+            BoundWrite::SingleRowUpdate(statement) => OpenWrite::SingleRowUpdate(statement),
+            BoundWrite::Transaction(write) => {
                 let mut tx = self.pool.begin().await?;
                 self.check_fence(&mut tx).await?;
-                OpenWrite::Transaction {
-                    tx,
-                    statements,
-                    insert_chunks,
-                }
+                OpenWrite::Transaction { tx, write }
             }
         };
         Ok(OpenTreeTransition { write })
@@ -128,40 +116,33 @@ impl MariaDbStorageConnector {
     /// ## Forwarded from calls
     ///
     /// * [`Self::apply_single_row_update_in_statement`]'s errors.
-    /// * [`Self::execute_update_statement`]'s errors.
-    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
+    /// * [`TransactionStatement::execute`]'s errors, which, for a child job insertion,
+    ///   [`Self::classify_child_insertion_failure`] maps: a [`DbError::Sql`] into
+    ///   [`DbError::PayloadRejected`] if the database rejects a child insertion's payload as too
+    ///   large, or if the connection breaks during a child insertion whose payload exceeds the
+    ///   database's current `max_allowed_packet`, into [`DbError::CorruptedDbState`] if a child's
+    ///   ID is the ID of an existing job, and into [`DbError::Sql`] otherwise.
+    ///   [`DbError::CorruptedDbState`] is forwarded unchanged.
     /// * [`sqlx::Transaction::commit`]'s errors.
-    /// * [`insert_child_job_rows`]'s errors, which [`Self::classify_child_insertion_failure`] maps:
-    ///   a [`DbError::Sql`] into [`DbError::PayloadRejected`] if the database rejects a child
-    ///   insertion's payload as too large, or if the connection breaks during a child insertion
-    ///   whose payload exceeds the database's current `max_allowed_packet`, into
-    ///   [`DbError::CorruptedDbState`] if a child's ID is the ID of an existing job, and into
-    ///   [`DbError::Sql`] otherwise. [`DbError::CorruptedDbState`] is forwarded unchanged.
     pub(super) async fn write_open_tree_transition(
         &self,
         open: OpenTreeTransition,
     ) -> Result<(), DbError> {
-        let (mut tx, statements, insert_chunks) = match open.write {
+        let (mut tx, write) = match open.write {
             OpenWrite::SingleRowUpdate(statement) => {
                 return self.apply_single_row_update_in_statement(&statement).await;
             }
-            OpenWrite::Transaction {
-                tx,
-                statements,
-                insert_chunks,
-            } => (tx, statements, insert_chunks),
+            OpenWrite::Transaction { tx, write } => (tx, write),
         };
-        for statement in &statements {
-            let matched_rows = self
-                .execute_update_statement(&mut tx, statement, false)
-                .await?;
-            statement.ensure_every_row_matched(matched_rows)?;
-        }
-        for chunk in &insert_chunks {
-            if let Err(e) = insert_child_job_rows(&mut tx, chunk).await {
-                drop(tx);
-                return Err(self.classify_child_insertion_failure(chunk, e).await);
-            }
+        for statement in write.statements() {
+            let Err(e) = statement.execute(&mut tx).await else {
+                continue;
+            };
+            let TransactionStatement::Insert(chunk) = statement else {
+                return Err(e);
+            };
+            drop(tx);
+            return Err(self.classify_child_insertion_failure(chunk, e).await);
         }
         tx.commit().await?;
         Ok(())
@@ -210,14 +191,14 @@ impl MariaDbStorageConnector {
     }
 
     /// Writes `statement`, a guarded update of one row, as one autocommit statement with the fence
-    /// in the statement.
+    /// in the statement (see [`Self::build_single_row_update_query`]).
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`sqlx::Pool::acquire`]'s errors.
-    /// * [`Self::execute_update_statement`]'s errors.
+    /// * [`Self::execute_fenced_update_statement`]'s errors.
     /// * [`Self::probe_fence`]'s errors, if the statement matched no row.
     /// * [`UpdateStatement::ensure_every_row_matched`]'s errors, if the statement matched no row
     ///   while the fence holds this connector's session.
@@ -227,7 +208,7 @@ impl MariaDbStorageConnector {
     ) -> Result<(), DbError> {
         let mut connection = self.pool.acquire().await?;
         let matched_rows = self
-            .execute_update_statement(&mut connection, statement, true)
+            .execute_fenced_update_statement(&mut connection, statement)
             .await?;
         let Err(guard_miss) = statement.ensure_every_row_matched(matched_rows) else {
             return Ok(());
@@ -237,8 +218,8 @@ impl MariaDbStorageConnector {
         Err(guard_miss)
     }
 
-    /// Runs `statement` on `connection`. If `is_fence_check_needed`, the statement also requires
-    /// that the fence row holds this connector's session, and takes a shared lock on that row.
+    /// Runs `statement` on `connection`, with the fence in the statement (see
+    /// [`Self::build_single_row_update_query`]).
     ///
     /// # Returns
     ///
@@ -249,18 +230,35 @@ impl MariaDbStorageConnector {
     /// ## Forwarded from calls
     ///
     /// * [`sqlx::query::Query::execute`]'s errors.
-    async fn execute_update_statement(
+    async fn execute_fenced_update_statement(
         &self,
         connection: &mut MySqlConnection,
         statement: &UpdateStatement,
-        is_fence_check_needed: bool,
     ) -> Result<u64, DbError> {
-        let mut query_builder = statement.build_query(is_fence_check_needed.then(|| self.fence()));
-        Ok(query_builder
+        Ok(self
+            .build_single_row_update_query(statement)
             .build()
             .execute(connection)
             .await?
             .rows_affected())
+    }
+
+    /// Builds `statement` as an autocommit statement that requires that the fence row holds this
+    /// connector's session, and takes a shared lock on that row.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'statement_lifetime` - The lifetime of `statement`, which the returned query builder
+    ///   borrows.
+    ///
+    /// # Returns
+    ///
+    /// The query builder holding the statement's SQL text and binds.
+    fn build_single_row_update_query<'statement_lifetime>(
+        &self,
+        statement: &'statement_lifetime UpdateStatement,
+    ) -> QueryBuilder<'statement_lifetime, MySql> {
+        statement.build_query(Some(self.fence()))
     }
 }
 
@@ -613,15 +611,132 @@ enum PreparedWrite {
     },
 }
 
+impl PreparedWrite {
+    /// Binds the child job rows of the write to `child_ids`, in order.
+    ///
+    /// # Returns
+    ///
+    /// The bound write on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ensure_no_child_ids`]'s errors.
+    /// * [`bind_child_ids`]'s errors.
+    fn bind_child_ids(self, child_ids: &[JobId]) -> Result<BoundWrite, DbError> {
+        match self {
+            Self::SingleRowUpdate(statement) => {
+                ensure_no_child_ids(child_ids)?;
+                Ok(BoundWrite::SingleRowUpdate(statement))
+            }
+            Self::Transaction {
+                statements,
+                insert_chunks,
+            } => Ok(BoundWrite::Transaction(TransactionWrite {
+                statements,
+                insert_chunks: bind_child_ids(insert_chunks, child_ids)?,
+            })),
+        }
+    }
+}
+
+/// How a tree transition whose child job rows are bound to their IDs writes: one guarded row update
+/// in one autocommit statement, or any statements in one transaction.
+enum BoundWrite {
+    SingleRowUpdate(UpdateStatement),
+    Transaction(TransactionWrite),
+}
+
 /// How an open tree transition writes: one guarded row update in one autocommit statement, or its
 /// statements in its open, fenced transaction.
 enum OpenWrite {
     SingleRowUpdate(UpdateStatement),
     Transaction {
         tx: Transaction<'static, MySql>,
-        statements: Vec<UpdateStatement>,
-        insert_chunks: Vec<Vec<ChildJobRow>>,
+        write: TransactionWrite,
     },
+}
+
+/// The statements of a tree transition that writes in one transaction.
+struct TransactionWrite {
+    statements: Vec<UpdateStatement>,
+    insert_chunks: Vec<Vec<ChildJobRow>>,
+}
+
+impl TransactionWrite {
+    /// # Returns
+    ///
+    /// The statements to run in the transaction, in the order they must run: the job state updates,
+    /// then the child job insertions.
+    fn statements(&self) -> impl Iterator<Item = TransactionStatement<'_>> {
+        self.statements
+            .iter()
+            .map(TransactionStatement::Update)
+            .chain(
+                self.insert_chunks
+                    .iter()
+                    .map(|chunk| TransactionStatement::Insert(chunk)),
+            )
+    }
+}
+
+/// One statement of a tree transition that writes in one transaction.
+///
+/// # Type Parameters
+///
+/// * `'write_lifetime` - The lifetime of the borrowed statements of the transaction.
+#[derive(Clone, Copy)]
+enum TransactionStatement<'write_lifetime> {
+    Update(&'write_lifetime UpdateStatement),
+    Insert(&'write_lifetime [ChildJobRow]),
+}
+
+impl<'write_lifetime> TransactionStatement<'write_lifetime> {
+    /// Builds the statement as the transaction runs it: a job state update relies on the fence
+    /// check of the transaction rather than on a fence in the statement.
+    ///
+    /// # Returns
+    ///
+    /// The query builder holding the statement's SQL text and binds.
+    fn build_query(self) -> QueryBuilder<'write_lifetime, MySql> {
+        match self {
+            Self::Update(statement) => statement.build_query(None),
+            Self::Insert(chunk) => build_child_insertion_query(chunk),
+        }
+    }
+
+    /// Runs the statement on `connection` and checks that it wrote every one of its rows.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if the database inserts a different number of child rows
+    ///   than the statement has.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::Query::execute`]'s errors.
+    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
+    async fn execute(self, connection: &mut MySqlConnection) -> Result<(), DbError> {
+        let num_written_rows = self
+            .build_query()
+            .build()
+            .execute(connection)
+            .await?
+            .rows_affected();
+        match self {
+            Self::Update(statement) => statement.ensure_every_row_matched(num_written_rows),
+            Self::Insert(chunk) if usize::try_from(num_written_rows) != Ok(chunk.len()) => {
+                Err(DbError::CorruptedDbState(format!(
+                    "inserted {} child jobs, but the database inserted {num_written_rows} rows",
+                    chunk.len(),
+                )))
+            }
+            Self::Insert(_) => Ok(()),
+        }
+    }
 }
 
 /// A child job row of a prepared tree transition, before it is bound to its ID.
@@ -853,37 +968,6 @@ fn build_child_insertion_query(chunk: &[ChildJobRow]) -> QueryBuilder<'_, MySql>
     query_builder
 }
 
-/// Inserts `chunk` as child jobs in [`JobState::Running`], each under its ID, with one multi-row
-/// `INSERT`.
-///
-/// # Errors
-///
-/// ## Returned directly
-///
-/// * [`DbError::CorruptedDbState`] if the database inserts a different number of rows than `chunk`
-///   has.
-///
-/// ## Forwarded from calls
-///
-/// * [`sqlx::query::Query::execute`]'s errors.
-async fn insert_child_job_rows(
-    connection: &mut MySqlConnection,
-    chunk: &[ChildJobRow],
-) -> Result<(), DbError> {
-    let num_inserted_rows = build_child_insertion_query(chunk)
-        .build()
-        .execute(connection)
-        .await?
-        .rows_affected();
-    if usize::try_from(num_inserted_rows) != Ok(chunk.len()) {
-        return Err(DbError::CorruptedDbState(format!(
-            "inserted {} child jobs, but the database inserted {num_inserted_rows} rows",
-            chunk.len(),
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
@@ -900,16 +984,13 @@ mod tests {
     use sqlx::QueryBuilder;
     use sqlx::mysql::MySqlPoolOptions;
 
+    use super::BoundWrite;
     use super::ChildJobRow;
     use super::IN_LIST_MAX_IDS;
     use super::MAX_STATEMENT_OVERHEAD;
-    use super::PreparedWrite;
     use super::UpdateStatement;
-    use super::bind_child_ids;
-    use super::build_child_insertion_query;
     use super::chunk_by_rows_and_payload;
     use super::chunk_child_insertions;
-    use super::ensure_no_child_ids;
     use super::exceeds_max_allowed_packet;
     use crate::db::ChildJobInsertion;
     use crate::db::DbError;
@@ -948,6 +1029,10 @@ mod tests {
         /// payload, outputs as large as the small child, a connector whose statement payload fits
         /// three and a half small children and whose row payload fits ten, and a connector without
         /// payload limits.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the small child's size doesn't fit in `usize`.
         async fn create() -> Self {
             let small = Arc::clone(create_test_prepared_child(0).await.submission());
             let child_size = small.size();
@@ -1050,6 +1135,10 @@ mod tests {
         ///
         /// The cases that fail to prepare, each with an earlier error that must win over a later
         /// one.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the payload-limited connector's row payload doesn't fit in `usize`.
         fn error_cases(&self) -> Vec<CorpusCase> {
             let oversized_message = "e".repeat(
                 usize::try_from(self.payload_limited.max_row_payload)
@@ -1670,48 +1759,35 @@ mod tests {
     /// ## Forwarded from calls
     ///
     /// * [`InternalJobOrchestration::prepare_tree_transition`]'s errors.
-    /// * [`ensure_no_child_ids`]'s errors.
-    /// * [`bind_child_ids`]'s errors.
+    /// * [`PreparedWrite::bind_child_ids`]'s errors.
     fn split_statements(
         storage: &MariaDbStorageConnector,
         transition: TreeTransition,
         child_ids: &[JobId],
     ) -> Result<Vec<RenderedStatement>, DbError> {
         let prepared = storage.prepare_tree_transition(transition)?;
-        match prepared.write {
-            PreparedWrite::SingleRowUpdate(statement) => {
-                ensure_no_child_ids(child_ids)?;
-                Ok(vec![RenderedStatement::new(
-                    statement.build_query(Some(storage.fence())),
-                )])
-            }
-            PreparedWrite::Transaction {
-                statements,
-                insert_chunks,
-            } => {
-                let insert_chunks = bind_child_ids(insert_chunks, child_ids)?;
+        match prepared.write.bind_child_ids(child_ids)? {
+            BoundWrite::SingleRowUpdate(statement) => Ok(vec![RenderedStatement::new(
+                storage.build_single_row_update_query(&statement),
+            )]),
+            BoundWrite::Transaction(write) => {
                 let mut rendered = vec![
                     RenderedStatement::opening("BEGIN"),
                     RenderedStatement::opening("check_fence"),
                 ];
                 rendered.extend(
-                    statements
-                        .iter()
-                        .map(|statement| RenderedStatement::new(statement.build_query(None))),
-                );
-                rendered.extend(
-                    insert_chunks
-                        .iter()
-                        .map(|chunk| RenderedStatement::new(build_child_insertion_query(chunk))),
+                    write
+                        .statements()
+                        .map(|statement| RenderedStatement::new(statement.build_query())),
                 );
                 Ok(rendered)
             }
         }
     }
 
-    /// Mirrors the unsplit `write_tree_transition` that preceded the prepare, open and write split:
-    /// groups the updates, checks and chunks the child insertions under their IDs, and converts
-    /// each chunk's depths as it inserts the chunk.
+    /// Mirrors the unsplit write that preceded the prepare, open and write split: groups the
+    /// updates, checks and chunks the child insertions under their IDs, and converts each chunk's
+    /// depths as it inserts the chunk.
     ///
     /// # Returns
     ///
@@ -1913,7 +1989,7 @@ mod fence_tests {
                 let mut raw_tx =
                     begin_at_isolation_level(&mut raw_connection, isolation_level).await?;
                 let matched_rows = holder
-                    .execute_update_statement(&mut raw_tx, &single_row_statement(update), true)
+                    .execute_fenced_update_statement(&mut raw_tx, &single_row_statement(update))
                     .await?;
                 assert_eq!(
                     matched_rows, 1,
@@ -2002,10 +2078,9 @@ mod fence_tests {
                             }
                         };
                         holder
-                            .execute_update_statement(
+                            .execute_fenced_update_statement(
                                 &mut raw_connection,
                                 &single_row_statement(update),
-                                true,
                             )
                             .await
                     }

@@ -640,10 +640,7 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ///   * A child's ID is the ID of an existing job.
     ///   * The database inserts a different number of child rows than it was asked to insert.
     /// * [`DbError::Sql`] if a DB operation fails.
-    async fn write_prepared_tree_transition(
-        &self,
-        open: Self::OpenTreeTransition,
-    ) -> Result<(), DbError>;
+    async fn write_tree_transition(&self, open: Self::OpenTreeTransition) -> Result<(), DbError>;
 
     /// Writes one tree transition in a single fenced database transaction: prepares it, opens it
     /// and writes it.
@@ -659,7 +656,7 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ///
     /// * [`Self::prepare_tree_transition`]'s errors.
     /// * [`Self::open_tree_transition`]'s errors.
-    /// * [`Self::write_prepared_tree_transition`]'s errors.
+    /// * [`Self::write_tree_transition`]'s errors.
     async fn apply_tree_transition(
         &self,
         transition: TreeTransition,
@@ -667,7 +664,7 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ) -> Result<(), DbError> {
         let prepared = self.prepare_tree_transition(transition)?;
         let open = self.open_tree_transition(prepared, child_ids).await?;
-        self.write_prepared_tree_transition(open).await
+        self.write_tree_transition(open).await
     }
 
     /// # Returns

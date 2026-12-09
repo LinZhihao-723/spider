@@ -248,10 +248,7 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
             .await
     }
 
-    async fn write_prepared_tree_transition(
-        &self,
-        open: OpenTreeTransition,
-    ) -> Result<(), DbError> {
+    async fn write_tree_transition(&self, open: OpenTreeTransition) -> Result<(), DbError> {
         self.write_open_tree_transition(open).await
     }
 

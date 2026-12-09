@@ -265,7 +265,11 @@ async fn child_insertions_are_written_under_their_ids_across_chunks() -> anyhow:
     )
     .await?;
     let job_submissions: Vec<_> = (0..NUM_CHILDREN)
-        .map(|index| Arc::new(submission_with_input(&index.to_le_bytes()).into_parts().2))
+        .map(|index| {
+            let (_, _, compressed_job_submission) =
+                submission_with_input(&index.to_le_bytes()).into_parts();
+            Arc::new(compressed_job_submission)
+        })
         .collect();
     let child_ids = reserve_job_ids(&storage, NUM_CHILDREN).await?;
 
@@ -363,7 +367,8 @@ async fn recoverable_jobs_carry_their_tree_and_child_rows_are_counted_by_state_a
         updates(&parent_ids, JobState::Ready, JobState::Running),
     )
     .await?;
-    let compressed_job_submission = Arc::new(submission_with_input(&[1]).into_parts().2);
+    let (_, _, compressed_job_submission) = submission_with_input(&[1]).into_parts();
+    let compressed_job_submission = Arc::new(compressed_job_submission);
     let child_ids = reserve_job_ids(&storage, 2 * NUM_PARENTS).await?;
     storage
         .apply_tree_transition(
@@ -469,7 +474,8 @@ async fn a_grandchild_carries_its_parent_root_and_depth_and_a_childs_children_ar
             })
             .collect()
     };
-    let compressed_job_submission = Arc::new(submission_with_input(&[1]).into_parts().2);
+    let (_, _, compressed_job_submission) = submission_with_input(&[1]).into_parts();
+    let compressed_job_submission = Arc::new(compressed_job_submission);
     let child_insertion = |parent_id, depth| ChildJobInsertion {
         parent_id,
         root_id,
@@ -584,12 +590,15 @@ async fn a_child_insertion_over_the_row_payload_is_too_large_and_writes_nothing(
                 ),
                 child_insertions: [fitting, oversized]
                     .into_iter()
-                    .map(|job_submission| ChildJobInsertion {
-                        parent_id,
-                        root_id: parent_id,
-                        depth: 1,
-                        resource_group_id,
-                        compressed_job_submission: Arc::new(job_submission.into_parts().2),
+                    .map(|job_submission| {
+                        let (_, _, compressed_job_submission) = job_submission.into_parts();
+                        ChildJobInsertion {
+                            parent_id,
+                            root_id: parent_id,
+                            depth: 1,
+                            resource_group_id,
+                            compressed_job_submission: Arc::new(compressed_job_submission),
+                        }
                     })
                     .collect(),
             },

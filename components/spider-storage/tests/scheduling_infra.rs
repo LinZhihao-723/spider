@@ -201,7 +201,7 @@ impl InternalJobOrchestration for NoopDbConnector {
         Ok(())
     }
 
-    async fn write_prepared_tree_transition(&self, _open: ()) -> Result<(), DbError> {
+    async fn write_tree_transition(&self, _open: ()) -> Result<(), DbError> {
         Ok(())
     }
 

@@ -60,7 +60,7 @@ use crate::state::service::test_utils::create_test_serialized_outputs;
 use crate::state::service::test_utils::create_test_service;
 use crate::state::service::test_utils::create_test_service_with_db;
 use crate::state::service::test_utils::create_test_service_with_db_and_session;
-use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
+use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
 use crate::state::test_utils::MockDbConnector;
 use crate::state::test_utils::MockInboundQueueSender;
 use crate::state::test_utils::MockTaskInstancePoolConnector;
@@ -940,7 +940,7 @@ async fn succeed_task_instance_with_outputs_too_large_for_the_database_fails_the
     let serialized_outputs =
         TaskOutputsSerializer::from_tuple(&(vec![
             0u8;
-            usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1
+            usize::try_from(MOCK_MAX_ROW_PAYLOAD)? + 1
         ],))?;
     let size = TaskOutputsSerializer::deserialize(&serialized_outputs)?
         .iter()
@@ -961,7 +961,7 @@ async fn succeed_task_instance_with_outputs_too_large_for_the_database_fails_the
     let expected_message = DbError::OutputsTooLarge {
         job_id,
         size,
-        limit: MOCK_MAX_OUTPUTS_SIZE,
+        limit: MOCK_MAX_ROW_PAYLOAD,
     }
     .to_string();
     assert_eq!(

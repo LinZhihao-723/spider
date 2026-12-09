@@ -93,6 +93,13 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
                 .await,
         ),
         (
+            "open_tree_transition",
+            older
+                .open_tree_transition(older.prepare_tree_transition(transition.clone())?, &[])
+                .await
+                .map(|_| ()),
+        ),
+        (
             "apply_tree_transition",
             older.apply_tree_transition(transition.clone(), &[]).await,
         ),
@@ -574,6 +581,68 @@ async fn a_tree_transition_that_passed_the_fence_holds_it_until_it_commits() -> 
         async move { start(&starting_storage, &[first_job_id, second_job_id]).await },
     )
     .await?;
+
+    assert_eq!(
+        job_states(&root_pool).await,
+        vec![
+            (first_job_id, JobState::Running),
+            (second_job_id, JobState::Running),
+        ],
+        "{config:?}"
+    );
+    let result = start(&storage, &[first_job_id]).await;
+    assert_fenced(&result, &storage, &newer, &format!("{config:?}"));
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn an_open_tree_transition_holds_the_fence_until_it_is_written() -> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let unprivileged_config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_without_global_privileges()
+            .await,
+        ..config.clone()
+    };
+    let root_pool = create_root_pool(&config).await;
+    let storage = connect(&config).await;
+    let rg_id = create_test_resource_group(&storage).await;
+    let job_submission = flat_submission();
+    let first_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
+    let second_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
+    let open = storage
+        .open_tree_transition(
+            storage.prepare_tree_transition(TreeTransition {
+                updates: [first_job_id, second_job_id]
+                    .into_iter()
+                    .map(|job_id| JobStateUpdate::new(job_id, JobState::Ready, JobState::Running))
+                    .collect(),
+                child_insertions: Vec::new(),
+            })?,
+            &[],
+        )
+        .await?;
+
+    let newer_connect_join_handle =
+        tokio::spawn(async move { connect(&unprivileged_config).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_queued_fence_bump(&root_pool, test_fence_id(&config)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("connect should queue its fence bump behind the open transition with {config:?}")
+    });
+    assert!(
+        !newer_connect_join_handle.is_finished(),
+        "connect should wait for the open transition with {config:?}"
+    );
+    storage.write_tree_transition(open).await?;
+    let newer = tokio::time::timeout(Duration::from_secs(5), newer_connect_join_handle).await??;
 
     assert_eq!(
         job_states(&root_pool).await,

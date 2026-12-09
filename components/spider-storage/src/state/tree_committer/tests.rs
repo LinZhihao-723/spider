@@ -472,8 +472,7 @@ mod hooked {
 
     use super::*;
     use crate::inbound_queue::InboundQueueSender;
-    use crate::state::test_utils::MOCK_MAX_CHILD_SIZE;
-    use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
+    use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
     use crate::state::test_utils::create_test_incompressible_prepared_child;
     use crate::state::tree_committer::test_utils::failure;
     use crate::state::tree_committer::test_utils::join_reply;
@@ -868,11 +867,11 @@ mod hooked {
             <[JobId; 2]>::try_from(child_ids).expect("the root should have two children");
         inbound_queue_receiver.recv_tasks(3, TIMEOUT).await?;
 
-        let oversized_child = create_test_incompressible_prepared_child(MOCK_MAX_CHILD_SIZE).await;
+        let oversized_child = create_test_incompressible_prepared_child(MOCK_MAX_ROW_PAYLOAD).await;
         let expected_message = DbError::ChildTooLarge {
             parent_id: registering_child_id,
             size: oversized_child.submission().size(),
-            limit: MOCK_MAX_CHILD_SIZE,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         }
         .to_string();
         let reply_join_handles = tree
@@ -959,11 +958,11 @@ mod hooked {
         let mut tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
         reply(tree.submit(start())).await?;
 
-        let oversized_child = create_test_incompressible_prepared_child(MOCK_MAX_CHILD_SIZE).await;
+        let oversized_child = create_test_incompressible_prepared_child(MOCK_MAX_ROW_PAYLOAD).await;
         let expected_message = DbError::ChildTooLarge {
             parent_id: ROOT_ID,
             size: oversized_child.submission().size(),
-            limit: MOCK_MAX_CHILD_SIZE,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         }
         .to_string();
         let reply_join_handles = tree
@@ -1013,7 +1012,7 @@ mod hooked {
         let mut tree = TestTree::spawn(true, false, MockInboundQueueSender).await;
         reply(tree.submit(start())).await?;
 
-        let outputs = vec![vec![0; usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1]];
+        let outputs = vec![vec![0; usize::try_from(MOCK_MAX_ROW_PAYLOAD)? + 1]];
         let reply_join_handles = tree
             .submit_in_one_round(vec![
                 TreeEventKind::RegularTasksDone {
@@ -1042,8 +1041,8 @@ mod hooked {
         );
         let expected_message = DbError::OutputsTooLarge {
             job_id: ROOT_ID,
-            size: MOCK_MAX_OUTPUTS_SIZE + 1,
-            limit: MOCK_MAX_OUTPUTS_SIZE,
+            size: MOCK_MAX_ROW_PAYLOAD + 1,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         }
         .to_string();
         assert_eq!(

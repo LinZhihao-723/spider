@@ -69,13 +69,9 @@ use crate::task_instance_pool::TaskInstanceMetadata;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::TestHooks;
 
-/// The maximum total size of one job's outputs that [`MockDbConnector`] accepts in a tree
-/// transition.
-pub const MOCK_MAX_OUTPUTS_SIZE: u64 = 1024 * 1024;
-
-/// The maximum payload size of one child insertion that [`MockDbConnector`] accepts in a tree
-/// transition.
-pub const MOCK_MAX_CHILD_SIZE: u64 = 64 * 1024;
+/// The maximum row payload that [`MockDbConnector`] reports and accepts in a tree transition: of
+/// one job's outputs, in total, and of one child insertion's payload.
+pub const MOCK_MAX_ROW_PAYLOAD: u64 = 64 * 1024;
 
 /// The maximum statement payload that [`MockDbConnector`] reports.
 pub const MOCK_MAX_STATEMENT_PAYLOAD: u64 = 4 * 1024 * 1024;
@@ -319,23 +315,23 @@ impl InternalJobOrchestration for MockDbConnector {
                 .flatten()
                 .map(|output| output.len() as u64)
                 .sum();
-            if size > MOCK_MAX_OUTPUTS_SIZE {
+            if size > MOCK_MAX_ROW_PAYLOAD {
                 return Err(DbError::OutputsTooLarge {
                     job_id: update.job_id,
                     size,
-                    limit: MOCK_MAX_OUTPUTS_SIZE,
+                    limit: MOCK_MAX_ROW_PAYLOAD,
                 });
             }
         }
         if let Some(insertion) = transition
             .child_insertions
             .iter()
-            .find(|insertion| insertion.payload_size() > MOCK_MAX_CHILD_SIZE)
+            .find(|insertion| insertion.payload_size() > MOCK_MAX_ROW_PAYLOAD)
         {
             return Err(DbError::ChildTooLarge {
                 parent_id: insertion.parent_id,
                 size: insertion.payload_size(),
-                limit: MOCK_MAX_CHILD_SIZE,
+                limit: MOCK_MAX_ROW_PAYLOAD,
             });
         }
         Ok(MockPreparedTreeTransition { transition })
@@ -367,10 +363,7 @@ impl InternalJobOrchestration for MockDbConnector {
         })
     }
 
-    async fn write_prepared_tree_transition(
-        &self,
-        open: MockOpenTreeTransition,
-    ) -> Result<(), DbError> {
+    async fn write_tree_transition(&self, open: MockOpenTreeTransition) -> Result<(), DbError> {
         let injected_error = self
             .injected_write_errors
             .lock()
@@ -415,7 +408,7 @@ impl InternalJobOrchestration for MockDbConnector {
     }
 
     fn max_row_payload(&self) -> u64 {
-        MOCK_MAX_CHILD_SIZE
+        MOCK_MAX_ROW_PAYLOAD
     }
 
     async fn delete_expired_terminated_jobs(

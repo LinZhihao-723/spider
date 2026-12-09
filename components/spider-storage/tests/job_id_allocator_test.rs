@@ -186,6 +186,7 @@ async fn a_job_id_handed_out_twice_is_corruption_and_writes_nothing() -> anyhow:
         matches!(result, Err(DbError::CorruptedDbState(_))),
         "a registration under a taken ID gave {result:?}"
     );
+    let (_, _, compressed_job_submission) = submission.into_parts();
     let result = storage
         .apply_tree_transition(
             TreeTransition {
@@ -199,7 +200,7 @@ async fn a_job_id_handed_out_twice_is_corruption_and_writes_nothing() -> anyhow:
                     root_id: parent_id,
                     depth: 1,
                     resource_group_id,
-                    compressed_job_submission: Arc::new(submission.into_parts().2),
+                    compressed_job_submission: Arc::new(compressed_job_submission),
                 }],
             },
             &[taken_id],

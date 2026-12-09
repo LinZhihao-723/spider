@@ -133,7 +133,7 @@ impl<
     /// * [`PlannedRound::fail_job_with_oversized_payload`]'s errors.
     /// * [`JobIdAllocator::allocate`](crate::state::JobIdAllocator::allocate)'s errors.
     /// * [`InternalJobOrchestration::open_tree_transition`]'s errors.
-    /// * [`InternalJobOrchestration::write_prepared_tree_transition`]'s errors.
+    /// * [`InternalJobOrchestration::write_tree_transition`]'s errors.
     /// * [`TreeStructure::apply_num_active_children`]'s errors.
     /// * [`Self::apply_to_cache`]'s errors.
     /// * [`Self::insert_registered_children_into_tree`]'s errors.
@@ -179,7 +179,7 @@ impl<
                 .db
                 .open_tree_transition(prepared, &child_ids)
                 .await?;
-            self.env.db.write_prepared_tree_transition(open).await?;
+            self.env.db.write_tree_transition(open).await?;
             self.hit_hook(HookPoint::CommitterRoundAfterDbWrite, &transitions)
                 .await;
             for (job_id, new_num_active_children) in num_active_children {
@@ -510,7 +510,7 @@ mod tests {
     use crate::state::JobCacheGcHandle;
     use crate::state::JobIdAllocator;
     use crate::state::JobIdAllocatorConfig;
-    use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
+    use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
     use crate::state::test_utils::MockDbConnector;
     use crate::state::test_utils::MockInboundQueueSender;
     use crate::state::test_utils::create_test_checked_success_report;
@@ -535,7 +535,7 @@ mod tests {
             "a start gave {start:?}"
         );
 
-        let outputs = vec![vec![0; usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1]];
+        let outputs = vec![vec![0; usize::try_from(MOCK_MAX_ROW_PAYLOAD)? + 1]];
         let regular_tasks_done = reply(tree.submit(TreeEventKind::RegularTasksDone {
             outputs,
             children: Vec::new(),
@@ -550,8 +550,8 @@ mod tests {
         );
         let expected_message = DbError::OutputsTooLarge {
             job_id: ROOT_ID,
-            size: MOCK_MAX_OUTPUTS_SIZE + 1,
-            limit: MOCK_MAX_OUTPUTS_SIZE,
+            size: MOCK_MAX_ROW_PAYLOAD + 1,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         }
         .to_string();
         assert_eq!(
@@ -593,7 +593,7 @@ mod tests {
                 execution_context.task_instance_id,
                 0,
                 create_test_checked_success_report(
-                    vec![vec![0; usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1]],
+                    vec![vec![0; usize::try_from(MOCK_MAX_ROW_PAYLOAD)? + 1]],
                     Vec::new(),
                 ),
             ),
@@ -603,8 +603,8 @@ mod tests {
         assert_eq!(state, JobState::Failed);
         let expected_message = DbError::OutputsTooLarge {
             job_id: failing_child_id,
-            size: MOCK_MAX_OUTPUTS_SIZE + 1,
-            limit: MOCK_MAX_OUTPUTS_SIZE,
+            size: MOCK_MAX_ROW_PAYLOAD + 1,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         }
         .to_string();
         for (job_id, state, error) in [
