@@ -13,35 +13,13 @@ use sqlx::mysql::MySqlQueryResult;
 use sqlx::pool::PoolConnection;
 use sqlx::query::Query;
 
-use crate::db::DbError;
 use crate::db::mariadb::batch::Batch;
+use crate::db::mariadb::batch::BatchError;
 use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::batch::StreamOutcome;
 use crate::db::mariadb::batch::render;
-
-/// The errors of a [`ManualTransaction`].
-#[derive(thiserror::Error, Debug)]
-pub(super) enum BatchError {
-    #[error(
-        "the transaction's connection is unusable: an earlier command on it failed or was \
-         cancelled"
-    )]
-    Poisoned,
-
-    #[error(transparent)]
-    Sql(#[from] sqlx::Error),
-}
-
-impl From<BatchError> for DbError {
-    fn from(error: BatchError) -> Self {
-        match error {
-            BatchError::Poisoned => Self::Sql(sqlx::Error::Protocol(error.to_string())),
-            BatchError::Sql(error) => Self::Sql(error),
-        }
-    }
-}
 
 /// The owner of a pooled connection inside a transaction that it began itself.
 ///
@@ -298,11 +276,12 @@ mod tests {
     use spider_core::types::id::ResourceGroupId;
     use sqlx::MySqlPool;
 
-    use super::BatchError;
     use super::ManualTransaction;
     use crate::DatabaseConfig;
+    use crate::DatabasePoolConfig;
     use crate::db::MariaDbStorageConnector;
     use crate::db::mariadb::batch::Batch;
+    use crate::db::mariadb::batch::BatchError;
     use crate::db::mariadb::batch::BatchResults;
     use crate::db::mariadb::batch::Statement;
     use crate::db::num_leaked_transactions;
@@ -343,6 +322,32 @@ mod tests {
         CancelledRun,
         CancelledPreparedStatement,
         FailedRun,
+        FailedPreparedStatement,
+    }
+
+    /// The error of a test reader.
+    #[derive(Debug)]
+    enum ReaderError {
+        Check,
+        Batch(
+            #[expect(
+                dead_code,
+                reason = "only the assertion messages read it, through `Debug`"
+            )]
+            BatchError,
+        ),
+    }
+
+    impl From<BatchError> for ReaderError {
+        fn from(error: BatchError) -> Self {
+            Self::Batch(error)
+        }
+    }
+
+    impl From<sqlx::Error> for ReaderError {
+        fn from(error: sqlx::Error) -> Self {
+            Self::Batch(BatchError::Sql(error))
+        }
     }
 
     /// What a test does with a poisoned guard.
@@ -533,9 +538,9 @@ mod tests {
         ///
         /// Panics if the guard doesn't return the reader's error.
         async fn exit_with_a_reader_error(&self, after_commit: bool) -> u64 {
-            let failing_read = |results: &mut BatchResults| -> Result<(), BatchError> {
+            let failing_read = |results: &mut BatchResults| -> Result<(), ReaderError> {
                 results.next()?;
-                Err(BatchError::Poisoned)
+                Err(ReaderError::Check)
             };
             if !after_commit {
                 let marker = new_marker();
@@ -545,13 +550,17 @@ mod tests {
                     failing_read,
                 ))
                 .await;
-                assert!(matches!(result, Err(BatchError::Poisoned)));
+                assert!(
+                    matches!(result, Err(ReaderError::Check)),
+                    "{:?}",
+                    result.err()
+                );
                 return marker;
             }
             let (transaction, _, marker) = self.begin().await;
             let close = Batch::new(vec![Statement::new("DO 0")]);
             let result = within_step_timeout(transaction.commit(Some(&close), failing_read)).await;
-            assert!(matches!(result, Err(BatchError::Poisoned)));
+            assert!(matches!(result, Err(ReaderError::Check)), "{result:?}");
             marker
         }
 
@@ -638,6 +647,63 @@ mod tests {
             Ok(marker)
         }
 
+        /// Poisons the guard `transaction` with `poison`.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the poisoning command doesn't fail or isn't cancelled.
+        async fn poison(&self, transaction: &mut ManualTransaction, poison: Poison) {
+            match poison {
+                Poison::CancelledRun => {
+                    let batch = Batch::new(vec![
+                        Statement::new("SELECT 1"),
+                        Statement::new("SELECT SLEEP(2)"),
+                        Statement::new("DO 0"),
+                    ]);
+                    let run = transaction
+                        .run(&batch, |_: &mut BatchResults| -> Result<(), BatchError> {
+                            Ok(())
+                        });
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(500), run)
+                            .await
+                            .is_err()
+                    );
+                }
+                Poison::CancelledPreparedStatement => {
+                    let execute = transaction.execute_prepared(sqlx::query("SELECT SLEEP(2)"));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(500), execute)
+                            .await
+                            .is_err()
+                    );
+                }
+                Poison::FailedRun => {
+                    let result = transaction
+                        .run(
+                            &Batch::new(vec![Statement::new("SELECT * FROM `no_such_table`")]),
+                            |results: &mut BatchResults| -> Result<(), BatchError> {
+                                results.next()?;
+                                Ok(())
+                            },
+                        )
+                        .await;
+                    assert!(result.is_err());
+                }
+                Poison::FailedPreparedStatement => {
+                    let result = transaction
+                        .execute_prepared(
+                            sqlx::query(
+                                "INSERT INTO `storage_fence` (`id`, `session_id`) VALUES (?, 0)",
+                            )
+                            .bind(self.connector.fence_id),
+                        )
+                        .await;
+                    assert!(is_mysql_error(&result, 1062), "{:?}", result.err());
+                }
+            }
+        }
+
         /// Begins a guarded transaction and runs a slow batch on it in a future that is dropped
         /// before the batch's result arrives.
         ///
@@ -687,17 +753,6 @@ mod tests {
             });
             assert!(task.await.is_err_and(|e| e.is_panic()));
             marker
-        }
-
-        /// # Returns
-        ///
-        /// The number of commands of `record` that aren't `COM_QUIT`.
-        fn num_sent_commands(record: &ConnectionRecord) -> usize {
-            record
-                .commands
-                .iter()
-                .filter(|command| command.kind != CommandKind::Quit)
-                .count()
         }
     }
 
@@ -913,6 +968,7 @@ mod tests {
                 Poison::CancelledRun,
                 Poison::CancelledPreparedStatement,
                 Poison::FailedRun,
+                Poison::FailedPreparedStatement,
             ] {
                 for poisoned_use in [
                     PoisonedUse::RollBack,
@@ -921,48 +977,8 @@ mod tests {
                     PoisonedUse::PreparedStatement,
                 ] {
                     let (mut transaction, _, marker) = test_db.begin().await;
-                    match poison {
-                        Poison::CancelledRun => {
-                            let batch = Batch::new(vec![
-                                Statement::new("SELECT 1"),
-                                Statement::new("SELECT SLEEP(2)"),
-                                Statement::new("DO 0"),
-                            ]);
-                            let run = transaction
-                                .run(&batch, |_: &mut BatchResults| -> Result<(), BatchError> {
-                                    Ok(())
-                                });
-                            assert!(
-                                tokio::time::timeout(Duration::from_millis(500), run)
-                                    .await
-                                    .is_err()
-                            );
-                        }
-                        Poison::CancelledPreparedStatement => {
-                            let execute =
-                                transaction.execute_prepared(sqlx::query("SELECT SLEEP(2)"));
-                            assert!(
-                                tokio::time::timeout(Duration::from_millis(500), execute)
-                                    .await
-                                    .is_err()
-                            );
-                        }
-                        Poison::FailedRun => {
-                            let result = transaction
-                                .run(
-                                    &Batch::new(vec![Statement::new(
-                                        "SELECT * FROM `no_such_table`",
-                                    )]),
-                                    |results: &mut BatchResults| -> Result<(), BatchError> {
-                                        results.next()?;
-                                        Ok(())
-                                    },
-                                )
-                                .await;
-                            assert!(result.is_err());
-                        }
-                    }
-                    let num_sent_commands = TestDb::num_sent_commands(&test_db.record_of(marker));
+                    test_db.poison(&mut transaction, poison).await;
+                    let num_sent_commands = test_db.record_of(marker).num_sent_commands();
 
                     match poisoned_use {
                         PoisonedUse::RollBack => transaction.roll_back_in_background(),
@@ -993,7 +1009,7 @@ mod tests {
 
                     test_db.wait_until_closed(marker).await;
                     assert_eq!(
-                        TestDb::num_sent_commands(&test_db.record_of(marker)),
+                        test_db.record_of(marker).num_sent_commands(),
                         num_sent_commands,
                         "{poison:?}, {poisoned_use:?}"
                     );
@@ -1035,6 +1051,45 @@ mod tests {
             let records = proxy.connections();
             assert_eq!(records.len(), 2);
             assert!(records[0].is_closed());
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn the_proxy_counts_an_acquire_ping_apart_from_the_release_ping() -> anyhow::Result<()> {
+        const NUM_ACQUIRES: usize = 3;
+
+        within_test_timeout(async {
+            let base_config = create_mariadb_config();
+            for check_connection_before_use in [false, true] {
+                let proxy = DbProxy::start(&base_config).await;
+                let config = DatabaseConfig {
+                    max_connections: 1,
+                    pool: DatabasePoolConfig {
+                        check_connection_before_use,
+                    },
+                    ..proxy.config(&base_config)
+                };
+                let pool = MariaDbStorageConnector::connect_pool(&config).await?;
+
+                for _ in 0..NUM_ACQUIRES {
+                    drop(within_step_timeout(pool.acquire()).await?);
+                }
+
+                let expected_num_acquire_pings = if check_connection_before_use {
+                    NUM_ACQUIRES - 1
+                } else {
+                    0
+                };
+                assert_eq!(
+                    proxy.num_acquire_pings(),
+                    expected_num_acquire_pings,
+                    "{check_connection_before_use}"
+                );
+                assert_eq!(proxy.connections().len(), 1);
+            }
             Ok(())
         })
         .await

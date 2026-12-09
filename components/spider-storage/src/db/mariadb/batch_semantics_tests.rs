@@ -21,11 +21,11 @@ use crate::DatabaseConfig;
 use crate::db::JobIdRangeReservation;
 use crate::db::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Batch;
+use crate::db::mariadb::batch::BatchError;
 use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::batch::render;
-use crate::db::mariadb::manual_transaction::BatchError;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::mariadb_test_infra::IsolatedTestDb;
 use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
@@ -243,6 +243,7 @@ struct ConcurrentCreation {
     other_job: JobId,
     token: [u8; 16],
     concurrent_token: ConcurrentToken,
+    snapshot_isolation: bool,
 }
 
 #[tokio::test]
@@ -809,10 +810,11 @@ async fn a_lenient_insert_reads_back_a_concurrently_committed_token_under_either
         })
         .await?;
 
-        for snapshot_isolation in ["OFF", "ON"] {
+        for snapshot_isolation in [false, true] {
             let mut connection = guard_pool.acquire().await?;
             sqlx::raw_sql(&format!(
-                "SET SESSION innodb_snapshot_isolation = {snapshot_isolation}"
+                "SET SESSION innodb_snapshot_isolation = {}",
+                u8::from(snapshot_isolation)
             ))
             .execute(&mut *connection)
             .await?;
@@ -823,7 +825,8 @@ async fn a_lenient_insert_reads_back_a_concurrently_committed_token_under_either
                 ConcurrentToken::CommittedWhileTheInsertWaits,
                 ConcurrentToken::RolledBackWhileTheInsertWaits,
             ] {
-                let context = format!("{snapshot_isolation}, {concurrent_token:?}");
+                let context =
+                    format!("snapshot isolation {snapshot_isolation}, {concurrent_token:?}");
                 let job_ids = test_db.job_ids(2).await;
                 let (creating_job, other_job) = (job_ids[0], job_ids[1]);
                 test_db.commit_job(other_job, None).await;
@@ -837,6 +840,7 @@ async fn a_lenient_insert_reads_back_a_concurrently_committed_token_under_either
                         other_job,
                         token,
                         concurrent_token,
+                        snapshot_isolation,
                     },
                 )
                 .await;
@@ -882,7 +886,7 @@ async fn a_lenient_insert_of_a_duplicate_locks_only_the_existing_token_row() -> 
             test_db.commit_job(job_id, None).await;
         }
 
-        let mut transaction = open_creation(&test_db, &guard_pool, creating_job).await;
+        let (mut transaction, _) = open_creation(&test_db, &guard_pool, creating_job).await;
         transaction
             .run(
                 &Batch::new(vec![lenient_insert_token(token, creating_job)]),
@@ -942,12 +946,15 @@ async fn a_lenient_insert_of_a_duplicate_locks_only_the_existing_token_row() -> 
     .await
 }
 
-/// Opens a creation transaction on the guard: begins it with the fence read and inserts job
-/// `creating_job`.
+/// Opens a creation transaction on the guard: begins it with the fence read and a read of the
+/// session's `innodb_snapshot_isolation`, and inserts job `creating_job`.
 ///
 /// # Returns
 ///
-/// The guard of the open creation.
+/// A tuple containing:
+///
+/// * The guard of the open creation.
+/// * Whether the creation's session has `innodb_snapshot_isolation` on.
 ///
 /// # Panics
 ///
@@ -956,13 +963,20 @@ async fn open_creation(
     test_db: &TestDb,
     guard_pool: &MySqlPool,
     creating_job: JobId,
-) -> ManualTransaction {
-    let (mut transaction, ()) = within_step_timeout(ManualTransaction::begin(
+) -> (ManualTransaction, bool) {
+    let (mut transaction, snapshot_isolation) = within_step_timeout(ManualTransaction::begin(
         guard_pool,
-        &Batch::new(vec![test_db.fence_read()]),
-        |results: &mut BatchResults| -> Result<(), BatchError> {
+        &Batch::new(vec![
+            test_db.fence_read(),
+            Statement::new("SELECT CAST(@@innodb_snapshot_isolation AS UNSIGNED)"),
+        ]),
+        |results: &mut BatchResults| -> Result<bool, BatchError> {
             results.next()?;
-            Ok(())
+            let snapshot_isolation = results
+                .next()?
+                .into_optional_scalar::<u64>()?
+                .ok_or(BatchError::Sql(sqlx::Error::RowNotFound))?;
+            Ok(snapshot_isolation != 0)
         },
     ))
     .await
@@ -971,7 +985,7 @@ async fn open_creation(
         .execute_prepared(sqlx::query(test_db.insert_job(creating_job).as_str()))
         .await
         .expect("inserting the job should succeed");
-    transaction
+    (transaction, snapshot_isolation)
 }
 
 /// Runs `creation`: a guarded creation of its job whose lenient token insert and read-back meet the
@@ -983,7 +997,8 @@ async fn open_creation(
 ///
 /// # Panics
 ///
-/// Panics if a step of the other session fails or a step times out.
+/// Panics if a step of the other session fails, a step times out, or the creation's session has
+/// another `innodb_snapshot_isolation` setting than `creation`.
 async fn create_job_beside_a_concurrent_token(
     test_db: &TestDb,
     guard_pool: &MySqlPool,
@@ -994,6 +1009,7 @@ async fn create_job_beside_a_concurrent_token(
         other_job,
         token,
         concurrent_token,
+        snapshot_isolation,
     } = creation;
     let mut other = test_db
         .raw_pool
@@ -1007,7 +1023,9 @@ async fn create_job_beside_a_concurrent_token(
             .await
             .expect("the other session's insert should succeed");
     }
-    let transaction = open_creation(test_db, guard_pool, creating_job).await;
+    let (transaction, creation_snapshot_isolation) =
+        open_creation(test_db, guard_pool, creating_job).await;
+    assert_eq!(creation_snapshot_isolation, snapshot_isolation);
     if matches!(concurrent_token, ConcurrentToken::CommittedBeforeTheInsert) {
         sqlx::raw_sql(other_insert.as_str())
             .execute(&mut *other)

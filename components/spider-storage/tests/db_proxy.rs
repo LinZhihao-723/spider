@@ -111,6 +111,24 @@ impl DbProxy {
 
     /// # Returns
     ///
+    /// The number of [`ConnectionRecord::num_acquire_pings`] on every connection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the records' mutex is poisoned.
+    #[must_use]
+    pub fn num_acquire_pings(&self) -> usize {
+        self.shared
+            .connections
+            .lock()
+            .expect("the proxy's records should not be poisoned")
+            .iter()
+            .map(ConnectionRecord::num_acquire_pings)
+            .sum()
+    }
+
+    /// # Returns
+    ///
     /// The number of commands of `kind` that the clients sent, on every connection.
     #[must_use]
     pub fn num_commands(&self, kind: CommandKind) -> usize {
@@ -191,6 +209,32 @@ impl ConnectionRecord {
                 .iter()
                 .any(|command| command.kind == CommandKind::Quit)
     }
+
+    /// # Returns
+    ///
+    /// The number of `COM_PING`s that the pool sent to check the connection before handing it out,
+    /// which are on the caller's path, unlike the `COM_PING` that the pool sends in the background
+    /// whenever it takes the connection back. Since sqlx pings at every release, and at an acquire
+    /// only of an idle connection, which it released last, a `COM_PING` is an acquire ping exactly
+    /// when the command before it is a `COM_PING`.
+    #[must_use]
+    pub fn num_acquire_pings(&self) -> usize {
+        self.commands
+            .windows(2)
+            .filter(|pair| pair.iter().all(|command| command.kind == CommandKind::Ping))
+            .count()
+    }
+
+    /// # Returns
+    ///
+    /// The number of commands that the client sent, other than `COM_QUIT`.
+    #[must_use]
+    pub fn num_sent_commands(&self) -> usize {
+        self.commands
+            .iter()
+            .filter(|command| command.kind != CommandKind::Quit)
+            .count()
+    }
 }
 
 /// One command of a client.
@@ -210,7 +254,8 @@ impl Command {
     /// # Returns
     ///
     /// Whether the command is a round trip of the code that uses the connection: whether the client
-    /// waits for its answer, unless it is a ping or the test-only leak check of the pool.
+    /// waits for its answer, unless it is a ping or the test-only leak check of the pool. An
+    /// acquire ping is on the caller's path too; [`ConnectionRecord::num_acquire_pings`] counts it.
     #[must_use]
     pub fn is_round_trip(&self) -> bool {
         self.kind.expects_response()

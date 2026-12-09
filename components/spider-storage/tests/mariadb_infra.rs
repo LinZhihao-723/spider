@@ -150,7 +150,9 @@ impl IsolatedTestDb {
     }
 
     /// Asserts that no pool of a storage connector on this database took a connection back while it
-    /// was in a transaction.
+    /// was in a transaction. The check is best-effort for the connections released last: a pool
+    /// checks a released connection in a spawned task, so a check that hasn't finished yet isn't
+    /// counted.
     ///
     /// # Panics
     ///

@@ -159,12 +159,15 @@ impl TestEnv {
             job_id_allocator,
             job_creation,
             max_db_connections,
+            disables_leaked_transaction_check,
         } = config;
         let isolated_test_db = IsolatedTestDb::create().await;
         let db = isolated_test_db.config();
         let config = RuntimeConfig {
             db: DatabaseConfig {
                 max_connections: max_db_connections.unwrap_or(db.max_connections),
+                detects_leaked_transactions: db.detects_leaked_transactions
+                    && !disables_leaked_transaction_check,
                 ..db
             },
             task_instance_pool,
@@ -1450,6 +1453,10 @@ pub struct TestRuntimeConfig {
 
     /// The size of the runtime's database connection pool, if not the default.
     pub max_db_connections: Option<u32>,
+
+    /// Whether the runtime's pool skips the leaked-transaction check of each connection that it
+    /// takes back. Latency measurements set it: the check costs a round trip per release.
+    pub disables_leaked_transaction_check: bool,
 }
 
 /// A [`TestEnv`] whose runtime is stopped, so that a test can change rows that no runtime caches.

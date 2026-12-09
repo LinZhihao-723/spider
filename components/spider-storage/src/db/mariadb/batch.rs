@@ -10,11 +10,33 @@ use spider_core::types::id::Id;
 use sqlx::FromRow;
 use sqlx::mysql::MySqlRow;
 
-use crate::db::mariadb::manual_transaction::BatchError;
+use crate::db::DbError;
 
 /// The most bytes of SQL text that a batch carries, unless the database's statement payload limit
 /// is lower.
 pub(super) const BATCH_BUDGET: usize = 64 * 1024;
+
+/// The errors of reading a text batch's results, and of the transaction guard that sends batches.
+#[derive(thiserror::Error, Debug)]
+pub(super) enum BatchError {
+    #[error(
+        "the transaction's connection is unusable: an earlier command on it failed or was \
+         cancelled"
+    )]
+    Poisoned,
+
+    #[error(transparent)]
+    Sql(#[from] sqlx::Error),
+}
+
+impl From<BatchError> for DbError {
+    fn from(error: BatchError) -> Self {
+        match error {
+            BatchError::Poisoned => Self::Sql(sqlx::Error::Protocol(error.to_string())),
+            BatchError::Sql(error) => Self::Sql(error),
+        }
+    }
+}
 
 /// One statement of a batch, rendered from constant SQL and typed literals only, so that no string
 /// is ever interpolated into it.
@@ -494,6 +516,7 @@ mod tests {
 
     use super::BATCH_BUDGET;
     use super::Batch;
+    use super::BatchError;
     use super::BatchPlanItem;
     use super::BatchResults;
     use super::STATEMENT_SEPARATOR;
@@ -503,7 +526,6 @@ mod tests {
     use super::batch_budget;
     use super::plan_batches;
     use super::render;
-    use crate::db::mariadb::manual_transaction::BatchError;
 
     /// The name that marks the statement failure of a test outcome.
     const FAILURE: &str = "statement failure";
