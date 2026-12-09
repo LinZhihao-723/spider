@@ -1,3 +1,5 @@
+//! The job ID counter: its startup raise and its fenced range reservations.
+
 use std::num::NonZeroU64;
 use std::time::Duration;
 

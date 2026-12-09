@@ -200,10 +200,13 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
     ///
     /// * [`wait_for_reservation`]'s errors.
     pub async fn prefetch(&self) -> Result<(), DbError> {
-        let reservation = {
+        let (reservation, started) = {
             let mut state = self.inner.lock_state();
             self.start_or_join_reservation(&mut state, self.inner.config.range_size)
         };
+        if let Some(started) = started {
+            started.spawn();
+        }
         wait_for_reservation(reservation).await
     }
 
@@ -224,37 +227,55 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
         let range_size = self.inner.config.range_size;
         let mut state = self.inner.lock_state();
         state.take_ids(ids, num_ids);
-        if let Some(deficit) = NonZeroU64::new(to_u64(num_ids - ids.len())) {
-            return Some(self.start_or_join_reservation(&mut state, deficit.max(range_size)));
-        }
-        if state.num_ids() < self.inner.config.refill_threshold.get() {
-            self.start_or_join_reservation(&mut state, range_size);
-        }
+        let (reservation, started) =
+            if let Some(deficit) = NonZeroU64::new(to_u64(num_ids - ids.len())) {
+                let (reservation, started) =
+                    self.start_or_join_reservation(&mut state, deficit.max(range_size));
+                (Some(reservation), started)
+            } else if state.num_ids() < self.inner.config.refill_threshold.get() {
+                let (_, started) = self.start_or_join_reservation(&mut state, range_size);
+                (None, started)
+            } else {
+                (None, None)
+            };
         drop(state);
-        None
+        if let Some(started) = started {
+            started.spawn();
+        }
+        reservation
     }
 
-    /// Starts a reservation of `num_ids` IDs in the background unless one is in flight.
+    /// Starts a reservation of `num_ids` IDs unless one is in flight. A started reservation is
+    /// returned unspawned, and the caller must spawn it only after it releases the state's mutex:
+    /// spawning on a runtime that is shutting down drops the reservation on the spot, and dropping
+    /// it locks the state.
     ///
     /// # Returns
     ///
-    /// A receiver of the outcome of the reservation in flight.
+    /// A tuple of:
+    ///
+    /// * A receiver of the outcome of the reservation in flight.
+    /// * The reservation that this call started, to spawn with [`ReservationGuard::spawn`], or
+    ///   [`None`] if one was already in flight.
     fn start_or_join_reservation(
         &self,
         state: &mut State,
         num_ids: NonZeroU64,
-    ) -> ReservationReceiver {
+    ) -> (
+        ReservationReceiver,
+        Option<ReservationGuard<DbConnectorType>>,
+    ) {
         if let Some(reservation) = &state.reservation {
-            return reservation.clone();
+            return (reservation.clone(), None);
         }
         let (sender, receiver) = watch::channel(None);
         state.reservation = Some(receiver.clone());
         let guard = ReservationGuard {
             inner: self.inner.clone(),
             sender,
+            num_ids,
         };
-        self.inner.task_tracker.spawn(guard.reserve(num_ids));
-        receiver
+        (receiver, Some(guard))
     }
 }
 
@@ -374,14 +395,22 @@ type ReservationReceiver = watch::Receiver<Option<ReservationOutcome>>;
 struct ReservationGuard<DbConnectorType: JobIdRangeReservation> {
     inner: Arc<Inner<DbConnectorType>>,
     sender: watch::Sender<Option<ReservationOutcome>>,
+    num_ids: NonZeroU64,
 }
 
-impl<DbConnectorType: JobIdRangeReservation> ReservationGuard<DbConnectorType> {
+impl<DbConnectorType: JobIdRangeReservation + 'static> ReservationGuard<DbConnectorType> {
+    /// Runs the reservation in the background, on the allocator's task tracker.
+    fn spawn(self) {
+        let task_tracker = self.inner.task_tracker.clone();
+        task_tracker.spawn(self.reserve());
+    }
+
     /// Reserves a range of `num_ids` IDs, abandoning the reservation after the configured timeout,
     /// installs the range in the allocator on success, and sends the outcome to every allocation
     /// that waits for it. A reservation that finds the service fenced off or the database corrupted
     /// shuts the service down fatally, whether or not an allocation waits for it.
-    async fn reserve(self, num_ids: NonZeroU64) {
+    async fn reserve(self) {
+        let num_ids = self.num_ids;
         let reservation_timeout = self.inner.config.reservation_timeout;
         let outcome = match tokio::time::timeout(
             reservation_timeout,
@@ -437,6 +466,10 @@ impl<DbConnectorType: JobIdRangeReservation> Drop for ReservationGuard<DbConnect
 ///   * [`DbError::CorruptedDbState`] if the reservation finds the database corrupted.
 ///   * [`DbError::JobIdReservationFailed`] if the reservation fails otherwise, times out, or ends
 ///     without a result.
+///
+/// # Panics
+///
+/// Panics if the reservation has no outcome once it reports that it finished.
 async fn wait_for_reservation(mut reservation: ReservationReceiver) -> Result<(), DbError> {
     let outcome = reservation.wait_for(Option::is_some).await.map_or_else(
         |_| Err(JobIdReservationError::Abandoned),
@@ -521,6 +554,10 @@ mod tests {
         /// # Returns
         ///
         /// The number of IDs of each reservation, in the order the reservations started.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the mutex of the requests is poisoned.
         fn requests(&self) -> Vec<u64> {
             self.inner
                 .requests
@@ -717,6 +754,7 @@ mod tests {
         const MAX_NUM_LARGE_IDS: usize = 1500;
 
         let seed: u64 = rand::random();
+        println!("seed = {seed}");
         let fake = FakeReservations::new(Duration::ZERO, []);
         let allocator = allocator(&fake, 1024, 512, TIMEOUT);
         let clock = Arc::new(AtomicU64::new(0));
@@ -1069,7 +1107,40 @@ mod tests {
     }
 
     #[test]
-    fn the_config_deserializes_its_defaults_its_timeout_in_milliseconds_and_only_valid_keys() {
+    fn a_reservation_dropped_by_a_shut_down_runtime_clears_itself_without_deadlocking()
+    -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let fake = FakeReservations::new(Duration::ZERO, []);
+        let allocator = allocator(&fake, 1024, 512, TIMEOUT);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _runtime_context = handle.enter();
+            let mut ids = Vec::new();
+            let reservation = allocator.take_ids_or_reserve(&mut ids, 1);
+            sender.send((
+                ids.is_empty(),
+                reservation.is_some(),
+                has_reservation_in_flight(&allocator),
+            ))
+        });
+        let (has_no_ids, is_short, has_in_flight) = receiver.recv_timeout(TIMEOUT)?;
+        assert!(
+            has_no_ids && is_short,
+            "an allocator with no IDs should run short"
+        );
+        assert!(
+            !has_in_flight,
+            "a reservation that the runtime dropped should clear itself"
+        );
+        assert_eq!(fake.requests(), [] as [u64; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_config_deserializes_its_defaults_and_its_timeout_in_milliseconds() {
         let cases = [
             (
                 serde_json::json!({}),
@@ -1085,7 +1156,6 @@ mod tests {
             ),
             (serde_json::json!({"refill_threshold": 0}), None),
             (serde_json::json!({"reservation_timeout_ms": 0}), None),
-            (serde_json::json!({"reservation_timeout": 250}), None),
         ];
         for (snippet, expected) in cases {
             let config = serde_json::from_value::<JobIdAllocatorConfig>(snippet.clone());

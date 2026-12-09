@@ -89,10 +89,6 @@ impl TestEnv {
     /// # Returns
     ///
     /// The started environment.
-    ///
-    /// # Panics
-    ///
-    /// Forwards [`Self::start_with_task_instance_pool`]'s panics.
     pub async fn start() -> Self {
         Self::start_with_task_instance_pool(TaskInstancePoolConfig::default()).await
     }

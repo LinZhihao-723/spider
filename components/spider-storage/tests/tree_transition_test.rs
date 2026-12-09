@@ -657,6 +657,10 @@ async fn register_jobs(
 /// ## Forwarded from calls
 ///
 /// * [`JobIdRangeReservation::reserve_job_id_range`]'s errors.
+///
+/// # Panics
+///
+/// Panics if `num_ids` is zero or does not fit in a [`u64`].
 async fn reserve_job_ids(
     storage: &MariaDbStorageConnector,
     num_ids: usize,
