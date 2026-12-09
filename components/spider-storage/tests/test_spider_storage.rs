@@ -20,6 +20,7 @@ mod point_of_no_return_test;
 mod pool_config_test;
 mod registration_test;
 mod runtime_recovery_test;
+mod submission_latency_instrument;
 mod submission_test;
 mod tree_transition_test;
 mod visibility_test;
