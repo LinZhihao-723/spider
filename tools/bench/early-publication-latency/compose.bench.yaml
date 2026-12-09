@@ -1,0 +1,7 @@
+# Adds the stamp directory to the workers, on top of compose.yaml and compose.local.yaml.
+services:
+  spider-worker:
+    volumes:
+      - type: "bind"
+        source: "${BENCH_STAMP_DIR:?}"
+        target: "/bench-stamps"

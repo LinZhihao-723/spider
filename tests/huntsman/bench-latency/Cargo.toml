@@ -1,0 +1,16 @@
+[package]
+name = "bench-latency"
+version = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+name = "bench_latency"
+path = "src/lib.rs"
+
+[dependencies]
+rmp-serde = { workspace = true }
+serde = { workspace = true }
+spider-core = { workspace = true }
+spider-tdl = { workspace = true, features = ["derive"] }

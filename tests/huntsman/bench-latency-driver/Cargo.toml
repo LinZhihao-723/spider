@@ -1,0 +1,17 @@
+[package]
+name = "bench-latency-driver"
+version = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[[bin]]
+name = "bench-latency-driver"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+spider-client = { workspace = true }
+spider-core = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tonic = { workspace = true }

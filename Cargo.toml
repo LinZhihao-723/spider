@@ -16,6 +16,8 @@ members = [
   "examples/huntsman/complex/types",
   "examples/huntsman/nn/core",
   "examples/huntsman/nn/tasks",
+  "tests/huntsman/bench-latency",
+  "tests/huntsman/bench-latency-driver",
   "tests/huntsman/e2e",
   "tests/huntsman/em-runtime",
   "tests/huntsman/integration-test-tasks",
