@@ -1,0 +1,491 @@
+//! A TCP proxy between a test's database pool and `MariaDB` that records each client's commands.
+//!
+//! The proxy also records which commands the server has answered, and can delay the packets of
+//! either direction and hold the server's responses. Spider's database connections are plaintext,
+//! so the proxy reads the protocol's packets: a command is a client packet of sequence ID 0, and
+//! the server's answer to a command starts with a packet of sequence ID 1.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedReadHalf;
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use super::storage::DatabaseConfig;
+use super::storage::db::LEAKED_TRANSACTION_CHECK_QUERY;
+
+/// A running proxy, which stops, closing every proxied connection, when it is dropped.
+pub struct DbProxy {
+    port: u16,
+    shared: Arc<Shared>,
+    accept_task: JoinHandle<()>,
+}
+
+impl DbProxy {
+    /// Starts a proxy to the database server of `upstream`.
+    ///
+    /// # Returns
+    ///
+    /// The running proxy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the proxy can't listen on a local port.
+    pub async fn start(upstream: &DatabaseConfig) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("the proxy should listen on a local port");
+        let port = listener
+            .local_addr()
+            .expect("the proxy's listener should have an address")
+            .port();
+        let shared = Arc::new(Shared {
+            upstream_host: upstream.host.clone(),
+            upstream_port: upstream.port,
+            connections: Mutex::default(),
+            responses_held: watch::Sender::new(false),
+            delays: Mutex::default(),
+        });
+        let accept_task = tokio::spawn(accept_connections(listener, Arc::clone(&shared)));
+        Self {
+            port,
+            shared,
+            accept_task,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// `config` with the proxy as its database server.
+    #[must_use]
+    pub fn config(&self, config: &DatabaseConfig) -> DatabaseConfig {
+        DatabaseConfig {
+            host: "127.0.0.1".to_owned(),
+            port: self.port,
+            ..config.clone()
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The records of every connection that the proxy accepted, in the order it accepted them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the records' mutex is poisoned.
+    #[must_use]
+    pub fn connections(&self) -> Vec<ConnectionRecord> {
+        self.shared
+            .connections
+            .lock()
+            .expect("the proxy's records should not be poisoned")
+            .clone()
+    }
+
+    /// # Returns
+    ///
+    /// The number of round trips that the clients started, on every connection.
+    #[must_use]
+    pub fn num_round_trips(&self) -> usize {
+        self.count_commands(Command::is_round_trip)
+    }
+
+    /// # Returns
+    ///
+    /// The number of round trips that the clients started and the server has answered, on every
+    /// connection.
+    #[must_use]
+    pub fn num_answered_round_trips(&self) -> usize {
+        self.count_commands(|command| command.is_round_trip() && command.is_answered)
+    }
+
+    /// # Returns
+    ///
+    /// The number of commands of `kind` that the clients sent, on every connection.
+    #[must_use]
+    pub fn num_commands(&self, kind: CommandKind) -> usize {
+        self.count_commands(|command| command.kind == kind)
+    }
+
+    /// Holds every response of the server from now on until [`Self::release_responses`].
+    pub fn hold_responses(&self) {
+        self.shared.responses_held.send_replace(true);
+    }
+
+    /// Lets the held responses of the server and every later one through.
+    pub fn release_responses(&self) {
+        self.shared.responses_held.send_replace(false);
+    }
+
+    /// Delays every packet that the proxy reads from now on, by `request` from a client and by
+    /// `response` from the server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the delays' mutex is poisoned.
+    pub fn set_delays(&self, request: Duration, response: Duration) {
+        *self
+            .shared
+            .delays
+            .lock()
+            .expect("the proxy's delays should not be poisoned") = Delays { request, response };
+    }
+
+    /// # Returns
+    ///
+    /// The number of commands, on every connection, that `predicate` accepts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the records' mutex is poisoned.
+    fn count_commands(&self, predicate: impl Fn(&Command) -> bool) -> usize {
+        self.shared
+            .connections
+            .lock()
+            .expect("the proxy's records should not be poisoned")
+            .iter()
+            .flat_map(|connection| &connection.commands)
+            .filter(|command| predicate(command))
+            .count()
+    }
+}
+
+impl Drop for DbProxy {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+/// What the proxy saw on one client connection.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionRecord {
+    /// The commands that the client sent, in order.
+    pub commands: Vec<Command>,
+
+    /// Whether the client asked to switch the connection to TLS.
+    pub has_ssl_request: bool,
+
+    /// Whether the client closed the connection.
+    pub is_closed_by_client: bool,
+}
+
+impl ConnectionRecord {
+    /// # Returns
+    ///
+    /// Whether the client sent `COM_QUIT` or closed the connection.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.is_closed_by_client
+            || self
+                .commands
+                .iter()
+                .any(|command| command.kind == CommandKind::Quit)
+    }
+}
+
+/// One command of a client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    /// The command's kind.
+    pub kind: CommandKind,
+
+    /// The SQL text of a [`CommandKind::Query`].
+    pub query: Option<String>,
+
+    /// Whether the server's answer to the command has reached the client.
+    pub is_answered: bool,
+}
+
+impl Command {
+    /// # Returns
+    ///
+    /// Whether the command is a round trip of the code that uses the connection: whether the client
+    /// waits for its answer, unless it is a ping or the test-only leak check of the pool.
+    #[must_use]
+    pub fn is_round_trip(&self) -> bool {
+        self.kind.expects_response()
+            && self.kind != CommandKind::Ping
+            && self.query.as_deref() != Some(LEAKED_TRANSACTION_CHECK_QUERY)
+    }
+}
+
+/// The kind of a client command, by its first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandKind {
+    Quit,
+    Query,
+    Ping,
+    StmtPrepare,
+    StmtExecute,
+    StmtClose,
+    Other(u8),
+}
+
+impl CommandKind {
+    /// # Returns
+    ///
+    /// Whether the server answers a command of this kind.
+    #[must_use]
+    pub const fn expects_response(self) -> bool {
+        !matches!(self, Self::Quit | Self::StmtClose)
+    }
+
+    /// # Returns
+    ///
+    /// The kind of a command whose first byte is `byte`.
+    const fn from_byte(byte: u8) -> Self {
+        match byte {
+            0x01 => Self::Quit,
+            0x03 => Self::Query,
+            0x0e => Self::Ping,
+            0x16 => Self::StmtPrepare,
+            0x17 => Self::StmtExecute,
+            0x19 => Self::StmtClose,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// The capability flag of a client's request to switch the connection to TLS.
+const CLIENT_SSL: u32 = 0x0800;
+
+/// The state that the proxy's tasks share.
+struct Shared {
+    upstream_host: String,
+    upstream_port: u16,
+    connections: Mutex<Vec<ConnectionRecord>>,
+    responses_held: watch::Sender<bool>,
+    delays: Mutex<Delays>,
+}
+
+impl Shared {
+    /// Runs `update` on the record of connection `index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the records' mutex is poisoned.
+    fn update_record(&self, index: usize, update: impl FnOnce(&mut ConnectionRecord)) {
+        let mut connections = self
+            .connections
+            .lock()
+            .expect("the proxy's records should not be poisoned");
+        if let Some(record) = connections.get_mut(index) {
+            update(record);
+        }
+    }
+
+    /// # Returns
+    ///
+    /// When a packet read now leaves the proxy: now plus the delay of its direction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the delays' mutex is poisoned.
+    fn deadline(&self, direction: Direction) -> Instant {
+        let delays = *self
+            .delays
+            .lock()
+            .expect("the proxy's delays should not be poisoned");
+        Instant::now()
+            + match direction {
+                Direction::Request => delays.request,
+                Direction::Response => delays.response,
+            }
+    }
+}
+
+/// The delays of the two directions.
+#[derive(Clone, Copy, Debug, Default)]
+struct Delays {
+    request: Duration,
+    response: Duration,
+}
+
+/// A direction of the packets on a proxied connection.
+#[derive(Clone, Copy, Debug)]
+enum Direction {
+    Request,
+    Response,
+}
+
+/// A packet on its way through the proxy, with the time it may leave.
+struct DelayedPacket {
+    deadline: Instant,
+    packet: Vec<u8>,
+}
+
+/// Accepts client connections and proxies each of them, until the task is aborted, which closes
+/// every proxied connection.
+async fn accept_connections(listener: TcpListener, shared: Arc<Shared>) {
+    let mut connection_tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((client, _)) = accepted else {
+                    continue;
+                };
+                connection_tasks.spawn(proxy_connection(client, Arc::clone(&shared)));
+            }
+            Some(_) = connection_tasks.join_next() => {}
+        }
+    }
+}
+
+/// Proxies `client`'s connection to the upstream server until both sides have closed it.
+async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
+    let Ok(server) =
+        TcpStream::connect((shared.upstream_host.as_str(), shared.upstream_port)).await
+    else {
+        return;
+    };
+    let index = {
+        let mut connections = shared
+            .connections
+            .lock()
+            .expect("the proxy's records should not be poisoned");
+        connections.push(ConnectionRecord::default());
+        connections.len() - 1
+    };
+    let (client_reader, client_writer) = client.into_split();
+    let (server_reader, server_writer) = server.into_split();
+    let (request_sender, request_receiver) = mpsc::unbounded_channel();
+    let (response_sender, response_receiver) = mpsc::unbounded_channel();
+    let mut pumps = JoinSet::new();
+    pumps.spawn(read_requests(
+        client_reader,
+        request_sender,
+        Arc::clone(&shared),
+        index,
+    ));
+    pumps.spawn(write_packets(server_writer, request_receiver, None));
+    pumps.spawn(read_responses(
+        server_reader,
+        response_sender,
+        Arc::clone(&shared),
+    ));
+    pumps.spawn(write_packets(
+        client_writer,
+        response_receiver,
+        Some((shared, index)),
+    ));
+    while pumps.join_next().await.is_some() {}
+}
+
+/// Reads the client's packets, records its commands, and passes the packets on.
+async fn read_requests(
+    mut client_reader: OwnedReadHalf,
+    sender: mpsc::UnboundedSender<DelayedPacket>,
+    shared: Arc<Shared>,
+    index: usize,
+) {
+    let mut is_first_packet = true;
+    while let Some(packet) = read_packet(&mut client_reader).await {
+        if is_first_packet {
+            is_first_packet = false;
+            let capabilities = packet
+                .get(4..8)
+                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                .map_or(0, u32::from_le_bytes);
+            shared.update_record(index, |record| {
+                record.has_ssl_request = capabilities & CLIENT_SSL != 0;
+            });
+        } else if packet.get(3) == Some(&0)
+            && let Some(&command_byte) = packet.get(4)
+        {
+            let kind = CommandKind::from_byte(command_byte);
+            let query = (kind == CommandKind::Query)
+                .then(|| String::from_utf8_lossy(packet.get(5..).unwrap_or_default()).into_owned());
+            shared.update_record(index, |record| {
+                record.commands.push(Command {
+                    kind,
+                    query,
+                    is_answered: false,
+                });
+            });
+        }
+        let deadline = shared.deadline(Direction::Request);
+        if sender.send(DelayedPacket { deadline, packet }).is_err() {
+            break;
+        }
+    }
+    shared.update_record(index, |record| record.is_closed_by_client = true);
+}
+
+/// Reads the server's packets and passes them on.
+async fn read_responses(
+    mut server_reader: OwnedReadHalf,
+    sender: mpsc::UnboundedSender<DelayedPacket>,
+    shared: Arc<Shared>,
+) {
+    while let Some(packet) = read_packet(&mut server_reader).await {
+        let deadline = shared.deadline(Direction::Response);
+        if sender.send(DelayedPacket { deadline, packet }).is_err() {
+            break;
+        }
+    }
+}
+
+/// Writes the packets of `receiver` to `writer`, each at its deadline, until the reader of their
+/// direction has stopped; then shuts `writer` down. For the server's packets (`responses` names the
+/// shared state and the connection's index), waits while the responses are held, and records each
+/// answer to a command when it is written.
+async fn write_packets(
+    mut writer: OwnedWriteHalf,
+    mut receiver: mpsc::UnboundedReceiver<DelayedPacket>,
+    responses: Option<(Arc<Shared>, usize)>,
+) {
+    let mut responses_held = responses
+        .as_ref()
+        .map(|(shared, _)| shared.responses_held.subscribe());
+    while let Some(DelayedPacket { deadline, packet }) = receiver.recv().await {
+        tokio::time::sleep_until(deadline).await;
+        if let Some(responses_held) = responses_held.as_mut()
+            && responses_held.wait_for(|is_held| !*is_held).await.is_err()
+        {
+            break;
+        }
+        if let Some((shared, index)) = responses.as_ref()
+            && packet.get(3) == Some(&1)
+        {
+            shared.update_record(*index, |record| {
+                if let Some(command) = record
+                    .commands
+                    .iter_mut()
+                    .find(|command| command.kind.expects_response() && !command.is_answered)
+                {
+                    command.is_answered = true;
+                }
+            });
+        }
+        if writer.write_all(&packet).await.is_err() {
+            break;
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+/// Reads one protocol packet, its 4-byte header included.
+///
+/// # Returns
+///
+/// The packet, or `None` if the connection was closed or failed.
+async fn read_packet(reader: &mut OwnedReadHalf) -> Option<Vec<u8>> {
+    let mut header = [0_u8; 4];
+    reader.read_exact(&mut header).await.ok()?;
+    let payload_len = usize::try_from(u32::from_le_bytes([header[0], header[1], header[2], 0]))
+        .expect("a packet's 24-bit length should fit in `usize`");
+    let mut packet = vec![0_u8; 4 + payload_len];
+    packet[..4].copy_from_slice(&header);
+    reader.read_exact(&mut packet[4..]).await.ok()?;
+    Some(packet)
+}

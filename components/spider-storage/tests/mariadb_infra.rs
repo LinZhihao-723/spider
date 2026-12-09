@@ -23,6 +23,7 @@ use super::storage::db::ExternalJobOrchestration;
 use super::storage::db::JobIdRangeReservation;
 use super::storage::db::MariaDbStorageConnector;
 use super::storage::db::ResourceGroupManagement;
+use super::storage::db::num_leaked_transactions;
 use super::storage::job_submission::ValidatedCompressedJobSubmission;
 
 /// How long a test's job ID range reservation waits for the job ID counter's lock at most.
@@ -138,12 +139,28 @@ impl IsolatedTestDb {
     ///
     /// # Panics
     ///
-    /// Panics if the database drop fails.
+    /// Panics if the database drop fails, or forwards [`Self::assert_no_leaked_transaction`]'s
+    /// panics.
     pub async fn drop_database(mut self) {
+        self.assert_no_leaked_transaction();
         drop_isolated_test_db(&self.root_options, &self.name, &self.test_username)
             .await
             .expect("isolated test database drop should succeed");
         self.is_dropped = true;
+    }
+
+    /// Asserts that no pool of a storage connector on this database took a connection back while it
+    /// was in a transaction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if such a pool did.
+    fn assert_no_leaked_transaction(&self) {
+        assert_eq!(
+            num_leaked_transactions(&self.name),
+            0,
+            "a pool took a connection back while it was in a transaction"
+        );
     }
 
     /// Creates a user that holds every privilege on this database, and the global `PROCESS`
@@ -217,6 +234,9 @@ impl Drop for IsolatedTestDb {
                 self.name
             ),
         }
+        if !std::thread::panicking() {
+            self.assert_no_leaked_transaction();
+        }
     }
 }
 
@@ -264,6 +284,7 @@ pub fn create_mariadb_config() -> DatabaseConfig {
         name: database,
         max_connections: 5,
         fence_id: Some(rand::random()),
+        detects_leaked_transactions: true,
         credentials: DatabaseCredentials::from_env().expect("database credentials"),
         pool: DatabasePoolConfig::default(),
     };

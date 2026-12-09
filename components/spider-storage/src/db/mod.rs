@@ -4,7 +4,11 @@ mod protocol;
 
 pub use error::DbError;
 pub use error::JobIdReservationError;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use mariadb::LEAKED_TRANSACTION_CHECK_QUERY;
 pub use mariadb::MariaDbStorageConnector;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use mariadb::num_leaked_transactions;
 pub use protocol::ChildJobInsertion;
 pub use protocol::ChildStateCount;
 pub use protocol::DbStorage;

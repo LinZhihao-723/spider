@@ -53,6 +53,13 @@ pub struct DatabaseConfig {
     #[serde(skip)]
     pub fence_id: Option<u64>,
 
+    /// A test-only switch: whether the pool checks every connection that it takes back for an open
+    /// transaction, and closes and reports each one that is still in a transaction. It cannot be
+    /// set from a configuration file.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[serde(skip)]
+    pub detects_leaked_transactions: bool,
+
     /// The credentials used to connect to the database.
     ///
     /// By default, Spider expects the database credentials to be supplied through the following

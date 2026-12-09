@@ -26,6 +26,7 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 const_format = { workspace = true }
 dashmap = { workspace = true }
+futures-util = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 spider-core = { workspace = true }

@@ -11,6 +11,9 @@ pub mod task_instance_pool;
 pub mod test_hooks;
 
 #[cfg(test)]
+#[path = "../tests/db_proxy.rs"]
+pub mod db_proxy_test_infra;
+#[cfg(test)]
 #[path = "../tests/mariadb_infra.rs"]
 pub mod mariadb_test_infra;
 
