@@ -9,6 +9,7 @@ use crate::job_submission::compress_job_inputs;
 use crate::job_submission::compress_task_graph;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobIdAllocatorConfig;
 use crate::state::service::ServiceState;
 use crate::state::service::ServiceStateParams;
 use crate::state::test_utils::MockDbConnector;
@@ -43,6 +44,7 @@ pub(super) fn create_test_service_with_db_and_session(
         inbound_queue_receiver: create_inbound_queue_receiver(),
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
     })

@@ -1,9 +1,11 @@
 use std::env::VarError;
 use std::fmt::Display;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use secrecy::ExposeSecret;
 use secrecy::SecretString;
+use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use sqlx::ConnectOptions;
@@ -16,8 +18,12 @@ use sqlx::mysql::MySqlPoolOptions;
 use super::storage::DatabaseConfig;
 use super::storage::DatabaseCredentials;
 use super::storage::DatabasePoolConfig;
+use super::storage::db::DbError;
+use super::storage::db::ExternalJobOrchestration;
+use super::storage::db::JobIdRangeReservation;
 use super::storage::db::MariaDbStorageConnector;
 use super::storage::db::ResourceGroupManagement;
+use super::storage::job_submission::ValidatedCompressedJobSubmission;
 
 /// A uniquely named database that exists for the duration of one test.
 ///
@@ -369,6 +375,31 @@ pub async fn create_test_resource_group(storage: &MariaDbStorageConnector) -> Re
         ))
         .await
         .expect("add should succeed")
+}
+
+/// Registers `compressed_job_submission` in `resource_group_id` under a job ID that `storage`
+/// reserves for it alone.
+///
+/// # Returns
+///
+/// The ID of the registered job on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`JobIdRangeReservation::reserve_job_id_range`]'s errors.
+/// * [`ExternalJobOrchestration::register`]'s errors.
+pub async fn register_job(
+    storage: &MariaDbStorageConnector,
+    resource_group_id: ResourceGroupId,
+    compressed_job_submission: &ValidatedCompressedJobSubmission,
+) -> Result<JobId, DbError> {
+    let job_id = storage.reserve_job_id_range(NonZeroU64::MIN).await?.first();
+    storage
+        .register(job_id, resource_group_id, compressed_job_submission)
+        .await?;
+    Ok(job_id)
 }
 
 /// # Returns

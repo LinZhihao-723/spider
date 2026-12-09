@@ -11,7 +11,8 @@
 //! the terminal failures, then the other events, and runs each *round* in the following steps:
 //!
 //! 1. Plans the events against the tree's structure.
-//! 2. Writes the plan, with the children that it registers, to the database in one transaction.
+//! 2. Allocates the IDs of the children that the plan registers, then writes the plan, with those
+//!    children, to the database in one transaction.
 //! 3. Applies the plan to the cached jobs and the structure, adds the registered children to the
 //!    tree and the job cache, and enqueues newly terminal jobs for cache GC.
 //! 4. Replies to the planned events. The events that the plan defers go back to the front of the
@@ -37,6 +38,7 @@ use crate::db::InternalJobOrchestration;
 use crate::inbound_queue::InboundQueueSender;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobIdAllocator;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::TestHooks;
 
@@ -55,6 +57,7 @@ pub struct CommitterEnv<
     pub db: DbConnectorType,
     pub job_cache: JobCache<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     pub job_cache_gc_handle: JobCacheGcHandle,
+    pub job_id_allocator: JobIdAllocator<DbConnectorType>,
     pub inbound_queue_sender: InboundQueueSenderType,
     pub shutdown_handle: ShutdownHandle,
     pub hooks: TestHooks,

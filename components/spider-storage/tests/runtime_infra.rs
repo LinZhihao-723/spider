@@ -31,6 +31,7 @@ use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::inbound_queue::InboundQueueSenderHandle;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::Runtime;
 use spider_storage::state::ServiceState;
 use spider_storage::state::StorageServerError;
@@ -102,43 +103,18 @@ impl TestEnv {
     /// # Returns
     ///
     /// The started environment.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any step fails.
     pub async fn start_with_task_instance_pool(task_instance_pool: TaskInstancePoolConfig) -> Self {
-        let isolated_test_db = IsolatedTestDb::create().await;
-        let config = RuntimeConfig {
-            db: isolated_test_db.config(),
-            task_instance_pool,
-            job_cache_gc: JobCacheGcConfig::default(),
-        };
-        let pool = create_raw_pool(&config.db).await;
-        let hooks = TestHooks::default();
-        let runtime = Self::start_runtime(&config, hooks.clone()).await;
-        let service = runtime.get_service_state();
-        let resource_group_id = service
-            .add_resource_group(ExternalResourceGroupCredentials::new(
-                format!("runtime-test-{}", rand::random::<u64>()),
-                b"test-password".to_vec(),
-            ))
-            .await
-            .expect("resource group creation should succeed");
-        let execution_manager_id = service
-            .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
-            .await
-            .expect("execution manager registration should succeed")
-            .0;
-        Self {
-            isolated_test_db,
-            config,
-            runtime,
-            service,
-            hooks,
-            pool,
-            resource_group_id,
-            execution_manager_id,
-        }
+        Self::start_with_configs(task_instance_pool, JobIdAllocatorConfig::default()).await
+    }
+
+    /// Like [`Self::start`], with `job_id_allocator` as the runtime's job ID allocator
+    /// configuration.
+    ///
+    /// # Returns
+    ///
+    /// The started environment.
+    pub async fn start_with_job_id_allocator(job_id_allocator: JobIdAllocatorConfig) -> Self {
+        Self::start_with_configs(TaskInstancePoolConfig::default(), job_id_allocator).await
     }
 
     /// Like [`Self::start`], with a task instance pool that never considers the test's execution
@@ -1166,6 +1142,55 @@ impl TestEnv {
             .await
             .expect("the ready-task resend should succeed");
         runtime
+    }
+
+    /// Like [`Self::start`], with `task_instance_pool` as the runtime's task instance pool
+    /// configuration and `job_id_allocator` as its job ID allocator configuration.
+    ///
+    /// # Returns
+    ///
+    /// The started environment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any step fails.
+    async fn start_with_configs(
+        task_instance_pool: TaskInstancePoolConfig,
+        job_id_allocator: JobIdAllocatorConfig,
+    ) -> Self {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = RuntimeConfig {
+            db: isolated_test_db.config(),
+            task_instance_pool,
+            job_cache_gc: JobCacheGcConfig::default(),
+            job_id_allocator,
+        };
+        let pool = create_raw_pool(&config.db).await;
+        let hooks = TestHooks::default();
+        let runtime = Self::start_runtime(&config, hooks.clone()).await;
+        let service = runtime.get_service_state();
+        let resource_group_id = service
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                format!("runtime-test-{}", rand::random::<u64>()),
+                b"test-password".to_vec(),
+            ))
+            .await
+            .expect("resource group creation should succeed");
+        let execution_manager_id = service
+            .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
+            .await
+            .expect("execution manager registration should succeed")
+            .0;
+        Self {
+            isolated_test_db,
+            config,
+            runtime,
+            service,
+            hooks,
+            pool,
+            resource_group_id,
+            execution_manager_id,
+        }
     }
 }
 

@@ -48,6 +48,7 @@ use crate::job_submission::create_validated_submission;
 use crate::limits::MAX_REPORT_OUTPUTS_SIZE;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobIdAllocatorConfig;
 use crate::state::StorageServerError;
 use crate::state::service::ServiceState;
 use crate::state::service::ServiceStateParams;
@@ -94,6 +95,7 @@ fn create_test_service_with_inbound_queue(
         inbound_queue_receiver: receiver,
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
     });
@@ -120,6 +122,60 @@ async fn register_job_returns_job_id_and_inserts_into_cache() -> anyhow::Result<
         service.inner.job_cache.get(job_id).await.is_some(),
         "JCB should be in cache after register_job"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn register_job_whose_id_allocation_fails_registers_nothing_and_is_fatal_only_if_fenced()
+-> anyhow::Result<()> {
+    for (error, is_fatal) in [
+        (DbError::Sql(sqlx::Error::PoolTimedOut), false),
+        (
+            DbError::Fenced {
+                current: TEST_SESSION_ID,
+                newer: TEST_SESSION_ID + 1,
+            },
+            true,
+        ),
+    ] {
+        let error_message = error.to_string();
+        let db = MockDbConnector::default();
+        db.inject_reservation_error(error);
+        let service = create_test_service_with_db(db.clone());
+        let (compressed_serialized_task_graph, compressed_serialized_task_graph_input) =
+            create_test_job_submission();
+
+        let result = service
+            .register_job(
+                ResourceGroupId::random(),
+                compressed_serialized_task_graph.clone(),
+                compressed_serialized_task_graph_input.clone(),
+            )
+            .await;
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.is_fatal() == is_fatal),
+            "a registration whose ID reservation fails with {error_message} gave {result:?}"
+        );
+        assert!(
+            db.states.is_empty(),
+            "a registration whose ID reservation fails with {error_message} should write nothing"
+        );
+        let job_id = service
+            .register_job(
+                ResourceGroupId::random(),
+                compressed_serialized_task_graph,
+                compressed_serialized_task_graph_input,
+            )
+            .await?;
+        assert_eq!(
+            db.states.get(&job_id).map(|state| *state),
+            Some(JobState::Ready),
+            "the next registration should reserve again and register its job"
+        );
+    }
     Ok(())
 }
 
@@ -1123,6 +1179,7 @@ async fn cancel_job_enqueues_terminal_job_for_cache_gc() -> anyhow::Result<()> {
         inbound_queue_receiver: create_inbound_queue_receiver(),
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(sender),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
     });
@@ -1153,6 +1210,7 @@ async fn succeed_task_instance_enqueues_terminal_job_for_cache_gc() -> anyhow::R
         inbound_queue_receiver: create_inbound_queue_receiver(),
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(sender),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
     });
@@ -1206,6 +1264,7 @@ async fn fail_task_instance_enqueues_terminal_job_for_cache_gc() -> anyhow::Resu
         inbound_queue_receiver: create_inbound_queue_receiver(),
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(sender),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
     });

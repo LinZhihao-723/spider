@@ -1,6 +1,7 @@
 mod execution_manager;
 mod fence;
 mod job;
+mod job_id;
 mod mysql_error;
 mod resource_group;
 mod scheduler;
@@ -22,6 +23,7 @@ use crate::db::DbStorage;
 use crate::db::SessionManagement;
 use crate::db::mariadb::fence::DEFAULT_FENCE_ID;
 use crate::db::mariadb::fence::bump_fence;
+use crate::db::mariadb::job_id::raise_job_id_counter;
 use crate::db::mariadb::schema::SESSIONS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
 use crate::db::mariadb::schema::create_tables;
@@ -39,8 +41,9 @@ pub struct MariaDbStorageConnector {
 }
 
 impl MariaDbStorageConnector {
-    /// Connects to database, initializes tables, and fences off every storage session that
-    /// connected earlier with the same fence ID.
+    /// Connects to database, initializes tables, fences off every storage session that connected
+    /// earlier with the same fence ID, and raises the job ID counter above every job ID handed out
+    /// before.
     ///
     /// # Returns
     ///
@@ -54,6 +57,7 @@ impl MariaDbStorageConnector {
     /// * [`create_tables`]'s errors.
     /// * [`sqlx::query::Query::execute`]'s errors.
     /// * [`bump_fence`]'s errors.
+    /// * [`raise_job_id_counter`]'s errors.
     /// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
     pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
         const SET_WAIT_TIMEOUT_QUERY: &str =
@@ -101,6 +105,7 @@ impl MariaDbStorageConnector {
                 .last_insert_id(),
         );
         bump_fence(&pool, fence_id, session_id).await?;
+        raise_job_id_counter(&pool).await?;
         let max_allowed_packet: u64 = sqlx::query_scalar(SELECT_MAX_ALLOWED_PACKET_QUERY)
             .fetch_one(&pool)
             .await?;

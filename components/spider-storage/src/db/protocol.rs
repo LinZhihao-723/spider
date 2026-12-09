@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 
 use async_trait::async_trait;
 use spider_core::job::JobState;
@@ -247,14 +248,16 @@ impl JobStateUpdate {
     }
 }
 
-/// One child job row to insert in [`JobState::Running`] in a tree transition, under `parent_id` at
-/// `depth` in the tree of `root_id`. Its compressed job submission is stored verbatim.
+/// One child job row to insert as `id` in [`JobState::Running`] in a tree transition, under
+/// `parent_id` at `depth` in the tree of `root_id`. Its compressed job submission is stored
+/// verbatim.
 ///
 /// # Type Parameters
 ///
 /// * `'buffer_lifetime` - The lifetime of the compressed job submission that the insertion borrows.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChildJobInsertion<'buffer_lifetime> {
+    pub id: JobId,
     pub parent_id: JobId,
     pub root_id: JobId,
     pub depth: u32,
@@ -275,6 +278,7 @@ impl ChildJobInsertion<'_> {
 impl std::fmt::Debug for ChildJobInsertion<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChildJobInsertion")
+            .field("id", &self.id)
             .field("parent_id", &self.parent_id)
             .field("root_id", &self.root_id)
             .field("depth", &self.depth)
@@ -312,10 +316,86 @@ pub struct TreeTransition<'buffer_lifetime> {
     pub child_insertions: Vec<ChildJobInsertion<'buffer_lifetime>>,
 }
 
+/// A range of consecutive job IDs that the database has reserved for one storage service, which
+/// hands them out from the bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobIdRange {
+    next: u64,
+    end: u64,
+}
+
+impl JobIdRange {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The range of the `num_ids` consecutive job IDs from `first` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if the range ends beyond the largest job ID.
+    pub fn new(first: JobId, num_ids: NonZeroU64) -> Result<Self, DbError> {
+        let end = first.get().checked_add(num_ids.get()).ok_or_else(|| {
+            DbError::CorruptedDbState(format!(
+                "the {num_ids} job IDs from `{first}` end beyond the largest job ID"
+            ))
+        })?;
+        Ok(Self {
+            next: first.get(),
+            end,
+        })
+    }
+
+    /// # Returns
+    ///
+    /// The lowest ID left in the range, or [`Self::end`] if no ID is left.
+    #[must_use]
+    pub const fn first(&self) -> JobId {
+        JobId::from(self.next)
+    }
+
+    /// # Returns
+    ///
+    /// The ID right after the last ID of the range.
+    #[must_use]
+    pub const fn end(&self) -> JobId {
+        JobId::from(self.end)
+    }
+
+    /// # Returns
+    ///
+    /// The number of IDs left in the range.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.end - self.next
+    }
+
+    /// # Returns
+    ///
+    /// Whether no ID is left in the range.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.next == self.end
+    }
+
+    /// Takes the lowest IDs left in the range, at most `max_num_ids` of them.
+    ///
+    /// # Returns
+    ///
+    /// The taken IDs, in increasing order.
+    pub(crate) fn take(&mut self, max_num_ids: u64) -> impl Iterator<Item = JobId> + use<> {
+        let first = self.next;
+        self.next += max_num_ids.min(self.len());
+        (first..self.next).map(JobId::from)
+    }
+}
+
 /// The database storage interface. A database storage must implement the following traits:
 ///
 /// * [`ExternalJobOrchestration`]
-/// * [`InternalJobOrchestration`]
+/// * [`InternalJobOrchestration`], and with it [`JobIdRangeReservation`]
 /// * [`ResourceGroupManagement`]
 /// * [`ExecutionManagerLivenessManagement`]
 /// * [`SchedulerRegistrationManagement`]
@@ -333,17 +413,14 @@ pub trait DbStorage:
 /// Defines the user-facing storage interface for job storage in the database.
 #[async_trait]
 pub trait ExternalJobOrchestration {
-    /// Registers a job in the database.
+    /// Registers a job in the database under an ID that the caller has allocated.
     ///
     /// # Parameters
     ///
+    /// * `job_id` - The ID of the created job, which no job may have had before.
     /// * `resource_group_id` - The owner of the created job.
     /// * `compressed_job_submission` - The compressed serializations of a validated job submission
     ///   to persist verbatim.
-    ///
-    /// # Returns
-    ///
-    /// The ID of the submitted job on success.
     ///
     /// # Errors
     ///
@@ -351,13 +428,16 @@ pub trait ExternalJobOrchestration {
     ///
     /// * [`DbError::ResourceGroupNotFound`] if the `resource_group_id` does not exist.
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
-    /// * [`DbError::CorruptedDbState`] if the data in the DB is corrupted.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * A job with the ID `job_id` exists already.
+    ///   * The data in the DB is corrupted.
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn register(
         &self,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError>;
+    ) -> Result<(), DbError>;
 
     /// Gets the state of a job.
     ///
@@ -445,23 +525,46 @@ pub trait ExternalJobOrchestration {
     async fn get_error(&self, job_id: JobId) -> Result<String, DbError>;
 }
 
+/// Defines the storage interface for reserving ranges of job IDs in the database.
+#[async_trait]
+pub trait JobIdRangeReservation: Clone + Send + Sync {
+    /// Reserves the next `num_ids` job IDs in one fenced transaction. Every ID of the returned
+    /// range is larger than every ID reserved before, by any storage session, and than every ID of
+    /// a job in the database when this session started; no ID is ever reserved twice.
+    ///
+    /// # Parameters
+    ///
+    /// * `num_ids` - The number of IDs to reserve.
+    ///
+    /// # Returns
+    ///
+    /// The reserved range on success, once its reservation has committed.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The job ID counter does not exist.
+    ///   * The range ends beyond the largest job ID.
+    ///   * The storage fence row does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn reserve_job_id_range(&self, num_ids: NonZeroU64) -> Result<JobIdRange, DbError>;
+}
+
 /// Defines the internal storage interface for job storage in the database.
 #[async_trait]
-pub trait InternalJobOrchestration: Clone + Send + Sync {
+pub trait InternalJobOrchestration: JobIdRangeReservation + Clone + Send + Sync {
     /// Writes one tree transition in a single fenced database transaction.
     ///
-    /// Every update is guarded by its exact `from` state, and every child is inserted in
-    /// [`JobState::Running`] after every update. Nothing is written unless every update matches its
-    /// row and every child is inserted.
+    /// Every update is guarded by its exact `from` state, and every child is inserted under its
+    /// allocated ID in [`JobState::Running`] after every update. Nothing is written unless every
+    /// update matches its row and every child is inserted.
     ///
     /// # Parameters
     ///
     /// * `transition` - The updates and the child insertions to write.
-    ///
-    /// # Returns
-    ///
-    /// The IDs of the inserted child jobs, in the order of `transition.child_insertions`, on
-    /// success.
     ///
     /// # Errors
     ///
@@ -480,12 +583,10 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     /// * [`DbError::CorruptedDbState`] if:
     ///   * An update's row is missing or not in its `from` state.
     ///   * The storage fence row does not exist.
-    ///   * The database returns a different number of child IDs than it was asked to insert.
+    ///   * A child's ID is the ID of an existing job.
+    ///   * The database inserts a different number of child rows than it was asked to insert.
     /// * [`DbError::Sql`] if a DB operation fails.
-    async fn apply_tree_transition(
-        &self,
-        transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError>;
+    async fn apply_tree_transition(&self, transition: TreeTransition<'_>) -> Result<(), DbError>;
 
     /// # Returns
     ///

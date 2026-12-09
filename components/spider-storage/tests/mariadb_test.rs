@@ -29,6 +29,7 @@ use super::mariadb_infra::create_mariadb_config;
 use super::mariadb_infra::create_mariadb_connector;
 use super::mariadb_infra::create_raw_pool;
 use super::mariadb_infra::create_test_resource_group;
+use super::mariadb_infra::register_job;
 use super::task_graph_builder::SubmittedTaskGraph;
 use super::task_graph_builder::build_flat_task_graph;
 use super::task_graph_builder::create_validated_submission;
@@ -120,8 +121,7 @@ async fn test_register_job() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let job_id = storage
-        .register(rg_id, job_submission.compressed())
+    let job_id = register_job(&storage, rg_id, job_submission.compressed())
         .await
         .expect("register should succeed");
 
@@ -140,9 +140,7 @@ async fn test_register_job_invalid_resource_group() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let result = storage
-        .register(fake_rg_id, job_submission.compressed())
-        .await;
+    let result = register_job(&storage, fake_rg_id, job_submission.compressed()).await;
 
     assert!(
         matches!(result, Err(DbError::ResourceGroupNotFound(_))),
@@ -172,14 +170,14 @@ async fn a_register_over_the_packet_size_writes_no_row() -> anyhow::Result<()> {
         "the oversized job inputs should not compress below the packet size"
     );
 
-    let result = storage.register(rg_id, oversized.compressed()).await;
+    let result = register_job(&storage, rg_id, oversized.compressed()).await;
 
     assert!(
         matches!(result, Err(DbError::Sql(_))),
         "a register over the packet size should be an SQL error with {config:?}, got {result:?}"
     );
     assert_eq!(job_ids(&raw_pool).await?, Vec::new(), "{config:?}");
-    let job_id = storage.register(rg_id, job_submission.compressed()).await?;
+    let job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
     assert_eq!(job_ids(&raw_pool).await?, vec![job_id], "{config:?}");
 
     raw_pool.close().await;
@@ -196,8 +194,7 @@ async fn test_get_outputs_succeeded_job() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let job_id = storage
-        .register(rg_id, job_submission.compressed())
+    let job_id = register_job(&storage, rg_id, job_submission.compressed())
         .await
         .expect("register should succeed");
 
@@ -231,8 +228,7 @@ async fn test_get_outputs_wrong_state() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let job_id = storage
-        .register(rg_id, job_submission.compressed())
+    let job_id = register_job(&storage, rg_id, job_submission.compressed())
         .await
         .expect("register should succeed");
 
@@ -251,8 +247,7 @@ async fn test_get_error_failed_job() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let job_id = storage
-        .register(rg_id, job_submission.compressed())
+    let job_id = register_job(&storage, rg_id, job_submission.compressed())
         .await
         .expect("register should succeed");
 
@@ -285,8 +280,7 @@ async fn test_get_error_wrong_state() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let job_id = storage
-        .register(rg_id, job_submission.compressed())
+    let job_id = register_job(&storage, rg_id, job_submission.compressed())
         .await
         .expect("register should succeed");
 
@@ -306,8 +300,7 @@ async fn test_delete_expired_terminated_jobs() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let job_id = storage
-        .register(rg_id, job_submission.compressed())
+    let job_id = register_job(&storage, rg_id, job_submission.compressed())
         .await
         .expect("register should succeed");
 
@@ -579,8 +572,7 @@ async fn test_delete_expired_terminated_jobs_no_match() {
     let (graph, task_graph_input) = single_task_graph();
     let job_submission = create_validated_submission(graph, task_graph_input);
 
-    let job_id = storage
-        .register(rg_id, job_submission.compressed())
+    let job_id = register_job(&storage, rg_id, job_submission.compressed())
         .await
         .expect("register should succeed");
 

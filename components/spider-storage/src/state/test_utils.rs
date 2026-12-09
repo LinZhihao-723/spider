@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -49,6 +50,8 @@ use crate::db::DbStorage;
 use crate::db::ExecutionManagerLivenessManagement;
 use crate::db::ExternalJobOrchestration;
 use crate::db::InternalJobOrchestration;
+use crate::db::JobIdRange;
+use crate::db::JobIdRangeReservation;
 use crate::db::RecoverableJobContext;
 use crate::db::ResourceGroupManagement;
 use crate::db::SchedulerRegistrationManagement;
@@ -76,7 +79,7 @@ pub const MOCK_MAX_CHILD_SIZE: u64 = 64 * 1024;
 /// The maximum statement payload that [`MockDbConnector`] reports.
 pub const MOCK_MAX_STATEMENT_PAYLOAD: u64 = 4 * 1024 * 1024;
 
-/// The first job ID that [`MockDbConnector`] allocates, above the small fixed IDs that tests use.
+/// The first job ID that [`MockDbConnector`] reserves, above the small fixed IDs that tests use.
 pub const MOCK_FIRST_JOB_ID: u64 = 1_000_000;
 
 pub type TestJcb = SharedJobControlBlock<MockInboundQueueSender, MockTaskInstancePoolConnector>;
@@ -129,15 +132,16 @@ pub struct MockDbConnector {
     /// The resource group of every inserted child job.
     pub child_owner_ids: Arc<DashMap<JobId, ResourceGroupId>>,
 
+    /// The first job ID of the next reserved range.
     pub next_job_id: Arc<AtomicU64>,
+
+    /// The errors that the next job ID range reservations return, in order, before they reserve
+    /// anything.
+    pub injected_reservation_errors: Arc<Mutex<VecDeque<DbError>>>,
 
     /// The errors that the next tree transitions return, in order, before they check or write
     /// anything.
     pub injected_transition_errors: Arc<Mutex<VecDeque<DbError>>>,
-
-    /// The numbers of child IDs that the next successful tree transitions return, in order, in
-    /// place of one per insertion.
-    pub injected_child_id_counts: Arc<Mutex<VecDeque<usize>>>,
 
     /// The errors that the next reads of a job's state and parent return, in order, before they
     /// read anything.
@@ -156,11 +160,35 @@ pub struct MockDbConnector {
 }
 
 impl MockDbConnector {
-    /// # Returns
+    /// Makes the next job ID range reservation return `error` before it reserves anything.
     ///
-    /// A job ID larger than every job ID allocated before.
-    fn allocate_job_id(&self) -> JobId {
-        JobId::from(self.next_job_id.fetch_add(1, Ordering::Relaxed))
+    /// # Panics
+    ///
+    /// Panics if the mutex of the injected errors is poisoned.
+    pub fn inject_reservation_error(&self, error: DbError) {
+        self.injected_reservation_errors
+            .lock()
+            .expect("the injected reservation errors' mutex should not be poisoned")
+            .push_back(error);
+    }
+
+    /// Inserts a job row as `job_id` in `state`.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if a job with the ID `job_id` exists already.
+    fn insert_job(&self, job_id: JobId, state: JobState) -> Result<(), DbError> {
+        match self.states.entry(job_id) {
+            Entry::Occupied(_) => Err(DbError::CorruptedDbState(format!(
+                "job `{job_id}` was handed out twice"
+            ))),
+            Entry::Vacant(entry) => {
+                entry.insert(state);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -168,12 +196,11 @@ impl MockDbConnector {
 impl ExternalJobOrchestration for MockDbConnector {
     async fn register(
         &self,
+        job_id: JobId,
         _resource_group_id: ResourceGroupId,
         _compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError> {
-        let job_id = self.allocate_job_id();
-        self.states.insert(job_id, JobState::Ready);
-        Ok(job_id)
+    ) -> Result<(), DbError> {
+        self.insert_job(job_id, JobState::Ready)
     }
 
     async fn get_state(&self, job_id: JobId) -> Result<JobState, DbError> {
@@ -215,11 +242,24 @@ impl ExternalJobOrchestration for MockDbConnector {
 }
 
 #[async_trait::async_trait]
+impl JobIdRangeReservation for MockDbConnector {
+    async fn reserve_job_id_range(&self, num_ids: NonZeroU64) -> Result<JobIdRange, DbError> {
+        let injected_error = self
+            .injected_reservation_errors
+            .lock()
+            .expect("the injected reservation errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            return Err(error);
+        }
+        let first = self.next_job_id.fetch_add(num_ids.get(), Ordering::Relaxed);
+        JobIdRange::new(JobId::from(first), num_ids)
+    }
+}
+
+#[async_trait::async_trait]
 impl InternalJobOrchestration for MockDbConnector {
-    async fn apply_tree_transition(
-        &self,
-        transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError> {
+    async fn apply_tree_transition(&self, transition: TreeTransition<'_>) -> Result<(), DbError> {
         let injected_error = self
             .injected_transition_errors
             .lock()
@@ -272,28 +312,14 @@ impl InternalJobOrchestration for MockDbConnector {
                 self.errors.insert(update.job_id, error_message);
             }
         }
-        let mut child_ids: Vec<JobId> = transition
-            .child_insertions
-            .iter()
-            .map(|insertion| {
-                let child_id = self.allocate_job_id();
-                self.states.insert(child_id, JobState::Running);
-                self.parents.insert(child_id, insertion.parent_id);
-                self.roots.insert(child_id, insertion.root_id);
-                self.child_owner_ids
-                    .insert(child_id, insertion.resource_group_id);
-                child_id
-            })
-            .collect();
-        let injected_child_id_count = self
-            .injected_child_id_counts
-            .lock()
-            .expect("the injected child ID counts' mutex should not be poisoned")
-            .pop_front();
-        if let Some(child_id_count) = injected_child_id_count {
-            child_ids.resize_with(child_id_count, || self.allocate_job_id());
+        for insertion in &transition.child_insertions {
+            self.insert_job(insertion.id, JobState::Running)?;
+            self.parents.insert(insertion.id, insertion.parent_id);
+            self.roots.insert(insertion.id, insertion.root_id);
+            self.child_owner_ids
+                .insert(insertion.id, insertion.resource_group_id);
         }
-        Ok(child_ids)
+        Ok(())
     }
 
     fn max_statement_payload(&self) -> u64 {
@@ -510,8 +536,8 @@ impl Default for MockDbConnector {
             roots: Arc::new(DashMap::new()),
             child_owner_ids: Arc::new(DashMap::new()),
             next_job_id: Arc::new(AtomicU64::new(MOCK_FIRST_JOB_ID)),
+            injected_reservation_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_transition_errors: Arc::new(Mutex::new(VecDeque::new())),
-            injected_child_id_counts: Arc::new(Mutex::new(VecDeque::new())),
             injected_state_and_parent_errors: Arc::new(Mutex::new(VecDeque::new())),
             recoverable_jobs: Arc::new(Mutex::new(Vec::new())),
             resource_groups: Arc::new(DashMap::new()),

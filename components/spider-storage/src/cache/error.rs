@@ -77,6 +77,12 @@ pub enum InternalError {
     #[error("the round's event that registers the children of job {0:?} differs from its plan")]
     RegistrationMismatch(JobId),
 
+    #[error("the round allocated {num_child_ids} child job IDs for {num_children} children")]
+    ChildIdCountMismatch {
+        num_child_ids: usize,
+        num_children: usize,
+    },
+
     #[error("the round's plan has {num_outcomes} outcomes for {num_events} events")]
     RoundOutcomeCountMismatch {
         num_outcomes: usize,
@@ -148,6 +154,9 @@ pub enum InternalError {
 
     #[error("invalid job cache GC config: {0}")]
     JobCacheGcInvalidConfig(&'static str),
+
+    #[error("invalid job ID allocator config: {0}")]
+    JobIdAllocatorInvalidConfig(&'static str),
 
     #[error("inbound queue channel is closed")]
     InboundQueueChannelClosed,

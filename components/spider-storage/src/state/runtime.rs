@@ -16,6 +16,7 @@ use crate::inbound_queue::InboundQueueSenderHandle;
 use crate::inbound_queue::create_inbound_queue;
 use crate::state::JobCache;
 use crate::state::JobCacheGcConfig;
+use crate::state::JobIdAllocatorConfig;
 use crate::state::ServiceState;
 use crate::state::ServiceStateParams;
 use crate::state::StorageServerError;
@@ -35,6 +36,8 @@ pub struct RuntimeConfig {
     pub task_instance_pool: TaskInstancePoolConfig,
     #[serde(default)]
     pub job_cache_gc: JobCacheGcConfig,
+    #[serde(default)]
+    pub job_id_allocator: JobIdAllocatorConfig,
 }
 
 /// Runtime state for the storage service.
@@ -191,6 +194,7 @@ pub async fn create_runtime(
 /// * [`MariaDbStorageConnector::connect`]'s errors.
 /// * [`recover_trees`]'s errors.
 /// * [`ServiceState::recover`]'s errors.
+/// * [`JobIdAllocator::prefetch`](crate::state::JobIdAllocator::prefetch)'s errors.
 /// * [`create_task_instance_pool`]'s errors, as [`CacheError`].
 /// * [`create_job_cache_gc`]'s errors, as [`CacheError`].
 pub async fn create_runtime_with_hooks(
@@ -236,12 +240,14 @@ pub async fn create_runtime_with_hooks(
             inbound_queue_receiver,
             task_instance_pool_connector,
             job_cache_gc_handle,
+            job_id_allocator_config: config.job_id_allocator,
             shutdown_handle: shutdown_handle.clone(),
             hooks,
         },
         recovered_trees,
     )
     .await?;
+    service_state.job_id_allocator().prefetch().await?;
 
     Ok(Runtime {
         task_tracker: service_state.task_tracker().clone(),
@@ -299,6 +305,7 @@ mod tests {
             inbound_queue_receiver: receiver,
             task_instance_pool_connector: MockTaskInstancePoolConnector,
             job_cache_gc_handle,
+            job_id_allocator_config: JobIdAllocatorConfig::default(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
         });

@@ -1043,6 +1043,7 @@ mod tests {
     use crate::job_submission::compress_task_graph;
     use crate::state::JobCache;
     use crate::state::JobCacheGcHandle;
+    use crate::state::JobIdAllocatorConfig;
     use crate::state::ServiceState;
     use crate::state::ServiceStateParams;
     use crate::state::StorageServerError;
@@ -1235,6 +1236,7 @@ mod tests {
             inbound_queue_receiver: inbound_queue_receiver_handle,
             task_instance_pool_connector: MockTaskInstancePoolConnector,
             job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+            job_id_allocator_config: JobIdAllocatorConfig::default(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
         });

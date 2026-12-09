@@ -30,6 +30,8 @@ use crate::inbound_queue::InboundQueueSender;
 use crate::job_submission::create_validated_submission;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobIdAllocator;
+use crate::state::JobIdAllocatorConfig;
 use crate::state::test_utils::MockDbConnector;
 use crate::state::test_utils::MockTaskInstancePoolConnector;
 use crate::state::test_utils::create_test_task_graph_input;
@@ -125,6 +127,11 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
                 db: db.clone(),
                 job_cache: job_cache.clone(),
                 job_cache_gc_handle: JobCacheGcHandle::new(gc_sender),
+                job_id_allocator: JobIdAllocator::new(
+                    db.clone(),
+                    JobIdAllocatorConfig::default(),
+                    task_tracker.clone(),
+                ),
                 inbound_queue_sender,
                 shutdown_handle: shutdown_handle.clone(),
                 hooks: hooks.clone(),
@@ -173,20 +180,6 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
             .lock()
             .expect("the injected transition errors' mutex should not be poisoned")
             .push_back(error);
-    }
-
-    /// Makes the next successful tree transition of the mock database return `child_id_count` child
-    /// IDs in place of one per insertion.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the mutex of the injected child ID counts is poisoned.
-    pub(super) fn inject_child_id_count(&self, child_id_count: usize) {
-        self.db
-            .injected_child_id_counts
-            .lock()
-            .expect("the injected child ID counts' mutex should not be poisoned")
-            .push_back(child_id_count);
     }
 
     /// Checks that `child_id` is a running child of `parent_id` at `depth`, both in the job cache

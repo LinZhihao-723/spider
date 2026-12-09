@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
@@ -9,6 +10,7 @@ use spider_storage::db::ChildJobInsertion;
 use spider_storage::db::DbError;
 use spider_storage::db::ExternalJobOrchestration;
 use spider_storage::db::InternalJobOrchestration;
+use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::JobLineage;
 use spider_storage::db::JobStateUpdate;
 use spider_storage::db::MariaDbStorageConnector;
@@ -19,6 +21,7 @@ use sqlx::Row;
 use super::mariadb_infra::IsolatedTestDb;
 use super::mariadb_infra::create_raw_pool;
 use super::mariadb_infra::create_test_resource_group;
+use super::mariadb_infra::register_job;
 use super::task_graph_builder::build_flat_task_graph;
 use super::task_graph_builder::create_validated_submission;
 use super::task_graph_builder::incompressible;
@@ -238,7 +241,7 @@ async fn only_terminal_states_set_the_end_timestamp() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn child_insertions_return_their_ids_in_order_across_chunks() -> anyhow::Result<()> {
+async fn child_insertions_are_written_under_their_ids_across_chunks() -> anyhow::Result<()> {
     const NUM_CHILDREN: usize = 1_200;
 
     let isolated_test_db = IsolatedTestDb::create().await;
@@ -256,8 +259,9 @@ async fn child_insertions_return_their_ids_in_order_across_chunks() -> anyhow::R
     let job_submissions: Vec<_> = (0..NUM_CHILDREN)
         .map(|index| submission_with_input(&index.to_le_bytes()))
         .collect();
+    let child_ids = reserve_job_ids(&storage, NUM_CHILDREN).await?;
 
-    let child_ids = storage
+    storage
         .apply_tree_transition(TreeTransition {
             updates: updates(
                 &[parent_id],
@@ -266,7 +270,9 @@ async fn child_insertions_return_their_ids_in_order_across_chunks() -> anyhow::R
             ),
             child_insertions: job_submissions
                 .iter()
-                .map(|job_submission| ChildJobInsertion {
+                .zip(&child_ids)
+                .map(|(job_submission, &id)| ChildJobInsertion {
+                    id,
                     parent_id,
                     root_id: parent_id,
                     depth: 1,
@@ -323,14 +329,10 @@ async fn child_insertions_return_their_ids_in_order_across_chunks() -> anyhow::R
         );
     }
     assert_eq!(
-        storage.get_state(parent_id).await?,
-        JobState::BlockingOnChildren
-    );
-    assert_eq!(
         storage.get_state_and_parent(parent_id).await?,
         (JobState::BlockingOnChildren, None)
     );
-    for child_id in child_ids {
+    for &child_id in &child_ids {
         assert_eq!(
             storage.get_state_and_parent(child_id).await?,
             (JobState::Running, Some(parent_id))
@@ -360,7 +362,8 @@ async fn recoverable_jobs_carry_their_tree_and_child_rows_are_counted_by_state_a
         })
         .await?;
     let job_submission = submission_with_input(&[1]);
-    let child_ids = storage
+    let child_ids = reserve_job_ids(&storage, 2 * NUM_PARENTS).await?;
+    storage
         .apply_tree_transition(TreeTransition {
             updates: updates(&parent_ids, JobState::Running, JobState::BlockingOnChildren)
                 .into_iter()
@@ -371,15 +374,15 @@ async fn recoverable_jobs_carry_their_tree_and_child_rows_are_counted_by_state_a
                 .collect(),
             child_insertions: parent_ids
                 .iter()
-                .flat_map(|parent_id| {
-                    let child_insertion = ChildJobInsertion {
-                        parent_id: *parent_id,
-                        root_id: *parent_id,
-                        depth: 1,
-                        resource_group_id,
-                        compressed_job_submission: job_submission.compressed(),
-                    };
-                    [child_insertion.clone(), child_insertion]
+                .flat_map(|parent_id| [*parent_id; 2])
+                .zip(&child_ids)
+                .map(|(parent_id, &id)| ChildJobInsertion {
+                    id,
+                    parent_id,
+                    root_id: parent_id,
+                    depth: 1,
+                    resource_group_id,
+                    compressed_job_submission: job_submission.compressed(),
                 })
                 .collect(),
         })
@@ -470,25 +473,32 @@ async fn a_grandchild_carries_its_parent_root_and_depth_and_a_childs_children_ar
             .collect()
     };
     let job_submission = submission_with_input(&[1]);
-    let child_insertion = |parent_id, depth| ChildJobInsertion {
+    let child_insertion = |id, parent_id, depth| ChildJobInsertion {
+        id,
         parent_id,
         root_id,
         depth,
         resource_group_id,
         compressed_job_submission: job_submission.compressed(),
     };
-    let child_ids = storage
+    let child_ids = reserve_job_ids(&storage, 2).await?;
+    storage
         .apply_tree_transition(TreeTransition {
             updates: blocking_updates(&[root_id]),
-            child_insertions: vec![child_insertion(root_id, 1); 2],
+            child_insertions: child_ids
+                .iter()
+                .map(|&id| child_insertion(id, root_id, 1))
+                .collect(),
         })
         .await?;
-    let grandchild_ids = storage
+    let grandchild_ids = reserve_job_ids(&storage, 4).await?;
+    storage
         .apply_tree_transition(TreeTransition {
             updates: blocking_updates(&child_ids),
             child_insertions: [child_ids[0], child_ids[0], child_ids[0], child_ids[1]]
                 .into_iter()
-                .map(|parent_id| child_insertion(parent_id, 2))
+                .zip(&grandchild_ids)
+                .map(|(parent_id, &id)| child_insertion(id, parent_id, 2))
                 .collect(),
         })
         .await?;
@@ -559,6 +569,7 @@ async fn a_child_insertion_over_the_row_payload_is_too_large_and_writes_nothing(
     let fitting = submission_with_input(b"fits");
     let oversized = submission_with_input(&incompressible(max_allowed_packet + 1));
     let oversized_size = oversized.compressed().size();
+    let child_ids = reserve_job_ids(&storage, 2).await?;
     assert!(
         oversized_size > max_allowed_packet,
         "the oversized child should not compress below the packet size"
@@ -573,7 +584,9 @@ async fn a_child_insertion_over_the_row_payload_is_too_large_and_writes_nothing(
             ),
             child_insertions: [&fitting, &oversized]
                 .into_iter()
-                .map(|job_submission| ChildJobInsertion {
+                .zip(&child_ids)
+                .map(|(job_submission, &id)| ChildJobInsertion {
+                    id,
                     parent_id,
                     root_id: parent_id,
                     depth: 1,
@@ -624,13 +637,33 @@ async fn register_jobs(
     let mut job_ids = Vec::with_capacity(num_jobs);
     for _ in 0..num_jobs {
         job_ids.push(
-            storage
-                .register(resource_group_id, submission.compressed())
+            register_job(storage, resource_group_id, submission.compressed())
                 .await
                 .expect("register should succeed"),
         );
     }
     job_ids
+}
+
+/// Reserves `num_ids` job IDs through `storage`.
+///
+/// # Returns
+///
+/// The reserved IDs in increasing order on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`JobIdRangeReservation::reserve_job_id_range`]'s errors.
+async fn reserve_job_ids(
+    storage: &MariaDbStorageConnector,
+    num_ids: usize,
+) -> Result<Vec<JobId>, DbError> {
+    let num_ids = NonZeroU64::new(u64::try_from(num_ids).expect("a `usize` should fit in a `u64`"))
+        .expect("at least one ID should be reserved");
+    let first = storage.reserve_job_id_range(num_ids).await?.first().get();
+    Ok((first..first + num_ids.get()).map(JobId::from).collect())
 }
 
 /// # Returns

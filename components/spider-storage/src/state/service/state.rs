@@ -47,6 +47,8 @@ use crate::partial_mutation::PartialMutationGuard;
 use crate::state::CommitterEnv;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobIdAllocator;
+use crate::state::JobIdAllocatorConfig;
 use crate::state::StorageServerError;
 use crate::state::recovery::RecoveredJobTree;
 use crate::state::spawn_committer;
@@ -77,6 +79,7 @@ pub struct ServiceStateParams<
     pub inbound_queue_receiver: InboundQueueReceiverHandle,
     pub task_instance_pool_connector: TaskInstancePoolConnectorType,
     pub job_cache_gc_handle: JobCacheGcHandle,
+    pub job_id_allocator_config: JobIdAllocatorConfig,
     pub shutdown_handle: ShutdownHandle,
     pub hooks: TestHooks,
 }
@@ -130,14 +133,21 @@ impl<
             inbound_queue_receiver,
             task_instance_pool_connector,
             job_cache_gc_handle,
+            job_id_allocator_config,
             shutdown_handle,
             hooks,
         } = params;
         hooks.register_runtime(&shutdown_handle);
+        let task_tracker = TaskTracker::new();
         let committer_env = Arc::new(CommitterEnv {
             db: db.clone(),
             job_cache: job_cache.clone(),
             job_cache_gc_handle,
+            job_id_allocator: JobIdAllocator::new(
+                db.clone(),
+                job_id_allocator_config,
+                task_tracker.clone(),
+            ),
             inbound_queue_sender: inbound_queue_sender.clone(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: hooks.clone(),
@@ -153,7 +163,7 @@ impl<
                 committer_env,
                 has_previous_scheduler_connection: tokio::sync::Mutex::new(false),
                 shutdown_handle,
-                task_tracker: TaskTracker::new(),
+                task_tracker,
                 hooks,
             }),
         }
@@ -167,8 +177,8 @@ impl<
         self.inner.session_id
     }
 
-    /// Registers a job in the database, inserts its control block into the cache and spawns its
-    /// tree's committer.
+    /// Allocates a job ID, registers the job under it in the database, inserts its control block
+    /// into the cache and spawns its tree's committer.
     ///
     /// # Returns
     ///
@@ -179,6 +189,7 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::spawn_body`]'s errors.
+    /// * [`JobIdAllocator::allocate_one`]'s errors.
     /// * [`ExternalJobOrchestration::register`]'s errors.
     /// * [`SharedJobControlBlock::create`]'s errors.
     /// * [`Self::insert_tree`]'s errors.
@@ -200,8 +211,13 @@ impl<
         self.spawn_body(async move {
             let job_id = this
                 .inner
+                .committer_env
+                .job_id_allocator
+                .allocate_one()
+                .await?;
+            this.inner
                 .db
-                .register(resource_group_id, job_submission.compressed())
+                .register(job_id, resource_group_id, job_submission.compressed())
                 .await?;
 
             let partial_mutation_guard =
@@ -973,10 +989,18 @@ impl<
 
     /// # Returns
     ///
-    /// The tracker of the service's spawned handler bodies.
+    /// The tracker of the service's spawned handler bodies, tree committers and job ID range
+    /// reservations.
     #[must_use]
     pub(crate) fn task_tracker(&self) -> &TaskTracker {
         &self.inner.task_tracker
+    }
+
+    /// # Returns
+    ///
+    /// The allocator of the service's job IDs.
+    pub(crate) fn job_id_allocator(&self) -> &JobIdAllocator<DbConnectorType> {
+        &self.inner.committer_env.job_id_allocator
     }
 
     /// Inserts `root`, the root job of a new one-job tree, into the cache, and spawns into the

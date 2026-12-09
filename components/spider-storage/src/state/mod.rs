@@ -1,6 +1,7 @@
 pub mod error;
 pub mod job_cache;
 pub mod job_cache_gc;
+pub mod job_id_allocator;
 mod recovery;
 pub mod runtime;
 pub mod service;
@@ -11,6 +12,8 @@ pub use job_cache::JobCache;
 pub use job_cache_gc::JobCacheGcConfig;
 pub use job_cache_gc::JobCacheGcHandle;
 pub use job_cache_gc::create_job_cache_gc;
+pub use job_id_allocator::JobIdAllocator;
+pub use job_id_allocator::JobIdAllocatorConfig;
 pub use runtime::Runtime;
 pub use runtime::create_runtime;
 pub use runtime::create_runtime_with_hooks;

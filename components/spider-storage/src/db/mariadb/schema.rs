@@ -12,6 +12,7 @@ pub(super) const EXECUTION_MANAGERS_TABLE_NAME: &str = "execution_managers";
 pub(super) const SCHEDULERS_TABLE_NAME: &str = "schedulers";
 pub(super) const SESSIONS_TABLE_NAME: &str = "sessions";
 pub(super) const STORAGE_FENCE_TABLE_NAME: &str = "storage_fence";
+pub(super) const JOB_ID_ALLOCATOR_TABLE_NAME: &str = "job_id_allocator";
 
 /// The Rust type of the jobs table's `depth` column.
 pub(super) type DepthColumn = u16;
@@ -39,6 +40,9 @@ pub(super) async fn create_tables(pool: &MySqlPool) -> Result<(), DbError> {
         .execute(pool)
         .await?;
     sqlx::query(storage_fence_creation_query())
+        .execute(pool)
+        .await?;
+    sqlx::query(job_id_allocator_creation_query())
         .execute(pool)
         .await?;
     Ok(())
@@ -150,6 +154,19 @@ const fn storage_fence_creation_query() -> &'static str {
 CREATE TABLE IF NOT EXISTS `{STORAGE_FENCE_TABLE_NAME}` (
   `id` BIGINT UNSIGNED NOT NULL,
   `session_id` BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (`id`)
+);"
+    )
+}
+
+/// The one row of the job ID counter, which counts the IDs of the one `jobs` table.
+#[must_use]
+const fn job_id_allocator_creation_query() -> &'static str {
+    formatcp!(
+        r"
+CREATE TABLE IF NOT EXISTS `{JOB_ID_ALLOCATOR_TABLE_NAME}` (
+  `id` TINYINT UNSIGNED NOT NULL,
+  `next_id` BIGINT UNSIGNED NOT NULL,
   PRIMARY KEY (`id`)
 );"
     )

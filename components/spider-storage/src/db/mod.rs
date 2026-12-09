@@ -3,6 +3,7 @@ mod mariadb;
 mod protocol;
 
 pub use error::DbError;
+pub use error::JobIdReservationError;
 pub use mariadb::MariaDbStorageConnector;
 pub use protocol::ChildJobInsertion;
 pub use protocol::ChildStateCount;
@@ -10,6 +11,8 @@ pub use protocol::DbStorage;
 pub use protocol::ExecutionManagerLivenessManagement;
 pub use protocol::ExternalJobOrchestration;
 pub use protocol::InternalJobOrchestration;
+pub use protocol::JobIdRange;
+pub use protocol::JobIdRangeReservation;
 pub use protocol::JobLineage;
 pub use protocol::JobStateUpdate;
 pub use protocol::RecoverableJobContext;

@@ -14,6 +14,7 @@ use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::SELECT_MAX_ALLOWED_PACKET_QUERY;
 use crate::db::mariadb::fence::FencePredicate;
 use crate::db::mariadb::mysql_error::is_connection_loss;
+use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::mysql_error::is_payload_rejection;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
@@ -21,12 +22,7 @@ use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
 
 impl MariaDbStorageConnector {
     /// Atomically writes job state updates guarded by their expected states and this connector's
-    /// session fence, then inserts the transition's child jobs.
-    ///
-    /// # Returns
-    ///
-    /// The IDs of the inserted child jobs, in the order of `transition.child_insertions`, on
-    /// success.
+    /// session fence, then inserts the transition's child jobs under their allocated IDs.
     ///
     /// # Errors
     ///
@@ -43,12 +39,13 @@ impl MariaDbStorageConnector {
     /// * [`insert_child_job_rows`]'s errors, which [`Self::classify_child_insertion_failure`] maps:
     ///   a [`DbError::Sql`] into [`DbError::PayloadRejected`] if the database rejects a child
     ///   insertion's payload as too large, or if the connection breaks during a child insertion
-    ///   whose payload exceeds the database's current `max_allowed_packet`, and into
+    ///   whose payload exceeds the database's current `max_allowed_packet`, into
+    ///   [`DbError::CorruptedDbState`] if a child's ID is the ID of an existing job, and into
     ///   [`DbError::Sql`] otherwise. [`DbError::CorruptedDbState`] is forwarded unchanged.
     pub(super) async fn write_tree_transition(
         &self,
         transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError> {
+    ) -> Result<(), DbError> {
         let statements = UpdateStatement::group(
             transition.updates,
             self.max_statement_payload,
@@ -64,7 +61,7 @@ impl MariaDbStorageConnector {
             && statement.rows.len() == 1
         {
             self.apply_single_row_update_in_statement(statement).await?;
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let mut tx = self.pool.begin().await?;
@@ -75,29 +72,27 @@ impl MariaDbStorageConnector {
                 .await?;
             statement.ensure_every_row_matched(matched_rows)?;
         }
-        let mut child_ids = Vec::with_capacity(transition.child_insertions.len());
         for chunk in insert_chunks {
-            match insert_child_job_rows(&mut tx, chunk).await {
-                Ok(chunk_child_ids) => child_ids.extend(chunk_child_ids),
-                Err(e) => {
-                    drop(tx);
-                    return Err(self.classify_child_insertion_failure(chunk, e).await);
-                }
+            if let Err(e) = insert_child_job_rows(&mut tx, chunk).await {
+                drop(tx);
+                return Err(self.classify_child_insertion_failure(chunk, e).await);
             }
         }
         tx.commit().await?;
-        Ok(child_ids)
+        Ok(())
     }
 
-    /// Classifies `error`, the failure of inserting `chunk`, as a payload rejection or not. If the
-    /// connection broke, this re-reads the database's `max_allowed_packet` on another pooled
-    /// connection to decide whether the database rejected `chunk` as too large.
+    /// Classifies `error`, the failure of inserting `chunk`, as a payload rejection, a duplicate
+    /// job ID or neither. If the connection broke, this re-reads the database's
+    /// `max_allowed_packet` on another pooled connection to decide whether the database rejected
+    /// `chunk` as too large.
     ///
     /// # Returns
     ///
     /// * [`DbError::PayloadRejected`] wrapping `error`'s [`sqlx::Error`] if:
     ///   * The database rejected `chunk`'s payload as too large.
     ///   * The connection broke and `chunk`'s payload exceeds the re-read `max_allowed_packet`.
+    /// * [`DbError::CorruptedDbState`] if a child's ID is the ID of an existing job.
     /// * `error` unchanged otherwise, including if re-reading `max_allowed_packet` fails.
     async fn classify_child_insertion_failure(
         &self,
@@ -109,6 +104,11 @@ impl MariaDbStorageConnector {
         };
         if is_payload_rejection(&error) {
             return DbError::PayloadRejected(error);
+        }
+        if is_duplicate_entry(&error) {
+            return DbError::CorruptedDbState(format!(
+                "a child job's ID was handed out twice: {error}"
+            ));
         }
         if !is_connection_loss(&error) {
             return DbError::Sql(error);
@@ -606,31 +606,28 @@ fn exceeds_max_allowed_packet(chunk: &[ChildJobInsertion<'_>], max_allowed_packe
     payload > max_allowed_packet.saturating_sub(MAX_STATEMENT_OVERHEAD)
 }
 
-/// Inserts `chunk` as child jobs in [`JobState::Running`] with one multi-row
-/// `INSERT ... RETURNING`.
-///
-/// # Returns
-///
-/// The IDs of the inserted jobs, in the order of `chunk`, on success.
+/// Inserts `chunk` as child jobs in [`JobState::Running`], each under its ID, with one multi-row
+/// `INSERT`.
 ///
 /// # Errors
 ///
 /// ## Returned directly
 ///
-/// * [`DbError::CorruptedDbState`] if the database returns a different number of IDs than rows.
+/// * [`DbError::CorruptedDbState`] if the database inserts a different number of rows than `chunk`
+///   has.
 ///
 /// ## Forwarded from calls
 ///
-/// * [`sqlx::query::QueryScalar::fetch_all`]'s errors.
+/// * [`sqlx::query::Query::execute`]'s errors.
 /// * [`DepthColumn::try_from`]'s errors, as [`DbError::CorruptedDbState`], if an insertion's depth
 ///   doesn't fit in the `depth` column.
 async fn insert_child_job_rows(
     connection: &mut MySqlConnection,
     chunk: &[ChildJobInsertion<'_>],
-) -> Result<Vec<JobId>, DbError> {
+) -> Result<(), DbError> {
     const INSERT_PREFIX: &str = formatcp!(
-        "INSERT INTO `{table}` (`resource_group_id`, `parent_id`, `root_id`, `depth`, `state`, \
-         `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) ",
+        "INSERT INTO `{table}` (`id`, `resource_group_id`, `parent_id`, `root_id`, `depth`, \
+         `state`, `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) ",
         table = JOBS_TABLE_NAME,
     );
 
@@ -647,7 +644,8 @@ async fn insert_child_job_rows(
         .collect::<Result<Vec<_>, _>>()?;
     let mut query_builder = QueryBuilder::<MySql>::new(INSERT_PREFIX);
     query_builder.push_values(chunk.iter().zip(depths), |mut row, (insertion, depth)| {
-        row.push_bind(insertion.resource_group_id)
+        row.push_bind(insertion.id)
+            .push_bind(insertion.resource_group_id)
             .push_bind(insertion.parent_id)
             .push_bind(insertion.root_id)
             .push_bind(depth)
@@ -663,23 +661,25 @@ async fn insert_child_job_rows(
                     .compressed_serialized_job_inputs(),
             );
     });
-    query_builder.push(" RETURNING `id`;");
-    let child_ids: Vec<JobId> = query_builder
-        .build_query_scalar()
-        .fetch_all(connection)
-        .await?;
-    if child_ids.len() != chunk.len() {
+    query_builder.push(";");
+    let num_inserted_rows = query_builder
+        .build()
+        .execute(connection)
+        .await?
+        .rows_affected();
+    if usize::try_from(num_inserted_rows) != Ok(chunk.len()) {
         return Err(DbError::CorruptedDbState(format!(
-            "inserted {} child jobs, but the database returned {} IDs",
+            "inserted {} child jobs, but the database inserted {num_inserted_rows} rows",
             chunk.len(),
-            child_ids.len()
         )));
     }
-    Ok(child_ids)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use spider_core::job::JobState;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
@@ -695,6 +695,7 @@ mod tests {
     use crate::db::DbError;
     use crate::db::ExternalJobOrchestration;
     use crate::db::InternalJobOrchestration;
+    use crate::db::JobIdRangeReservation;
     use crate::db::JobStateUpdate;
     use crate::db::MariaDbStorageConnector;
     use crate::db::TreeTransition;
@@ -702,6 +703,7 @@ mod tests {
     use crate::mariadb_test_infra::IsolatedTestDb;
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
+    use crate::mariadb_test_infra::register_job;
     use crate::state::test_utils::create_test_incompressible_prepared_child;
     use crate::state::test_utils::create_test_prepared_child;
 
@@ -896,6 +898,7 @@ mod tests {
         let size = child.submission().size();
         let insertions: Vec<_> = (1..=2)
             .map(|parent_id| ChildJobInsertion {
+                id: JobId::from(parent_id + 2),
                 parent_id: JobId::from(parent_id),
                 root_id: JobId::from(1),
                 depth: 1,
@@ -930,6 +933,7 @@ mod tests {
         let size = child.submission().size();
         let chunk: Vec<_> = (1..=2)
             .map(|parent_id| ChildJobInsertion {
+                id: JobId::from(parent_id + 2),
                 parent_id: JobId::from(parent_id),
                 root_id: JobId::from(1),
                 depth: 1,
@@ -966,9 +970,7 @@ mod tests {
         let raw_pool = create_raw_pool(&config).await;
         let resource_group_id = create_test_resource_group(&storage).await;
         let parent = create_test_prepared_child(0).await;
-        let parent_id = storage
-            .register(resource_group_id, parent.submission())
-            .await?;
+        let parent_id = register_job(&storage, resource_group_id, parent.submission()).await?;
         storage
             .apply_tree_transition(TreeTransition {
                 updates: vec![JobStateUpdate::new(
@@ -994,6 +996,7 @@ mod tests {
                     JobState::BlockingOnChildren,
                 )],
                 child_insertions: vec![ChildJobInsertion {
+                    id: storage.reserve_job_id_range(NonZeroU64::MIN).await?.first(),
                     parent_id,
                     root_id: parent_id,
                     depth: 1,
@@ -1023,6 +1026,7 @@ mod tests {
 mod fence_tests {
     //! Checks in-statement fencing against concurrent fence bumps and older transaction snapshots.
 
+    use std::num::NonZeroU64;
     use std::time::Duration;
 
     use spider_core::job::JobState;
@@ -1043,6 +1047,7 @@ mod fence_tests {
     use crate::db::DbError;
     use crate::db::ExternalJobOrchestration;
     use crate::db::InternalJobOrchestration;
+    use crate::db::JobIdRangeReservation;
     use crate::db::JobStateUpdate;
     use crate::db::MariaDbStorageConnector;
     use crate::db::SessionManagement;
@@ -1053,6 +1058,7 @@ mod fence_tests {
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
     use crate::mariadb_test_infra::has_mysql_error_number;
+    use crate::mariadb_test_infra::register_job;
     use crate::mariadb_test_infra::test_fence_id;
     use crate::mariadb_test_infra::wait_for_queued_fence_bump;
 
@@ -1076,7 +1082,7 @@ mod fence_tests {
             for has_outputs in [false, true] {
                 let holder = connect(&config).await;
                 let rg_id = create_test_resource_group(&holder).await;
-                let job_id = holder.register(rg_id, job_submission.compressed()).await?;
+                let job_id = register_job(&holder, rg_id, job_submission.compressed()).await?;
                 let update = if has_outputs {
                     holder
                         .apply_tree_transition(TreeTransition {
@@ -1132,7 +1138,7 @@ mod fence_tests {
             ] {
                 let holder = connect(&config).await;
                 let rg_id = create_test_resource_group(&holder).await;
-                let job_id = holder.register(rg_id, job_submission.compressed()).await?;
+                let job_id = register_job(&holder, rg_id, job_submission.compressed()).await?;
                 let initial_state = if write == StaleWrite::SucceedWithOutputs {
                     holder
                         .apply_tree_transition(TreeTransition {
@@ -1159,39 +1165,32 @@ mod fence_tests {
                 )
                 .await?;
                 let newer = connect(&config).await;
+                let new_job_id = newer.reserve_job_id_range(NonZeroU64::MIN).await?.first();
 
                 let result = match write {
                     StaleWrite::Register => holder
-                        .fenced_register_query(rg_id, job_submission.compressed())
+                        .fenced_register_query(new_job_id, rg_id, job_submission.compressed())
                         .execute(&mut *raw_connection)
                         .await
                         .map(|result| result.rows_affected())
                         .map_err(DbError::from),
-                    StaleWrite::Start => {
-                        holder
-                            .execute_update_statement(
-                                &mut raw_connection,
-                                &single_row_statement(JobStateUpdate::new(
+                    StaleWrite::Start | StaleWrite::SucceedWithOutputs => {
+                        let update = if write == StaleWrite::Start {
+                            JobStateUpdate::new(job_id, JobState::Ready, JobState::Running)
+                        } else {
+                            JobStateUpdate {
+                                outputs: Some(vec![b"outputs".to_vec()]),
+                                ..JobStateUpdate::new(
                                     job_id,
-                                    JobState::Ready,
                                     JobState::Running,
-                                )),
-                                true,
-                            )
-                            .await
-                    }
-                    StaleWrite::SucceedWithOutputs => {
+                                    JobState::Succeeded,
+                                )
+                            }
+                        };
                         holder
                             .execute_update_statement(
                                 &mut raw_connection,
-                                &single_row_statement(JobStateUpdate {
-                                    outputs: Some(vec![b"outputs".to_vec()]),
-                                    ..JobStateUpdate::new(
-                                        job_id,
-                                        JobState::Running,
-                                        JobState::Succeeded,
-                                    )
-                                }),
+                                &single_row_statement(update),
                                 true,
                             )
                             .await

@@ -1,4 +1,6 @@
 use std::fmt::Display;
+use std::sync::Arc;
+use std::time::Duration;
 
 use spider_core::job::JobState;
 use spider_core::types::id::ExecutionManagerId;
@@ -80,6 +82,9 @@ pub enum DbError {
         limit: u64,
     },
 
+    #[error("job ID range reservation failed: {0}")]
+    JobIdReservationFailed(#[source] JobIdReservationError),
+
     #[error(transparent)]
     Sql(#[from] sqlx::error::Error),
 }
@@ -108,6 +113,20 @@ impl DbError {
     ) -> Self {
         Self::ValueDeserializationFailure(Box::new(e))
     }
+}
+
+/// The failure of a job ID range reservation that every job ID allocation waiting for the
+/// reservation shares.
+#[derive(thiserror::Error, Debug, Clone)]
+pub enum JobIdReservationError {
+    #[error(transparent)]
+    Db(Arc<DbError>),
+
+    #[error("the reservation timed out after {0:?}")]
+    TimedOut(Duration),
+
+    #[error("the reservation ended without a result")]
+    Abandoned,
 }
 
 #[derive(Debug)]

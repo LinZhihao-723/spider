@@ -8,6 +8,7 @@ mod task_graph_builder;
 mod fence_test;
 mod handler_drop_test;
 mod jcb_test;
+mod job_id_allocator_test;
 mod job_transition_test;
 mod job_tree_cancel_test;
 mod job_tree_completion_test;

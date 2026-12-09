@@ -24,6 +24,7 @@ use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::mysql_error::MYSQL_ER_BAD_NULL_ERROR;
 use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
+use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
@@ -42,22 +43,25 @@ impl MariaDbStorageConnector {
     ///
     /// # Returns
     ///
-    /// The insert, bound to register `compressed_job_submission` in `resource_group_id` while the
-    /// fence row holds this connector's session.
+    /// The insert that registers `compressed_job_submission` as `job_id` in `resource_group_id`
+    /// while the fence row holds this connector's session.
     pub(super) fn fenced_register_query<'submission_lifetime>(
         &self,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &'submission_lifetime ValidatedCompressedJobSubmission,
     ) -> Query<'submission_lifetime, MySql, MySqlArguments> {
         const QUERY: &str = formatcp!(
-            "INSERT INTO `{jobs_table}` (`resource_group_id`, `compressed_serialized_task_graph`, \
-             `compressed_serialized_job_inputs`) VALUES ((SELECT ? FROM `{fence_table}` WHERE \
-             `id` = ? AND `session_id` = ? LOCK IN SHARE MODE), ?, ?);",
+            "INSERT INTO `{jobs_table}` (`id`, `resource_group_id`, \
+             `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) VALUES (?, \
+             (SELECT ? FROM `{fence_table}` WHERE `id` = ? AND `session_id` = ? LOCK IN SHARE \
+             MODE), ?, ?);",
             jobs_table = JOBS_TABLE_NAME,
             fence_table = STORAGE_FENCE_TABLE_NAME,
         );
 
         sqlx::query(QUERY)
+            .bind(job_id)
             .bind(resource_group_id)
             .bind(self.fence_id)
             .bind(self.session_id)
@@ -65,38 +69,36 @@ impl MariaDbStorageConnector {
             .bind(compressed_job_submission.compressed_serialized_job_inputs())
     }
 
-    /// Registers `compressed_job_submission` in `resource_group_id` with the fence in the `jobs`
-    /// insert.
-    ///
-    /// # Returns
-    ///
-    /// The ID of the inserted job on success.
+    /// Registers `compressed_job_submission` as `job_id` in `resource_group_id` with the fence in
+    /// the `jobs` insert.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`DbError::CorruptedDbState`] if the insert is fenced off while the fence still holds this
-    ///   connector's session.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The insert is fenced off while the fence still holds this connector's session.
+    ///   * A job with the ID `job_id` exists already.
     /// * [`DbError::ResourceGroupNotFound`] if `resource_group_id` does not exist.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`Self::probe_fence`]'s errors.
     /// * [`sqlx::query::Query::execute`]'s errors, as [`DbError::Sql`], for any error other than
-    ///   the two above.
+    ///   the ones above.
     async fn insert_job_with_fence(
         &self,
         connection: &mut MySqlConnection,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError> {
+    ) -> Result<(), DbError> {
         match self
-            .fenced_register_query(resource_group_id, compressed_job_submission)
+            .fenced_register_query(job_id, resource_group_id, compressed_job_submission)
             .execute(&mut *connection)
             .await
         {
-            Ok(result) => Ok(JobId::from(result.last_insert_id())),
+            Ok(_) => Ok(()),
             Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_BAD_NULL_ERROR]) => {
                 self.probe_fence(connection).await?;
                 Err(DbError::CorruptedDbState(
@@ -106,6 +108,9 @@ impl MariaDbStorageConnector {
             Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_FK_CONSTRAINT]) => {
                 Err(DbError::ResourceGroupNotFound(resource_group_id))
             }
+            Err(e) if is_duplicate_entry(&e) => Err(DbError::CorruptedDbState(format!(
+                "job `{job_id}` was handed out twice: {e}"
+            ))),
             Err(e) => Err(e.into()),
         }
     }
@@ -115,12 +120,14 @@ impl MariaDbStorageConnector {
 impl ExternalJobOrchestration for MariaDbStorageConnector {
     async fn register(
         &self,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError> {
+    ) -> Result<(), DbError> {
         let mut connection = self.pool.acquire().await?;
         self.insert_job_with_fence(
             &mut connection,
+            job_id,
             resource_group_id,
             compressed_job_submission,
         )
@@ -220,10 +227,7 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for MariaDbStorageConnector {
-    async fn apply_tree_transition(
-        &self,
-        transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError> {
+    async fn apply_tree_transition(&self, transition: TreeTransition<'_>) -> Result<(), DbError> {
         self.write_tree_transition(transition).await
     }
 

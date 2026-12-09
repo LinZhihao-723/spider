@@ -382,31 +382,37 @@ async fn a_transient_error_of_a_registration_poisons_the_tree() -> anyhow::Resul
 }
 
 #[tokio::test]
-async fn a_database_returning_a_wrong_number_of_child_ids_poisons_the_tree() -> anyhow::Result<()> {
-    const NUM_CHILDREN: usize = 2;
-    for child_id_count in [NUM_CHILDREN - 1, NUM_CHILDREN + 1] {
+async fn a_failed_child_id_allocation_poisons_the_tree_before_any_write() -> anyhow::Result<()> {
+    for error in [
+        DbError::Sql(sqlx::Error::PoolTimedOut),
+        DbError::Fenced {
+            current: 1,
+            newer: 2,
+        },
+    ] {
         let tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
         reply(tree.submit(start())).await?;
-        tree.inject_child_id_count(child_id_count);
+        let error_message = error.to_string();
+        tree.db.inject_reservation_error(error);
 
-        let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+        let children = create_test_prepared_children(2).await;
         let registration = reply(tree.submit(registration(children))).await;
         assert!(
             matches!(
                 registration,
                 Err(CacheError::Internal(InternalError::TreePoisoned))
             ),
-            "a registration whose write returns {child_id_count} child IDs gave {registration:?}"
+            "a registration whose ID allocation fails with {error_message} gave {registration:?}"
         );
-        for child_id in (MOCK_FIRST_JOB_ID..)
-            .take(NUM_CHILDREN.max(child_id_count))
-            .map(JobId::from)
-        {
-            assert!(
-                tree.job_cache.get(child_id).await.is_none(),
-                "a write that returns {child_id_count} child IDs should cache no child"
-            );
-        }
+        assert_eq!(
+            tree.db.states.get(&ROOT_ID).map(|state| *state),
+            Some(JobState::Running),
+            "a round whose ID allocation fails with {error_message} should write nothing"
+        );
+        assert!(
+            tree.db.parents.is_empty(),
+            "a round whose ID allocation fails with {error_message} should insert no child"
+        );
         tree.wait_for_exit().await;
         assert!(tree.shutdown_handle.is_fatal());
     }
