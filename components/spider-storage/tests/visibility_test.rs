@@ -1,9 +1,11 @@
 //! How client job requests treat jobs whose creation is in flight, on `MariaDB`.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
@@ -24,14 +26,83 @@ use crate::runtime_infra::reached;
 use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
 
-/// The client job requests of the storage service, by name.
-const CLIENT_RPCS: [&str; 5] = [
-    "StartJob",
-    "CancelJob",
-    "GetJobState",
-    "GetJobOutputs",
-    "GetJobError",
-];
+/// A client job request of the storage service.
+#[derive(Clone, Copy, Debug)]
+enum ClientRpc {
+    StartJob,
+    CancelJob,
+    GetJobState,
+    GetJobOutputs,
+    GetJobError,
+}
+
+impl ClientRpc {
+    const ALL: [Self; 5] = [
+        Self::StartJob,
+        Self::CancelJob,
+        Self::GetJobState,
+        Self::GetJobOutputs,
+        Self::GetJobError,
+    ];
+
+    /// Sends the request about `job_id` to `service`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TestService::start_job`]'s errors.
+    /// * [`TestService::cancel_job`]'s errors.
+    /// * [`TestService::get_job_state`]'s errors.
+    /// * [`TestService::get_job_outputs`]'s errors.
+    /// * [`TestService::get_job_error`]'s errors.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The request's errors, which are those of the request's call above.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the request is not answered within [`HOOK_TIMEOUT`].
+    async fn call(self, service: &TestService, job_id: JobId) -> Result<(), StorageServerError> {
+        let answer = async {
+            match self {
+                Self::StartJob => service.start_job(job_id).await,
+                Self::CancelJob => service.cancel_job(job_id).await.map(drop),
+                Self::GetJobState => service.get_job_state(job_id).await.map(drop),
+                Self::GetJobOutputs => service.get_job_outputs(job_id).await.map(drop),
+                Self::GetJobError => service.get_job_error(job_id).await.map(drop),
+            }
+        };
+        // yscope-linter: allow(errors-doc-opaque): the request's own result, documented under
+        // `Forwarded from values`
+        tokio::time::timeout(HOOK_TIMEOUT, answer)
+            .await
+            .expect("the request should be answered in time")
+    }
+}
+
+/// One client job request that a guesser sent, and how it was answered.
+struct Observation {
+    rpc: ClientRpc,
+    job_id: JobId,
+    sent_at: Instant,
+    answered_at: Instant,
+    result: Result<(), StorageServerError>,
+}
+
+impl Observation {
+    /// # Returns
+    ///
+    /// Whether the request was answered as if its job did not exist.
+    const fn is_absent(&self) -> bool {
+        matches!(
+            self.result,
+            Err(StorageServerError::JobNotFound(_)
+                | StorageServerError::Db(DbError::JobNotFound(_)))
+        )
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
@@ -50,11 +121,11 @@ async fn a_registered_job_is_absent_to_client_rpcs_until_its_registration_return
         JobState::Ready,
         "the job's row should be committed"
     );
-    for rpc in CLIENT_RPCS {
-        let result = call(&env.service, rpc, job_id).await;
+    for rpc in ClientRpc::ALL {
+        let result = rpc.call(&env.service, job_id).await;
         assert!(
             matches!(result, Err(StorageServerError::JobNotFound(id)) if id == job_id),
-            "{rpc} of a registered job before its registration returns gave {result:?}"
+            "{rpc:?} of a registered job before its registration returns gave {result:?}"
         );
     }
     assert!(!env.is_fatal());
@@ -135,10 +206,11 @@ async fn client_rpcs_racing_registrations_never_hide_a_shown_job_nor_fail_fatall
             }
         }
         is_done.store(true, Ordering::Release);
-        let mut violations = Vec::new();
+        let mut observations = Vec::new();
         for guesser in guessers {
-            violations.extend(join(guesser).await);
+            observations.extend(join(guesser).await);
         }
+        let violations = find_violations(&observations);
 
         assert_eq!(
             registered_job_ids,
@@ -192,72 +264,82 @@ fn compressed_one_task_job() -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// Sends the client job request `rpc` about `job_id` to `service`.
-///
-/// # Returns
-///
-/// The request's result, without its answer on success.
-///
-/// # Panics
-///
-/// Panics if `rpc` is not one of [`CLIENT_RPCS`], or if the request is not answered within
-/// [`HOOK_TIMEOUT`].
-async fn call(service: &TestService, rpc: &str, job_id: JobId) -> Result<(), StorageServerError> {
-    let answer = async {
-        match rpc {
-            "StartJob" => service.start_job(job_id).await,
-            "CancelJob" => service.cancel_job(job_id).await.map(drop),
-            "GetJobState" => service.get_job_state(job_id).await.map(drop),
-            "GetJobOutputs" => service.get_job_outputs(job_id).await.map(drop),
-            "GetJobError" => service.get_job_error(job_id).await.map(drop),
-            _ => panic!("{rpc} is not a client job request"),
-        }
-    };
-    tokio::time::timeout(HOOK_TIMEOUT, answer)
-        .await
-        .expect("the request should be answered in time")
-}
-
 /// Sends client job requests about each job of `job_ids`, in passes over `job_ids` that rotate
-/// through [`CLIENT_RPCS`] starting at `first_rpc`, until a pass ends after `is_done` is set.
+/// through [`ClientRpc::ALL`] starting at `first_rpc`, until a pass ends after `is_done` is set.
 ///
 /// # Returns
 ///
-/// A description of each answer that broke a rule: a fatal or stopping error, or a job answered as
-/// absent after an earlier answer showed it.
+/// The requests sent, with their answers, in the order they were sent.
 async fn guess(
     service: TestService,
     job_ids: Vec<JobId>,
     is_done: Arc<AtomicBool>,
     first_rpc: usize,
-) -> Vec<String> {
-    let mut shown_job_ids = HashSet::new();
-    let mut violations = Vec::new();
+) -> Vec<Observation> {
+    let mut observations = Vec::new();
     let mut rpc_index = first_rpc;
     loop {
         let is_last_pass = is_done.load(Ordering::Acquire);
         for &job_id in &job_ids {
-            let rpc = CLIENT_RPCS[rpc_index % CLIENT_RPCS.len()];
+            let rpc = ClientRpc::ALL[rpc_index % ClientRpc::ALL.len()];
             rpc_index += 1;
-            let result = call(&service, rpc, job_id).await;
-            if matches!(&result, Err(error) if error.is_fatal())
-                || matches!(result, Err(StorageServerError::Stopping(_)))
-            {
-                violations.push(format!("{rpc} of {job_id} gave {result:?}"));
-            }
-            let is_absent = matches!(
+            let sent_at = Instant::now();
+            let result = rpc.call(&service, job_id).await;
+            observations.push(Observation {
+                rpc,
+                job_id,
+                sent_at,
+                answered_at: Instant::now(),
                 result,
-                Err(StorageServerError::JobNotFound(_)
-                    | StorageServerError::Db(DbError::JobNotFound(_)))
-            );
-            if !is_absent {
-                shown_job_ids.insert(job_id);
-            } else if shown_job_ids.contains(&job_id) {
-                violations.push(format!("{rpc} hid {job_id} after it was shown"));
-            }
+            });
         }
         if is_last_pass {
-            return violations;
+            return observations;
         }
     }
+}
+
+/// Finds the answers in `observations`, the requests of all guessers, that broke a rule:
+///
+/// * A fatal or stopping error.
+/// * A job answered as absent to a request sent after an earlier request, of any guesser, was
+///   answered showing the job.
+///
+/// # Returns
+///
+/// A description of each answer that broke a rule.
+fn find_violations(observations: &[Observation]) -> Vec<String> {
+    let mut first_shown_at: HashMap<JobId, Instant> = HashMap::new();
+    for observation in observations
+        .iter()
+        .filter(|observation| !observation.is_absent())
+    {
+        first_shown_at
+            .entry(observation.job_id)
+            .and_modify(|shown_at| *shown_at = (*shown_at).min(observation.answered_at))
+            .or_insert(observation.answered_at);
+    }
+    let mut violations = Vec::new();
+    for observation in observations {
+        let Observation {
+            rpc,
+            job_id,
+            sent_at,
+            result,
+            ..
+        } = observation;
+        if matches!(result, Err(error) if error.is_fatal())
+            || matches!(result, Err(StorageServerError::Stopping(_)))
+        {
+            violations.push(format!("{rpc:?} of {job_id} gave {result:?}"));
+        }
+        if observation.is_absent()
+            && first_shown_at
+                .get(job_id)
+                .is_some_and(|shown_at| shown_at < sent_at)
+        {
+            violations.push(format!("{rpc:?} hid {job_id} after it was shown"));
+        }
+    }
+    violations
 }

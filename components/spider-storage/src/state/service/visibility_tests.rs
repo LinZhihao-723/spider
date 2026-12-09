@@ -6,6 +6,7 @@ use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::io::TaskOutput;
+use spider_utils::config::Host;
 use spider_utils::shutdown::ShutdownHandle;
 
 use crate::cache::error::CacheError;
@@ -133,6 +134,53 @@ enum RpcAnswer {
     Error(String),
 }
 
+/// A way the storage service state resends the ready tasks of every cached job.
+#[derive(Clone, Copy, Debug)]
+enum Resend {
+    /// [`ServiceState::resend_ready_tasks`].
+    Direct,
+
+    /// The resend of [`ServiceState::register_scheduler`] when it replaces a registered scheduler.
+    SchedulerReregistration,
+}
+
+impl Resend {
+    const ALL: [Self; 2] = [Self::Direct, Self::SchedulerReregistration];
+
+    /// Triggers the resend in `service`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ServiceState::resend_ready_tasks`]'s errors.
+    /// * [`ServiceState::register_scheduler`]'s errors.
+    async fn run(
+        self,
+        service: &ServiceState<
+            InboundQueueSenderHandle,
+            MockDbConnector,
+            MockTaskInstancePoolConnector,
+        >,
+    ) -> Result<(), StorageServerError> {
+        match self {
+            Self::Direct => service.resend_ready_tasks().await,
+            Self::SchedulerReregistration => {
+                for port in [8080, 8081] {
+                    service
+                        .register_scheduler(
+                            Host::new("scheduler.example.com".to_owned())
+                                .expect("the scheduler host should not be empty"),
+                            port,
+                        )
+                        .await?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Writes the row of the root job `job_id` into `db`, in `state`, with outputs and an error
 /// message.
 fn write_row(db: &MockDbConnector, job_id: JobId, state: JobState) {
@@ -153,11 +201,20 @@ fn row_outputs() -> Vec<TaskOutput> {
 ///
 /// # Returns
 ///
-/// The request's result.
+/// The request's answer on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`ClientRpc::call`]'s errors.
 ///
 /// # Panics
 ///
-/// Panics if the read is not reached, or the request is not answered, within [`TIMEOUT`].
+/// Panics if:
+///
+/// * The read is not reached, or the request is not answered, within [`TIMEOUT`].
+/// * The request panics.
 async fn call_with_paused_read(
     rpc: ClientRpc,
     service: &TestServiceState,
@@ -313,19 +370,19 @@ async fn start_and_cancel_of_an_uncached_root_fail_fatally_only_if_both_reads_fi
             match (rpc, second_state) {
                 (_, JobState::Running) => assert!(
                     matches!(
-                        result,
-                        Err(StorageServerError::Cache(CacheError::Internal(
+                        &result,
+                        Err(error @ StorageServerError::Cache(CacheError::Internal(
                             InternalError::JobNotFound(id)
-                        ))) if id == job_id
+                        ))) if *id == job_id && error.is_fatal()
                     ),
                     "{rpc:?} of an uncached running root gave {result:?}"
                 ),
                 (ClientRpc::StartJob, _) => assert!(
                     matches!(
-                        result,
-                        Err(StorageServerError::Cache(CacheError::StaleState(
+                        &result,
+                        Err(error @ StorageServerError::Cache(CacheError::StaleState(
                             StaleStateError::JobAlreadyTerminated(JobState::Cancelled)
-                        )))
+                        ))) if !error.is_fatal()
                     ),
                     "{rpc:?} of a root cancelled before its second read gave {result:?}"
                 ),
@@ -431,9 +488,12 @@ async fn register_job_whose_insert_fails_uncaches_its_job_and_is_fatal_only_if_f
 }
 
 #[tokio::test]
-async fn resend_ready_tasks_resends_a_provisional_job_only_with_early_publication()
+async fn ready_task_resends_resend_a_provisional_job_only_with_early_publication()
 -> anyhow::Result<()> {
-    for early_publication in [false, true] {
+    for (resend, early_publication) in Resend::ALL
+        .into_iter()
+        .flat_map(|resend| [(resend, false), (resend, true)])
+    {
         let (service, sender) =
             create_test_service_with_job_creation(JobCreationConfig { early_publication });
         let job_id = JobId::from(1);
@@ -451,7 +511,7 @@ async fn resend_ready_tasks_resends_a_provisional_job_only_with_early_publicatio
             .await?;
         service.inner.job_cache.insert(jcb).await?;
 
-        service.resend_ready_tasks().await?;
+        resend.run(&service).await?;
 
         let resent_job_ids: Vec<JobId> = service
             .poll_ready_tasks(10, Duration::from_millis(100))
@@ -466,7 +526,7 @@ async fn resend_ready_tasks_resends_a_provisional_job_only_with_early_publicatio
         };
         assert_eq!(
             resent_job_ids, expected,
-            "early publication: {early_publication}"
+            "{resend:?} with early publication {early_publication}"
         );
     }
     Ok(())

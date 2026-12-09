@@ -1044,6 +1044,7 @@ impl<
     /// # Returns
     ///
     /// A snapshot of the control blocks of the cached jobs (see [`JobCache::snapshot`]).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn cached_jobs(
         &self,
     ) -> Vec<SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>> {

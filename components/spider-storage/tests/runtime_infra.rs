@@ -1292,8 +1292,13 @@ impl TestEnv {
 /// The configuration of a [`TestEnv`]'s runtime, besides its database and its job cache GC.
 #[derive(Default)]
 pub struct TestRuntimeConfig {
+    /// The configuration of the runtime's task instance pool.
     pub task_instance_pool: TaskInstancePoolConfig,
+
+    /// The configuration of the runtime's job ID allocator.
     pub job_id_allocator: JobIdAllocatorConfig,
+
+    /// The configuration of the runtime's job creation.
     pub job_creation: JobCreationConfig,
 
     /// The size of the runtime's database connection pool, if not the default.

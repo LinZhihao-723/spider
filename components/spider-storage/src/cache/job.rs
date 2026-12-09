@@ -317,7 +317,7 @@ impl<
 
     /// # Returns
     ///
-    /// Whether the job is visible to client job requests.
+    /// The job's visibility to client job requests.
     #[must_use]
     pub fn visibility(&self) -> Visibility {
         if self.inner.is_committed.load(Ordering::Acquire) {
