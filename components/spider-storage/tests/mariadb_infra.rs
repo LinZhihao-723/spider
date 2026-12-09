@@ -282,7 +282,7 @@ pub fn create_mariadb_config() -> DatabaseConfig {
     let database = std::env::var("MARIADB_DATABASE").expect("MARIADB_DATABASE");
 
     let mut config = DatabaseConfig {
-        host: "localhost".to_string(),
+        host: std::env::var("MARIADB_HOST").unwrap_or_else(|_| "localhost".to_string()),
         port,
         name: database,
         max_connections: 5,
