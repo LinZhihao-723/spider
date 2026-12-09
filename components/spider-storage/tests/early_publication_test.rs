@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use spider_core::job::JobState;
+use spider_core::types::id::Id;
 use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
@@ -40,7 +42,8 @@ const RIVAL_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_crash_after_early_publication_leaves_no_child_rows_and_reruns_the_parent() {
+async fn a_crash_after_early_publication_leaves_no_child_rows_and_reruns_the_parent()
+-> anyhow::Result<()> {
     let env = start_with_early_publication().await;
     let root_id = env.start_root(&JobShape::ONE_TASK).await;
     let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
@@ -98,9 +101,9 @@ async fn a_crash_after_early_publication_leaves_no_child_rows_and_reruns_the_par
         .await;
     let max_provisional_child_id = provisional_child_ids
         .iter()
-        .map(spider_core::types::id::Id::get)
+        .map(Id::get)
         .max()
-        .expect("the crashed round should have published children");
+        .context("the crashed round should have published children")?;
     assert!(
         child_ids
             .iter()
@@ -111,11 +114,13 @@ async fn a_crash_after_early_publication_leaves_no_child_rows_and_reruns_the_par
     run_children_to_success(&env, root_id, &child_ids).await;
     env.audit().await;
     env.finish().await;
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_crash_after_an_early_published_round_commits_recovers_its_children() {
+async fn a_crash_after_an_early_published_round_commits_recovers_its_children_and_their_tasks()
+-> anyhow::Result<()> {
     let env = start_with_early_publication().await;
     let root_id = env.start_root(&JobShape::ONE_TASK).await;
     let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
@@ -147,11 +152,13 @@ async fn a_crash_after_an_early_published_round_commits_recovers_its_children() 
     run_children_to_success(&env, root_id, &provisional_child_ids).await;
     env.audit().await;
     env.finish().await;
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publication() {
+async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publication()
+-> anyhow::Result<()> {
     let env = start_with_early_publication().await;
     let root_id = env.start_root(&JobShape::ONE_TASK).await;
     let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
@@ -181,8 +188,8 @@ async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publicati
         create_runtime_with_hooks(&rival_config, TestHooks::default()),
     )
     .await
-    .expect("the newer process should fence off the older one in time")
-    .expect("the newer process should start");
+    .context("the newer process should fence off the older one in time")?
+    .context("the newer process should start")?;
     publication_pause.release();
 
     let registration = join(registration).await;
@@ -210,7 +217,7 @@ async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publicati
         rival_service
             .get_job_state(root_id)
             .await
-            .expect("the newer process should have recovered the root"),
+            .context("the newer process should have recovered the root")?,
         JobState::Running
     );
     for child_id in &provisional_child_ids {
@@ -229,8 +236,9 @@ async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publicati
     rival
         .stop()
         .await
-        .expect("the newer process should stop cleanly");
+        .context("the newer process should stop cleanly")?;
     env.finish().await;
+    Ok(())
 }
 
 /// Starts a [`TestEnv`] whose runtime publishes new jobs early.

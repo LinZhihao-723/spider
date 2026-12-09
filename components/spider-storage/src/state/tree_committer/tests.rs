@@ -1,12 +1,17 @@
 //! Unit tests for the tree committer's loop.
 
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use spider_core::job::JobState;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
+use tokio::sync::mpsc;
 
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
@@ -18,13 +23,17 @@ use crate::cache::tree::TreeEventOutcome;
 use crate::db::DbError;
 use crate::inbound_queue::CleanupTaskMarker;
 use crate::inbound_queue::InboundQueueEntry;
+use crate::inbound_queue::InboundQueueSender;
+use crate::inbound_queue::InboundQueueSenderHandle;
 use crate::inbound_queue::create_inbound_queue;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::compress_job_inputs;
 use crate::job_submission::compress_task_graph;
+use crate::state::JobCache;
 use crate::state::JobCreationConfig;
 use crate::state::test_utils::MOCK_FIRST_JOB_ID;
 use crate::state::test_utils::MockInboundQueueSender;
+use crate::state::test_utils::MockTaskInstancePoolConnector;
 use crate::state::test_utils::create_test_checked_success_report;
 use crate::state::test_utils::create_test_child_submissions;
 use crate::state::test_utils::create_test_prepared_child;
@@ -40,6 +49,59 @@ use crate::state::tree_committer::test_utils::registration;
 use crate::state::tree_committer::test_utils::reply;
 use crate::state::tree_committer::test_utils::start;
 use crate::state::tree_committer::test_utils::termination_task;
+
+/// An inbound queue sender that reports each ready-task send's job and the job's visibility in
+/// `job_cache` at the send to `sent_jobs`, then forwards the send to `inner`.
+#[derive(Clone)]
+struct CacheObservingInboundQueueSender {
+    job_cache: Arc<OnceLock<JobCache<Self, MockTaskInstancePoolConnector>>>,
+    sent_jobs: mpsc::UnboundedSender<(JobId, Option<Visibility>)>,
+    inner: InboundQueueSenderHandle,
+}
+
+#[async_trait::async_trait]
+impl InboundQueueSender for CacheObservingInboundQueueSender {
+    async fn send_task_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        let visibility = self
+            .job_cache
+            .get()
+            .expect("the test should set the job cache before the first send")
+            .get(job_id)
+            .await
+            .map(|jcb| jcb.visibility());
+        self.sent_jobs
+            .send((job_id, visibility))
+            .expect("the test should receive the sent jobs");
+        self.inner
+            .send_task_ready(resource_group_id, job_id, task_indices)
+            .await
+    }
+
+    async fn send_commit_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+    ) -> Result<(), InternalError> {
+        self.inner
+            .send_commit_ready(resource_group_id, job_id)
+            .await
+    }
+
+    async fn send_cleanup_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+    ) -> Result<(), InternalError> {
+        self.inner
+            .send_cleanup_ready(resource_group_id, job_id)
+            .await
+    }
+}
 
 #[tokio::test]
 async fn an_idle_committer_exits_when_the_service_shuts_down() {
@@ -490,13 +552,80 @@ async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_before_any_wri
     Ok(())
 }
 
+#[tokio::test]
+async fn a_round_with_early_publication_caches_each_child_before_sending_its_ready_tasks()
+-> anyhow::Result<()> {
+    const NUM_CHILDREN: usize = 3;
+    let (inner, inbound_queue_receiver) = create_inbound_queue();
+    let (sent_jobs_sender, mut sent_jobs_receiver) = mpsc::unbounded_channel();
+    let inbound_queue_sender = CacheObservingInboundQueueSender {
+        job_cache: Arc::new(OnceLock::new()),
+        sent_jobs: sent_jobs_sender,
+        inner,
+    };
+    let tree = TestTree::spawn_with_job_creation(
+        false,
+        false,
+        inbound_queue_sender.clone(),
+        JobCreationConfig {
+            early_publication: true,
+        },
+    )
+    .await;
+    assert!(
+        inbound_queue_sender
+            .job_cache
+            .set(tree.job_cache.clone())
+            .is_ok(),
+        "the test should set the job cache once"
+    );
+    reply(tree.submit(start())).await?;
+    inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+    let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+        .take(NUM_CHILDREN)
+        .map(JobId::from)
+        .collect();
+
+    let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+    let registration = reply(tree.submit(registration(children))).await;
+    assert!(
+        matches!(
+            registration,
+            Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+        ),
+        "a registration with early publication gave {registration:?}"
+    );
+    assert_eq!(
+        inbound_queue_receiver
+            .recv_tasks(NUM_CHILDREN, TIMEOUT)
+            .await?,
+        tree.first_task_entries(&child_ids)
+    );
+    let mut sent_jobs = Vec::new();
+    while let Ok(sent_job) = sent_jobs_receiver.try_recv() {
+        sent_jobs.push(sent_job);
+    }
+    assert_eq!(
+        sent_jobs,
+        std::iter::once((ROOT_ID, Some(Visibility::Committed)))
+            .chain(
+                child_ids
+                    .iter()
+                    .map(|child_id| (*child_id, Some(Visibility::Provisional)))
+            )
+            .collect::<Vec<_>>(),
+        "each child should be cached as provisional before its ready tasks are sent"
+    );
+
+    tree.shutdown_handle.shut_down_gracefully();
+    tree.wait_for_exit().await;
+    assert!(!tree.shutdown_handle.is_fatal());
+    Ok(())
+}
+
 #[cfg(feature = "test-hooks")]
 mod hooked {
-    use spider_core::task::TaskIndex;
-    use spider_core::types::id::ResourceGroupId;
-
     use super::*;
-    use crate::inbound_queue::InboundQueueSender;
     use crate::state::JobLookup;
     use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
     use crate::state::test_utils::create_test_incompressible_prepared_child;

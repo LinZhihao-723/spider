@@ -191,10 +191,10 @@ impl<
                 .await?;
             let published_child_sets =
                 if self.env.job_creation.early_publication && round.has_child_registration() {
-                    let child_sets = self
+                    let mut child_sets = self
                         .build_registered_children(&mut round, &child_ids, Visibility::Provisional)
                         .await?;
-                    self.publish_registered_children(&child_sets).await?;
+                    self.publish_registered_children(&mut child_sets).await?;
                     self.hit_hook(HookPoint::CommitterRoundAfterEarlyPublication, &transitions)
                         .await;
                     Some(child_sets)
@@ -383,8 +383,8 @@ impl<
     }
 
     /// Publishes the built children of `child_sets` before the database write that inserts them:
-    /// caches every child, then sends each child's ready tasks to its lane of the inbound queue, in
-    /// order.
+    /// caches every child, then hands each child's ready tasks over to its lane of the inbound
+    /// queue, in order, leaving the child with none.
     ///
     /// # Errors
     ///
@@ -394,7 +394,10 @@ impl<
     /// * [`InboundQueueSender::send_task_ready`]'s errors.
     async fn publish_registered_children(
         &self,
-        child_sets: &[RegisteredChildSet<InboundQueueSenderType, TaskInstancePoolConnectorType>],
+        child_sets: &mut [RegisteredChildSet<
+            InboundQueueSenderType,
+            TaskInstancePoolConnectorType,
+        >],
     ) -> Result<(), CacheError> {
         self.env
             .job_cache
@@ -407,19 +410,19 @@ impl<
             )
             .await?;
         for child_set in child_sets {
-            for child in &child_set.children {
+            for child in &mut child_set.children {
                 self.env
                     .inbound_queue_sender
                     .send_task_ready(
                         child.jcb.owner_id(),
                         child.jcb.id(),
-                        child.ready_task_indices.clone(),
+                        std::mem::take(&mut child.ready_task_indices),
                     )
                     .await?;
             }
             tracing::info!(
-                parent_job_id = ? child_set.parent_id,
-                first_child_job_id = ? child_set.children.first().map(|child| child.jcb.id()),
+                parent_job_id = child_set.parent_id.get(),
+                first_child_job_id = child_set.nodes.first().map(|(job_id, _)| job_id.get()),
                 num_children = child_set.children.len(),
                 "Child jobs published."
             );

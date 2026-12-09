@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use anyhow::Context;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
@@ -153,7 +154,7 @@ async fn a_registered_job_is_absent_to_client_rpcs_until_its_registration_return
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
 async fn children_published_early_are_absent_to_client_rpcs_until_their_round_marks_them_committed()
-{
+-> anyhow::Result<()> {
     const NUM_CHILDREN: usize = 3;
     let env = TestEnv::start_with_config(TestRuntimeConfig {
         job_creation: JobCreationConfig {
@@ -206,7 +207,9 @@ async fn children_published_early_are_absent_to_client_rpcs_until_their_round_ma
     );
     assert_absent_to_client_rpcs(&env, &child_ids, "before their round's write").await;
     env.assert_job_state(root_id, JobState::Running).await;
-    let first_child_id = *child_ids.first().expect("the round should have children");
+    let first_child_id = *child_ids
+        .first()
+        .context("the round should have children")?;
     let child_task_instance_id = env.create_instance(first_child_id, TaskId::Index(0)).await;
     let child_success = tokio::spawn(env.task_success(
         first_child_id,
@@ -231,13 +234,13 @@ async fn children_published_early_are_absent_to_client_rpcs_until_their_round_ma
     assert_eq!(
         join(registration)
             .await
-            .expect("the registering report should succeed"),
+            .context("the registering report should succeed")?,
         JobState::BlockingOnChildren
     );
     assert_eq!(
         join(child_success)
             .await
-            .expect("the report of a child published early should succeed"),
+            .context("the report of a child published early should succeed")?,
         JobState::Succeeded
     );
     for (index, child_id) in child_ids.iter().enumerate().skip(1) {
@@ -250,6 +253,7 @@ async fn children_published_early_are_absent_to_client_rpcs_until_their_round_ma
     env.assert_job_state(root_id, JobState::Succeeded).await;
     env.audit().await;
     env.finish().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
