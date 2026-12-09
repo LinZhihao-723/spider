@@ -34,6 +34,7 @@ mod registration_test;
 mod resource_group_cache_test;
 mod round_trip_test;
 mod runtime_recovery_test;
+mod submission_latency_instrument;
 mod submission_test;
 mod tree_transition_test;
 mod visibility_test;
