@@ -1956,6 +1956,7 @@ async fn a_cancel_deactivates_a_commit_ready_root() -> anyhow::Result<()> {
                 .await?;
         }
     }
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -1976,6 +1977,7 @@ async fn a_root_cancel_racing_a_registration_never_leaves_a_live_child() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -1990,6 +1992,7 @@ async fn a_root_cancel_racing_two_registrations_never_leaves_a_live_child() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -2008,6 +2011,7 @@ async fn a_cancel_aborts_a_commit_ready_non_root_job_unless_its_commit_is_planne
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -2026,6 +2030,7 @@ async fn a_root_cancel_racing_a_leaf_failure_lets_the_first_planned_win() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 

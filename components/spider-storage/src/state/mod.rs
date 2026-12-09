@@ -9,11 +9,13 @@ pub mod tree_committer;
 
 pub use error::StorageServerError;
 pub use job_cache::JobCache;
+pub use job_cache::JobLookup;
 pub use job_cache_gc::JobCacheGcConfig;
 pub use job_cache_gc::JobCacheGcHandle;
 pub use job_cache_gc::create_job_cache_gc;
 pub use job_id_allocator::JobIdAllocator;
 pub use job_id_allocator::JobIdAllocatorConfig;
+pub use runtime::JobCreationConfig;
 pub use runtime::Runtime;
 pub use runtime::create_runtime;
 pub use runtime::create_runtime_with_hooks;

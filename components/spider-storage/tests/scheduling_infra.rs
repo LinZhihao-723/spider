@@ -114,6 +114,7 @@ use spider_storage::job_submission::ValidatedJobSubmission;
 use spider_storage::state::CommitterEnv;
 use spider_storage::state::JobCache;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::JobCreationConfig;
 use spider_storage::state::JobIdAllocator;
 use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::create_job_cache_gc;
@@ -392,7 +393,7 @@ pub async fn run_workload<DbConnectorType: InternalJobOrchestration + 'static>(
 
     // Create the JCB, spawn its tree's committer and start the JCB.
     let (tree, receivers) = TreeControlBlock::new(shutdown_handle.clone());
-    let inner_jcb = SharedJobControlBlock::create(
+    let (inner_jcb, _) = SharedJobControlBlock::create(
         job_id,
         resource_group_id,
         job_submission,
@@ -422,7 +423,9 @@ pub async fn run_workload<DbConnectorType: InternalJobOrchestration + 'static>(
                 JobIdAllocatorConfig::default(),
                 task_tracker.clone(),
                 shutdown_handle.clone(),
+                hooks.clone(),
             ),
+            job_creation: JobCreationConfig::default(),
             inbound_queue_sender,
             shutdown_handle: shutdown_handle.clone(),
             hooks,

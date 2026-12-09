@@ -30,6 +30,7 @@ use crate::inbound_queue::InboundQueueSender;
 use crate::job_submission::create_validated_submission;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobCreationConfig;
 use crate::state::JobIdAllocator;
 use crate::state::JobIdAllocatorConfig;
 use crate::state::test_utils::MockDbConnector;
@@ -103,7 +104,7 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
             has_cleanup.then(termination_task),
         );
         let (control_block, receivers) = TreeControlBlock::new(shutdown_handle.clone());
-        let jcb = SharedJobControlBlock::create(
+        let (jcb, _) = SharedJobControlBlock::create(
             ROOT_ID,
             owner_id,
             create_validated_submission(task_graph, create_test_task_graph_input()),
@@ -132,7 +133,9 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
                     JobIdAllocatorConfig::default(),
                     task_tracker.clone(),
                     shutdown_handle.clone(),
+                    hooks.clone(),
                 ),
+                job_creation: JobCreationConfig::default(),
                 inbound_queue_sender,
                 shutdown_handle: shutdown_handle.clone(),
                 hooks: hooks.clone(),

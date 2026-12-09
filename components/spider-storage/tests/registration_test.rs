@@ -296,6 +296,7 @@ async fn a_report_with_children_blocks_its_job_and_inserts_them_once() -> anyhow
         env.assert_job_state(*child_id, JobState::Running).await;
     }
     env.poll_first_task_of_each(&child_ids).await;
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -372,6 +373,7 @@ async fn a_registered_parent_commits_after_its_children_succeed() -> anyhow::Res
         task_outputs([&parent_value])
     );
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -448,6 +450,7 @@ async fn sibling_tasks_register_the_union_of_their_children_in_task_order() -> a
         task_outputs(&task_values)
     );
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -553,6 +556,7 @@ async fn a_report_over_a_limit_fails_its_task() -> anyhow::Result<()> {
             assert_eq!(env.child_rows(job_id).await, Vec::new());
         }
     }
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -615,6 +619,7 @@ async fn children_over_the_job_limits_across_reports_fail_the_task_before_decodi
         .to_string()
     );
     assert_eq!(env.child_rows(job_id).await, Vec::new());
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -704,6 +709,7 @@ async fn rejected_reports_count_no_children_against_the_job_limits() -> anyhow::
     env.assert_job_state(job_id, JobState::BlockingOnChildren)
         .await;
     assert_eq!(env.child_rows(job_id).await.len(), max_children);
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -781,6 +787,7 @@ async fn a_stale_report_with_children_never_fails_a_valid_report_of_another_task
         child_task_graphs(env.child_rows(job_id).await),
         child_task_graphs_of(&valid_children)
     );
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -845,6 +852,7 @@ async fn a_report_whose_instance_is_removed_while_it_builds_counts_no_children()
         child_task_graphs(env.child_rows(job_id).await),
         child_task_graphs_of(&queued_children)
     );
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -891,6 +899,7 @@ async fn a_queued_report_succeeds_if_its_children_fit_after_the_earlier_reports(
             .chain(child_task_graphs_of(&queued_children))
             .collect::<Vec<_>>()
     );
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -945,6 +954,7 @@ async fn a_queued_report_fails_its_task_if_the_earlier_reports_children_leave_no
         .to_string()
     );
     assert_eq!(env.child_rows(job_id).await, Vec::new());
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -989,6 +999,7 @@ async fn reports_with_children_of_different_jobs_do_not_wait_on_each_other() -> 
         "the paused report",
     );
     assert_eq!(env.child_rows(holder.job_id).await, Vec::new());
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -1042,6 +1053,7 @@ async fn a_report_at_the_maximum_depth_with_children_fails_its_task_and_its_tree
     env.assert_states(&expected_states, "after the report")
         .await;
     env.assert_quiescent(root_id).await;
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -1143,6 +1155,7 @@ async fn a_duplicate_report_with_children_stores_nothing() -> anyhow::Result<()>
     );
     env.assert_quiescent(parent_id).await;
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -1202,6 +1215,7 @@ async fn external_job_rpcs_reject_a_child_except_for_its_state_and_error() -> an
     env.assert_job_rpcs_answer_unknown_job(JobId::from(u64::MAX))
         .await;
     assert!(!env.is_fatal());
+    env.audit().await;
     env.finish().await;
     Ok(())
 }

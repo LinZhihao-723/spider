@@ -24,9 +24,11 @@ use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::HookContext;
 use crate::test_hooks::HookPoint;
 
-/// Spawns into `task_tracker` the committer of the one-job tree rooted at `root`, which receives
-/// the tree's events from `receivers` until the tree is quiescent or `env.shutdown_handle` is
-/// cancelled.
+/// Makes `root` visible to client job requests and spawns its tree's committer.
+///
+/// `root` is a provisional root job whose row has committed. The committer of the one-job tree
+/// rooted at `root` runs in `task_tracker`, and receives the tree's events from `receivers` until
+/// the tree is quiescent or `env.shutdown_handle` is cancelled.
 ///
 /// `root` must not be terminal: a terminal root panics the spawned committer, which shuts the
 /// service down fatally.
@@ -46,6 +48,7 @@ pub fn spawn_committer<
     root: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     receivers: EventReceivers,
 ) {
+    root.mark_committed();
     task_tracker.spawn(run_committer(
         env.clone(),
         root.id(),

@@ -10,6 +10,7 @@ use spider_core::types::id::JobId;
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::job::SharedJobControlBlock;
+use crate::cache::job::Visibility;
 use crate::cache::task::PreparedChild;
 use crate::cache::tree::EventReceivers;
 use crate::cache::tree::Pending;
@@ -226,13 +227,21 @@ impl<
     ///
     /// # Panics
     ///
-    /// Panics if [`Self::jcb`] or [`TreeStructure::apply_state`] panics.
+    /// Panics if:
+    ///
+    /// * [`Self::jcb`] or [`TreeStructure::apply_state`] panics.
+    /// * In a debug build, the job that `transition` makes terminal is provisional.
     async fn apply_to_cache(&mut self, transition: Transition) -> Result<(), CacheError> {
         let Transition { job_id, from, to } = transition;
         self.jcb(job_id).apply_tree_state(from, to).await?;
         self.structure.apply_state(job_id, to);
         if to.is_terminal() {
-            self.jcbs.remove(&job_id);
+            let jcb = self.jcbs.remove(&job_id);
+            debug_assert_eq!(
+                jcb.map(|jcb| jcb.visibility()),
+                Some(Visibility::Committed),
+                "a terminated job should be committed before it is enqueued for cache GC"
+            );
             self.env.job_cache_gc_handle.enqueue_terminated_job(job_id);
         }
         Ok(())
@@ -411,7 +420,8 @@ impl<
     }
 
     /// Checks that the tree's structure keeps the tree invariants, and that the committer holds the
-    /// control blocks of exactly the structure's jobs, each in the job's state in the structure.
+    /// control blocks of exactly the structure's jobs, each committed and in the job's state in the
+    /// structure.
     ///
     /// # Panics
     ///
@@ -424,10 +434,16 @@ impl<
         let mut num_jobs = 0;
         for (job_id, node) in self.structure.nodes() {
             num_jobs += 1;
+            let jcb = self.jcb(job_id);
             assert_eq!(
                 node.state,
-                self.jcb(job_id).state().await,
+                jcb.state().await,
                 "the structure should hold the cached state of the job {job_id:?}"
+            );
+            assert_eq!(
+                jcb.visibility(),
+                Visibility::Committed,
+                "the job {job_id:?} should be committed after a round"
             );
         }
         assert_eq!(
@@ -508,6 +524,7 @@ mod tests {
     use crate::inbound_queue::create_inbound_queue;
     use crate::state::JobCache;
     use crate::state::JobCacheGcHandle;
+    use crate::state::JobCreationConfig;
     use crate::state::JobIdAllocator;
     use crate::state::JobIdAllocatorConfig;
     use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
@@ -811,7 +828,9 @@ mod tests {
                     JobIdAllocatorConfig::default(),
                     task_tracker.clone(),
                     shutdown_handle.clone(),
+                    TestHooks::default(),
                 ),
+                job_creation: JobCreationConfig::default(),
                 inbound_queue_sender: MockInboundQueueSender,
                 shutdown_handle: shutdown_handle.clone(),
                 hooks: TestHooks::default(),

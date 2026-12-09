@@ -20,6 +20,9 @@ use crate::db::JobIdRange;
 use crate::db::JobIdRangeReservation;
 use crate::db::JobIdReservationError;
 use crate::limits::MAX_CHILDREN_PER_JOB;
+use crate::test_hooks::HookContext;
+use crate::test_hooks::HookPoint;
+use crate::test_hooks::TestHooks;
 
 /// The configuration of a [`JobIdAllocator`].
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -127,14 +130,16 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
     /// # Returns
     ///
     /// An allocator that holds no ID yet, which reserves ranges through `db` as `config` sets, runs
-    /// its reservations in `task_tracker`, and shuts the service down fatally through
-    /// `shutdown_handle` once a reservation finds the service fenced off or the database corrupted.
+    /// its reservations in `task_tracker`, fires `hooks` before each reservation, and shuts the
+    /// service down fatally through `shutdown_handle` once a reservation finds the service fenced
+    /// off or the database corrupted.
     #[must_use]
     pub fn new(
         db: DbConnectorType,
         config: JobIdAllocatorConfig,
         task_tracker: TaskTracker,
         shutdown_handle: ShutdownHandle,
+        hooks: TestHooks,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -142,6 +147,7 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
                 config,
                 task_tracker,
                 shutdown_handle,
+                hooks,
                 state: Mutex::new(State::default()),
             }),
         }
@@ -313,6 +319,7 @@ struct Inner<DbConnectorType: JobIdRangeReservation> {
     config: JobIdAllocatorConfig,
     task_tracker: TaskTracker,
     shutdown_handle: ShutdownHandle,
+    hooks: TestHooks,
     state: Mutex<State>,
 }
 
@@ -412,17 +419,25 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> ReservationGuard<DbConnec
     async fn reserve(self) {
         let num_ids = self.num_ids;
         let reservation_timeout = self.inner.config.reservation_timeout;
-        let outcome = match tokio::time::timeout(
-            reservation_timeout,
-            self.inner
-                .db
-                .reserve_job_id_range(num_ids, reservation_timeout),
-        )
-        .await
+        let outcome = match self
+            .inner
+            .hooks
+            .hit(HookPoint::JobIdAllocatorBeforeReserve, HookContext::default)
+            .await
         {
-            Ok(Ok(range)) => Ok(range),
-            Ok(Err(error)) => Err(JobIdReservationError::Db(Arc::new(error))),
-            Err(_) => Err(JobIdReservationError::TimedOut(reservation_timeout)),
+            Err(fault) => Err(JobIdReservationError::InjectedFault(fault)),
+            Ok(()) => match tokio::time::timeout(
+                reservation_timeout,
+                self.inner
+                    .db
+                    .reserve_job_id_range(num_ids, reservation_timeout),
+            )
+            .await
+            {
+                Ok(Ok(range)) => Ok(range),
+                Ok(Err(error)) => Err(JobIdReservationError::Db(Arc::new(error))),
+                Err(_) => Err(JobIdReservationError::TimedOut(reservation_timeout)),
+            },
         };
         match &outcome {
             Err(error) if error.is_fatal() => {
@@ -693,6 +708,7 @@ mod tests {
                 .expect("the test's configuration should be valid"),
             TaskTracker::new(),
             ShutdownHandle::new(),
+            TestHooks::default(),
         )
     }
 
@@ -994,6 +1010,63 @@ mod tests {
             allocator.allocate(1).await?,
             ids(1025..1026),
             "the IDs that the failed allocation took should never be handed out"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_reservation_waits_for_its_hook_and_a_crash_there_fails_it_before_it_reserves()
+    -> anyhow::Result<()> {
+        use crate::test_hooks::HookAction;
+        use crate::test_hooks::HookCount;
+        use crate::test_hooks::HookFilter;
+
+        let fake = FakeReservations::new(Duration::ZERO, []);
+        let hooks = TestHooks::default();
+        let allocator = JobIdAllocator::new(
+            fake.clone(),
+            JobIdAllocatorConfig::new(1024, 1, TIMEOUT)?,
+            TaskTracker::new(),
+            ShutdownHandle::new(),
+            hooks.clone(),
+        );
+
+        let crash = hooks.arm(
+            HookPoint::JobIdAllocatorBeforeReserve,
+            HookFilter::default(),
+            HookAction::Crash,
+            HookCount::Once,
+        );
+        let result = allocator.allocate(1).await;
+        assert!(
+            matches!(
+                result,
+                Err(DbError::JobIdReservationFailed(
+                    JobIdReservationError::InjectedFault(_)
+                ))
+            ),
+            "a reservation crashed at its hook gave {result:?}"
+        );
+        assert_eq!(fake.requests(), Vec::<u64>::new());
+        drop(crash);
+
+        let pause = hooks.arm(
+            HookPoint::JobIdAllocatorBeforeReserve,
+            HookFilter::default(),
+            HookAction::Pause,
+            HookCount::Once,
+        );
+        let allocation = tokio::spawn({
+            let allocator = allocator.clone();
+            async move { allocator.allocate(1).await }
+        });
+        pause.reached(1, TIMEOUT).await?;
+        assert_eq!(fake.requests(), Vec::<u64>::new());
+        pause.release();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, allocation).await???,
+            ids(1..2)
         );
         Ok(())
     }

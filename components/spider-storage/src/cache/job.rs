@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -39,6 +40,7 @@ use crate::db::RecoverableJobContext;
 use crate::db::RecoverableJobParts;
 use crate::db::RecoverableJobState;
 use crate::inbound_queue::InboundQueueSender;
+use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
 use crate::limits::MAX_DEPTH;
 use crate::partial_mutation::PartialMutationGuard;
@@ -74,15 +76,20 @@ impl<
 {
     /// Factory function.
     ///
+    /// Creates the control block of a provisional [`JobState::Ready`] root job.
+    ///
     /// # Returns
     ///
-    /// The created [`SharedJobControlBlock`], whose job-level events go to `tree`, on success.
+    /// A tuple on success, containing:
+    ///
+    /// * The created [`SharedJobControlBlock`], whose job-level events go to `tree`.
+    /// * The compressed serializations of `job_submission`, which the job's row persists.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`TaskGraph::create`]'s errors.
+    /// * [`TaskGraph::from_parts`]'s errors.
     pub async fn create(
         id: JobId,
         owner_id: ResourceGroupId,
@@ -91,9 +98,11 @@ impl<
         task_instance_pool_connector: TaskInstancePoolConnectorType,
         hooks: TestHooks,
         tree: TreeControlBlock,
-    ) -> Result<Self, CacheError> {
+    ) -> Result<(Self, ValidatedCompressedJobSubmission), CacheError> {
         let num_tasks = job_submission.task_graph().get_num_tasks();
-        let task_graph = TaskGraph::create(job_submission).await?;
+        let (submitted_task_graph, task_graph_input, compressed_job_submission) =
+            job_submission.into_parts();
+        let task_graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
         let job_execution_state = JobExecutionState {
             state: JobState::Ready,
             task_graph,
@@ -101,12 +110,13 @@ impl<
             inbound_queue_sender,
             task_instance_pool_connector,
         };
-        Ok(Self {
+        let jcb = Self {
             inner: Arc::new(JobControlBlock {
                 id,
                 owner_id,
                 parent_id: None,
                 depth: 0,
+                is_committed: AtomicBool::new(false),
                 child_job_quota: ChildJobQuota::default(),
                 hooks,
                 tree,
@@ -114,12 +124,13 @@ impl<
                     inner: tokio::sync::RwLock::new(job_execution_state),
                 },
             }),
-        })
+        };
+        Ok((jcb, compressed_job_submission))
     }
 
     /// Factory function.
     ///
-    /// Creates the control block of a child of `parent` from its prepared child: a
+    /// Creates the control block of a child of `parent` from its prepared child: a committed
     /// [`JobState::Running`] job one level below `parent`, owned by `parent`'s owner, in `parent`'s
     /// tree.
     ///
@@ -151,6 +162,7 @@ impl<
                 owner_id: parent_jcb.owner_id,
                 parent_id: Some(parent_jcb.id),
                 depth: parent.child_depth(),
+                is_committed: AtomicBool::new(true),
                 child_job_quota: ChildJobQuota::default(),
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
@@ -161,9 +173,9 @@ impl<
         }
     }
 
-    /// Recovers a job control block from the given recoverable job context (assumed to be returned
-    /// from persistent storage), as a job under the context's parent at the context's depth in
-    /// `tree`.
+    /// Recovers a committed job control block from the given recoverable job context (assumed to be
+    /// returned from persistent storage), as a job under the context's parent at the context's
+    /// depth in `tree`.
     ///
     /// # NOTE
     ///
@@ -247,6 +259,7 @@ impl<
                 owner_id: resource_group_id,
                 parent_id: lineage.map(|lineage| lineage.parent_id),
                 depth,
+                is_committed: AtomicBool::new(true),
                 child_job_quota: ChildJobQuota::default(),
                 hooks,
                 tree,
@@ -300,6 +313,18 @@ impl<
     #[must_use]
     pub fn depth(&self) -> u32 {
         self.inner.depth
+    }
+
+    /// # Returns
+    ///
+    /// Whether the job is visible to client job requests.
+    #[must_use]
+    pub fn visibility(&self) -> Visibility {
+        if self.inner.is_committed.load(Ordering::Acquire) {
+            Visibility::Committed
+        } else {
+            Visibility::Provisional
+        }
     }
 
     /// Gets the outputs of the job from the in-memory task graph.
@@ -709,6 +734,17 @@ impl<
     pub async fn cancel(&self) -> Result<JobState, CacheError> {
         self.submit_event_and_wait_for_reply(TreeEventKind::CancelRoot, None)
             .await
+    }
+
+    /// Makes the job visible to client job requests, once the database write that inserts its row
+    /// has committed.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a debug build if the job is visible already.
+    pub(crate) fn mark_committed(&self) {
+        let was_committed = self.inner.is_committed.swap(true, Ordering::AcqRel);
+        debug_assert!(!was_committed, "a job should be marked committed once");
     }
 
     /// # Returns
@@ -1223,12 +1259,23 @@ impl<
     }
 }
 
+/// Whether a cached job is visible to client job requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    /// The database write that inserts the job's row has not committed yet, or the job's creator
+    /// has not marked the job committed since: client job requests treat the job as absent.
+    Provisional,
+
+    /// The job's row is durable and client job requests see the job.
+    Committed,
+}
+
 /// The control block for a job.
 ///
-/// This struct holds the immutable identity of a job and its place in its tree, its child job
-/// quota, its test hooks, the control block of its tree, and a handle to its execution state. All
-/// other mutable state and the connectors live inside [`JobExecutionState`] and are protected by
-/// the read-write lock in [`JobExecutionStateHandle`].
+/// This struct holds the immutable identity of a job and its place in its tree, its visibility, its
+/// child job quota, its test hooks, the control block of its tree, and a handle to its execution
+/// state. All other mutable state and the connectors live inside [`JobExecutionState`] and are
+/// protected by the read-write lock in [`JobExecutionStateHandle`].
 ///
 /// # Type Parameters
 ///
@@ -1242,6 +1289,7 @@ struct JobControlBlock<
     owner_id: ResourceGroupId,
     parent_id: Option<JobId>,
     depth: u32,
+    is_committed: AtomicBool,
     child_job_quota: ChildJobQuota,
     hooks: TestHooks,
     tree: TreeControlBlock,

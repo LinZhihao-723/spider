@@ -32,6 +32,7 @@ use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
 use crate::cache::job::SharedJobControlBlock;
+use crate::cache::job::Visibility;
 use crate::cache::tree::EventReceivers;
 use crate::cache::tree::TreeControlBlock;
 use crate::db::DbError;
@@ -47,8 +48,10 @@ use crate::partial_mutation::PartialMutationGuard;
 use crate::state::CommitterEnv;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobCreationConfig;
 use crate::state::JobIdAllocator;
 use crate::state::JobIdAllocatorConfig;
+use crate::state::JobLookup;
 use crate::state::StorageServerError;
 use crate::state::recovery::RecoveredJobTree;
 use crate::state::spawn_committer;
@@ -80,6 +83,7 @@ pub struct ServiceStateParams<
     pub task_instance_pool_connector: TaskInstancePoolConnectorType,
     pub job_cache_gc_handle: JobCacheGcHandle,
     pub job_id_allocator_config: JobIdAllocatorConfig,
+    pub job_creation_config: JobCreationConfig,
     pub shutdown_handle: ShutdownHandle,
     pub hooks: TestHooks,
 }
@@ -134,6 +138,7 @@ impl<
             task_instance_pool_connector,
             job_cache_gc_handle,
             job_id_allocator_config,
+            job_creation_config,
             shutdown_handle,
             hooks,
         } = params;
@@ -148,7 +153,9 @@ impl<
                 job_id_allocator_config,
                 task_tracker.clone(),
                 shutdown_handle.clone(),
+                hooks.clone(),
             ),
+            job_creation: job_creation_config,
             inbound_queue_sender: inbound_queue_sender.clone(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: hooks.clone(),
@@ -178,8 +185,9 @@ impl<
         self.inner.session_id
     }
 
-    /// Allocates a job ID, registers the job under it in the database, inserts its control block
-    /// into the cache and spawns its tree's committer.
+    /// Allocates a job ID, caches the job's control block under it as provisional, registers the
+    /// job in the database, then makes the job visible and spawns its tree's committer. If the
+    /// registration fails, the job's control block leaves the cache.
     ///
     /// # Returns
     ///
@@ -191,10 +199,10 @@ impl<
     ///
     /// * [`Self::spawn_body`]'s errors.
     /// * [`JobIdAllocator::allocate_one`]'s errors.
-    /// * [`ExternalJobOrchestration::register`]'s errors.
     /// * [`SharedJobControlBlock::create`]'s errors.
-    /// * [`Self::insert_tree`]'s errors.
+    /// * [`JobCache::insert`]'s errors.
     /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
+    /// * [`ExternalJobOrchestration::register`]'s errors, as [`StorageServerError`].
     /// * [`TestHooks::hit`]'s errors, as [`CacheError`].
     pub async fn register_job(
         &self,
@@ -216,11 +224,33 @@ impl<
                 .job_id_allocator
                 .allocate_one()
                 .await?;
-            this.inner
-                .db
-                .register(job_id, resource_group_id, job_submission.compressed())
-                .await?;
+            let (tree, receivers) = TreeControlBlock::new(this.inner.shutdown_handle.clone());
+            let (jcb, compressed_job_submission) = SharedJobControlBlock::create(
+                job_id,
+                resource_group_id,
+                job_submission,
+                this.inner.inbound_queue_sender.clone(),
+                this.inner.task_instance_pool_connector.clone(),
+                this.inner.hooks.clone(),
+                tree,
+            )
+            .await?;
+            this.inner.job_cache.insert(jcb.clone()).await?;
+            tracing::info!(
+                job_id = ? job_id,
+                rg_id = ? resource_group_id,
+                "Job inserted in cache.",
+            );
 
+            if let Err(error) = this
+                .inner
+                .db
+                .register(job_id, resource_group_id, &compressed_job_submission)
+                .await
+            {
+                this.inner.job_cache.remove(job_id).await;
+                return Err(error.into());
+            }
             let partial_mutation_guard =
                 PartialMutationGuard::new(&this.inner.shutdown_handle, job_id);
             tracing::info!(
@@ -237,24 +267,12 @@ impl<
                 .await
                 .map_err(CacheError::from)?;
 
-            let (tree, receivers) = TreeControlBlock::new(this.inner.shutdown_handle.clone());
-            let jcb = SharedJobControlBlock::create(
-                job_id,
-                resource_group_id,
-                job_submission,
-                this.inner.inbound_queue_sender.clone(),
-                this.inner.task_instance_pool_connector.clone(),
-                this.inner.hooks.clone(),
-                tree,
-            )
-            .await?;
-
-            this.insert_tree(jcb, receivers).await?;
+            this.spawn_tree_committer(jcb.clone(), receivers);
             partial_mutation_guard.disarm();
-            tracing::info!(
-                job_id = ? job_id,
-                rg_id = ? resource_group_id,
-                "Job inserted in cache.",
+            debug_assert_eq!(
+                jcb.visibility(),
+                Visibility::Committed,
+                "a registered job should be visible once its registration returns"
             );
 
             Ok(job_id)
@@ -264,12 +282,12 @@ impl<
 
     /// Starts a root job for execution.
     ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
+    ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`StorageServerError::Cache`] if the job is a root that is not in a terminal state, but it
-    ///   is not in the cache, with [`InternalError::JobNotFound`] as its cause.
     /// * [`StorageServerError::Cache`] if the job is not in the cache and is in a terminal state in
     ///   the database, with [`StaleStateError::JobAlreadyTerminated`] as its cause.
     /// * [`StorageServerError::BadRequest`] if the job is a child job (cache path).
@@ -277,28 +295,33 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::spawn_body`]'s errors.
+    /// * [`Self::look_up_for_client`]'s errors, with [`Self::uncached_root_state`] as its read.
     /// * [`SharedJobControlBlock::start`]'s errors, if the job is in the cache.
-    /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
+    /// * [`Self::reread_non_terminal_uncached_root`]'s errors, if the job is not in the cache (DB
+    ///   fallback).
     pub async fn start_job(&self, job_id: JobId) -> Result<(), StorageServerError> {
         let this = self.clone();
         self.spawn_body(async move {
-            if let Some(jcb) = this.inner.job_cache.get(job_id).await {
-                if !jcb.is_root() {
-                    return Err(not_a_root_job(job_id));
+            let state = match this
+                .look_up_for_client(job_id, this.uncached_root_state(job_id))
+                .await?
+            {
+                ClientLookup::Cached(jcb) => {
+                    if !jcb.is_root() {
+                        return Err(not_a_root_job(job_id));
+                    }
+                    jcb.start().await?;
+                    tracing::info!(
+                        job_id = ? job_id,
+                        "Job started.",
+                    );
+                    return Ok(());
                 }
-                jcb.start().await?;
-                tracing::info!(
-                    job_id = ? job_id,
-                    "Job started.",
-                );
-                return Ok(());
-            }
-            let state = this.uncached_root_state(job_id).await?;
-            if !state.is_terminal() {
-                return Err(StorageServerError::Cache(CacheError::Internal(
-                    InternalError::JobNotFound(job_id),
-                )));
-            }
+                ClientLookup::Uncached(state) => state,
+            };
+            let state = this
+                .reread_non_terminal_uncached_root(job_id, state)
+                .await?;
             Err(StorageServerError::Cache(CacheError::StaleState(
                 StaleStateError::JobAlreadyTerminated(state),
             )))
@@ -308,6 +331,8 @@ impl<
 
     /// Cancels a root job and the rest of its tree.
     ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
+    ///
     /// # Returns
     ///
     /// The job state after the cancellation operation on success.
@@ -316,8 +341,6 @@ impl<
     ///
     /// ## Returned directly
     ///
-    /// * [`StorageServerError::Cache`] if the job is a root that is not in a terminal state, but it
-    ///   is not in the cache, with [`InternalError::JobNotFound`] as its cause.
     /// * [`StorageServerError::JobNotFound`] if the job is not in the cache and not in the
     ///   database.
     /// * [`StorageServerError::BadRequest`] if the job is a child job (cache path).
@@ -325,42 +348,46 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::spawn_body`]'s errors.
+    /// * [`Self::look_up_for_client`]'s errors, with [`Self::uncached_root_state`] as its read,
+    ///   except [`DbError::JobNotFound`].
     /// * [`SharedJobControlBlock::cancel`]'s errors, if the job is in the cache.
-    /// * [`Self::uncached_root_state`]'s errors, except [`DbError::JobNotFound`], if the job is not
-    ///   in the cache (DB fallback).
+    /// * [`Self::reread_non_terminal_uncached_root`]'s errors, if the job is not in the cache (DB
+    ///   fallback).
     pub async fn cancel_job(&self, job_id: JobId) -> Result<JobState, StorageServerError> {
         let this = self.clone();
         self.spawn_body(async move {
-            if let Some(jcb) = this.inner.job_cache.get(job_id).await {
-                if !jcb.is_root() {
-                    return Err(not_a_root_job(job_id));
-                }
-                let state = jcb.cancel().await?;
-                tracing::info!(
-                    job_id = ? job_id,
-                    "Job cancelled.",
-                );
-                return Ok(state);
-            }
-            let state = match this.uncached_root_state(job_id).await {
-                Ok(state) => state,
+            let lookup = match this
+                .look_up_for_client(job_id, this.uncached_root_state(job_id))
+                .await
+            {
                 Err(StorageServerError::Db(DbError::JobNotFound(_))) => {
                     return Err(StorageServerError::JobNotFound(job_id));
                 }
-                Err(error) => return Err(error),
+                lookup => lookup?,
             };
-            if !state.is_terminal() {
-                // If the job is not terminated, it should always exist in the cache.
-                return Err(StorageServerError::Cache(CacheError::Internal(
-                    InternalError::JobNotFound(job_id),
-                )));
+            match lookup {
+                ClientLookup::Cached(jcb) => {
+                    if !jcb.is_root() {
+                        return Err(not_a_root_job(job_id));
+                    }
+                    let state = jcb.cancel().await?;
+                    tracing::info!(
+                        job_id = ? job_id,
+                        "Job cancelled.",
+                    );
+                    Ok(state)
+                }
+                ClientLookup::Uncached(state) => {
+                    this.reread_non_terminal_uncached_root(job_id, state).await
+                }
             }
-            Ok(state)
         })
         .await
     }
 
     /// Gets the state of a job.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -370,16 +397,20 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`ExternalJobOrchestration::get_state`]'s errors, if the job is not in the cache (DB
     ///   fallback).
     pub async fn get_job_state(&self, job_id: JobId) -> Result<JobState, StorageServerError> {
-        if let Some(jcb) = self.inner.job_cache.get(job_id).await {
-            return Ok(jcb.state().await);
+        let db_read = async { Ok(self.inner.db.get_state(job_id).await?) };
+        match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(jcb) => Ok(jcb.state().await),
+            ClientLookup::Uncached(state) => Ok(state),
         }
-        Ok(self.inner.db.get_state(job_id).await?)
     }
 
     /// Gets the outputs of a root job.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -393,6 +424,7 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`SharedJobControlBlock::get_outputs`]'s errors, if the job is in the cache.
     /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
     /// * [`ExternalJobOrchestration::get_outputs`]'s errors, if the job is not in the cache (DB
@@ -401,17 +433,24 @@ impl<
         &self,
         job_id: JobId,
     ) -> Result<Vec<TaskOutput>, StorageServerError> {
-        if let Some(jcb) = self.inner.job_cache.get(job_id).await {
-            if !jcb.is_root() {
-                return Err(not_a_root_job(job_id));
+        let db_read = async {
+            self.uncached_root_state(job_id).await?;
+            Ok(self.inner.db.get_outputs(job_id).await?)
+        };
+        match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(jcb) => {
+                if !jcb.is_root() {
+                    return Err(not_a_root_job(job_id));
+                }
+                Ok(jcb.get_outputs().await?)
             }
-            return Ok(jcb.get_outputs().await?);
+            ClientLookup::Uncached(outputs) => Ok(outputs),
         }
-        self.uncached_root_state(job_id).await?;
-        Ok(self.inner.db.get_outputs(job_id).await?)
     }
 
-    /// Gets the error message of a job.
+    /// Gets the error message of a job from the database.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -421,12 +460,18 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`ExternalJobOrchestration::get_error`]'s errors.
     pub async fn get_job_error(&self, job_id: JobId) -> Result<String, StorageServerError> {
-        Ok(self.inner.db.get_error(job_id).await?)
+        let db_read = async { Ok(self.inner.db.get_error(job_id).await?) };
+        match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(_) => Ok(self.inner.db.get_error(job_id).await?),
+            ClientLookup::Uncached(error_message) => Ok(error_message),
+        }
     }
 
-    /// Resends ready tasks for all jobs in the cache to the inbound queue.
+    /// Resends ready tasks for all jobs in the cache to the inbound queue, provisional jobs
+    /// included only if early publication is enabled.
     ///
     /// # Errors
     ///
@@ -434,7 +479,10 @@ impl<
     ///
     /// * [`JobCache::resend_ready_tasks`]'s errors.
     pub async fn resend_ready_tasks(&self) -> Result<(), StorageServerError> {
-        self.inner.job_cache.resend_ready_tasks().await
+        self.inner
+            .job_cache
+            .resend_ready_tasks(self.includes_provisional_jobs_in_resends())
+            .await
     }
 
     /// Creates a task instance for the given task and registers it in the task instance pool.
@@ -917,7 +965,8 @@ impl<
     /// at a time. Registering a scheduler invalidates any scheduler that was previously registered.
     ///
     /// If this replaces an existing scheduler, all ready tasks are re-enqueued in a background task
-    /// so they become visible in the inbound queue for the newly registered scheduler.
+    /// so they become visible in the inbound queue for the newly registered scheduler, as
+    /// [`Self::resend_ready_tasks`] does.
     ///
     /// # Returns
     ///
@@ -953,8 +1002,12 @@ impl<
             );
             let job_cache = self.inner.job_cache.clone();
             let shutdown_handle = self.inner.shutdown_handle.clone();
+            let includes_provisional_jobs = self.includes_provisional_jobs_in_resends();
             tokio::spawn(async move {
-                if let Err(e) = job_cache.resend_ready_tasks().await {
+                if let Err(e) = job_cache
+                    .resend_ready_tasks(includes_provisional_jobs)
+                    .await
+                {
                     tracing::error!(
                         error = % e,
                         "Failed to resend ready-tasks after scheduler registration. Cancelling the \
@@ -990,6 +1043,15 @@ impl<
 
     /// # Returns
     ///
+    /// A snapshot of the control blocks of the cached jobs (see [`JobCache::snapshot`]).
+    pub async fn cached_jobs(
+        &self,
+    ) -> Vec<SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>> {
+        self.inner.job_cache.snapshot().await
+    }
+
+    /// # Returns
+    ///
     /// The tracker of the service's spawned handler bodies, tree committers and job ID range
     /// reservations.
     #[must_use]
@@ -1005,31 +1067,23 @@ impl<
         &self.inner.committer_env.job_id_allocator
     }
 
-    /// Inserts `root`, the root job of a new one-job tree, into the cache, and spawns into the
-    /// service's task tracker the tree's committer, which receives the tree's events from
-    /// `receivers`.
+    /// Makes `root`, the cached provisional root job of a new one-job tree whose row has committed,
+    /// visible, and spawns into the service's task tracker the tree's committer, which receives the
+    /// tree's events from `receivers`.
     ///
     /// The caller must run in a task of the service's task tracker, or before the service serves
     /// requests, so that [`crate::state::Runtime::stop`] cannot miss the committer.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`JobCache::insert`]'s errors.
-    pub(crate) async fn insert_tree(
+    pub(crate) fn spawn_tree_committer(
         &self,
         root: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
         receivers: EventReceivers,
-    ) -> Result<(), StorageServerError> {
-        self.inner.job_cache.insert(root.clone()).await?;
+    ) {
         spawn_committer(
             &self.inner.task_tracker,
             Arc::clone(&self.inner.committer_env),
             root,
             receivers,
         );
-        Ok(())
     }
 
     /// Runs a handler body as a task in the service's task tracker, so that dropping the caller's
@@ -1158,6 +1212,107 @@ impl<
         Ok(state)
     }
 
+    /// Looks a job up for a client job request, which must treat a provisional job as absent:
+    ///
+    /// * A visible job is answered from the cache, without `db_read`.
+    /// * A provisional job is answered as absent, without `db_read`.
+    /// * An uncached job is read with `db_read`. Unless the read finds no row, the job is looked up
+    ///   in the cache again, since it may have been cached and committed since the first lookup: a
+    ///   job visible now is answered from the cache, a job provisional now as absent, and a job
+    ///   still not cached with the read's answer.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `DbAnswerType` - The type of what `db_read` answers.
+    ///
+    /// # Returns
+    ///
+    /// The source to answer the request from on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::JobNotFound`] if the job is provisional.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * `db_read`'s errors, if the job is not cached when it is read and not cached after the
+    ///   read.
+    async fn look_up_for_client<DbAnswerType>(
+        &self,
+        job_id: JobId,
+        db_read: impl Future<Output = Result<DbAnswerType, StorageServerError>>,
+    ) -> Result<
+        ClientLookup<DbAnswerType, InboundQueueSenderType, TaskInstancePoolConnectorType>,
+        StorageServerError,
+    > {
+        match self.inner.job_cache.get_visible(job_id).await {
+            JobLookup::Visible(jcb) => return Ok(ClientLookup::Cached(jcb)),
+            JobLookup::Provisional => return Err(StorageServerError::JobNotFound(job_id)),
+            JobLookup::Absent => {}
+        }
+        let db_answer = db_read.await;
+        if matches!(
+            db_answer,
+            Err(StorageServerError::Db(DbError::JobNotFound(_)))
+        ) {
+            // yscope-linter: allow(errors-doc-opaque): the read's own answer, documented as
+            // `db_read`'s errors
+            return db_answer.map(ClientLookup::Uncached);
+        }
+        match self.inner.job_cache.get_visible(job_id).await {
+            JobLookup::Visible(jcb) => Ok(ClientLookup::Cached(jcb)),
+            JobLookup::Provisional => Err(StorageServerError::JobNotFound(job_id)),
+            // yscope-linter: allow(errors-doc-opaque): the read's own answer, documented as
+            // `db_read`'s errors
+            JobLookup::Absent => db_answer.map(ClientLookup::Uncached),
+        }
+    }
+
+    /// Checks `state`, the state of the root job `job_id` that the database fallback of a client
+    /// job request read while the job is not cached. A non-terminal state is read once more, since
+    /// the job may have terminated and left the cache in between.
+    ///
+    /// # Returns
+    ///
+    /// The job's terminal state on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Cache`] if the job's state is not terminal in either read, with
+    ///   [`InternalError::JobNotFound`] as its cause: a non-terminal root job must be cached.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::uncached_root_state`]'s errors.
+    async fn reread_non_terminal_uncached_root(
+        &self,
+        job_id: JobId,
+        state: JobState,
+    ) -> Result<JobState, StorageServerError> {
+        if state.is_terminal() {
+            return Ok(state);
+        }
+        let state = self.uncached_root_state(job_id).await?;
+        if !state.is_terminal() {
+            return Err(StorageServerError::Cache(CacheError::Internal(
+                InternalError::JobNotFound(job_id),
+            )));
+        }
+        Ok(state)
+    }
+
+    /// # Returns
+    ///
+    /// Whether the cache-wide resends of ready tasks include provisional jobs, which is the case
+    /// only if early publication is enabled.
+    fn includes_provisional_jobs_in_resends(&self) -> bool {
+        self.inner.committer_env.job_creation.early_publication
+    }
+
     /// Inserts the control blocks of the non-terminal jobs of `tree`, a recovered tree, into the
     /// cache, and spawns into the service's task tracker the tree's committer.
     ///
@@ -1270,6 +1425,26 @@ pub(super) struct ServiceStateInner<
     pub(super) shutdown_handle: ShutdownHandle,
     pub(super) task_tracker: TaskTracker,
     pub(super) hooks: TestHooks,
+}
+
+/// Where a client job request finds the job it answers about (see
+/// [`ServiceState::look_up_for_client`]).
+///
+/// # Type Parameters
+///
+/// * `DbAnswerType` - The type of the answer that the request reads from the database.
+/// * `InboundQueueSenderType` - The type of the inbound queue sender.
+/// * `TaskInstancePoolConnectorType` - The type of the task instance pool connector.
+enum ClientLookup<
+    DbAnswerType,
+    InboundQueueSenderType: InboundQueueSender,
+    TaskInstancePoolConnectorType: TaskInstancePoolConnector,
+> {
+    /// The job is cached and visible: the request answers from its control block.
+    Cached(SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>),
+
+    /// The job is not cached: the request answers with what it read from the database.
+    Uncached(DbAnswerType),
 }
 
 /// The [`JoinHandle`] of a handler body spawned by [`ServiceState::spawn_body`], which resolves to

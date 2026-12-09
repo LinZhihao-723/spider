@@ -61,8 +61,8 @@ pub use disarmed::TestHooks;
 /// A point in the storage service where a hook can fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookPoint {
-    /// In a job registration, after the job is inserted into the database, before its control block
-    /// is created.
+    /// In a job registration, after the job is inserted into the database, before its control
+    /// block, which is cached as provisional since before the insertion, becomes visible.
     RegisterJobAfterInsert,
 
     /// In a task success report with children, after the report is admitted under the lock of its
@@ -98,6 +98,21 @@ pub enum HookPoint {
 
     /// In a round of a tree's committer, after the round's database write, before its apply.
     CommitterRoundAfterDbWrite,
+
+    /// In a round of a tree's committer that registers children with early publication, after the
+    /// children's initial ready tasks are published, before the round's database write.
+    CommitterRoundAfterEarlyPublication,
+
+    /// In the creation round of a submitted root job, before the root's row is inserted into the
+    /// database.
+    CommitterCreateRootBeforeInsert,
+
+    /// In the creation round of a submitted root job, after the transaction that inserts the root's
+    /// row has committed, before the root becomes visible.
+    CommitterCreateRootAfterInsert,
+
+    /// In the job ID allocator, before a reservation of a job ID range in the database.
+    JobIdAllocatorBeforeReserve,
 
     /// In the apply of a tree's transition to a cached job, after the job's write lock is found
     /// held, before the apply waits for it.

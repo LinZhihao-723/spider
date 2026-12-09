@@ -38,6 +38,17 @@ pub struct RuntimeConfig {
     pub job_cache_gc: JobCacheGcConfig,
     #[serde(default)]
     pub job_id_allocator: JobIdAllocatorConfig,
+    #[serde(default)]
+    pub job_creation: JobCreationConfig,
+}
+
+/// Configuration of how the storage service creates jobs.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobCreationConfig {
+    /// Whether a new job's initial ready tasks are published before its row is committed to the
+    /// database.
+    pub early_publication: bool,
 }
 
 /// Runtime state for the storage service.
@@ -205,6 +216,10 @@ pub async fn create_runtime_with_hooks(
     StorageServerError,
 > {
     let shutdown_handle = ShutdownHandle::new();
+    tracing::info!(
+        early_publication = config.job_creation.early_publication,
+        "Job creation configured."
+    );
     let db = MariaDbStorageConnector::connect(&config.db).await?;
     let session_id = db.session_id();
     let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
@@ -241,6 +256,7 @@ pub async fn create_runtime_with_hooks(
             task_instance_pool_connector,
             job_cache_gc_handle,
             job_id_allocator_config: config.job_id_allocator,
+            job_creation_config: config.job_creation,
             shutdown_handle: shutdown_handle.clone(),
             hooks,
         },
@@ -306,6 +322,7 @@ mod tests {
             task_instance_pool_connector: MockTaskInstancePoolConnector,
             job_cache_gc_handle,
             job_id_allocator_config: JobIdAllocatorConfig::default(),
+            job_creation_config: JobCreationConfig::default(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
         });

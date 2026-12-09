@@ -18,6 +18,7 @@ use crate::cache::error::CacheError;
 use crate::cache::error::StaleStateError;
 use crate::job_submission::compress_job_inputs;
 use crate::job_submission::compress_task_graph;
+use crate::state::JobLookup;
 use crate::state::StorageServerError;
 use crate::state::service::test_utils::TEST_SESSION_ID;
 use crate::state::service::test_utils::TestServiceState;
@@ -349,8 +350,11 @@ async fn a_fault_after_the_registration_insert_shuts_down_fatally() {
             "{context}: the job's row"
         );
         assert!(
-            service.inner.job_cache.get(job_id).await.is_none(),
-            "{context}: the job should not be cached"
+            matches!(
+                service.inner.job_cache.get_visible(job_id).await,
+                JobLookup::Provisional
+            ),
+            "{context}: the job should stay provisional"
         );
         assert_shut_down_fatally(&service, &result, &context);
     }

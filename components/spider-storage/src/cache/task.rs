@@ -183,49 +183,6 @@ impl TaskGraph {
         self.cleanup_task.is_some()
     }
 
-    /// Recovers the task graph of a job whose regular tasks are done: a job in the commit-ready
-    /// state, or blocking on its children.
-    ///
-    /// # Returns
-    ///
-    /// The task graph with task outputs, the commit task (if any), and the cleanup task (if any)
-    /// recovered, while the underlying task graph is initialized to empty.
-    pub(super) fn recover_without_regular_tasks(
-        commit_task_descriptor: Option<TerminationTaskDescriptor>,
-        cleanup_task_descriptor: Option<TerminationTaskDescriptor>,
-        outputs: Vec<TaskOutput>,
-    ) -> Self {
-        let outputs = outputs
-            .into_iter()
-            .map(|output_payload| Reader::new(SharedRw::new(RwLock::new(Some(output_payload)))))
-            .collect();
-        Self {
-            tasks: vec![],
-            outputs,
-            commit_task: commit_task_descriptor.map(SharedTerminationTaskControlBlock::create),
-            cleanup_task: cleanup_task_descriptor.map(SharedTerminationTaskControlBlock::create),
-        }
-    }
-
-    /// Recovers a task graph from the cleanup-ready state.
-    ///
-    /// # Returns
-    ///
-    /// The task graph with the cleanup task recovered, while the underlying task graph and the
-    /// outputs are initialized to empty.
-    pub(super) fn recover_from_cleanup_ready(
-        cleanup_task_descriptor: TerminationTaskDescriptor,
-    ) -> Self {
-        Self {
-            tasks: vec![],
-            outputs: vec![],
-            commit_task: None,
-            cleanup_task: Some(SharedTerminationTaskControlBlock::create(
-                cleanup_task_descriptor,
-            )),
-        }
-    }
-
     /// Creates a new task graph from a submitted task graph and its job inputs, which must be
     /// consistent with each other.
     ///
@@ -248,7 +205,7 @@ impl TaskGraph {
     /// # Panics
     ///
     /// Panics if the internal TCB buffer is corrupted.
-    async fn from_parts(
+    pub(crate) async fn from_parts(
         submitted_task_graph: SubmittedTaskGraph,
         task_graph_input: TaskGraphInput,
     ) -> Result<Self, InternalError> {
@@ -322,6 +279,49 @@ impl TaskGraph {
             commit_task,
             cleanup_task,
         })
+    }
+
+    /// Recovers the task graph of a job whose regular tasks are done: a job in the commit-ready
+    /// state, or blocking on its children.
+    ///
+    /// # Returns
+    ///
+    /// The task graph with task outputs, the commit task (if any), and the cleanup task (if any)
+    /// recovered, while the underlying task graph is initialized to empty.
+    pub(super) fn recover_without_regular_tasks(
+        commit_task_descriptor: Option<TerminationTaskDescriptor>,
+        cleanup_task_descriptor: Option<TerminationTaskDescriptor>,
+        outputs: Vec<TaskOutput>,
+    ) -> Self {
+        let outputs = outputs
+            .into_iter()
+            .map(|output_payload| Reader::new(SharedRw::new(RwLock::new(Some(output_payload)))))
+            .collect();
+        Self {
+            tasks: vec![],
+            outputs,
+            commit_task: commit_task_descriptor.map(SharedTerminationTaskControlBlock::create),
+            cleanup_task: cleanup_task_descriptor.map(SharedTerminationTaskControlBlock::create),
+        }
+    }
+
+    /// Recovers a task graph from the cleanup-ready state.
+    ///
+    /// # Returns
+    ///
+    /// The task graph with the cleanup task recovered, while the underlying task graph and the
+    /// outputs are initialized to empty.
+    pub(super) fn recover_from_cleanup_ready(
+        cleanup_task_descriptor: TerminationTaskDescriptor,
+    ) -> Self {
+        Self {
+            tasks: vec![],
+            outputs: vec![],
+            commit_task: None,
+            cleanup_task: Some(SharedTerminationTaskControlBlock::create(
+                cleanup_task_descriptor,
+            )),
+        }
     }
 }
 

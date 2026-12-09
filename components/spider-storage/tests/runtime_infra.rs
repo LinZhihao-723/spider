@@ -25,12 +25,15 @@ use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_storage::DatabaseConfig;
 use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::StaleStateError;
+use spider_storage::cache::job::Visibility;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::inbound_queue::InboundQueueSenderHandle;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::JobCreationConfig;
 use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::Runtime;
 use spider_storage::state::ServiceState;
@@ -100,7 +103,11 @@ impl TestEnv {
     ///
     /// The started environment.
     pub async fn start_with_task_instance_pool(task_instance_pool: TaskInstancePoolConfig) -> Self {
-        Self::start_with_configs(task_instance_pool, JobIdAllocatorConfig::default()).await
+        Self::start_with_config(TestRuntimeConfig {
+            task_instance_pool,
+            ..TestRuntimeConfig::default()
+        })
+        .await
     }
 
     /// Like [`Self::start`], with `job_id_allocator` as the runtime's job ID allocator
@@ -110,7 +117,11 @@ impl TestEnv {
     ///
     /// The started environment.
     pub async fn start_with_job_id_allocator(job_id_allocator: JobIdAllocatorConfig) -> Self {
-        Self::start_with_configs(TaskInstancePoolConfig::default(), job_id_allocator).await
+        Self::start_with_config(TestRuntimeConfig {
+            job_id_allocator,
+            ..TestRuntimeConfig::default()
+        })
+        .await
     }
 
     /// Like [`Self::start`], with a task instance pool that never considers the test's execution
@@ -128,6 +139,62 @@ impl TestEnv {
             ..TaskInstancePoolConfig::default()
         })
         .await
+    }
+
+    /// Like [`Self::start`], with the runtime configured by `config`.
+    ///
+    /// # Returns
+    ///
+    /// The started environment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any step fails.
+    pub async fn start_with_config(config: TestRuntimeConfig) -> Self {
+        let TestRuntimeConfig {
+            task_instance_pool,
+            job_id_allocator,
+            job_creation,
+            max_db_connections,
+        } = config;
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let db = isolated_test_db.config();
+        let config = RuntimeConfig {
+            db: DatabaseConfig {
+                max_connections: max_db_connections.unwrap_or(db.max_connections),
+                ..db
+            },
+            task_instance_pool,
+            job_cache_gc: JobCacheGcConfig::default(),
+            job_id_allocator,
+            job_creation,
+        };
+        let pool = create_raw_pool(&config.db).await;
+        let hooks = TestHooks::default();
+        let runtime = Self::start_runtime(&config, hooks.clone()).await;
+        let service = runtime.get_service_state();
+        let resource_group_id = service
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                format!("runtime-test-{}", rand::random::<u64>()),
+                b"test-password".to_vec(),
+            ))
+            .await
+            .expect("resource group creation should succeed");
+        let execution_manager_id = service
+            .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
+            .await
+            .expect("execution manager registration should succeed")
+            .0;
+        Self {
+            isolated_test_db,
+            config,
+            runtime,
+            service,
+            hooks,
+            pool,
+            resource_group_id,
+            execution_manager_id,
+        }
     }
 
     /// Releases the hooks and stops the runtime, then starts a new runtime with fresh hooks on the
@@ -1071,6 +1138,87 @@ impl TestEnv {
         assert!(!self.is_fatal());
     }
 
+    /// Audits the runtime's job cache against the database, at a point where no committer round is
+    /// in flight. Asserts that:
+    ///
+    /// * Every cached job is committed, and has a row in its cached state.
+    /// * Every non-terminal row is cached.
+    /// * Every child row's ID is above its parent's.
+    /// * Every [`JobState::BlockingOnChildren`] row has an active child, and each of its children
+    ///   is active or [`JobState::Succeeded`]. An active job is one in [`JobState::Running`],
+    ///   [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`].
+    /// * The service has not shut down fatally.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the row query fails or an assertion fails.
+    pub async fn audit(&self) {
+        let rows: Vec<AuditRow> =
+            sqlx::query_as::<_, AuditRow>("SELECT `id`, `parent_id`, `state` FROM `jobs`;")
+                .fetch_all(&self.pool)
+                .await
+                .expect("the audit's row query should succeed");
+        let row_states: HashMap<JobId, JobState> =
+            rows.iter().map(|row| (row.id, row.state)).collect();
+        let mut cached_job_ids = HashSet::new();
+        for jcb in self.service.cached_jobs().await {
+            let job_id = jcb.id();
+            cached_job_ids.insert(job_id);
+            assert_eq!(
+                jcb.visibility(),
+                Visibility::Committed,
+                "audit: the cached job {job_id} should be committed"
+            );
+            assert_eq!(
+                row_states.get(&job_id).copied(),
+                Some(jcb.state().await),
+                "audit: the cached job {job_id} should have a row in its cached state"
+            );
+        }
+        let mut child_states: HashMap<JobId, Vec<JobState>> = HashMap::new();
+        for row in &rows {
+            assert!(
+                row.state.is_terminal() || cached_job_ids.contains(&row.id),
+                "audit: the {:?} row {} should be cached",
+                row.state,
+                row.id
+            );
+            if let Some(parent_id) = row.parent_id {
+                assert!(
+                    row.id.get() > parent_id.get(),
+                    "audit: the child {} should have an ID above its parent {parent_id}",
+                    row.id
+                );
+                child_states.entry(parent_id).or_default().push(row.state);
+            }
+        }
+        let is_active = |state: JobState| {
+            matches!(
+                state,
+                JobState::Running | JobState::BlockingOnChildren | JobState::CommitReady
+            )
+        };
+        for row in rows
+            .iter()
+            .filter(|row| row.state == JobState::BlockingOnChildren)
+        {
+            let states = child_states.get(&row.id).map_or_default(Vec::as_slice);
+            assert!(
+                states.iter().any(|&state| is_active(state))
+                    && states
+                        .iter()
+                        .all(|&state| is_active(state) || state == JobState::Succeeded),
+                "audit: the blocking job {} should have an active child and only active or \
+                 succeeded children, has {states:?}",
+                row.id
+            );
+        }
+        assert!(
+            !self.is_fatal(),
+            "audit: the service should not have shut down fatally"
+        );
+    }
+
     /// # Returns
     ///
     /// The states of the rows of the tree rooted at `root_id` in the database, by job.
@@ -1139,55 +1287,17 @@ impl TestEnv {
             .expect("the ready-task resend should succeed");
         runtime
     }
+}
 
-    /// Like [`Self::start`], with `task_instance_pool` as the runtime's task instance pool
-    /// configuration and `job_id_allocator` as its job ID allocator configuration.
-    ///
-    /// # Returns
-    ///
-    /// The started environment.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any step fails.
-    async fn start_with_configs(
-        task_instance_pool: TaskInstancePoolConfig,
-        job_id_allocator: JobIdAllocatorConfig,
-    ) -> Self {
-        let isolated_test_db = IsolatedTestDb::create().await;
-        let config = RuntimeConfig {
-            db: isolated_test_db.config(),
-            task_instance_pool,
-            job_cache_gc: JobCacheGcConfig::default(),
-            job_id_allocator,
-        };
-        let pool = create_raw_pool(&config.db).await;
-        let hooks = TestHooks::default();
-        let runtime = Self::start_runtime(&config, hooks.clone()).await;
-        let service = runtime.get_service_state();
-        let resource_group_id = service
-            .add_resource_group(ExternalResourceGroupCredentials::new(
-                format!("runtime-test-{}", rand::random::<u64>()),
-                b"test-password".to_vec(),
-            ))
-            .await
-            .expect("resource group creation should succeed");
-        let execution_manager_id = service
-            .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
-            .await
-            .expect("execution manager registration should succeed")
-            .0;
-        Self {
-            isolated_test_db,
-            config,
-            runtime,
-            service,
-            hooks,
-            pool,
-            resource_group_id,
-            execution_manager_id,
-        }
-    }
+/// The configuration of a [`TestEnv`]'s runtime, besides its database and its job cache GC.
+#[derive(Default)]
+pub struct TestRuntimeConfig {
+    pub task_instance_pool: TaskInstancePoolConfig,
+    pub job_id_allocator: JobIdAllocatorConfig,
+    pub job_creation: JobCreationConfig,
+
+    /// The size of the runtime's database connection pool, if not the default.
+    pub max_db_connections: Option<u32>,
 }
 
 /// A [`TestEnv`] whose runtime is stopped, so that a test can change rows that no runtime caches.
@@ -1751,6 +1861,14 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a commit snapshot waits for its round's database write. A test arms the snapshot before
 /// the steps that lead to the write, so this is well above [`HOOK_TIMEOUT`].
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The ID, parent and state of a job's row.
+#[derive(sqlx::FromRow)]
+struct AuditRow {
+    id: JobId,
+    parent_id: Option<JobId>,
+    state: JobState,
+}
 
 /// The state of a job's row, whether the row has an end time, and whether the job is a root.
 #[derive(sqlx::FromRow)]

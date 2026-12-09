@@ -13,6 +13,8 @@ configs:
           gc_interval_sec: ${SPIDER_STORAGE_JOB_CACHE_GC_INTERVAL_SEC:-30}
           terminated_job_retention_sec:
             ${SPIDER_STORAGE_JOB_CACHE_TERMINATED_JOB_RETENTION_SEC:-300}
+        job_creation:
+          early_publication: ${SPIDER_STORAGE_JOB_CREATION_EARLY_PUBLICATION:-false}
         task_instance_pool:
           execution_manager_stale_cutoff_sec:
             ${SPIDER_STORAGE_TASK_INSTANCE_POOL_EXECUTION_MANAGER_STALE_CUTOFF_SEC:-60}

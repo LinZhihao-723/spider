@@ -5,6 +5,8 @@ mod state;
 mod test_utils;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod visibility_tests;
 
 pub use state::ServiceState;
 pub use state::ServiceStateParams;

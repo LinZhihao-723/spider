@@ -38,6 +38,7 @@ use crate::db::InternalJobOrchestration;
 use crate::inbound_queue::InboundQueueSender;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobCreationConfig;
 use crate::state::JobIdAllocator;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::TestHooks;
@@ -58,6 +59,7 @@ pub struct CommitterEnv<
     pub job_cache: JobCache<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     pub job_cache_gc_handle: JobCacheGcHandle,
     pub job_id_allocator: JobIdAllocator<DbConnectorType>,
+    pub job_creation: JobCreationConfig,
     pub inbound_queue_sender: InboundQueueSenderType,
     pub shutdown_handle: ShutdownHandle,
     pub hooks: TestHooks,

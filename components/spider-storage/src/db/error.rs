@@ -8,6 +8,8 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SessionId;
 
+use crate::test_hooks::InjectedFault;
+
 #[derive(thiserror::Error, Debug)]
 pub enum DbError {
     #[error("resource group `{0:?}` does not exist")]
@@ -156,6 +158,9 @@ pub enum JobIdReservationError {
 
     #[error("the reservation ended without a result")]
     Abandoned,
+
+    #[error("a test hook injected {0:?} before the reservation")]
+    InjectedFault(InjectedFault),
 }
 
 impl JobIdReservationError {

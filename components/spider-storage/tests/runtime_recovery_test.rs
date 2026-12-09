@@ -20,6 +20,7 @@ use spider_storage::inbound_queue::CleanupTaskMarker;
 use spider_storage::inbound_queue::CommitTaskMarker;
 use spider_storage::inbound_queue::InboundQueueEntry;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::JobCreationConfig;
 use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::Runtime;
 use spider_storage::state::ServiceState;
@@ -359,6 +360,7 @@ fn create_runtime_config() -> RuntimeConfig {
         task_instance_pool: TaskInstancePoolConfig::default(),
         job_cache_gc: JobCacheGcConfig::default(),
         job_id_allocator: JobIdAllocatorConfig::default(),
+        job_creation: JobCreationConfig::default(),
     }
 }
 
