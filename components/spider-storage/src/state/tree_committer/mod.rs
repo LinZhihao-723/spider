@@ -22,6 +22,11 @@
 //!    pending queue for the next round.
 //! 5. Publishes the ready work.
 //!
+//! The committer of a tree whose root a job submission creates first runs the root's *creation
+//! round*, before it takes any event: it caches the root as provisional, publishes the root's ready
+//! tasks with early publication, inserts the root and marks it committed, then replies to the
+//! submission and, without early publication, publishes the root's ready tasks.
+//!
 //! The committer exits once its tree is quiescent or the service shuts down. Any other exit, from
 //! an error or a panic, shuts the service down fatally.
 
@@ -33,8 +38,10 @@ mod test_utils;
 #[cfg(test)]
 mod tests;
 
+pub(super) use run::RootCreation;
 pub use run::spawn_committer;
 pub(super) use run::spawn_recovered_committer;
+pub(super) use run::spawn_root_creation;
 use spider_utils::shutdown::ShutdownHandle;
 
 use crate::db::InternalJobOrchestration;

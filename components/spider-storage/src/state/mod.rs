@@ -21,6 +21,7 @@ pub use runtime::create_runtime;
 pub use runtime::create_runtime_with_hooks;
 pub use service::ServiceState;
 pub use service::ServiceStateParams;
+pub use service::SubmittedJob;
 pub use tree_committer::CommitterEnv;
 pub use tree_committer::spawn_committer;
 

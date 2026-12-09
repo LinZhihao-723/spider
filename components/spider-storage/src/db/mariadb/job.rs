@@ -18,6 +18,8 @@ use crate::db::ExternalJobOrchestration;
 use crate::db::InternalJobOrchestration;
 use crate::db::JobLineage;
 use crate::db::RecoverableJobContext;
+use crate::db::RootJobInsertion;
+use crate::db::SubmissionLookup;
 use crate::db::TreeTransition;
 use crate::db::error::ExpectedStates;
 use crate::db::mariadb::MariaDbStorageConnector;
@@ -25,6 +27,7 @@ use crate::db::mariadb::mysql_error::MYSQL_ER_BAD_NULL_ERROR;
 use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
 use crate::db::mariadb::mysql_error::is_duplicate_entry;
+use crate::db::mariadb::root_creation::OpenRootCreation;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
@@ -229,6 +232,7 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for MariaDbStorageConnector {
+    type OpenRootCreation = OpenRootCreation;
     type OpenTreeTransition = OpenTreeTransition;
     type PreparedTreeTransition = PreparedTreeTransition;
 
@@ -250,6 +254,17 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
 
     async fn write_tree_transition(&self, open: OpenTreeTransition) -> Result<(), DbError> {
         self.write_open_tree_transition(open).await
+    }
+
+    async fn open_root_creation(
+        &self,
+        insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<OpenRootCreation>, DbError> {
+        self.open_root_creation_transaction(insertion).await
+    }
+
+    async fn finish_root_creation(&self, open: OpenRootCreation) -> Result<(), DbError> {
+        self.finish_open_root_creation(open).await
     }
 
     fn max_statement_payload(&self) -> u64 {

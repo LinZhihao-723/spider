@@ -10,6 +10,8 @@ use std::time::Instant;
 use anyhow::Context;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_storage::cache::job::Visibility;
@@ -20,7 +22,7 @@ use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
 use tokio::task::JoinHandle;
 
-use crate::runtime_infra::HOOK_TIMEOUT;
+use crate::runtime_infra::ClientRpc;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
 use crate::runtime_infra::TestEnv;
@@ -31,62 +33,6 @@ use crate::runtime_infra::reached;
 use crate::runtime_infra::value;
 use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
-
-/// A client job request of the storage service.
-#[derive(Clone, Copy, Debug)]
-enum ClientRpc {
-    StartJob,
-    CancelJob,
-    GetJobState,
-    GetJobOutputs,
-    GetJobError,
-}
-
-impl ClientRpc {
-    const ALL: [Self; 5] = [
-        Self::StartJob,
-        Self::CancelJob,
-        Self::GetJobState,
-        Self::GetJobOutputs,
-        Self::GetJobError,
-    ];
-
-    /// Sends the request about `job_id` to `service`.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`TestService::start_job`]'s errors.
-    /// * [`TestService::cancel_job`]'s errors.
-    /// * [`TestService::get_job_state`]'s errors.
-    /// * [`TestService::get_job_outputs`]'s errors.
-    /// * [`TestService::get_job_error`]'s errors.
-    ///
-    /// ## Forwarded from values
-    ///
-    /// * The request's errors, which are those of the request's call above.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the request is not answered within [`HOOK_TIMEOUT`].
-    async fn call(self, service: &TestService, job_id: JobId) -> Result<(), StorageServerError> {
-        let answer = async {
-            match self {
-                Self::StartJob => service.start_job(job_id).await,
-                Self::CancelJob => service.cancel_job(job_id).await.map(drop),
-                Self::GetJobState => service.get_job_state(job_id).await.map(drop),
-                Self::GetJobOutputs => service.get_job_outputs(job_id).await.map(drop),
-                Self::GetJobError => service.get_job_error(job_id).await.map(drop),
-            }
-        };
-        // yscope-linter: allow(errors-doc-opaque): the request's own result, documented under
-        // `Forwarded from values`
-        tokio::time::timeout(HOOK_TIMEOUT, answer)
-            .await
-            .expect("the request should be answered in time")
-    }
-}
 
 /// One client job request that a guesser sent, and how it was answered.
 struct Observation {
@@ -205,7 +151,8 @@ async fn children_published_early_are_absent_to_client_rpcs_until_their_round_ma
         Vec::new(),
         "a child should have no row before its round's write"
     );
-    assert_absent_to_client_rpcs(&env, &child_ids, "before their round's write").await;
+    env.assert_absent_to_client_rpcs(&child_ids, "before their round's write")
+        .await;
     env.assert_job_state(root_id, JobState::Running).await;
     let first_child_id = *child_ids
         .first()
@@ -223,7 +170,8 @@ async fn children_published_early_are_absent_to_client_rpcs_until_their_round_ma
     reached(&write_pause, 1).await;
     assert_eq!(env.children_of(root_id).await, child_ids);
     assert_eq!(env.row_state(root_id).await, JobState::BlockingOnChildren);
-    assert_absent_to_client_rpcs(&env, &child_ids, "after their round's write").await;
+    env.assert_absent_to_client_rpcs(&child_ids, "after their round's write")
+        .await;
     let root_state = env.service.get_job_state(root_id).await;
     assert!(
         matches!(root_state, Ok(JobState::Running)),
@@ -260,7 +208,7 @@ async fn children_published_early_are_absent_to_client_rpcs_until_their_round_ma
 #[ignore = "requires MariaDB"]
 async fn client_rpcs_racing_job_creations_never_hide_a_shown_job_nor_fail_fatally() {
     const NUM_JOBS: u64 = 30;
-    const NUM_REGISTRARS: u64 = 2;
+    const NUM_CREATORS: u64 = 2;
     const NUM_PARENTS: usize = 2;
     const NUM_CHILDREN_PER_PARENT: usize = 5;
     const NUM_GUESSERS: usize = 4;
@@ -301,33 +249,22 @@ async fn client_rpcs_racing_job_creations_never_hide_a_shown_job_nor_fail_fatall
                 ))
             })
             .collect();
-        let registrars: Vec<_> = (0..NUM_REGISTRARS)
-            .map(|_| {
-                let service = env.service.clone();
-                let resource_group_id = env.resource_group_id;
-                tokio::spawn(async move {
-                    let mut job_ids = Vec::new();
-                    for _ in 0..NUM_JOBS / NUM_REGISTRARS {
-                        let (compressed_graph, compressed_inputs) = compressed_one_task_job();
-                        job_ids.push(
-                            service
-                                .register_job(
-                                    resource_group_id,
-                                    compressed_graph,
-                                    compressed_inputs,
-                                )
-                                .await,
-                        );
-                    }
-                    job_ids
-                })
+        let creators: Vec<_> = (0..NUM_CREATORS)
+            .map(|creator| {
+                tokio::spawn(create_roots(
+                    env.service.clone(),
+                    env.resource_group_id,
+                    NUM_JOBS / NUM_CREATORS,
+                    creator % 2 == 1,
+                ))
             })
             .collect();
         let child_ids = register_child_sets(&env, &parents, NUM_CHILDREN_PER_PARENT).await;
         let mut created_job_ids = HashSet::new();
-        for registrar in registrars {
-            for job_id in join(registrar).await {
-                created_job_ids.insert(job_id.expect("a registration should succeed"));
+        for creator in creators {
+            for job_id in join(creator).await {
+                created_job_ids
+                    .insert(job_id.expect("a registration or submission should succeed"));
             }
         }
         created_job_ids.extend(child_ids);
@@ -351,25 +288,6 @@ async fn client_rpcs_racing_job_creations_never_hide_a_shown_job_nor_fail_fatall
         env.audit().await;
         env.finish().await;
     }
-}
-
-/// Asserts that each of the five client job requests about each job of `job_ids` answers as if the
-/// job did not exist, and that none of them shuts the service down.
-///
-/// # Panics
-///
-/// Panics if an assertion fails.
-async fn assert_absent_to_client_rpcs(env: &TestEnv, job_ids: &[JobId], what: &str) {
-    for job_id in job_ids {
-        for rpc in ClientRpc::ALL {
-            let result = rpc.call(&env.service, *job_id).await;
-            assert!(
-                matches!(result, Err(StorageServerError::JobNotFound(id)) if id == *job_id),
-                "{what}: {rpc:?} of the provisional job {job_id} gave {result:?}"
-            );
-        }
-    }
-    assert!(!env.is_fatal(), "{what}: the service should stay up");
 }
 
 /// Reports the success of each parent of `parents`, a running one-task job with the instance of its
@@ -405,6 +323,41 @@ async fn register_child_sets(
         child_ids.extend(env.children_of(*parent_id).await);
     }
     child_ids
+}
+
+/// Creates `num_jobs` one-task root jobs in `resource_group_id` through `service`, one after
+/// another: by submissions if `submits`, otherwise by registrations.
+///
+/// # Returns
+///
+/// The result of each creation, with the created job's ID on success.
+async fn create_roots(
+    service: TestService,
+    resource_group_id: ResourceGroupId,
+    num_jobs: u64,
+    submits: bool,
+) -> Vec<Result<JobId, StorageServerError>> {
+    let mut job_ids = Vec::new();
+    for _ in 0..num_jobs {
+        let (compressed_graph, compressed_inputs) = compressed_one_task_job();
+        let job_id = if submits {
+            service
+                .submit_job(
+                    resource_group_id,
+                    compressed_graph,
+                    compressed_inputs,
+                    SubmissionToken::generate(),
+                )
+                .await
+                .map(|submitted| submitted.job_id)
+        } else {
+            service
+                .register_job(resource_group_id, compressed_graph, compressed_inputs)
+                .await
+        };
+        job_ids.push(job_id);
+    }
+    job_ids
 }
 
 /// Registers a one-task job in `env`'s resource group through `service`, in a spawned task.

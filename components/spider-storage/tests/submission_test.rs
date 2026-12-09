@@ -1,0 +1,392 @@
+//! How a job submission creates its job, once per submission token, across pauses, crashes and
+//! restarts, on `MariaDB`.
+
+use std::time::Duration;
+
+use spider_core::job::JobState;
+use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
+use spider_core::types::id::TaskId;
+use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_storage::cache::error::CacheError;
+use spider_storage::cache::error::InternalError;
+use spider_storage::db::DbError;
+use spider_storage::state::JobCreationConfig;
+use spider_storage::state::StorageServerError;
+use spider_storage::state::SubmittedJob;
+use spider_storage::test_hooks::ArmedHook;
+use spider_storage::test_hooks::HookAction;
+use spider_storage::test_hooks::HookCount;
+use spider_storage::test_hooks::HookFilter;
+use spider_storage::test_hooks::HookPoint;
+use spider_storage::test_hooks::TestHooks;
+
+use crate::runtime_infra::JobShape;
+use crate::runtime_infra::Lane;
+use crate::runtime_infra::TestEnv;
+use crate::runtime_infra::TestRuntimeConfig;
+use crate::runtime_infra::join;
+use crate::runtime_infra::reached;
+use crate::runtime_infra::value;
+
+/// How long a test lets a submission run that it expects to stay unanswered.
+const UNANSWERED_WAIT: Duration = Duration::from_millis(200);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn a_submitted_job_is_absent_to_client_rpcs_until_its_creation_round_commits_it()
+-> anyhow::Result<()> {
+    for early_publication in [false, true] {
+        let env = start(early_publication).await;
+        let before_insert = env.pause(
+            HookPoint::CommitterCreateRootBeforeInsert,
+            HookFilter::default(),
+        );
+        let after_insert = env.pause(
+            HookPoint::CommitterCreateRootAfterInsert,
+            HookFilter::default(),
+        );
+
+        let submission =
+            tokio::spawn(env.submit(env.resource_group_id, SubmissionToken::generate()));
+        reached(&before_insert, 1).await;
+        let job_id = hooked_job(&before_insert);
+        let what = format!("early publication {early_publication}, before the insert");
+        assert!(
+            !env.has_row(job_id).await,
+            "{what}: the job should have no row"
+        );
+        env.assert_absent_to_client_rpcs(&[job_id], &what).await;
+        let task_success = if early_publication {
+            env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+                .await;
+            let task_instance_id = env.create_instance(job_id, TaskId::Index(0)).await;
+            Some(tokio::spawn(env.task_success(
+                job_id,
+                0,
+                task_instance_id,
+                &value(0x10, 0),
+                Vec::new(),
+            )))
+        } else {
+            env.assert_lanes_empty().await;
+            None
+        };
+        before_insert.release();
+
+        reached(&after_insert, 1).await;
+        let what = format!("early publication {early_publication}, after the commit");
+        assert_eq!(env.row_state(job_id).await, JobState::Running, "{what}");
+        env.assert_absent_to_client_rpcs(&[job_id], &what).await;
+        if !early_publication {
+            env.assert_lanes_empty().await;
+        }
+        assert!(
+            !submission.is_finished(),
+            "{what}: the submission should wait"
+        );
+        after_insert.release();
+
+        assert_eq!(
+            join(submission).await?,
+            SubmittedJob {
+                job_id,
+                state: JobState::Running
+            }
+        );
+        let task_result = if let Some(task_success) = task_success {
+            join(task_success).await?
+        } else {
+            env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+                .await;
+            env.run_task(job_id, 0, &value(0x10, 0)).await
+        };
+        assert_eq!(task_result, JobState::Succeeded);
+        env.assert_job_state(job_id, JobState::Succeeded).await;
+        env.audit().await;
+        env.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn repeated_submissions_of_a_token_create_one_job_and_answer_its_current_state()
+-> anyhow::Result<()> {
+    let env = start(true).await;
+    let token = SubmissionToken::generate();
+    let other_resource_group_id = env
+        .service
+        .add_resource_group(ExternalResourceGroupCredentials::new(
+            format!("submission-test-{}", rand::random::<u64>()),
+            b"test-password".to_vec(),
+        ))
+        .await?;
+    let before_insert = env.pause(
+        HookPoint::CommitterCreateRootBeforeInsert,
+        HookFilter::default(),
+    );
+
+    let first = tokio::spawn(env.submit(env.resource_group_id, token));
+    reached(&before_insert, 1).await;
+    let waiting = tokio::spawn(env.submit(env.resource_group_id, token));
+    tokio::time::sleep(UNANSWERED_WAIT).await;
+    assert!(
+        !waiting.is_finished(),
+        "a repeat during the creation should wait for it"
+    );
+    before_insert.release();
+    let created = join(first).await?;
+    let job_id = created.job_id;
+    assert_eq!(created.state, JobState::Running);
+    assert_eq!(join(waiting).await?, created);
+    assert_eq!(env.submit(env.resource_group_id, token).await?, created);
+    let other_group_result = env.submit(other_resource_group_id, token).await;
+    assert!(
+        matches!(other_group_result, Err(StorageServerError::BadRequest(_))),
+        "a repeat in another resource group gave {other_group_result:?}"
+    );
+
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+        .await;
+    assert_eq!(
+        env.run_task(job_id, 0, &value(0x10, 0)).await,
+        JobState::Succeeded
+    );
+    let succeeded = SubmittedJob {
+        job_id,
+        state: JobState::Succeeded,
+    };
+    assert_eq!(env.submit(env.resource_group_id, token).await?, succeeded);
+    let env = env.restart().await;
+    assert_eq!(
+        env.submit(env.resource_group_id, token).await?,
+        succeeded,
+        "a repeat after a restart, whose job is no longer cached, should read the job's row"
+    );
+    assert_eq!(env.num_job_rows().await, 1);
+    assert_eq!(env.submission_token_rows(token).await, [job_id]);
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn a_submission_in_an_unknown_resource_group_creates_nothing() -> anyhow::Result<()> {
+    let env = start(true).await;
+    let unknown_resource_group_id = ResourceGroupId::from(env.resource_group_id.get() + 1);
+
+    let result = env
+        .submit(unknown_resource_group_id, SubmissionToken::generate())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(StorageServerError::Db(DbError::ResourceGroupNotFound(id)))
+                if id == unknown_resource_group_id
+        ),
+        "a submission in an unknown resource group gave {result:?}"
+    );
+    assert_eq!(env.num_job_rows().await, 0);
+    env.assert_lanes_empty().await;
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_crash_after_a_creation_commits_recovers_the_job_for_a_repeat_of_its_token()
+-> anyhow::Result<()> {
+    let env = start(true).await;
+    let token = SubmissionToken::generate();
+    let crash = crash_at(&env, HookPoint::CommitterCreateRootAfterInsert);
+
+    let result = env.submit(env.resource_group_id, token).await;
+    assert_poisoned(&result);
+    assert!(env.is_fatal());
+    let job_id = hooked_job(&crash);
+
+    let env = env.restart().await;
+    assert_eq!(
+        env.submit(env.resource_group_id, token).await?,
+        SubmittedJob {
+            job_id,
+            state: JobState::Running
+        }
+    );
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+        .await;
+    assert_eq!(
+        env.run_task(job_id, 0, &value(0x10, 0)).await,
+        JobState::Succeeded
+    );
+    assert_eq!(env.num_job_rows().await, 1);
+    assert_eq!(env.submission_token_rows(token).await, [job_id]);
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_crash_before_a_creation_commits_leaves_no_row_and_a_repeat_creates_the_job_once()
+-> anyhow::Result<()> {
+    let env = start(true).await;
+    let token = SubmissionToken::generate();
+    let crash = crash_at(&env, HookPoint::CommitterCreateRootBeforeInsert);
+
+    let result = env.submit(env.resource_group_id, token).await;
+    assert_poisoned(&result);
+    assert!(env.is_fatal());
+    let provisional_job_id = hooked_job(&crash);
+    env.drain_lane(
+        Lane::Task,
+        &JobShape::ONE_TASK.ready_tasks(provisional_job_id),
+    )
+    .await;
+    let old_session_id = env.service.session_id();
+
+    let env = env.restart().await;
+    assert!(
+        !env.has_row(provisional_job_id).await,
+        "a job published before a crash before its insert should have no row"
+    );
+    assert_eq!(env.submission_token_rows(token).await, Vec::new());
+    for (session_id, what) in [
+        (old_session_id, "an old-session registration"),
+        (env.service.session_id(), "a new-session registration"),
+    ] {
+        let registration = env
+            .service
+            .create_task_instance(
+                session_id,
+                provisional_job_id,
+                TaskId::Index(0),
+                env.execution_manager_id,
+            )
+            .await;
+        let is_expected = if session_id == old_session_id {
+            matches!(registration, Err(StorageServerError::StaleSession(_)))
+        } else {
+            matches!(
+                registration,
+                Err(StorageServerError::JobNotFound(id)) if id == provisional_job_id
+            )
+        };
+        assert!(
+            is_expected,
+            "{what} of the provisional job's task gave {registration:?}"
+        );
+    }
+
+    let created = env.submit(env.resource_group_id, token).await?;
+    assert_eq!(created.state, JobState::Running);
+    assert!(
+        created.job_id.get() > provisional_job_id.get(),
+        "the job created after the restart should have an ID above the provisional one"
+    );
+    assert_eq!(env.num_job_rows().await, 1);
+    assert_eq!(env.submission_token_rows(token).await, [created.job_id]);
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn a_graceful_stop_during_a_creation_round_commits_and_answers_the_submission()
+-> anyhow::Result<()> {
+    let env = start(false).await;
+    let token = SubmissionToken::generate();
+    let before_insert = env.pause(
+        HookPoint::CommitterCreateRootBeforeInsert,
+        HookFilter::default(),
+    );
+
+    let submission = tokio::spawn(env.submit(env.resource_group_id, token));
+    reached(&before_insert, 1).await;
+    let job_id = hooked_job(&before_insert);
+    env.runtime.get_shutdown_handle().shut_down_gracefully();
+    assert_eq!(
+        join(submission).await?,
+        SubmittedJob {
+            job_id,
+            state: JobState::Running
+        }
+    );
+    let stopped = env.stop().await;
+
+    let env = stopped.start(TestHooks::default()).await;
+    env.assert_job_state(job_id, JobState::Running).await;
+    assert_eq!(env.submission_token_rows(token).await, [job_id]);
+    assert_eq!(
+        env.submit(env.resource_group_id, token).await?,
+        SubmittedJob {
+            job_id,
+            state: JobState::Running
+        }
+    );
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+/// Starts an environment with `early_publication` as its job creation configuration.
+///
+/// # Returns
+///
+/// The started environment.
+async fn start(early_publication: bool) -> TestEnv {
+    TestEnv::start_with_config(TestRuntimeConfig {
+        job_creation: JobCreationConfig { early_publication },
+        ..TestRuntimeConfig::default()
+    })
+    .await
+}
+
+/// Arms a hook in `env` that panics the first hit of `point`.
+///
+/// # Returns
+///
+/// The armed hook.
+fn crash_at(env: &TestEnv, point: HookPoint) -> ArmedHook {
+    env.hooks.arm(
+        point,
+        HookFilter::default(),
+        HookAction::Panic,
+        HookCount::Once,
+    )
+}
+
+/// # Returns
+///
+/// The job that `hook`'s last hit is about.
+///
+/// # Panics
+///
+/// Panics if `hook` has no hit about a job.
+fn hooked_job(hook: &ArmedHook) -> JobId {
+    hook.last_context()
+        .and_then(|context| context.job_ids.first().copied())
+        .expect("the hook should have a hit about the submitted job")
+}
+
+/// Asserts that `result`, a submission's result, is the failure of its job's creation round.
+///
+/// # Panics
+///
+/// Panics if the assertion fails.
+fn assert_poisoned(result: &Result<SubmittedJob, StorageServerError>) {
+    assert!(
+        matches!(
+            result,
+            Err(StorageServerError::Cache(CacheError::Internal(
+                InternalError::TreePoisoned
+            )))
+        ),
+        "a submission whose creation round crashed gave {result:?}"
+    );
+}

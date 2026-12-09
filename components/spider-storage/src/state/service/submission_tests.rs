@@ -1,0 +1,656 @@
+//! Unit tests of the job submissions of the storage service state: the creation round of a
+//! submitted job, and the handling of submission tokens and failures before the hand-off.
+
+use std::time::Duration;
+
+use rand::Rng;
+use spider_core::job::JobState;
+use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
+use spider_core::types::io::TaskGraphInputBuilder;
+use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_utils::shutdown::ShutdownHandle;
+use tokio::task::JoinHandle;
+
+use crate::cache::error::CacheError;
+use crate::cache::error::InternalError;
+use crate::cache::error::StaleStateError;
+use crate::cache::job::SharedJobControlBlock;
+use crate::cache::job::Visibility;
+use crate::cache::tree::TreeControlBlock;
+use crate::db::DbError;
+use crate::db::ResourceGroupManagement;
+use crate::inbound_queue::InboundQueueSenderHandle;
+use crate::inbound_queue::create_inbound_queue;
+use crate::job_submission::compress_job_inputs;
+use crate::job_submission::compress_task_graph;
+use crate::job_submission::create_validated_submission;
+use crate::state::JobCache;
+use crate::state::JobCacheGcHandle;
+use crate::state::JobCreationConfig;
+use crate::state::JobIdAllocatorConfig;
+use crate::state::JobLookup;
+use crate::state::StorageServerError;
+use crate::state::SubmittedJob;
+use crate::state::service::ServiceState;
+use crate::state::service::ServiceStateParams;
+use crate::state::service::test_utils::TEST_SESSION_ID;
+use crate::state::service::test_utils::create_test_job_submission;
+use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
+use crate::state::test_utils::MockDbCall;
+use crate::state::test_utils::MockDbConnector;
+use crate::state::test_utils::MockSubmission;
+use crate::state::test_utils::MockTaskInstancePoolConnector;
+use crate::state::test_utils::create_test_task_graph;
+use crate::state::test_utils::create_test_task_graph_input;
+use crate::test_hooks::TestHooks;
+
+/// How long a test waits for a submission or a poll that must not wait on anything the test holds.
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a poll of the task lane waits for entries that the test expects not to arrive.
+const EMPTY_POLL_WAIT: Duration = Duration::from_millis(100);
+
+type LaneServiceState =
+    ServiceState<InboundQueueSenderHandle, MockDbConnector, MockTaskInstancePoolConnector>;
+
+/// A service state over a mock database that holds one resource group, with a real inbound queue.
+struct TestSubmitter {
+    service: LaneServiceState,
+    db: MockDbConnector,
+    resource_group_id: ResourceGroupId,
+}
+
+impl TestSubmitter {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A submitter whose service has `early_publication` as its job creation configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resource group fails to be added.
+    async fn new(early_publication: bool) -> Self {
+        let db = MockDbConnector::default();
+        let resource_group_id = add_resource_group(&db).await;
+        let (sender, receiver) = create_inbound_queue();
+        let service = ServiceState::new(ServiceStateParams {
+            db: db.clone(),
+            session_id: TEST_SESSION_ID,
+            job_cache: JobCache::new(),
+            inbound_queue_sender: sender,
+            inbound_queue_receiver: receiver,
+            task_instance_pool_connector: MockTaskInstancePoolConnector,
+            job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+            job_id_allocator_config: JobIdAllocatorConfig::default(),
+            job_creation_config: JobCreationConfig { early_publication },
+            shutdown_handle: ShutdownHandle::new(),
+            hooks: TestHooks::default(),
+        });
+        Self {
+            service,
+            db,
+            resource_group_id,
+        }
+    }
+
+    /// Submits a one-task job in `resource_group_id` with `token`, in a spawned task.
+    ///
+    /// # Returns
+    ///
+    /// The handle of the submission's task, which yields the submission's result.
+    fn submit_in(
+        &self,
+        resource_group_id: ResourceGroupId,
+        token: SubmissionToken,
+    ) -> JoinHandle<Result<SubmittedJob, StorageServerError>> {
+        let (compressed_graph, compressed_inputs) = create_test_job_submission();
+        let service = self.service.clone();
+        tokio::spawn(async move {
+            service
+                .submit_job(
+                    resource_group_id,
+                    compressed_graph,
+                    compressed_inputs,
+                    token,
+                )
+                .await
+        })
+    }
+
+    /// Submits a one-task job in the submitter's resource group with `token`, in a spawned task.
+    ///
+    /// # Returns
+    ///
+    /// The handle of the submission's task, which yields the submission's result.
+    fn submit(
+        &self,
+        token: SubmissionToken,
+    ) -> JoinHandle<Result<SubmittedJob, StorageServerError>> {
+        self.submit_in(self.resource_group_id, token)
+    }
+
+    /// # Returns
+    ///
+    /// The job IDs of the entries that one poll of the task lane returns within
+    /// [`EMPTY_POLL_WAIT`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the poll fails.
+    async fn poll_task_lane(&self) -> Vec<JobId> {
+        self.service
+            .poll_ready_tasks(10, EMPTY_POLL_WAIT)
+            .await
+            .expect("the task lane poll should succeed")
+            .into_iter()
+            .map(|entry| entry.job_id)
+            .collect()
+    }
+
+    /// Asserts that nothing of a job is cached, published or written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the assertion fails.
+    async fn assert_nothing_created(&self, what: &str) {
+        assert_eq!(
+            self.service
+                .cached_jobs()
+                .await
+                .iter()
+                .map(SharedJobControlBlock::id)
+                .collect::<Vec<_>>(),
+            Vec::new(),
+            "{what}: nothing should be cached"
+        );
+        assert_eq!(self.db.states.len(), 0, "{what}: no row should be written");
+        assert_eq!(
+            self.db.submissions.len(),
+            0,
+            "{what}: no token should be written"
+        );
+        assert_eq!(
+            self.poll_task_lane().await,
+            Vec::new(),
+            "{what}: nothing should be published"
+        );
+    }
+}
+
+/// A failure that a submission meets before its job is handed to its committer.
+enum Failure {
+    UnknownResourceGroup,
+    TooLarge,
+    Reservation(DbError),
+    Open(DbError),
+}
+
+impl Failure {
+    /// Injects the failure's database error, if it has one, into `db`.
+    ///
+    /// # Returns
+    ///
+    /// A check of whether a submission's result is the failure's error.
+    fn inject(self, db: &MockDbConnector) -> fn(&Result<SubmittedJob, StorageServerError>) -> bool {
+        match self {
+            Self::UnknownResourceGroup => |result| {
+                matches!(
+                    result,
+                    Err(StorageServerError::Db(DbError::ResourceGroupNotFound(_)))
+                )
+            },
+            Self::TooLarge => |result| matches!(result, Err(StorageServerError::BadRequest(_))),
+            Self::Reservation(error) => {
+                db.inject_reservation_error(error);
+                |result| {
+                    matches!(
+                        result,
+                        Err(StorageServerError::Db(DbError::JobIdReservationFailed(_)))
+                    )
+                }
+            }
+            Self::Open(error) => {
+                let is_fenced = matches!(error, DbError::Fenced { .. });
+                db.inject_root_creation_open_error(error);
+                if is_fenced {
+                    |result| matches!(result, Err(StorageServerError::Db(DbError::Fenced { .. })))
+                } else {
+                    |result| matches!(result, Err(StorageServerError::Db(DbError::Sql(_))))
+                }
+            }
+        }
+    }
+}
+
+/// Adds a resource group to `db`.
+///
+/// # Returns
+///
+/// The ID of the added resource group.
+///
+/// # Panics
+///
+/// Panics if the resource group fails to be added.
+async fn add_resource_group(db: &MockDbConnector) -> ResourceGroupId {
+    db.add(ExternalResourceGroupCredentials::new(
+        format!("submission-test-{}", rand::random::<u64>()),
+        b"test-password".to_vec(),
+    ))
+    .await
+    .expect("the resource group should be added")
+}
+
+/// Waits for the spawned submission of `handle`.
+///
+/// # Returns
+///
+/// The submission's result.
+///
+/// # Panics
+///
+/// Panics if the submission isn't answered within [`TIMEOUT`], or if it panics.
+async fn answer(
+    handle: JoinHandle<Result<SubmittedJob, StorageServerError>>,
+) -> Result<SubmittedJob, StorageServerError> {
+    tokio::time::timeout(TIMEOUT, handle)
+        .await
+        .expect("the submission should be answered in time")
+        .expect("the submission should not panic")
+}
+
+#[tokio::test]
+async fn a_submission_is_provisional_until_its_commit_and_published_early_only_if_enabled()
+-> anyhow::Result<()> {
+    for early_publication in [false, true] {
+        let submitter = TestSubmitter::new(early_publication).await;
+        let token = SubmissionToken::generate();
+        let mut pause = submitter.db.pause_next(MockDbCall::FinishRootCreation);
+
+        let submission = submitter.submit(token);
+        pause.reached().await;
+        let cached_jobs = submitter.service.cached_jobs().await;
+        let [jcb] = cached_jobs.as_slice() else {
+            panic!(
+                "early publication {early_publication}: one job should be cached, got {}",
+                cached_jobs.len()
+            );
+        };
+        let job_id = jcb.id();
+        assert_eq!(jcb.visibility(), Visibility::Provisional);
+        assert_eq!(jcb.state().await, JobState::Running);
+        assert!(matches!(
+            submitter.service.inner.job_cache.get_visible(job_id).await,
+            JobLookup::Provisional
+        ));
+        assert_eq!(submitter.db.states.get(&job_id).map(|state| *state), None);
+        let published_before_insert = if early_publication {
+            vec![job_id]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            submitter.poll_task_lane().await,
+            published_before_insert,
+            "early publication {early_publication}: the tasks published before the insert"
+        );
+        assert!(!submission.is_finished());
+
+        pause.release();
+        assert_eq!(
+            answer(submission).await?,
+            SubmittedJob {
+                job_id,
+                state: JobState::Running
+            }
+        );
+        assert_eq!(jcb.visibility(), Visibility::Committed);
+        assert_eq!(
+            submitter.db.states.get(&job_id).map(|state| *state),
+            Some(JobState::Running)
+        );
+        assert_eq!(
+            submitter
+                .db
+                .submissions
+                .get(&token)
+                .map(|submission| *submission),
+            Some(MockSubmission {
+                job_id,
+                resource_group_id: submitter.resource_group_id
+            })
+        );
+        let published_after_insert = if early_publication {
+            Vec::new()
+        } else {
+            vec![job_id]
+        };
+        assert_eq!(
+            submitter.poll_task_lane().await,
+            published_after_insert,
+            "early publication {early_publication}: the tasks published after the insert"
+        );
+        let start = submitter.service.start_job(job_id).await;
+        assert!(
+            matches!(
+                start,
+                Err(StorageServerError::Cache(CacheError::StaleState(
+                    StaleStateError::JobAlreadyStarted
+                )))
+            ),
+            "a start of a submitted job gave {start:?}"
+        );
+        assert!(!submitter.service.inner.shutdown_handle.is_cancelled());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_creation_round_shuts_the_service_down_and_never_shows_its_job()
+-> anyhow::Result<()> {
+    let submitter = TestSubmitter::new(true).await;
+    submitter
+        .db
+        .inject_root_creation_finish_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+
+    let result = answer(submitter.submit(SubmissionToken::generate())).await;
+    assert!(
+        matches!(
+            result,
+            Err(StorageServerError::Cache(CacheError::Internal(
+                InternalError::TreePoisoned
+            )))
+        ),
+        "a submission whose creation round fails gave {result:?}"
+    );
+    assert!(submitter.service.inner.shutdown_handle.is_fatal());
+    let cached_jobs = submitter.service.cached_jobs().await;
+    let [jcb] = cached_jobs.as_slice() else {
+        panic!(
+            "the provisional job should stay cached, got {} jobs",
+            cached_jobs.len()
+        );
+    };
+    assert_eq!(jcb.visibility(), Visibility::Provisional);
+    assert_eq!(submitter.db.states.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_submissions_of_one_token_create_one_job_and_share_it_within_its_resource_group()
+-> anyhow::Result<()> {
+    let submitter = TestSubmitter::new(false).await;
+    let other_resource_group_id = add_resource_group(&submitter.db).await;
+    let token = SubmissionToken::generate();
+    let mut pause = submitter.db.pause_next(MockDbCall::FinishRootCreation);
+
+    let first = submitter.submit(token);
+    pause.reached().await;
+    let same_group = submitter.submit(token);
+    let other_group = submitter.submit_in(other_resource_group_id, token);
+    tokio::time::sleep(EMPTY_POLL_WAIT).await;
+    assert!(!same_group.is_finished() && !other_group.is_finished());
+
+    pause.release();
+    let created = answer(first).await?;
+    assert_eq!(created.state, JobState::Running);
+    assert_eq!(answer(same_group).await?, created);
+    let other_group_result = answer(other_group).await;
+    assert!(
+        matches!(other_group_result, Err(StorageServerError::BadRequest(_))),
+        "a submission of the token in another resource group gave {other_group_result:?}"
+    );
+    assert_eq!(submitter.db.states.len(), 1);
+    assert_eq!(submitter.db.submissions.len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submission_waiting_for_a_creation_that_fails_is_answered_as_stopping()
+-> anyhow::Result<()> {
+    let submitter = TestSubmitter::new(true).await;
+    let token = SubmissionToken::generate();
+    let mut pause = submitter.db.pause_next(MockDbCall::FinishRootCreation);
+    submitter
+        .db
+        .inject_root_creation_finish_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+
+    let first = submitter.submit(token);
+    pause.reached().await;
+    let waiting = submitter.submit(token);
+    tokio::time::sleep(EMPTY_POLL_WAIT).await;
+    assert!(!waiting.is_finished());
+    submitter
+        .db
+        .inject_root_creation_open_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+
+    pause.release();
+    let first_result = answer(first).await;
+    assert!(
+        matches!(
+            first_result,
+            Err(StorageServerError::Cache(CacheError::Internal(
+                InternalError::TreePoisoned
+            )))
+        ),
+        "the failing creation gave {first_result:?}"
+    );
+    let waiting_result = answer(waiting).await;
+    assert!(
+        matches!(waiting_result, Err(StorageServerError::Stopping(_))),
+        "the waiting submission gave {waiting_result:?}"
+    );
+    assert_eq!(submitter.service.cached_jobs().await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_submission_token_is_answered_with_its_jobs_current_state() -> anyhow::Result<()>
+{
+    let submitter = TestSubmitter::new(false).await;
+    let other_resource_group_id = add_resource_group(&submitter.db).await;
+    let token = SubmissionToken::generate();
+    let created = answer(submitter.submit(token)).await?;
+    let job_id = created.job_id;
+    assert_eq!(
+        submitter.service.cancel_job(job_id).await?,
+        JobState::Cancelled
+    );
+    let cancelled = SubmittedJob {
+        job_id,
+        state: JobState::Cancelled,
+    };
+
+    assert_eq!(answer(submitter.submit(token)).await?, cancelled);
+    assert!(
+        submitter
+            .service
+            .inner
+            .job_cache
+            .remove(job_id)
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        answer(submitter.submit(token)).await?,
+        cancelled,
+        "a repeat whose job left the cache should read the job's row"
+    );
+    let other_group_result = answer(submitter.submit_in(other_resource_group_id, token)).await;
+    assert!(
+        matches!(other_group_result, Err(StorageServerError::BadRequest(_))),
+        "a repeat in another resource group gave {other_group_result:?}"
+    );
+    assert_eq!(submitter.db.states.len(), 1);
+    assert_eq!(submitter.db.submissions.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_submission_token_whose_job_is_still_provisional_is_answered_as_stopping()
+-> anyhow::Result<()> {
+    let submitter = TestSubmitter::new(true).await;
+    let token = SubmissionToken::generate();
+    let job_id = JobId::from(1);
+    let (jcb, _) = SharedJobControlBlock::create_started(
+        job_id,
+        submitter.resource_group_id,
+        create_validated_submission(create_test_task_graph(), create_test_task_graph_input()),
+        create_inbound_queue().0,
+        MockTaskInstancePoolConnector,
+        TestHooks::default(),
+        TreeControlBlock::new(ShutdownHandle::new()).0,
+    )
+    .await?;
+    submitter.service.inner.job_cache.insert(jcb).await?;
+    submitter.db.states.insert(job_id, JobState::Running);
+    submitter.db.submissions.insert(
+        token,
+        MockSubmission {
+            job_id,
+            resource_group_id: submitter.resource_group_id,
+        },
+    );
+
+    let result = answer(submitter.submit(token)).await;
+    assert!(
+        matches!(result, Err(StorageServerError::Stopping(_))),
+        "a submission whose token's job is provisional gave {result:?}"
+    );
+    assert_eq!(submitter.db.states.len(), 1);
+    assert_eq!(submitter.service.cached_jobs().await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_submission_that_fails_before_its_hand_off_creates_nothing_and_releases_its_token()
+-> anyhow::Result<()> {
+    let large_submission = || {
+        let mut input = vec![
+            0u8;
+            usize::try_from(MOCK_MAX_ROW_PAYLOAD)
+                .expect("the mock's row payload limit should fit in `usize`")
+                + 1
+        ];
+        rand::rng().fill(input.as_mut_slice());
+        let mut builder = TaskGraphInputBuilder::new();
+        builder
+            .append_task_input(&input)
+            .expect("task input appending should succeed");
+        (
+            compress_task_graph(&create_test_task_graph()),
+            compress_job_inputs(&builder.build()),
+        )
+    };
+    for (description, fail) in [
+        ("an unknown resource group", Failure::UnknownResourceGroup),
+        ("a submission too large for one row", Failure::TooLarge),
+        (
+            "a failed job ID reservation",
+            Failure::Reservation(DbError::Sql(sqlx::Error::PoolTimedOut)),
+        ),
+        (
+            "a failed creation transaction open",
+            Failure::Open(DbError::Sql(sqlx::Error::PoolTimedOut)),
+        ),
+        (
+            "a fenced creation transaction open",
+            Failure::Open(DbError::Fenced {
+                current: 1,
+                newer: 2,
+            }),
+        ),
+    ] {
+        let submitter = TestSubmitter::new(true).await;
+        let token = SubmissionToken::generate();
+        let (compressed_graph, compressed_inputs) = if matches!(fail, Failure::TooLarge) {
+            large_submission()
+        } else {
+            create_test_job_submission()
+        };
+        let resource_group_id = if matches!(fail, Failure::UnknownResourceGroup) {
+            ResourceGroupId::from(u64::MAX)
+        } else {
+            submitter.resource_group_id
+        };
+        let expected_error = fail.inject(&submitter.db);
+
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            submitter.service.submit_job(
+                resource_group_id,
+                compressed_graph,
+                compressed_inputs,
+                token,
+            ),
+        )
+        .await?;
+        assert!(
+            expected_error(&result),
+            "{description}: the submission gave {result:?}"
+        );
+        submitter.assert_nothing_created(description).await;
+        let retried = answer(submitter.submit(token)).await;
+        assert!(
+            matches!(
+                retried,
+                Ok(SubmittedJob {
+                    state: JobState::Running,
+                    ..
+                })
+            ),
+            "{description}: a retry of the token gave {retried:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_submission_stopped_before_its_hand_off_creates_nothing() -> anyhow::Result<()> {
+    let submitter = TestSubmitter::new(true).await;
+    let mut pause = submitter.db.pause_next(MockDbCall::OpenRootCreation);
+
+    let submission = submitter.submit(SubmissionToken::generate());
+    pause.reached().await;
+    submitter
+        .service
+        .inner
+        .shutdown_handle
+        .shut_down_gracefully();
+    pause.release();
+    let result = answer(submission).await;
+    assert!(
+        matches!(result, Err(StorageServerError::Stopping(_))),
+        "a submission stopped before its hand-off gave {result:?}"
+    );
+    submitter
+        .assert_nothing_created("a submission stopped before its hand-off")
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_graceful_shutdown_during_a_creation_round_lets_the_round_commit_and_answer()
+-> anyhow::Result<()> {
+    let submitter = TestSubmitter::new(false).await;
+    let mut pause = submitter.db.pause_next(MockDbCall::FinishRootCreation);
+
+    let submission = submitter.submit(SubmissionToken::generate());
+    pause.reached().await;
+    submitter
+        .service
+        .inner
+        .shutdown_handle
+        .shut_down_gracefully();
+    pause.release();
+    let created = answer(submission).await?;
+    assert_eq!(created.state, JobState::Running);
+    assert_eq!(
+        submitter.db.states.get(&created.job_id).map(|state| *state),
+        Some(JobState::Running)
+    );
+    assert!(!submitter.service.inner.shutdown_handle.is_fatal());
+    Ok(())
+}

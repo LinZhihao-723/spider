@@ -89,7 +89,7 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`TaskGraph::from_parts`]'s errors.
+    /// * [`JobExecutionState::create_root`]'s errors.
     pub async fn create(
         id: JobId,
         owner_id: ResourceGroupId,
@@ -99,33 +99,56 @@ impl<
         hooks: TestHooks,
         tree: TreeControlBlock,
     ) -> Result<(Self, ValidatedCompressedJobSubmission), CacheError> {
-        let num_tasks = job_submission.task_graph().get_num_tasks();
-        let (submitted_task_graph, task_graph_input, compressed_job_submission) =
-            job_submission.into_parts();
-        let task_graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
-        let job_execution_state = JobExecutionState {
-            state: JobState::Ready,
-            task_graph,
-            num_incomplete_tasks: AtomicUsize::new(num_tasks),
+        let (job_execution_state, compressed_job_submission) = JobExecutionState::create_root(
+            JobState::Ready,
+            job_submission,
             inbound_queue_sender,
             task_instance_pool_connector,
-        };
-        let jcb = Self {
-            inner: Arc::new(JobControlBlock {
-                id,
-                owner_id,
-                parent_id: None,
-                depth: 0,
-                is_committed: AtomicBool::new(false),
-                child_job_quota: ChildJobQuota::default(),
-                hooks,
-                tree,
-                job_execution_state: JobExecutionStateHandle {
-                    inner: tokio::sync::RwLock::new(job_execution_state),
-                },
-            }),
-        };
-        Ok((jcb, compressed_job_submission))
+        )
+        .await?;
+        Ok((
+            Self::new_provisional_root(id, owner_id, hooks, tree, job_execution_state),
+            compressed_job_submission,
+        ))
+    }
+
+    /// Factory function.
+    ///
+    /// Creates the control block of a provisional [`JobState::Running`] root job, which starts when
+    /// it is created.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The created [`SharedJobControlBlock`], whose job-level events go to `tree`.
+    /// * The compressed serializations of `job_submission`, which the job's row persists.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobExecutionState::create_root`]'s errors.
+    pub async fn create_started(
+        id: JobId,
+        owner_id: ResourceGroupId,
+        job_submission: ValidatedJobSubmission,
+        inbound_queue_sender: InboundQueueSenderType,
+        task_instance_pool_connector: TaskInstancePoolConnectorType,
+        hooks: TestHooks,
+        tree: TreeControlBlock,
+    ) -> Result<(Self, ValidatedCompressedJobSubmission), CacheError> {
+        let (job_execution_state, compressed_job_submission) = JobExecutionState::create_root(
+            JobState::Running,
+            job_submission,
+            inbound_queue_sender,
+            task_instance_pool_connector,
+        )
+        .await?;
+        Ok((
+            Self::new_provisional_root(id, owner_id, hooks, tree, job_execution_state),
+            compressed_job_submission,
+        ))
     }
 
     /// Factory function.
@@ -848,6 +871,37 @@ impl<
         Ok(())
     }
 
+    /// # Returns
+    ///
+    /// The control block of a provisional root job, whose job-level events go to `tree`, in
+    /// `job_execution_state`.
+    fn new_provisional_root(
+        id: JobId,
+        owner_id: ResourceGroupId,
+        hooks: TestHooks,
+        tree: TreeControlBlock,
+        job_execution_state: JobExecutionState<
+            InboundQueueSenderType,
+            TaskInstancePoolConnectorType,
+        >,
+    ) -> Self {
+        Self {
+            inner: Arc::new(JobControlBlock {
+                id,
+                owner_id,
+                parent_id: None,
+                depth: 0,
+                is_committed: AtomicBool::new(false),
+                child_job_quota: ChildJobQuota::default(),
+                hooks,
+                tree,
+                job_execution_state: JobExecutionStateHandle {
+                    inner: tokio::sync::RwLock::new(job_execution_state),
+                },
+            }),
+        }
+    }
+
     /// Prepares `reported_children`, the children of a success report with `task_outputs`, while no
     /// other report with children of the job is in flight.
     ///
@@ -1528,6 +1582,42 @@ impl<
     TaskInstancePoolConnectorType: TaskInstancePoolConnector,
 > JobExecutionState<InboundQueueSenderType, TaskInstancePoolConnectorType>
 {
+    /// Factory function.
+    ///
+    /// Builds the task graph of `job_submission`, a root job's submission, for a job in `state`.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The created [`JobExecutionState`].
+    /// * The compressed serializations of `job_submission`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskGraph::from_parts`]'s errors.
+    async fn create_root(
+        state: JobState,
+        job_submission: ValidatedJobSubmission,
+        inbound_queue_sender: InboundQueueSenderType,
+        task_instance_pool_connector: TaskInstancePoolConnectorType,
+    ) -> Result<(Self, ValidatedCompressedJobSubmission), CacheError> {
+        let num_tasks = job_submission.task_graph().get_num_tasks();
+        let (submitted_task_graph, task_graph_input, compressed_job_submission) =
+            job_submission.into_parts();
+        let task_graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
+        let job_execution_state = Self {
+            state,
+            task_graph,
+            num_incomplete_tasks: AtomicUsize::new(num_tasks),
+            inbound_queue_sender,
+            task_instance_pool_connector,
+        };
+        Ok((job_execution_state, compressed_job_submission))
+    }
+
     /// Ensures that the job is currently in the [`JobState::Running`] state.
     ///
     /// # Errors

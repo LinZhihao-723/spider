@@ -29,6 +29,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskGraphInputBuilder;
@@ -56,8 +57,10 @@ use crate::db::JobIdRange;
 use crate::db::JobIdRangeReservation;
 use crate::db::RecoverableJobContext;
 use crate::db::ResourceGroupManagement;
+use crate::db::RootJobInsertion;
 use crate::db::SchedulerRegistrationManagement;
 use crate::db::SessionManagement;
+use crate::db::SubmissionLookup;
 use crate::db::TreeTransition;
 use crate::inbound_queue::InboundQueueSender;
 use crate::job_submission::CompressedJobSubmission;
@@ -129,10 +132,24 @@ pub struct MockOpenTreeTransition {
     child_ids: Vec<JobId>,
 }
 
+/// A submitted root job's creation transaction that [`MockDbConnector`] has opened.
+pub struct MockOpenRootCreation {
+    insertion: RootJobInsertion,
+}
+
+/// The job that [`MockDbConnector`] has created for a submission token, in its resource group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MockSubmission {
+    pub job_id: JobId,
+    pub resource_group_id: ResourceGroupId,
+}
+
 /// A call of [`MockDbConnector`] that a test can pause (see [`MockDbConnector::pause_next`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MockDbCall {
     Register,
+    OpenRootCreation,
+    FinishRootCreation,
     GetState,
     GetStateAndParent,
     GetOutputs,
@@ -192,6 +209,9 @@ pub struct MockDbConnector {
     /// The resource group of every inserted child job.
     pub child_owner_ids: Arc<DashMap<JobId, ResourceGroupId>>,
 
+    /// The job created for every submission token whose creation has committed.
+    pub submissions: Arc<DashMap<SubmissionToken, MockSubmission>>,
+
     /// The first job ID of the next reserved range.
     pub next_job_id: Arc<AtomicU64>,
 
@@ -214,6 +234,14 @@ pub struct MockDbConnector {
     /// The errors that the next registrations of a job return, in order, before they insert
     /// anything.
     pub injected_register_errors: Arc<Mutex<VecDeque<DbError>>>,
+
+    /// The errors that the next opens of a submitted root job's creation transaction return, in
+    /// order, before they check anything.
+    pub injected_root_creation_open_errors: Arc<Mutex<VecDeque<DbError>>>,
+
+    /// The errors that the next finishes of a submitted root job's creation transaction return, in
+    /// order, before they insert anything.
+    pub injected_root_creation_finish_errors: Arc<Mutex<VecDeque<DbError>>>,
 
     /// The calls that the test has paused (see [`Self::pause_next`]).
     pub paused_calls: Arc<Mutex<HashMap<MockDbCall, PausedCall>>>,
@@ -281,6 +309,32 @@ impl MockDbConnector {
         self.injected_register_errors
             .lock()
             .expect("the injected register errors' mutex should not be poisoned")
+            .push_back(error);
+    }
+
+    /// Makes the next open of a submitted root job's creation transaction return `error` before it
+    /// checks anything.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the injected errors is poisoned.
+    pub fn inject_root_creation_open_error(&self, error: DbError) {
+        self.injected_root_creation_open_errors
+            .lock()
+            .expect("the injected root creation open errors' mutex should not be poisoned")
+            .push_back(error);
+    }
+
+    /// Makes the next finish of a submitted root job's creation transaction return `error` before
+    /// it inserts anything.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the injected errors is poisoned.
+    pub fn inject_root_creation_finish_error(&self, error: DbError) {
+        self.injected_root_creation_finish_errors
+            .lock()
+            .expect("the injected root creation finish errors' mutex should not be poisoned")
             .push_back(error);
     }
 
@@ -452,6 +506,7 @@ impl JobIdRangeReservation for MockDbConnector {
 
 #[async_trait::async_trait]
 impl InternalJobOrchestration for MockDbConnector {
+    type OpenRootCreation = MockOpenRootCreation;
     type OpenTreeTransition = MockOpenTreeTransition;
     type PreparedTreeTransition = MockPreparedTreeTransition;
 
@@ -551,6 +606,75 @@ impl InternalJobOrchestration for MockDbConnector {
             self.roots.insert(id, insertion.root_id);
             self.child_owner_ids.insert(id, insertion.resource_group_id);
         }
+        Ok(())
+    }
+
+    async fn open_root_creation(
+        &self,
+        insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<MockOpenRootCreation>, DbError> {
+        self.wait_if_paused(MockDbCall::OpenRootCreation).await;
+        let injected_error = self
+            .injected_root_creation_open_errors
+            .lock()
+            .expect("the injected root creation open errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            return Err(error);
+        }
+        if !self
+            .resource_groups
+            .contains_key(&insertion.resource_group_id)
+        {
+            return Err(DbError::ResourceGroupNotFound(insertion.resource_group_id));
+        }
+        Ok(
+            match self
+                .submissions
+                .get(&insertion.submission_token)
+                .map(|submission| *submission)
+            {
+                Some(MockSubmission {
+                    job_id,
+                    resource_group_id,
+                }) => SubmissionLookup::Submitted {
+                    job_id,
+                    resource_group_id,
+                },
+                None => SubmissionLookup::Unsubmitted(MockOpenRootCreation { insertion }),
+            },
+        )
+    }
+
+    async fn finish_root_creation(&self, open: MockOpenRootCreation) -> Result<(), DbError> {
+        self.wait_if_paused(MockDbCall::FinishRootCreation).await;
+        let injected_error = self
+            .injected_root_creation_finish_errors
+            .lock()
+            .expect("the injected root creation finish errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            return Err(error);
+        }
+        let RootJobInsertion {
+            job_id,
+            resource_group_id,
+            submission_token,
+            ..
+        } = open.insertion;
+        if self.submissions.contains_key(&submission_token) {
+            return Err(DbError::CorruptedDbState(format!(
+                "the submission token of job `{job_id}` names a job already"
+            )));
+        }
+        self.insert_job(job_id, JobState::Running)?;
+        self.submissions.insert(
+            submission_token,
+            MockSubmission {
+                job_id,
+                resource_group_id,
+            },
+        );
         Ok(())
     }
 
@@ -771,12 +895,15 @@ impl Default for MockDbConnector {
             parents: Arc::new(DashMap::new()),
             roots: Arc::new(DashMap::new()),
             child_owner_ids: Arc::new(DashMap::new()),
+            submissions: Arc::new(DashMap::new()),
             next_job_id: Arc::new(AtomicU64::new(MOCK_FIRST_JOB_ID)),
             injected_reservation_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_open_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_write_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_state_and_parent_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_register_errors: Arc::new(Mutex::new(VecDeque::new())),
+            injected_root_creation_open_errors: Arc::new(Mutex::new(VecDeque::new())),
+            injected_root_creation_finish_errors: Arc::new(Mutex::new(VecDeque::new())),
             paused_calls: Arc::new(Mutex::new(HashMap::new())),
             num_job_reads: Arc::new(AtomicUsize::new(0)),
             recoverable_jobs: Arc::new(Mutex::new(Vec::new())),

@@ -26,6 +26,7 @@ use crate::inbound_queue::InboundQueueSender;
 use crate::state::recovery::RecoveredJobTree;
 use crate::state::tree_committer::CommitterEnv;
 use crate::state::tree_committer::planned_round::PlannedRound;
+use crate::state::tree_committer::run::RootCreation;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::HookContext;
 use crate::test_hooks::HookPoint;
@@ -106,6 +107,70 @@ impl<
             jcbs: jcbs.into_iter().map(|jcb| (jcb.id(), jcb)).collect(),
         };
         (committer, receivers)
+    }
+
+    /// Runs the creation round of the tree's root, a provisional submitted root job whose creation
+    /// transaction is open: caches the root, publishes its ready tasks with early publication,
+    /// inserts the root and commits it, then marks the root committed.
+    ///
+    /// # Returns
+    ///
+    /// The indices of the root's ready tasks if they are not published yet (without early
+    /// publication), to publish once the creation is replied to (see
+    /// [`Self::publish_created_root`]), on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s errors.
+    /// * [`Self::publish_created_root`]'s errors.
+    /// * [`InternalJobOrchestration::finish_root_creation`]'s errors.
+    pub(super) async fn create_root(
+        &self,
+        creation: RootCreation<DbConnectorType::OpenRootCreation>,
+    ) -> Result<Option<Vec<TaskIndex>>, CacheError> {
+        let RootCreation {
+            ready_task_indices,
+            open,
+        } = creation;
+        let root = self.jcb(self.structure.root_id()).clone();
+        self.env.job_cache.insert_many(vec![root.clone()]).await?;
+        let unpublished_ready_task_indices = if self.env.job_creation.early_publication {
+            self.publish_created_root(ready_task_indices).await?;
+            None
+        } else {
+            Some(ready_task_indices)
+        };
+        self.hit_root_hook(HookPoint::CommitterCreateRootBeforeInsert)
+            .await;
+        self.env.db.finish_root_creation(open).await?;
+        self.hit_root_hook(HookPoint::CommitterCreateRootAfterInsert)
+            .await;
+        root.mark_committed();
+        tracing::info!(job_id = ? root.id(), "Job committed.");
+        Ok(unpublished_ready_task_indices)
+    }
+
+    /// Publishes `ready_task_indices`, the ready tasks of the tree's root, a submitted root job, to
+    /// the task lane of the inbound queue.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InboundQueueSender::send_task_ready`]'s errors.
+    pub(super) async fn publish_created_root(
+        &self,
+        ready_task_indices: Vec<TaskIndex>,
+    ) -> Result<(), CacheError> {
+        let root = self.jcb(self.structure.root_id());
+        self.env
+            .inbound_queue_sender
+            .send_task_ready(root.owner_id(), root.id(), ready_task_indices)
+            .await?;
+        tracing::info!(job_id = ? root.id(), "Job started.");
+        Ok(())
     }
 
     /// Runs one round over the events in `in_flight`:
@@ -555,6 +620,18 @@ impl<
         self.jcbs
             .get(&job_id)
             .expect("a job of the tree's structure should have its control block in the committer")
+    }
+
+    /// Fires the committer's hooks at `point` for the tree's root.
+    async fn hit_root_hook(&self, point: HookPoint) {
+        let root_id = self.structure.root_id();
+        // A pause that the service's shutdown ends lets the creation round go on, as the round
+        // would without the hook.
+        let _ = self
+            .env
+            .hooks
+            .hit(point, || HookContext::job(root_id))
+            .await;
     }
 
     /// Fires the committer's hooks at `point` for the jobs of `transitions`.

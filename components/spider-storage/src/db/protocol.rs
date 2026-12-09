@@ -12,6 +12,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
@@ -306,6 +307,31 @@ pub struct TreeTransition {
     pub child_insertions: Vec<ChildJobInsertion>,
 }
 
+/// The root job row in [`JobState::Running`] and the submission token row that the creation
+/// transaction of a submitted job inserts. Its compressed job submission is stored verbatim.
+pub struct RootJobInsertion {
+    pub job_id: JobId,
+    pub resource_group_id: ResourceGroupId,
+    pub compressed_job_submission: ValidatedCompressedJobSubmission,
+    pub submission_token: SubmissionToken,
+}
+
+/// What the opening of a submitted job's creation transaction finds for the submission's token.
+///
+/// # Type Parameters
+///
+/// * `OpenRootCreationType` - The type of the open creation transaction.
+pub enum SubmissionLookup<OpenRootCreationType> {
+    /// No job has been created for the token: the creation transaction is open.
+    Unsubmitted(OpenRootCreationType),
+
+    /// A committed job has been created for the token, in `resource_group_id`. Nothing is open.
+    Submitted {
+        job_id: JobId,
+        resource_group_id: ResourceGroupId,
+    },
+}
+
 /// A range of consecutive job IDs that the database has reserved for one storage service, which
 /// hands them out from the bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,6 +588,10 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     /// transaction, ready to be written.
     type OpenTreeTransition: Send;
 
+    /// A submitted root job's creation transaction that [`Self::open_root_creation`] has opened,
+    /// ready to be finished.
+    type OpenRootCreation: Send;
+
     /// Checks a tree transition against the database's payload limits and cuts it into the
     /// statements that write it, without any I/O.
     ///
@@ -666,6 +696,54 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
         let open = self.open_tree_transition(prepared, child_ids).await?;
         self.write_tree_transition(open).await
     }
+
+    /// Opens the creation transaction of a submitted root job: begins a database transaction that
+    /// holds this storage session's fence and a shared lock on the job's resource group until it
+    /// ends, then looks the job's submission token up. Nothing is written.
+    ///
+    /// # Parameters
+    ///
+    /// * `insertion` - The root job and its submission token, which the transaction inserts once it
+    ///   is finished.
+    ///
+    /// # Returns
+    ///
+    /// On success, either:
+    ///
+    /// * The open creation transaction, if no job has been created for the submission token.
+    /// * The job created for the submission token and its resource group, after the transaction has
+    ///   rolled back.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ResourceGroupNotFound`] if the root job's resource group does not exist.
+    /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
+    /// * [`DbError::CorruptedDbState`] if the storage fence row does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn open_root_creation(
+        &self,
+        insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<Self::OpenRootCreation>, DbError>;
+
+    /// Inserts the root job of an open creation transaction in [`JobState::Running`], and its
+    /// submission token, then commits the transaction.
+    ///
+    /// # Parameters
+    ///
+    /// * `open` - The open creation transaction to finish.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The root job's ID is the ID of an existing job.
+    ///   * A job has been created for the submission token already.
+    ///   * The root job's resource group does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn finish_root_creation(&self, open: Self::OpenRootCreation) -> Result<(), DbError>;
 
     /// # Returns
     ///

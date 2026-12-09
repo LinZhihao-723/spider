@@ -19,6 +19,8 @@ pub use protocol::RecoverableJobContext;
 pub use protocol::RecoverableJobParts;
 pub use protocol::RecoverableJobState;
 pub use protocol::ResourceGroupManagement;
+pub use protocol::RootJobInsertion;
 pub use protocol::SchedulerRegistrationManagement;
 pub use protocol::SessionManagement;
+pub use protocol::SubmissionLookup;
 pub use protocol::TreeTransition;

@@ -108,6 +108,8 @@ use spider_storage::db::JobIdRange;
 use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::RecoverableJobContext;
+use spider_storage::db::RootJobInsertion;
+use spider_storage::db::SubmissionLookup;
 use spider_storage::db::TreeTransition;
 use spider_storage::inbound_queue::InboundQueueSender;
 use spider_storage::job_submission::ValidatedJobSubmission;
@@ -187,6 +189,7 @@ impl JobIdRangeReservation for NoopDbConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for NoopDbConnector {
+    type OpenRootCreation = ();
     type OpenTreeTransition = ();
     type PreparedTreeTransition = ();
 
@@ -203,6 +206,17 @@ impl InternalJobOrchestration for NoopDbConnector {
     }
 
     async fn write_tree_transition(&self, _open: ()) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn open_root_creation(
+        &self,
+        _insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<()>, DbError> {
+        Ok(SubmissionLookup::Unsubmitted(()))
+    }
+
+    async fn finish_root_creation(&self, _open: ()) -> Result<(), DbError> {
         Ok(())
     }
 

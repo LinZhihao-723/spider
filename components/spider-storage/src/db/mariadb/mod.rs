@@ -4,6 +4,7 @@ mod job;
 mod job_id;
 mod mysql_error;
 mod resource_group;
+mod root_creation;
 mod scheduler;
 mod schema;
 mod tree_transition;

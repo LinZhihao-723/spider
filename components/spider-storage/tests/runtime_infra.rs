@@ -17,6 +17,7 @@ use spider_core::task::ValueTypeDescriptor;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::SerializedTaskOutputs;
@@ -38,6 +39,7 @@ use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::Runtime;
 use spider_storage::state::ServiceState;
 use spider_storage::state::StorageServerError;
+use spider_storage::state::SubmittedJob;
 use spider_storage::state::create_runtime_with_hooks;
 use spider_storage::state::runtime::RuntimeConfig;
 use spider_storage::task_instance_pool::TaskInstancePoolConfig;
@@ -288,6 +290,39 @@ impl TestEnv {
             )
             .await
             .expect("job registration should succeed")
+    }
+
+    /// # Returns
+    ///
+    /// A future that submits a job of [`JobShape::ONE_TASK`] in `resource_group_id` with `token`.
+    /// The future:
+    ///
+    /// * Resolves to [`ServiceState::submit_job`]'s return values.
+    /// * Panics if the submission isn't answered within [`RPC_TIMEOUT`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the job fails to compress.
+    pub fn submit(
+        &self,
+        resource_group_id: ResourceGroupId,
+        token: SubmissionToken,
+    ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
+        let service = self.service.clone();
+        let (graph, inputs) = JobShape::ONE_TASK.build();
+        let compressed_graph =
+            compress_task_graph(&graph).expect("task graph compression should succeed");
+        let compressed_inputs =
+            compress_job_inputs(&inputs).expect("input compression should succeed");
+        async move {
+            bounded_rpc(service.submit_job(
+                resource_group_id,
+                compressed_graph,
+                compressed_inputs,
+                token,
+            ))
+            .await
+        }
     }
 
     /// Registers a chain job of `num_tasks` tasks and starts it.
@@ -838,6 +873,25 @@ impl TestEnv {
         }
     }
 
+    /// Asserts that each of the five client job requests about each job of `job_ids` answers as if
+    /// the job did not exist, and that none of them shuts the service down.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion fails.
+    pub async fn assert_absent_to_client_rpcs(&self, job_ids: &[JobId], what: &str) {
+        for job_id in job_ids {
+            for rpc in ClientRpc::ALL {
+                let result = rpc.call(&self.service, *job_id).await;
+                assert!(
+                    matches!(result, Err(StorageServerError::JobNotFound(id)) if id == *job_id),
+                    "{what}: {rpc:?} of the provisional job {job_id} gave {result:?}"
+                );
+            }
+        }
+        assert!(!self.is_fatal(), "{what}: the service should stay up");
+    }
+
     /// Polls `lane` until it has returned exactly the entries of `expected`, in any order.
     ///
     /// # Panics
@@ -1237,6 +1291,54 @@ impl TestEnv {
 
     /// # Returns
     ///
+    /// The number of rows of the `jobs` table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the query fails.
+    pub async fn num_job_rows(&self) -> u64 {
+        let num_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `jobs`;")
+            .fetch_one(&self.pool)
+            .await
+            .expect("the job row count should succeed");
+        u64::try_from(num_rows).expect("a row count should not be negative")
+    }
+
+    /// # Returns
+    ///
+    /// Whether the `jobs` table has a row of `job_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the query fails.
+    pub async fn has_row(&self, job_id: JobId) -> bool {
+        sqlx::query_scalar::<_, JobId>("SELECT `id` FROM `jobs` WHERE `id` = ?;")
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+            .expect("the job row query should succeed")
+            .is_some()
+    }
+
+    /// # Returns
+    ///
+    /// The IDs of the jobs that the rows of `token` in the `job_submission_tokens` table name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the query fails.
+    pub async fn submission_token_rows(&self, token: SubmissionToken) -> Vec<JobId> {
+        sqlx::query_scalar::<_, JobId>(
+            "SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ?;",
+        )
+        .bind(token.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .expect("the submission token query should succeed")
+    }
+
+    /// # Returns
+    ///
     /// The states of the rows of the tree rooted at `root_id` in the database, by job.
     async fn tree_rows(&self, root_id: JobId) -> HashMap<JobId, JobState> {
         tree_rows(&self.pool, root_id).await
@@ -1481,6 +1583,66 @@ impl JobShape {
         (0..num_ready_tasks)
             .map(|task_index| (job_id, TaskId::Index(task_index)))
             .collect()
+    }
+}
+
+/// A client job request of the storage service.
+#[derive(Clone, Copy, Debug)]
+pub enum ClientRpc {
+    StartJob,
+    CancelJob,
+    GetJobState,
+    GetJobOutputs,
+    GetJobError,
+}
+
+impl ClientRpc {
+    pub const ALL: [Self; 5] = [
+        Self::StartJob,
+        Self::CancelJob,
+        Self::GetJobState,
+        Self::GetJobOutputs,
+        Self::GetJobError,
+    ];
+
+    /// Sends the request about `job_id` to `service`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TestService::start_job`]'s errors.
+    /// * [`TestService::cancel_job`]'s errors.
+    /// * [`TestService::get_job_state`]'s errors.
+    /// * [`TestService::get_job_outputs`]'s errors.
+    /// * [`TestService::get_job_error`]'s errors.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The request's errors, which are those of the request's call above.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the request is not answered within [`HOOK_TIMEOUT`].
+    pub async fn call(
+        self,
+        service: &TestService,
+        job_id: JobId,
+    ) -> Result<(), StorageServerError> {
+        let answer = async {
+            match self {
+                Self::StartJob => service.start_job(job_id).await,
+                Self::CancelJob => service.cancel_job(job_id).await.map(drop),
+                Self::GetJobState => service.get_job_state(job_id).await.map(drop),
+                Self::GetJobOutputs => service.get_job_outputs(job_id).await.map(drop),
+                Self::GetJobError => service.get_job_error(job_id).await.map(drop),
+            }
+        };
+        // yscope-linter: allow(errors-doc-opaque): the request's own result, documented under
+        // `Forwarded from values`
+        tokio::time::timeout(HOOK_TIMEOUT, answer)
+            .await
+            .expect("the request should be answered in time")
     }
 }
 

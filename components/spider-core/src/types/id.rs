@@ -175,6 +175,45 @@ pub type SessionId = u64;
 
 pub type TaskInstanceId = u64;
 
+/// A caller-generated token that names one logical job submission.
+///
+/// The caller generates it once per submission and repeats it on every retry of that submission, so
+/// that storage creates at most one job per token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubmissionToken {
+    bytes: [u8; Self::LEN],
+}
+
+impl SubmissionToken {
+    /// The number of bytes of a token.
+    pub const LEN: usize = 16;
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A token of random bytes, for a new submission.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self::from_bytes(rand::random())
+    }
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The token of `bytes`, for example of a submission whose token the caller persisted.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+        Self { bytes }
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.bytes
+    }
+}
+
 /// Represents a signed ID.
 ///
 /// In the Spider scheduling framework, resources are owned by resource groups. Many operations

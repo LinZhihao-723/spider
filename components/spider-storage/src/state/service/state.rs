@@ -12,6 +12,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
@@ -22,6 +23,7 @@ use spider_core::types::scheduler::RegisteredScheduler;
 use spider_tdl::error::TdlError;
 use spider_utils::config::Host;
 use spider_utils::shutdown::ShutdownHandle;
+use tokio::sync::oneshot;
 use tokio::task::JoinError;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
@@ -37,6 +39,8 @@ use crate::cache::tree::EventReceivers;
 use crate::cache::tree::TreeControlBlock;
 use crate::db::DbError;
 use crate::db::DbStorage;
+use crate::db::RootJobInsertion;
+use crate::db::SubmissionLookup;
 use crate::inbound_queue::CleanupTaskMarker;
 use crate::inbound_queue::CommitTaskMarker;
 use crate::inbound_queue::InboundQueueEntry;
@@ -54,8 +58,12 @@ use crate::state::JobIdAllocatorConfig;
 use crate::state::JobLookup;
 use crate::state::StorageServerError;
 use crate::state::recovery::RecoveredJobTree;
+use crate::state::service::submission_claims::ClaimOutcome;
+use crate::state::service::submission_claims::SubmissionClaims;
 use crate::state::spawn_committer;
+use crate::state::tree_committer::RootCreation;
 use crate::state::tree_committer::spawn_recovered_committer;
+use crate::state::tree_committer::spawn_root_creation;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::HookContext;
 use crate::test_hooks::HookPoint;
@@ -86,6 +94,14 @@ pub struct ServiceStateParams<
     pub job_creation_config: JobCreationConfig,
     pub shutdown_handle: ShutdownHandle,
     pub hooks: TestHooks,
+}
+
+/// A job that a submission created, or found created for its submission token, and the job's state
+/// when the submission is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmittedJob {
+    pub job_id: JobId,
+    pub state: JobState,
 }
 
 /// Per-request service state providing access to the storage layer.
@@ -169,6 +185,7 @@ impl<
                 inbound_queue_receiver,
                 task_instance_pool_connector,
                 committer_env,
+                submission_claims: SubmissionClaims::default(),
                 has_previous_scheduler_connection: tokio::sync::Mutex::new(false),
                 shutdown_handle,
                 task_tracker,
@@ -276,6 +293,146 @@ impl<
             );
 
             Ok(job_id)
+        })
+        .await
+    }
+
+    /// Submits a job: registers it and starts it, creating at most one job per `submission_token`.
+    ///
+    /// A new job is created [`JobState::Running`] and handed to its tree's committer, whose
+    /// creation round caches it as provisional, publishes its ready tasks, inserts it with
+    /// `submission_token` and marks it committed. The submission is answered once the job is
+    /// committed. A submission whose token names a job already, created by this process or an
+    /// earlier one, or by a concurrent submission of the token, creates nothing and is answered
+    /// with that job.
+    ///
+    /// # Returns
+    ///
+    /// The submitted job, in its current state, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::BadRequest`] if:
+    ///   * The job's submission is larger than one row of the database can hold.
+    ///   * The job has no ready task.
+    ///   * `submission_token` names a job of another resource group.
+    /// * [`StorageServerError::Stopping`] if the service is shutting down before the job is handed
+    ///   to its committer.
+    /// * [`CacheError::Internal`] if the job's creation round fails, with
+    ///   [`InternalError::TreePoisoned`] as its cause.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::spawn_body_to_completion`]'s errors.
+    /// * [`Self::answer_with_submitted_job`]'s errors.
+    /// * [`JobIdAllocator::allocate_one`]'s errors.
+    /// * [`SharedJobControlBlock::create_started`]'s errors.
+    /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
+    /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
+    /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
+    pub async fn submit_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_serialized_task_graph: Vec<u8>,
+        compressed_serialized_task_graph_input: Vec<u8>,
+        submission_token: SubmissionToken,
+    ) -> Result<SubmittedJob, StorageServerError> {
+        let job_submission = ValidatedJobSubmission::create(CompressedJobSubmission {
+            compressed_serialized_task_graph,
+            compressed_serialized_job_inputs: compressed_serialized_task_graph_input,
+        })
+        .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
+        let submission_size = job_submission.compressed().size();
+        let max_row_payload = self.inner.db.max_row_payload();
+        if submission_size > max_row_payload {
+            return Err(StorageServerError::BadRequest(format!(
+                "the job submission of {submission_size} bytes exceeds the limit of \
+                 {max_row_payload} bytes"
+            )));
+        }
+
+        let this = self.clone();
+        self.spawn_body_to_completion(async move {
+            let claim = match this
+                .inner
+                .submission_claims
+                .claim(submission_token, resource_group_id)
+                .await
+            {
+                ClaimOutcome::Claimed(claim) => claim,
+                ClaimOutcome::Submitted(job_id) => {
+                    return this.answer_with_submitted_job(job_id).await;
+                }
+                ClaimOutcome::SubmittedInAnotherResourceGroup => {
+                    return Err(token_of_another_resource_group());
+                }
+            };
+            if this.inner.shutdown_handle.is_cancelled() {
+                return Err(Self::stopping_error());
+            }
+            let job_id = this.job_id_allocator().allocate_one().await?;
+            let (tree, receivers) = TreeControlBlock::new(this.inner.shutdown_handle.clone());
+            let (jcb, compressed_job_submission) = SharedJobControlBlock::create_started(
+                job_id,
+                resource_group_id,
+                job_submission,
+                this.inner.inbound_queue_sender.clone(),
+                this.inner.task_instance_pool_connector.clone(),
+                this.inner.hooks.clone(),
+                tree,
+            )
+            .await?;
+            let ready_task_indices = jcb.get_ready_task_indices().await?;
+            if ready_task_indices.is_empty() {
+                return Err(StorageServerError::BadRequest(
+                    "the job has no ready task".to_owned(),
+                ));
+            }
+
+            let open = match this
+                .inner
+                .db
+                .open_root_creation(RootJobInsertion {
+                    job_id,
+                    resource_group_id,
+                    compressed_job_submission,
+                    submission_token,
+                })
+                .await?
+            {
+                SubmissionLookup::Unsubmitted(open) => open,
+                SubmissionLookup::Submitted {
+                    job_id: submitted_job_id,
+                    resource_group_id: submitted_resource_group_id,
+                } => {
+                    if submitted_resource_group_id != resource_group_id {
+                        return Err(token_of_another_resource_group());
+                    }
+                    return this.answer_with_submitted_job(submitted_job_id).await;
+                }
+            };
+            if this.inner.shutdown_handle.is_cancelled() {
+                return Err(Self::stopping_error());
+            }
+            let (creation_reply, creation_outcome) = oneshot::channel();
+            spawn_root_creation(
+                &this.inner.task_tracker,
+                Arc::clone(&this.inner.committer_env),
+                jcb,
+                receivers,
+                RootCreation {
+                    ready_task_indices,
+                    open,
+                },
+                creation_reply,
+            );
+            let state = creation_outcome
+                .await
+                .map_err(|_| CacheError::Internal(InternalError::TreePoisoned))?;
+            claim.succeed(job_id);
+            Ok(SubmittedJob { job_id, state })
         })
         .await
     }
@@ -1107,54 +1264,47 @@ impl<
     ///
     /// ## Returned directly
     ///
-    /// * [`StorageServerError::Stopping`] if:
-    ///   * The service is already shutting down when called, in which case the body is not run.
-    ///   * The service is shutting down before the body finishes.
-    ///   * The body fails while the service is shutting down without a fatal error.
-    /// * [`CacheError::Internal`], as [`StorageServerError`], if the body panicked, with
-    ///   [`InternalError::HandlerBodyFailed`] as its cause.
+    /// * [`StorageServerError::Stopping`] if the service is shutting down before the body finishes.
     ///
-    /// ## Forwarded from values
+    /// ## Forwarded from calls
     ///
-    /// * `body`'s errors, which the joined task yields, unless the body fails while the service is
-    ///   shutting down without a fatal error.
+    /// * [`Self::spawn_tracked_body`]'s errors.
+    /// * [`Self::handler_body_result`]'s errors.
     pub(super) async fn spawn_body<ReturnType: Send + 'static>(
         &self,
         body: impl Future<Output = Result<ReturnType, StorageServerError>> + Send + 'static,
     ) -> Result<ReturnType, StorageServerError> {
-        let shutdown_handle = &self.inner.shutdown_handle;
-        // Keeps the tracker non-empty between the shutdown check and the spawn, so that
-        // `Runtime::stop`'s `wait()` cannot return in that gap and miss the body.
-        let task_tracker_token = self.inner.task_tracker.token();
-        if shutdown_handle.is_cancelled() {
-            return Err(Self::stopping_error());
-        }
-        let join_handle = self.inner.task_tracker.spawn(body);
-        drop(task_tracker_token);
-        let mut handler_body_join_guard = HandlerBodyJoinGuard {
-            join_handle: Some(join_handle),
-            task_tracker: self.inner.task_tracker.clone(),
-            shutdown_handle: shutdown_handle.clone(),
-        };
+        let mut handler_body_join_guard = self.spawn_tracked_body(body)?;
         tokio::select! {
             biased;
-            result = &mut handler_body_join_guard => match result {
-                Ok(Err(e)) if shutdown_handle.is_cancelled() && !shutdown_handle.is_fatal() => {
-                    tracing::warn!(
-                        error = % e,
-                        "Handler body failed while the service is shutting down."
-                    );
-                    Err(Self::stopping_error())
-                }
-                // yscope-linter: allow(errors-doc-opaque): the body's own result, documented as
-                // `body`'s errors
-                Ok(result) => result,
-                Err(e) => Err(
-                    CacheError::Internal(InternalError::HandlerBodyFailed(e.to_string())).into()
-                ),
-            },
-            () = shutdown_handle.cancelled() => Err(Self::stopping_error()),
+            result = &mut handler_body_join_guard => self.handler_body_result(result),
+            () = self.inner.shutdown_handle.cancelled() => Err(Self::stopping_error()),
         }
+    }
+
+    /// Runs a handler body as [`Self::spawn_body`] does, but waits for its result even while the
+    /// service shuts down, for a body that must report what it did once it has mutated anything.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ReturnType` - The type of the value that the body returns on success.
+    ///
+    /// # Returns
+    ///
+    /// The body's result on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::spawn_tracked_body`]'s errors.
+    /// * [`Self::handler_body_result`]'s errors.
+    pub(super) async fn spawn_body_to_completion<ReturnType: Send + 'static>(
+        &self,
+        body: impl Future<Output = Result<ReturnType, StorageServerError>> + Send + 'static,
+    ) -> Result<ReturnType, StorageServerError> {
+        let handler_body_join_guard = self.spawn_tracked_body(body)?;
+        self.handler_body_result(handler_body_join_guard.await)
     }
 
     /// Factory function.
@@ -1394,6 +1544,126 @@ impl<
         Ok(state)
     }
 
+    /// Spawns a handler body as a task in the service's task tracker, unless the service is
+    /// shutting down.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ReturnType` - The type of the value that the body returns on success.
+    ///
+    /// # Returns
+    ///
+    /// The guard of the spawned body's join handle on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Stopping`] if the service is already shutting down, in which case
+    ///   the body is not run.
+    fn spawn_tracked_body<ReturnType: Send + 'static>(
+        &self,
+        body: impl Future<Output = Result<ReturnType, StorageServerError>> + Send + 'static,
+    ) -> Result<HandlerBodyJoinGuard<ReturnType>, StorageServerError> {
+        let shutdown_handle = &self.inner.shutdown_handle;
+        // Keeps the tracker non-empty between the shutdown check and the spawn, so that
+        // `Runtime::stop`'s `wait()` cannot return in that gap and miss the body.
+        let task_tracker_token = self.inner.task_tracker.token();
+        if shutdown_handle.is_cancelled() {
+            return Err(Self::stopping_error());
+        }
+        let join_handle = self.inner.task_tracker.spawn(body);
+        drop(task_tracker_token);
+        Ok(HandlerBodyJoinGuard {
+            join_handle: Some(join_handle),
+            task_tracker: self.inner.task_tracker.clone(),
+            shutdown_handle: shutdown_handle.clone(),
+        })
+    }
+
+    /// Converts `result`, a joined handler body's result, into the handler's result.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ReturnType` - The type of the value that the body returns on success.
+    ///
+    /// # Returns
+    ///
+    /// The body's result on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Stopping`] if the body failed while the service is shutting down
+    ///   without a fatal error.
+    /// * [`CacheError::Internal`], as [`StorageServerError`], if the body panicked, with
+    ///   [`InternalError::HandlerBodyFailed`] as its cause.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The body's errors, which `result` holds, unless the body failed while the service is
+    ///   shutting down without a fatal error.
+    fn handler_body_result<ReturnType>(
+        &self,
+        result: Result<Result<ReturnType, StorageServerError>, JoinError>,
+    ) -> Result<ReturnType, StorageServerError> {
+        let shutdown_handle = &self.inner.shutdown_handle;
+        match result {
+            Ok(Err(e)) if shutdown_handle.is_cancelled() && !shutdown_handle.is_fatal() => {
+                tracing::warn!(
+                    error = % e,
+                    "Handler body failed while the service is shutting down."
+                );
+                Err(Self::stopping_error())
+            }
+            // yscope-linter: allow(errors-doc-opaque): the body's own result, documented as the
+            // body's errors
+            Ok(result) => result,
+            Err(e) => {
+                Err(CacheError::Internal(InternalError::HandlerBodyFailed(e.to_string())).into())
+            }
+        }
+    }
+
+    /// Answers a job submission with `job_id`, the committed job that a submission of the same
+    /// token created, in its current state.
+    ///
+    /// # Returns
+    ///
+    /// The job, in its state as a client job request reads it, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Stopping`] if the job is cached as provisional: its creation round
+    ///   failed after its commit, and the service is shutting down.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ExternalJobOrchestration::get_state`]'s errors, if the job is not cached.
+    async fn answer_with_submitted_job(
+        &self,
+        job_id: JobId,
+    ) -> Result<SubmittedJob, StorageServerError> {
+        let state = match self.inner.job_cache.get_visible(job_id).await {
+            JobLookup::Visible(jcb) => jcb.state().await,
+            JobLookup::Provisional => {
+                return Err(StorageServerError::Stopping(format!(
+                    "the job {job_id} of the submission is still being created"
+                )));
+            }
+            JobLookup::Absent => self.inner.db.get_state(job_id).await?,
+        };
+        tracing::info!(
+            job_id = ? job_id,
+            job_state = ? state,
+            "Job submission answered with the job of its submission token."
+        );
+        Ok(SubmittedJob { job_id, state })
+    }
+
     /// # Returns
     ///
     /// The error of a handler that the service's shutdown stopped.
@@ -1422,6 +1692,7 @@ pub(super) struct ServiceStateInner<
     task_instance_pool_connector: TaskInstancePoolConnectorType,
     committer_env:
         Arc<CommitterEnv<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>>,
+    submission_claims: SubmissionClaims,
     has_previous_scheduler_connection: tokio::sync::Mutex<bool>,
     pub(super) shutdown_handle: ShutdownHandle,
     pub(super) task_tracker: TaskTracker,
@@ -1511,6 +1782,16 @@ impl<ReturnType: Send + 'static> Drop for HandlerBodyJoinGuard<ReturnType> {
             }
         });
     }
+}
+
+/// # Returns
+///
+/// The [`StorageServerError::BadRequest`] that rejects a job submission whose submission token
+/// names a job of another resource group.
+fn token_of_another_resource_group() -> StorageServerError {
+    StorageServerError::BadRequest(
+        "the submission token names a job of another resource group".to_owned(),
+    )
 }
 
 /// # Returns

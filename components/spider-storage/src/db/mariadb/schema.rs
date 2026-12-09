@@ -1,5 +1,6 @@
 use const_format::formatcp;
 use spider_core::job::JobState;
+use spider_core::types::id::SubmissionToken;
 use sqlx::MySqlPool;
 
 use crate::db::DbError;
@@ -13,6 +14,7 @@ pub(super) const SCHEDULERS_TABLE_NAME: &str = "schedulers";
 pub(super) const SESSIONS_TABLE_NAME: &str = "sessions";
 pub(super) const STORAGE_FENCE_TABLE_NAME: &str = "storage_fence";
 pub(super) const JOB_ID_ALLOCATOR_TABLE_NAME: &str = "job_id_allocator";
+pub(super) const JOB_SUBMISSION_TOKENS_TABLE_NAME: &str = "job_submission_tokens";
 
 /// The Rust type of the jobs table's `depth` column.
 pub(super) type DepthColumn = u16;
@@ -32,6 +34,9 @@ pub(super) async fn create_tables(pool: &MySqlPool) -> Result<(), DbError> {
         .execute(pool)
         .await?;
     sqlx::query(jobs_creation_query()).execute(pool).await?;
+    sqlx::query(job_submission_tokens_creation_query())
+        .execute(pool)
+        .await?;
     sqlx::query(sessions_creation_query()).execute(pool).await?;
     sqlx::query(execution_managers_creation_query())
         .execute(pool)
@@ -96,6 +101,24 @@ CREATE TABLE IF NOT EXISTS `{JOBS_TABLE_NAME}` (
 );",
         state_enum = JobState::as_mysql_enum_decl(),
         default_state = JobState::Ready.as_quoted_str(),
+    )
+}
+
+/// The submission token of every submitted job, which a job's deletion deletes too.
+#[must_use]
+const fn job_submission_tokens_creation_query() -> &'static str {
+    formatcp!(
+        r"
+CREATE TABLE IF NOT EXISTS `{JOB_SUBMISSION_TOKENS_TABLE_NAME}` (
+  `token` BINARY({token_len}) NOT NULL,
+  `job_id` BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (`token`),
+  UNIQUE INDEX `job_submission_token_job_id` (`job_id`),
+  CONSTRAINT `job_submission_token_job` FOREIGN KEY (`job_id`)
+    REFERENCES `{JOBS_TABLE_NAME}` (`id`)
+    ON UPDATE RESTRICT ON DELETE CASCADE
+);",
+        token_len = SubmissionToken::LEN,
     )
 }
 
