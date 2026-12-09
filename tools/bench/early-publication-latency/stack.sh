@@ -8,6 +8,10 @@
 #
 # Environment: SPIDER_WT (worktree, default: this repo), BENCH_OUT (default: the results dir),
 # WORKERS (default 8), DISPATCH_QUEUE_CAPACITY (default 32).
+# External database: set REMOTE_DB_ENV=<credentials.env> (keys host, port, database, user, password,
+# root_password). The compose database service is disabled, storage connects to host:port, and the
+# database is dropped and recreated before the stack starts. The password only goes through the
+# process environment, never into a file.
 set -o errexit -o nounset -o pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +25,34 @@ queue="${DISPATCH_QUEUE_CAPACITY:-32}"
 db_image="${SPIDER_DATABASE_IMAGE_REF:-mariadb:10.11.16}"
 
 export CARGO_BUILD_JOBS=8
+
+remote_db="${REMOTE_DB_ENV:-}"
+remote_ssh="${REMOTE_DB_SSH:-lzh@10.1.0.18}"
+remote_container="${REMOTE_DB_CONTAINER:-spider-bench-remote-db}"
+
+# Loads the credentials into DB_* shell variables (not exported except where noted).
+load_remote_creds() {
+    DB_HOST="$(sed -n 's/^host=//p' "$remote_db")"
+    DB_PORT="$(sed -n 's/^port=//p' "$remote_db")"
+    DB_NAME="$(sed -n 's/^database=//p' "$remote_db")"
+    DB_USER="$(sed -n 's/^user=//p' "$remote_db")"
+    DB_PASSWORD="$(sed -n 's/^password=//p' "$remote_db")"
+    DB_ROOT_PASSWORD="$(sed -n 's/^root_password=//p' "$remote_db")"
+}
+
+reset_remote_db() {
+    # The root password goes over ssh stdin (first line), not on any command line or file.
+    {
+        echo "$DB_ROOT_PASSWORD"
+        cat <<EOSQL
+DROP DATABASE IF EXISTS \`$DB_NAME\`;
+CREATE DATABASE \`$DB_NAME\`;
+GRANT ALL ON \`$DB_NAME\`.* TO '$DB_USER'@'%';
+FLUSH PRIVILEGES;
+EOSQL
+    } | ssh -o BatchMode=yes "$remote_ssh" \
+        "IFS= read -r pw; docker exec -i -e MYSQL_PWD=\"\$pw\" $remote_container mariadb -uroot"
+}
 
 rev() { git -C "$wt" rev-parse --short=8 HEAD; }
 dirty() { [[ -z "$(git -C "$wt" status --porcelain --untracked-files=no -- components tools taskfiles tests Cargo.toml Cargo.lock)" ]] || echo "-dirty"; }
@@ -85,6 +117,20 @@ IMAGE_TAG=$t
 POLL_MS=$poll
 TICK_MS=$tick
 EOT
+    local remote_files=()
+    if [[ -n "$remote_db" ]]; then
+        load_remote_creds
+        reset_remote_db
+        {
+            echo "REMOTE_DB_HOST=$DB_HOST"
+            echo "SPIDER_DATABASE_PORT=$DB_PORT"
+            echo "SPIDER_DATABASE_NAME=$DB_NAME"
+            echo "SPIDER_STORAGE_DB_USERNAME=$DB_USER"
+        } >> "$envfile"
+        echo "REMOTE_DB_ENV=$remote_db" >> "$state_dir/$id.env"
+        remote_files=(--file "$here/compose.remote-db.yaml")
+        export SPIDER_STORAGE_DB_PASSWORD="$DB_PASSWORD"
+    fi
     cd "$compose_dir"
     SPIDER_PULL_POLICY=missing \
     SPIDER_STORAGE_IMAGE_REF="spider-bench/storage:$t" \
@@ -94,9 +140,15 @@ EOT
     BENCH_STAMP_DIR="$stamp_dir" \
         docker compose --project-name "$project" --env-file "$envfile" \
         --file compose.yaml --file compose.local.yaml --file "$here/compose.bench.yaml" \
-        up --detach --wait --wait-timeout 300
+        "${remote_files[@]}" up --detach --wait --wait-timeout 300
     # Verify the effective configuration and record provenance.
     local cfg; cfg="$(docker exec "${project}-spider-storage-1" cat /etc/spider/storage.yaml)"
+    if [[ -n "$remote_db" ]]; then
+        grep -q "host: \"$DB_HOST\"" <<<"$cfg" && grep -q "port: $DB_PORT" <<<"$cfg" \
+            || { echo "remote DB address not applied" >&2; exit 4; }
+        [[ -z "$(docker ps -q --filter "name=${project}-spider-database")" ]] \
+            || { echo "local database is running" >&2; exit 4; }
+    fi
     grep -q "early_publication: $flag" <<<"$cfg" || { echo "flag not applied" >&2; exit 4; }
     {
         echo "--- storage.yaml"; echo "$cfg"
