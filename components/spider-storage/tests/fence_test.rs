@@ -6,6 +6,7 @@ use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_storage::DatabaseConfig;
 use spider_storage::db::DbError;
 use spider_storage::db::ExternalJobOrchestration;
@@ -13,6 +14,7 @@ use spider_storage::db::InternalJobOrchestration;
 use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::JobStateUpdate;
 use spider_storage::db::MariaDbStorageConnector;
+use spider_storage::db::RootJobInsertion;
 use spider_storage::db::SessionManagement;
 use spider_storage::db::TreeTransition;
 use spider_storage::job_submission::ValidatedJobSubmission;
@@ -46,22 +48,7 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
     let running_job_id = register_job(&older, rg_id, job_submission.compressed()).await?;
     let expired_job_id = register_job(&older, rg_id, job_submission.compressed()).await?;
     start(&older, &[running_job_id, expired_job_id]).await?;
-    older
-        .apply_tree_transition(
-            TreeTransition {
-                updates: vec![JobStateUpdate {
-                    error_message: Some("expired".to_owned()),
-                    ..JobStateUpdate::new(expired_job_id, JobState::Running, JobState::Failed)
-                }],
-                child_insertions: Vec::new(),
-            },
-            &[],
-        )
-        .await?;
-    sqlx::query("UPDATE `jobs` SET `ended_at` = NOW() - INTERVAL 1 HOUR WHERE `id` = ?;")
-        .bind(expired_job_id)
-        .execute(&raw_pool)
-        .await?;
+    fail_an_hour_ago(&older, &raw_pool, expired_job_id).await?;
     let unregistered_job_id = older
         .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
         .await?
@@ -91,6 +78,18 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
             older
                 .register(unregistered_job_id, rg_id, job_submission.compressed())
                 .await,
+        ),
+        (
+            "open_root_creation",
+            older
+                .open_root_creation(RootJobInsertion {
+                    job_id: unregistered_job_id,
+                    resource_group_id: rg_id,
+                    compressed_job_submission: flat_submission().into_parts().2,
+                    submission_token: SubmissionToken::generate(),
+                })
+                .await
+                .map(|_| ()),
         ),
         (
             "open_tree_transition",
@@ -1044,6 +1043,39 @@ async fn start(storage: &MariaDbStorageConnector, job_ids: &[JobId]) -> Result<(
             },
             &[],
         )
+        .await?;
+    Ok(())
+}
+
+/// Fails the running job `job_id` through `storage`, then moves its end an hour back through
+/// `raw_pool`, so that it is expired after any shorter duration.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
+/// * [`sqlx::query::Query::execute`]'s errors.
+async fn fail_an_hour_ago(
+    storage: &MariaDbStorageConnector,
+    raw_pool: &MySqlPool,
+    job_id: JobId,
+) -> anyhow::Result<()> {
+    storage
+        .apply_tree_transition(
+            TreeTransition {
+                updates: vec![JobStateUpdate {
+                    error_message: Some("expired".to_owned()),
+                    ..JobStateUpdate::new(job_id, JobState::Running, JobState::Failed)
+                }],
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
+        .await?;
+    sqlx::query("UPDATE `jobs` SET `ended_at` = NOW() - INTERVAL 1 HOUR WHERE `id` = ?;")
+        .bind(job_id)
+        .execute(raw_pool)
         .await?;
     Ok(())
 }

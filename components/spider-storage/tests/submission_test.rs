@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -11,6 +12,7 @@ use spider_core::types::id::TaskId;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::InternalError;
+use spider_storage::cache::job::SharedJobControlBlock;
 use spider_storage::db::DbError;
 use spider_storage::state::JobCreationConfig;
 use spider_storage::state::StorageServerError;
@@ -331,6 +333,107 @@ async fn a_graceful_stop_during_a_creation_round_commits_and_answers_the_submiss
     );
     env.audit().await;
     env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_submission_to_a_fenced_off_process_fails_fenced_and_creates_nothing()
+-> anyhow::Result<()> {
+    for early_publication in [false, true] {
+        let env = start(early_publication).await;
+        let newer = env.start_newer_process().await;
+        let token = SubmissionToken::generate();
+
+        let result = env.submit(env.resource_group_id, token).await;
+        let what = format!("early publication {early_publication}");
+        assert!(
+            matches!(result, Err(StorageServerError::Db(DbError::Fenced { .. }))),
+            "{what}: a submission to a fenced-off process gave {result:?}"
+        );
+        assert_eq!(
+            env.service
+                .cached_jobs()
+                .await
+                .iter()
+                .map(SharedJobControlBlock::id)
+                .collect::<Vec<_>>(),
+            Vec::new(),
+            "{what}: nothing should be cached"
+        );
+        env.assert_lanes_empty().await;
+        assert_eq!(env.num_job_rows().await, 0, "{what}");
+        assert_eq!(env.submission_token_rows(token).await, Vec::new(), "{what}");
+        newer
+            .stop()
+            .await
+            .context("the newer process should stop cleanly")?;
+        env.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_newer_process_kills_the_creation_of_a_submission_paused_before_its_insert()
+-> anyhow::Result<()> {
+    for early_publication in [false, true] {
+        let env = start(early_publication).await;
+        let token = SubmissionToken::generate();
+        let before_insert = env.pause(
+            HookPoint::CommitterCreateRootBeforeInsert,
+            HookFilter::default(),
+        );
+        let submission = tokio::spawn(env.submit(env.resource_group_id, token));
+        reached(&before_insert, 1).await;
+        let job_id = hooked_job(&before_insert);
+
+        let newer = env.start_newer_process().await;
+        before_insert.release();
+        assert_poisoned(&join(submission).await);
+        let what = format!("early publication {early_publication}");
+        assert!(
+            env.is_fatal(),
+            "{what}: the fenced-off process should shut down"
+        );
+        assert!(
+            !env.has_row(job_id).await,
+            "{what}: the killed creation should leave no row"
+        );
+        assert_eq!(env.submission_token_rows(token).await, Vec::new(), "{what}");
+        let newer_service = newer.get_service_state();
+        let newer_state = newer_service.get_job_state(job_id).await;
+        assert!(
+            matches!(
+                newer_state,
+                Err(StorageServerError::Db(DbError::JobNotFound(not_found_id)))
+                    if not_found_id == job_id
+            ),
+            "{what}: the newer process should not know the killed creation's job, got \
+             {newer_state:?}"
+        );
+        let submission = JobShape::ONE_TASK.child();
+        let retried = newer_service
+            .submit_job(
+                env.resource_group_id,
+                submission.compressed_serialized_task_graph,
+                submission.compressed_serialized_job_inputs,
+                token,
+            )
+            .await?;
+        assert_eq!(retried.state, JobState::Running, "{what}");
+        assert_eq!(
+            env.submission_token_rows(token).await,
+            [retried.job_id],
+            "{what}: a retry against the newer process should create the job once"
+        );
+        drop(newer_service);
+        newer
+            .stop()
+            .await
+            .context("the newer process should stop cleanly")?;
+        env.finish().await;
+    }
     Ok(())
 }
 

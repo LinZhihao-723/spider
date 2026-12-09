@@ -55,6 +55,7 @@ use tokio::task::JoinHandle;
 
 use crate::mariadb_infra::IsolatedTestDb;
 use crate::mariadb_infra::create_raw_pool;
+use crate::mariadb_infra::root_credentials;
 use crate::task_graph_builder::SubmittedTaskGraph;
 use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
@@ -250,6 +251,34 @@ impl TestEnv {
     #[must_use]
     pub fn is_fatal(&self) -> bool {
         self.runtime.get_shutdown_handle().is_fatal()
+    }
+
+    /// Starts a newer storage process on the environment's database and fence ID, with the
+    /// `MariaDB` root credentials, so that its fence bump can kill a transaction that the
+    /// environment's runtime holds open.
+    ///
+    /// # Returns
+    ///
+    /// The newer process's runtime, which has fenced off the environment's runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the newer process fails to start within [`NEWER_PROCESS_START_TIMEOUT`].
+    pub async fn start_newer_process(&self) -> TestRuntime {
+        let config = RuntimeConfig {
+            db: DatabaseConfig {
+                credentials: root_credentials(),
+                ..self.config.db.clone()
+            },
+            ..self.config.clone()
+        };
+        tokio::time::timeout(
+            NEWER_PROCESS_START_TIMEOUT,
+            create_runtime_with_hooks(&config, TestHooks::default()),
+        )
+        .await
+        .expect("the newer process should fence off the older one in time")
+        .expect("the newer process should start")
     }
 
     /// Releases the hooks, stops the runtime and drops the isolated test database.
@@ -2044,6 +2073,9 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a commit snapshot waits for its round's database write. A test arms the snapshot before
 /// the steps that lead to the write, so this is well above [`HOOK_TIMEOUT`].
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a newer storage process may take to start while it fences off an older one.
+const NEWER_PROCESS_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The ID, parent and state of a job's row.
 #[derive(sqlx::FromRow)]

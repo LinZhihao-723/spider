@@ -1,16 +1,19 @@
 //! Unit tests of the job submissions of the storage service state: the creation round of a
 //! submitted job, and the handling of submission tokens and failures before the hand-off.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rand::Rng;
 use spider_core::job::JobState;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_utils::shutdown::ShutdownHandle;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::cache::error::CacheError;
@@ -21,6 +24,7 @@ use crate::cache::job::Visibility;
 use crate::cache::tree::TreeControlBlock;
 use crate::db::DbError;
 use crate::db::ResourceGroupManagement;
+use crate::inbound_queue::InboundQueueSender;
 use crate::inbound_queue::InboundQueueSenderHandle;
 use crate::inbound_queue::create_inbound_queue;
 use crate::job_submission::compress_job_inputs;
@@ -52,12 +56,60 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a poll of the task lane waits for entries that the test expects not to arrive.
 const EMPTY_POLL_WAIT: Duration = Duration::from_millis(100);
 
-type LaneServiceState =
-    ServiceState<InboundQueueSenderHandle, MockDbConnector, MockTaskInstancePoolConnector>;
+/// An inbound queue sender that holds each ready-task send until `gate` grants it a permit, then
+/// forwards the send to `inner`.
+#[derive(Clone)]
+struct GatedInboundQueueSender {
+    gate: Arc<Semaphore>,
+    inner: InboundQueueSenderHandle,
+}
+
+#[async_trait::async_trait]
+impl InboundQueueSender for GatedInboundQueueSender {
+    async fn send_task_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        self.gate
+            .acquire()
+            .await
+            .expect("the test should never close the gate")
+            .forget();
+        self.inner
+            .send_task_ready(resource_group_id, job_id, task_indices)
+            .await
+    }
+
+    async fn send_commit_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+    ) -> Result<(), InternalError> {
+        self.inner
+            .send_commit_ready(resource_group_id, job_id)
+            .await
+    }
+
+    async fn send_cleanup_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+    ) -> Result<(), InternalError> {
+        self.inner
+            .send_cleanup_ready(resource_group_id, job_id)
+            .await
+    }
+}
 
 /// A service state over a mock database that holds one resource group, with a real inbound queue.
-struct TestSubmitter {
-    service: LaneServiceState,
+///
+/// # Type Parameters
+///
+/// * `SenderType` - The type of the sender through which the service sends to the inbound queue.
+struct TestSubmitter<SenderType: InboundQueueSender + 'static = InboundQueueSenderHandle> {
+    service: ServiceState<SenderType, MockDbConnector, MockTaskInstancePoolConnector>,
     db: MockDbConnector,
     resource_group_id: ResourceGroupId,
 }
@@ -68,11 +120,22 @@ impl TestSubmitter {
     /// # Returns
     ///
     /// A submitter whose service has `early_publication` as its job creation configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the resource group fails to be added.
     async fn new(early_publication: bool) -> Self {
+        Self::with_sender(early_publication, std::convert::identity).await
+    }
+}
+
+impl<SenderType: InboundQueueSender + 'static> TestSubmitter<SenderType> {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A submitter whose service has `early_publication` as its job creation configuration and
+    /// sends to its inbound queue through the sender that `wrap_sender` makes of the queue's own.
+    async fn with_sender(
+        early_publication: bool,
+        wrap_sender: impl FnOnce(InboundQueueSenderHandle) -> SenderType,
+    ) -> Self {
         let db = MockDbConnector::default();
         let resource_group_id = add_resource_group(&db).await;
         let (sender, receiver) = create_inbound_queue();
@@ -80,7 +143,7 @@ impl TestSubmitter {
             db: db.clone(),
             session_id: TEST_SESSION_ID,
             job_cache: JobCache::new(),
-            inbound_queue_sender: sender,
+            inbound_queue_sender: wrap_sender(sender),
             inbound_queue_receiver: receiver,
             task_instance_pool_connector: MockTaskInstancePoolConnector,
             job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
@@ -166,10 +229,22 @@ impl TestSubmitter {
             Vec::new(),
             "{what}: nothing should be cached"
         );
-        assert_eq!(self.db.states.len(), 0, "{what}: no row should be written");
         assert_eq!(
-            self.db.submissions.len(),
-            0,
+            self.db
+                .states
+                .iter()
+                .map(|entry| *entry.key())
+                .collect::<Vec<_>>(),
+            Vec::new(),
+            "{what}: no row should be written"
+        );
+        assert_eq!(
+            self.db
+                .submissions
+                .iter()
+                .map(|entry| *entry.key())
+                .collect::<Vec<_>>(),
+            Vec::new(),
             "{what}: no token should be written"
         );
         assert_eq!(
@@ -350,31 +425,77 @@ async fn a_submission_is_provisional_until_its_commit_and_published_early_only_i
 #[tokio::test]
 async fn a_failed_creation_round_shuts_the_service_down_and_never_shows_its_job()
 -> anyhow::Result<()> {
-    let submitter = TestSubmitter::new(true).await;
-    submitter
-        .db
-        .inject_root_creation_finish_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+    for early_publication in [false, true] {
+        let submitter = TestSubmitter::new(early_publication).await;
+        submitter
+            .db
+            .inject_root_creation_finish_error(DbError::Sql(sqlx::Error::PoolTimedOut));
 
-    let result = answer(submitter.submit(SubmissionToken::generate())).await;
-    assert!(
-        matches!(
-            result,
-            Err(StorageServerError::Cache(CacheError::Internal(
-                InternalError::TreePoisoned
-            )))
-        ),
-        "a submission whose creation round fails gave {result:?}"
-    );
-    assert!(submitter.service.inner.shutdown_handle.is_fatal());
-    let cached_jobs = submitter.service.cached_jobs().await;
-    let [jcb] = cached_jobs.as_slice() else {
-        panic!(
-            "the provisional job should stay cached, got {} jobs",
-            cached_jobs.len()
+        let result = answer(submitter.submit(SubmissionToken::generate())).await;
+        assert!(
+            matches!(
+                result,
+                Err(StorageServerError::Cache(CacheError::Internal(
+                    InternalError::TreePoisoned
+                )))
+            ),
+            "early publication {early_publication}: a submission whose creation round fails gave \
+             {result:?}"
         );
-    };
-    assert_eq!(jcb.visibility(), Visibility::Provisional);
-    assert_eq!(submitter.db.states.len(), 0);
+        assert!(submitter.service.inner.shutdown_handle.is_fatal());
+        let cached_jobs = submitter.service.cached_jobs().await;
+        let [jcb] = cached_jobs.as_slice() else {
+            panic!(
+                "early publication {early_publication}: the provisional job should stay cached, \
+                 got {} jobs",
+                cached_jobs.len()
+            );
+        };
+        assert_eq!(jcb.visibility(), Visibility::Provisional);
+        assert_eq!(
+            submitter
+                .db
+                .states
+                .iter()
+                .map(|entry| *entry.key())
+                .collect::<Vec<_>>(),
+            Vec::new(),
+            "early publication {early_publication}: no row should be written"
+        );
+        let published = if early_publication {
+            vec![jcb.id()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            submitter.poll_task_lane().await,
+            published,
+            "early publication {early_publication}: the published tasks"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_submission_without_early_publication_is_answered_before_its_tasks_are_published()
+-> anyhow::Result<()> {
+    let gate = Arc::new(Semaphore::new(0));
+    let submitter = TestSubmitter::with_sender(false, |inner| GatedInboundQueueSender {
+        gate: Arc::clone(&gate),
+        inner,
+    })
+    .await;
+
+    let created = answer(submitter.submit(SubmissionToken::generate())).await?;
+    assert_eq!(created.state, JobState::Running);
+    assert_eq!(
+        submitter.poll_task_lane().await,
+        Vec::new(),
+        "the job's tasks should not be published before the gate opens"
+    );
+    gate.add_permits(1);
+    assert_eq!(submitter.poll_task_lane().await, vec![created.job_id]);
+    assert!(!submitter.service.inner.shutdown_handle.is_cancelled());
     Ok(())
 }
 

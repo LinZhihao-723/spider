@@ -1,30 +1,23 @@
 //! How a child-set round that publishes its children before its database write recovers from a
 //! crash or a newer storage process, on `MariaDB`.
 
-use std::time::Duration;
-
 use anyhow::Context;
 use spider_core::job::JobState;
 use spider_core::types::id::Id;
 use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
-use spider_storage::DatabaseConfig;
 use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::InternalError;
 use spider_storage::cache::job::Visibility;
 use spider_storage::db::DbError;
 use spider_storage::state::JobCreationConfig;
 use spider_storage::state::StorageServerError;
-use spider_storage::state::create_runtime_with_hooks;
-use spider_storage::state::runtime::RuntimeConfig;
 use spider_storage::test_hooks::HookAction;
 use spider_storage::test_hooks::HookCount;
 use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
-use spider_storage::test_hooks::TestHooks;
 
-use crate::mariadb_infra::root_credentials;
 use crate::runtime_infra::JobResult;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
@@ -36,9 +29,6 @@ use crate::runtime_infra::value;
 
 /// The number of children that each test's root registers.
 const NUM_CHILDREN: usize = 3;
-
-/// How long a newer storage process may take to start while it fences off an older one.
-const RIVAL_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
@@ -176,20 +166,7 @@ async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publicati
     reached(&publication_pause, 1).await;
     let provisional_child_ids = provisional_children(&env, root_id).await;
 
-    let rival_config = RuntimeConfig {
-        db: DatabaseConfig {
-            credentials: root_credentials(),
-            ..env.config.db.clone()
-        },
-        ..env.config.clone()
-    };
-    let rival = tokio::time::timeout(
-        RIVAL_START_TIMEOUT,
-        create_runtime_with_hooks(&rival_config, TestHooks::default()),
-    )
-    .await
-    .context("the newer process should fence off the older one in time")?
-    .context("the newer process should start")?;
+    let rival = env.start_newer_process().await;
     publication_pause.release();
 
     let registration = join(registration).await;

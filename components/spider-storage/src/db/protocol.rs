@@ -753,8 +753,9 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
 
     /// # Returns
     ///
-    /// The maximum payload of one row that a tree transition writes: of one child job's compressed
-    /// serialized submission, and of one job's serialized outputs and error message together.
+    /// The maximum payload of one row that a tree transition or a submitted job's creation
+    /// transaction writes: of one child job's or one submitted root job's compressed serialized
+    /// submission, and of one job's serialized outputs and error message together.
     fn max_row_payload(&self) -> u64;
 
     /// Deletes all expired terminated jobs.

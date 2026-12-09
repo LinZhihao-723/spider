@@ -227,8 +227,7 @@ pub struct MockDbConnector {
     /// check or write anything.
     pub injected_write_errors: Arc<Mutex<VecDeque<DbError>>>,
 
-    /// The errors that the next reads of a job's state return, in order, before they read
-    /// anything.
+    /// The errors that the next reads of a job's state return, in order, without reading anything.
     pub injected_state_errors: Arc<Mutex<VecDeque<DbError>>>,
 
     /// The errors that the next reads of a job's state and parent return, in order, before they

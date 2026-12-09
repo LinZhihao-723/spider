@@ -300,11 +300,12 @@ impl<
     /// Submits a job: registers it and starts it, creating at most one job per `submission_token`.
     ///
     /// A new job is created [`JobState::Running`] and handed to its tree's committer, whose
-    /// creation round caches it as provisional, publishes its ready tasks, inserts it with
-    /// `submission_token` and marks it committed. The submission is answered once the job is
-    /// committed. A submission whose token names a job already, created by this process or an
-    /// earlier one, or by a concurrent submission of the token, creates nothing and is answered
-    /// with that job.
+    /// creation round caches it as provisional, publishes its ready tasks if early publication is
+    /// enabled, inserts it with `submission_token` and marks it committed. The submission is
+    /// answered once the job is committed; without early publication, the job's ready tasks are
+    /// published once the submission is answered. A submission whose token names a job already,
+    /// created by this process or an earlier one, or by a concurrent submission of the token,
+    /// creates nothing and is answered with that job.
     ///
     /// # Returns
     ///
