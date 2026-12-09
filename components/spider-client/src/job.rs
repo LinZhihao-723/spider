@@ -3,8 +3,8 @@
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 
-/// A job created by
-/// [`SpiderClient::submit_and_start_job`](crate::SpiderClient::submit_and_start_job).
+/// The job that a [`SpiderClient::submit_and_start_job`](crate::SpiderClient::submit_and_start_job)
+/// call submitted, or that its submission token already named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubmittedJob {
     /// The job's ID.

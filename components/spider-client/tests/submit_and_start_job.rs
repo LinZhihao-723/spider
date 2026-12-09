@@ -111,11 +111,14 @@ async fn serve(server: ScriptedServer) -> anyhow::Result<SpiderClient> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let incoming = TcpIncoming::from(listener);
-    tokio::spawn(
-        Server::builder()
-            .add_service(JobOrchestrationServiceServer::new(server))
-            .serve_with_incoming(incoming),
-    );
+    let serving = Server::builder()
+        .add_service(JobOrchestrationServiceServer::new(server))
+        .serve_with_incoming(incoming);
+    tokio::spawn(async move {
+        serving
+            .await
+            .expect("scripted server serves until the test ends");
+    });
     let client = SpiderClient::builder(Endpoint::from_shared(format!("http://{address}"))?)
         .max_retries(3)
         .max_backoff(Duration::from_millis(1))
@@ -136,7 +139,8 @@ fn submit_response(job_id: u64, state: storage::JobState) -> storage::SubmitJobR
 
 /// # Returns
 ///
-/// The result of submitting an empty task graph of resource group 5 under `token`.
+/// The [`SubmittedJob`] for an empty task graph of resource group 5 submitted under `token` on
+/// success.
 ///
 /// # Errors
 ///

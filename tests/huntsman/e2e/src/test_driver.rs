@@ -331,14 +331,14 @@ fn read_concurrency() -> anyhow::Result<NonZeroUsize> {
 ///
 /// # Returns
 ///
-/// `true` if `SPIDER_SUBMIT_AND_START` is `1` or `true`, and `false` if it is unset, `0` or
-/// `false`, on success.
+/// Whether jobs are submitted in one RPC on success.
 ///
 /// # Errors
 ///
 /// ## Returned directly
 ///
-/// * [`anyhow::Error`] if the variable has any other value.
+/// * [`anyhow::Error`] if `SPIDER_SUBMIT_AND_START` is set to anything other than `1`, `true`, `0`
+///   or `false`.
 ///
 /// ## Forwarded from calls
 ///

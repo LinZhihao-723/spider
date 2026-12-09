@@ -93,7 +93,8 @@ impl SpiderClient {
     /// * [`ClientError::Serialization`] if the task graph or task graph input cannot be serialized
     ///   or compressed.
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
-    ///   graph input.
+    ///   graph input, or if `submission_token` already names a submission of another resource
+    ///   group.
     /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
     /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
