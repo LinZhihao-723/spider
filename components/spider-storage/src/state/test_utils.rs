@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -243,7 +244,11 @@ impl ExternalJobOrchestration for MockDbConnector {
 
 #[async_trait::async_trait]
 impl JobIdRangeReservation for MockDbConnector {
-    async fn reserve_job_id_range(&self, num_ids: NonZeroU64) -> Result<JobIdRange, DbError> {
+    async fn reserve_job_id_range(
+        &self,
+        num_ids: NonZeroU64,
+        _lock_wait_timeout: Duration,
+    ) -> Result<JobIdRange, DbError> {
         let injected_error = self
             .injected_reservation_errors
             .lock()

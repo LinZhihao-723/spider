@@ -163,6 +163,15 @@ async fn register_job_whose_id_allocation_fails_registers_nothing_and_is_fatal_o
             db.states.is_empty(),
             "a registration whose ID reservation fails with {error_message} should write nothing"
         );
+        assert_eq!(
+            service.inner.shutdown_handle.is_fatal(),
+            is_fatal,
+            "a registration whose ID reservation fails with {error_message} should shut the \
+             service down fatally only if fenced"
+        );
+        if is_fatal {
+            continue;
+        }
         let job_id = service
             .register_job(
                 ResourceGroupId::random(),

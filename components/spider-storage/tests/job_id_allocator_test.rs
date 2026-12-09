@@ -1,5 +1,5 @@
 //! Job ID allocation on `MariaDB`: the fenced range reservation, the counter's startup raise over
-//! the IDs of an older binary, and allocations while the counter's row is locked.
+//! the IDs of an older binary, and reservations and allocations while the counter's row is locked.
 
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -21,8 +21,10 @@ use spider_storage::state::StorageServerError;
 use sqlx::Row;
 
 use super::mariadb_infra::IsolatedTestDb;
+use super::mariadb_infra::TEST_LOCK_WAIT_TIMEOUT;
 use super::mariadb_infra::create_raw_pool;
 use super::mariadb_infra::create_test_resource_group;
+use super::mariadb_infra::has_mysql_error_number;
 use super::mariadb_infra::register_job;
 use super::runtime_infra::JobShape;
 use super::runtime_infra::TestEnv;
@@ -45,7 +47,10 @@ async fn reserved_ranges_are_consecutive_across_sessions_and_a_fenced_session_re
         (&other_fence, 7),
     ] {
         let range = storage
-            .reserve_job_id_range(NonZeroU64::new(num_ids).expect("non-zero"))
+            .reserve_job_id_range(
+                NonZeroU64::new(num_ids).expect("non-zero"),
+                TEST_LOCK_WAIT_TIMEOUT,
+            )
             .await?;
         if let Some(previous_end) = previous_end {
             assert_eq!(
@@ -59,13 +64,18 @@ async fn reserved_ranges_are_consecutive_across_sessions_and_a_fenced_session_re
     }
 
     let newer = MariaDbStorageConnector::connect(&first_config).await?;
-    let result = first.reserve_job_id_range(NonZeroU64::MIN).await;
+    let result = first
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await;
     assert!(
         matches!(result, Err(DbError::Fenced { .. })),
         "a reservation of a fenced session gave {result:?}"
     );
     assert_eq!(
-        newer.reserve_job_id_range(NonZeroU64::MIN).await?.first(),
+        newer
+            .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+            .await?
+            .first(),
         previous_end.expect("a range should have been reserved"),
         "a fenced reservation should reserve nothing"
     );
@@ -111,7 +121,10 @@ async fn the_job_id_counter_starts_above_every_id_that_auto_increment_handed_out
         .await?;
 
     let storage = MariaDbStorageConnector::connect(&config).await?;
-    let first_id = storage.reserve_job_id_range(NonZeroU64::MIN).await?.first();
+    let first_id = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     assert!(
         legacy_job_ids
             .iter()
@@ -290,5 +303,44 @@ async fn a_locked_job_id_counter_fails_only_the_allocations_that_need_a_new_rang
         "a job created after the restart should have a larger ID than every earlier job"
     );
     env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_reservation_stops_waiting_for_a_locked_job_id_counter_after_its_lock_wait_timeout()
+-> anyhow::Result<()> {
+    const MYSQL_ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
+    const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let storage = MariaDbStorageConnector::connect(&config).await?;
+    let pool = create_raw_pool(&config).await;
+    let mut counter_lock = pool.begin().await?;
+    sqlx::query("SELECT `next_id` FROM `job_id_allocator` WHERE `id` = 0 FOR UPDATE;")
+        .execute(&mut *counter_lock)
+        .await?;
+
+    let result = tokio::time::timeout(
+        LOCK_WAIT_TIMEOUT * 10,
+        storage.reserve_job_id_range(NonZeroU64::MIN, LOCK_WAIT_TIMEOUT),
+    )
+    .await?;
+    assert!(
+        matches!(
+            &result,
+            Err(DbError::Sql(error)) if has_mysql_error_number(error, MYSQL_ER_LOCK_WAIT_TIMEOUT)
+        ),
+        "a reservation while the counter is locked gave {result:?}"
+    );
+
+    counter_lock.rollback().await?;
+    storage
+        .reserve_job_id_range(NonZeroU64::MIN, LOCK_WAIT_TIMEOUT)
+        .await?;
+    pool.close().await;
+    drop(storage);
+    isolated_test_db.drop_database().await;
     Ok(())
 }

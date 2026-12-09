@@ -115,6 +115,29 @@ impl DbError {
     }
 }
 
+impl From<JobIdReservationError> for DbError {
+    /// Converts `error`, the failure of a job ID range reservation that an allocation waited for,
+    /// into the error that the allocation returns: a fenced or corrupted database as itself, so
+    /// that it stays fatal, and any other failure as [`DbError::JobIdReservationFailed`].
+    fn from(error: JobIdReservationError) -> Self {
+        if let JobIdReservationError::Db(db_error) = &error {
+            match &**db_error {
+                Self::Fenced { current, newer } => {
+                    return Self::Fenced {
+                        current: *current,
+                        newer: *newer,
+                    };
+                }
+                Self::CorruptedDbState(message) => {
+                    return Self::CorruptedDbState(message.clone());
+                }
+                _ => {}
+            }
+        }
+        Self::JobIdReservationFailed(error)
+    }
+}
+
 /// The failure of a job ID range reservation that every job ID allocation waiting for the
 /// reservation shares.
 #[derive(thiserror::Error, Debug, Clone)]
@@ -127,6 +150,20 @@ pub enum JobIdReservationError {
 
     #[error("the reservation ended without a result")]
     Abandoned,
+}
+
+impl JobIdReservationError {
+    /// # Returns
+    ///
+    /// Whether the reservation found its storage session fenced off or the database corrupted.
+    #[must_use]
+    pub(crate) fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            Self::Db(error)
+                if matches!(**error, DbError::Fenced { .. } | DbError::CorruptedDbState(_))
+        )
+    }
 }
 
 #[derive(Debug)]

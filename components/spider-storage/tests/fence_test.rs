@@ -20,6 +20,7 @@ use sqlx::Acquire;
 use sqlx::MySqlPool;
 
 use super::mariadb_infra::IsolatedTestDb;
+use super::mariadb_infra::TEST_LOCK_WAIT_TIMEOUT;
 use super::mariadb_infra::create_raw_pool;
 use super::mariadb_infra::create_test_resource_group;
 use super::mariadb_infra::register_job;
@@ -58,7 +59,10 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         .bind(expired_job_id)
         .execute(&raw_pool)
         .await?;
-    let unregistered_job_id = older.reserve_job_id_range(NonZeroU64::MIN).await?.first();
+    let unregistered_job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     let newer = connect(&config).await;
     let transition = TreeTransition {
         updates: vec![
@@ -75,7 +79,7 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         (
             "reserve_job_id_range",
             older
-                .reserve_job_id_range(NonZeroU64::MIN)
+                .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
                 .await
                 .map(|_| ()),
         ),
@@ -164,6 +168,10 @@ async fn connect_waits_for_transactions_that_passed_the_fence() -> anyhow::Resul
     let older = connect(&config).await;
     let rg_id = create_test_resource_group(&older).await;
     let job_id = register_job(&older, rg_id, flat_submission().compressed()).await?;
+    let unregistered_job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     let raw_pool = create_raw_pool(&config).await;
     let root_pool = create_root_pool(&config).await;
     let mut raw_connection = raw_pool.acquire().await?;
@@ -190,19 +198,31 @@ async fn connect_waits_for_transactions_that_passed_the_fence() -> anyhow::Resul
     );
     let registering_older = older.clone();
     let older_register_join_handle = tokio::spawn(async move {
-        register_job(&registering_older, rg_id, flat_submission().compressed()).await
+        registering_older
+            .register(unregistered_job_id, rg_id, flat_submission().compressed())
+            .await
+    });
+    let reserving_older = older.clone();
+    let older_reservation_join_handle = tokio::spawn(async move {
+        reserving_older
+            .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+            .await
     });
     tokio::time::timeout_at(
         first_bump_attempt_deadline,
-        wait_for_blocked_statements(&root_pool, "%`storage_fence`%LOCK IN SHARE MODE%", 1),
+        wait_for_blocked_statements(&root_pool, "%`storage_fence`%LOCK IN SHARE MODE%", 2),
     )
     .await
     .unwrap_or_else(|_| {
-        panic!("the older connector's register should queue behind the fence bump with {config:?}")
+        panic!(
+            "the older connector's register and reservation should queue behind the fence bump \
+             with {config:?}"
+        )
     });
     assert!(
-        !older_register_join_handle.is_finished(),
-        "the older connector's register should wait for the fence bump with {config:?}"
+        !older_register_join_handle.is_finished() && !older_reservation_join_handle.is_finished(),
+        "the older connector's register and reservation should wait for the fence bump with \
+         {config:?}"
     );
 
     raw_tx.commit().await?;
@@ -214,6 +234,14 @@ async fn connect_waits_for_transactions_that_passed_the_fence() -> anyhow::Resul
         &older,
         &newer,
         &format!("register that starts while the fence bump is queued with {config:?}"),
+    );
+    let reservation_result =
+        tokio::time::timeout(Duration::from_secs(5), older_reservation_join_handle).await??;
+    assert_fenced(
+        &reservation_result,
+        &older,
+        &newer,
+        &format!("reservation that starts while the fence bump is queued with {config:?}"),
     );
     assert_eq!(
         job_states(&root_pool).await,
@@ -272,7 +300,10 @@ async fn connect_never_lowers_the_fence() -> anyhow::Result<()> {
     let raw_pool = create_raw_pool(&config).await;
     let older = connect(&config).await;
     let rg_id = create_test_resource_group(&older).await;
-    let unregistered_job_id = older.reserve_job_id_range(NonZeroU64::MIN).await?.first();
+    let unregistered_job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     let newest_session_id = SessionId::MAX;
     sqlx::query("UPDATE `storage_fence` SET `session_id` = ? WHERE `id` = ?;")
         .bind(newest_session_id)
@@ -441,7 +472,10 @@ async fn a_missing_fence_row_is_corruption_not_fenced() -> anyhow::Result<()> {
         register_job(&storage, rg_id, job_submission.compressed()).await?,
         register_job(&storage, rg_id, job_submission.compressed()).await?,
     ];
-    let unregistered_job_id = storage.reserve_job_id_range(NonZeroU64::MIN).await?.first();
+    let unregistered_job_id = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
 
     sqlx::query("DELETE FROM `storage_fence` WHERE `id` = ?;")
         .bind(test_fence_id(&config))
@@ -451,7 +485,7 @@ async fn a_missing_fence_row_is_corruption_not_fenced() -> anyhow::Result<()> {
         (
             "reserve_job_id_range",
             storage
-                .reserve_job_id_range(NonZeroU64::MIN)
+                .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
                 .await
                 .map(|_| ()),
         ),

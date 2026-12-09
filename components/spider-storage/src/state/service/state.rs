@@ -147,6 +147,7 @@ impl<
                 db.clone(),
                 job_id_allocator_config,
                 task_tracker.clone(),
+                shutdown_handle.clone(),
             ),
             inbound_queue_sender: inbound_queue_sender.clone(),
             shutdown_handle: shutdown_handle.clone(),
@@ -999,6 +1000,7 @@ impl<
     /// # Returns
     ///
     /// The allocator of the service's job IDs.
+    #[must_use]
     pub(crate) fn job_id_allocator(&self) -> &JobIdAllocator<DbConnectorType> {
         &self.inner.committer_env.job_id_allocator
     }

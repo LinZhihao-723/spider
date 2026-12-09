@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use spider_core::types::id::JobId;
+use spider_utils::shutdown::ShutdownHandle;
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
@@ -125,19 +126,22 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
     ///
     /// # Returns
     ///
-    /// An allocator that holds no ID yet, which reserves ranges through `db` as `config` sets and
-    /// runs its reservations in `task_tracker`.
+    /// An allocator that holds no ID yet, which reserves ranges through `db` as `config` sets, runs
+    /// its reservations in `task_tracker`, and shuts the service down fatally through
+    /// `shutdown_handle` once a reservation finds the service fenced off or the database corrupted.
     #[must_use]
     pub fn new(
         db: DbConnectorType,
         config: JobIdAllocatorConfig,
         task_tracker: TaskTracker,
+        shutdown_handle: ShutdownHandle,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 db,
                 config,
                 task_tracker,
+                shutdown_handle,
                 state: Mutex::new(State::default()),
             }),
         }
@@ -198,7 +202,7 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
     pub async fn prefetch(&self) -> Result<(), DbError> {
         let reservation = {
             let mut state = self.inner.lock_state();
-            self.reservation(&mut state, self.inner.config.range_size)
+            self.start_or_join_reservation(&mut state, self.inner.config.range_size)
         };
         wait_for_reservation(reservation).await
     }
@@ -221,10 +225,10 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
         let mut state = self.inner.lock_state();
         state.take_ids(ids, num_ids);
         if let Some(deficit) = NonZeroU64::new(to_u64(num_ids - ids.len())) {
-            return Some(self.reservation(&mut state, deficit.max(range_size)));
+            return Some(self.start_or_join_reservation(&mut state, deficit.max(range_size)));
         }
         if state.num_ids() < self.inner.config.refill_threshold.get() {
-            self.reservation(&mut state, range_size);
+            self.start_or_join_reservation(&mut state, range_size);
         }
         drop(state);
         None
@@ -235,7 +239,11 @@ impl<DbConnectorType: JobIdRangeReservation + 'static> JobIdAllocator<DbConnecto
     /// # Returns
     ///
     /// A receiver of the outcome of the reservation in flight.
-    fn reservation(&self, state: &mut State, num_ids: NonZeroU64) -> ReservationReceiver {
+    fn start_or_join_reservation(
+        &self,
+        state: &mut State,
+        num_ids: NonZeroU64,
+    ) -> ReservationReceiver {
         if let Some(reservation) = &state.reservation {
             return reservation.clone();
         }
@@ -283,6 +291,7 @@ struct Inner<DbConnectorType: JobIdRangeReservation> {
     db: DbConnectorType,
     config: JobIdAllocatorConfig,
     task_tracker: TaskTracker,
+    shutdown_handle: ShutdownHandle,
     state: Mutex<State>,
 }
 
@@ -370,12 +379,15 @@ struct ReservationGuard<DbConnectorType: JobIdRangeReservation> {
 impl<DbConnectorType: JobIdRangeReservation> ReservationGuard<DbConnectorType> {
     /// Reserves a range of `num_ids` IDs, abandoning the reservation after the configured timeout,
     /// installs the range in the allocator on success, and sends the outcome to every allocation
-    /// that waits for it.
+    /// that waits for it. A reservation that finds the service fenced off or the database corrupted
+    /// shuts the service down fatally, whether or not an allocation waits for it.
     async fn reserve(self, num_ids: NonZeroU64) {
         let reservation_timeout = self.inner.config.reservation_timeout;
         let outcome = match tokio::time::timeout(
             reservation_timeout,
-            self.inner.db.reserve_job_id_range(num_ids),
+            self.inner
+                .db
+                .reserve_job_id_range(num_ids, reservation_timeout),
         )
         .await
         {
@@ -383,14 +395,25 @@ impl<DbConnectorType: JobIdRangeReservation> ReservationGuard<DbConnectorType> {
             Ok(Err(error)) => Err(JobIdReservationError::Db(Arc::new(error))),
             Err(_) => Err(JobIdReservationError::TimedOut(reservation_timeout)),
         };
-        let outcome = self.inner.finish_reservation(outcome);
-        if let Err(error) = &outcome {
-            tracing::warn!(
-                num_ids = num_ids.get(),
-                error = % error,
-                "Job ID range reservation failed."
-            );
+        match &outcome {
+            Err(error) if error.is_fatal() => {
+                tracing::error!(
+                    num_ids = num_ids.get(),
+                    error = % error,
+                    "Job ID range reservation failed fatally; shutting down."
+                );
+                self.inner.shutdown_handle.shut_down_fatally();
+            }
+            Err(error) => {
+                tracing::warn!(
+                    num_ids = num_ids.get(),
+                    error = % error,
+                    "Job ID range reservation failed."
+                );
+            }
+            Ok(_) => {}
         }
+        let outcome = self.inner.finish_reservation(outcome);
         self.sender.send_replace(Some(outcome));
     }
 }
@@ -407,25 +430,25 @@ impl<DbConnectorType: JobIdRangeReservation> Drop for ReservationGuard<DbConnect
 ///
 /// # Errors
 ///
-/// ## Returned directly
+/// ## Forwarded from values
 ///
-/// * [`DbError::Fenced`] if the reservation is fenced off.
-/// * [`DbError::CorruptedDbState`] if the reservation finds the database corrupted.
-/// * [`DbError::JobIdReservationFailed`] if the reservation fails otherwise, times out, or ends
-///   without a result.
+/// * The reservation's failure, converted into [`DbError`]:
+///   * [`DbError::Fenced`] if the reservation is fenced off.
+///   * [`DbError::CorruptedDbState`] if the reservation finds the database corrupted.
+///   * [`DbError::JobIdReservationFailed`] if the reservation fails otherwise, times out, or ends
+///     without a result.
 async fn wait_for_reservation(mut reservation: ReservationReceiver) -> Result<(), DbError> {
-    reservation
-        .wait_for(Option::is_some)
-        .await
-        .map_or_else(
-            |_| Err(JobIdReservationError::Abandoned),
-            |outcome| {
-                outcome
-                    .clone()
-                    .expect("a finished reservation should have an outcome")
-            },
-        )
-        .map_err(into_allocation_error)
+    let outcome = reservation.wait_for(Option::is_some).await.map_or_else(
+        |_| Err(JobIdReservationError::Abandoned),
+        |outcome| {
+            outcome
+                .clone()
+                .expect("a finished reservation should have an outcome")
+        },
+    );
+    // yscope-linter: allow(errors-doc-opaque): the reservation's outcome carries its failure,
+    // documented under `Forwarded from values`
+    Ok(outcome?)
 }
 
 /// # Returns
@@ -437,29 +460,6 @@ async fn wait_for_reservation(mut reservation: ReservationReceiver) -> Result<()
 /// Panics if `value` does not fit in a [`u64`], which no supported platform allows.
 fn to_u64(value: usize) -> u64 {
     u64::try_from(value).expect("a `usize` should fit in a `u64`")
-}
-
-/// # Returns
-///
-/// The error that an allocation returns for `error`, the failure of the reservation that it waited
-/// for: a fenced or corrupted database as itself, so that it stays fatal, and any other failure as
-/// [`DbError::JobIdReservationFailed`].
-fn into_allocation_error(error: JobIdReservationError) -> DbError {
-    if let JobIdReservationError::Db(db_error) = &error {
-        match &**db_error {
-            DbError::Fenced { current, newer } => {
-                return DbError::Fenced {
-                    current: *current,
-                    newer: *newer,
-                };
-            }
-            DbError::CorruptedDbState(message) => {
-                return DbError::CorruptedDbState(message.clone());
-            }
-            _ => {}
-        }
-    }
-    DbError::JobIdReservationFailed(error)
 }
 
 #[cfg(test)]
@@ -558,7 +558,11 @@ mod tests {
 
     #[async_trait]
     impl JobIdRangeReservation for FakeReservations {
-        async fn reserve_job_id_range(&self, num_ids: NonZeroU64) -> Result<JobIdRange, DbError> {
+        async fn reserve_job_id_range(
+            &self,
+            num_ids: NonZeroU64,
+            _lock_wait_timeout: Duration,
+        ) -> Result<JobIdRange, DbError> {
             self.inner
                 .requests
                 .lock()
@@ -588,15 +592,16 @@ mod tests {
                 Reply::Fail(error) => Err(error),
                 Reply::ReserveThenWait(release) => {
                     let range = self.reserve(num_ids);
-                    // Either a send or a drop of the sender releases the reservation.
-                    let _ = release.await;
-                    range
+                    match release.await {
+                        Ok(()) | Err(oneshot::error::RecvError { .. }) => range,
+                    }
                 }
                 Reply::Hang => std::future::pending().await,
             }
         }
     }
 
+    /// The state that every handle of one [`FakeReservations`] shares.
     struct FakeReservationsInner {
         next_id: AtomicU64,
         delay: Duration,
@@ -650,6 +655,7 @@ mod tests {
             JobIdAllocatorConfig::new(range_size, refill_threshold, reservation_timeout)
                 .expect("the test's configuration should be valid"),
             TaskTracker::new(),
+            ShutdownHandle::new(),
         )
     }
 
@@ -896,11 +902,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_timed_out_reservation_is_abandoned_and_its_late_result_is_ignored()
+    async fn a_timed_out_reservation_is_abandoned_and_the_next_reserves_above_it()
     -> anyhow::Result<()> {
         const RESERVATION_TIMEOUT: Duration = Duration::from_millis(50);
 
-        let (release, released) = oneshot::channel();
+        let (_release, released) = oneshot::channel();
         let fake = FakeReservations::new(Duration::ZERO, [Reply::ReserveThenWait(released)]);
         let allocator = allocator(&fake, 1024, 1, RESERVATION_TIMEOUT);
 
@@ -918,8 +924,6 @@ mod tests {
             ids(1025..1026),
             "the next allocation should reserve a new range above the abandoned one"
         );
-        drop(release);
-        tokio::task::yield_now().await;
         assert_eq!(allocator.allocate(1).await?, ids(1026..1027));
         assert_eq!(fake.requests(), vec![1024, 1024]);
         Ok(())
@@ -1031,6 +1035,69 @@ mod tests {
         assert_eq!(allocator.allocate(1).await?, ids(1025..1026));
         assert_eq!(fake.requests(), vec![1024, 1024, 1024, 1024]);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_background_reservation_shuts_the_service_down_only_if_fenced_or_corrupted()
+    -> anyhow::Result<()> {
+        for (error, is_fatal) in [
+            (DbError::Sql(sqlx::Error::PoolTimedOut), false),
+            (
+                DbError::Fenced {
+                    current: 1,
+                    newer: 2,
+                },
+                true,
+            ),
+            (DbError::CorruptedDbState("no counter".to_owned()), true),
+        ] {
+            let error_message = error.to_string();
+            let fake = FakeReservations::new(Duration::ZERO, [Reply::Reserve, Reply::Fail(error)]);
+            let allocator = allocator(&fake, 1024, 1024, TIMEOUT);
+            allocator.prefetch().await?;
+
+            assert_eq!(allocator.allocate(1).await?, ids(1..2));
+            wait_for_finished_requests(&fake, &allocator, 2).await;
+            assert_eq!(
+                allocator.inner.shutdown_handle.is_fatal(),
+                is_fatal,
+                "a background reservation that failed with {error_message} should shut the \
+                 service down fatally only if fenced or corrupted"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_config_deserializes_its_defaults_its_timeout_in_milliseconds_and_only_valid_keys() {
+        let cases = [
+            (
+                serde_json::json!({}),
+                Some((4096, 2048, Duration::from_secs(5))),
+            ),
+            (
+                serde_json::json!({
+                    "range_size": 2048,
+                    "refill_threshold": 1,
+                    "reservation_timeout_ms": 250,
+                }),
+                Some((2048, 1, Duration::from_millis(250))),
+            ),
+            (serde_json::json!({"refill_threshold": 0}), None),
+            (serde_json::json!({"reservation_timeout_ms": 0}), None),
+            (serde_json::json!({"reservation_timeout": 250}), None),
+        ];
+        for (snippet, expected) in cases {
+            let config = serde_json::from_value::<JobIdAllocatorConfig>(snippet.clone());
+            let fields = config.as_ref().ok().map(|config| {
+                (
+                    config.range_size.get(),
+                    config.refill_threshold.get(),
+                    config.reservation_timeout,
+                )
+            });
+            assert_eq!(fields, expected, "{snippet} gave {config:?}");
+        }
     }
 
     #[test]

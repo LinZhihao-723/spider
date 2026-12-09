@@ -1,4 +1,5 @@
 use std::num::NonZeroU64;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use const_format::formatcp;
@@ -60,9 +61,15 @@ pub(super) async fn raise_job_id_counter(pool: &MySqlPool) -> Result<(), DbError
 
 #[async_trait]
 impl JobIdRangeReservation for MariaDbStorageConnector {
-    async fn reserve_job_id_range(&self, num_ids: NonZeroU64) -> Result<JobIdRange, DbError> {
-        const SELECT_COUNTER_QUERY: &str = formatcp!(
-            "SELECT `next_id` FROM `{table}` WHERE `id` = {JOB_ID_COUNTER_ROW_ID} FOR UPDATE;",
+    /// The wait for the counter's lock is bounded on the server, rounded up to whole seconds and at
+    /// least one second, so that an abandoned reservation releases its pooled connection soon.
+    async fn reserve_job_id_range(
+        &self,
+        num_ids: NonZeroU64,
+        lock_wait_timeout: Duration,
+    ) -> Result<JobIdRange, DbError> {
+        const SELECT_COUNTER_QUERY_PREFIX: &str = formatcp!(
+            "SELECT `next_id` FROM `{table}` WHERE `id` = {JOB_ID_COUNTER_ROW_ID} FOR UPDATE WAIT",
             table = JOB_ID_ALLOCATOR_TABLE_NAME,
         );
         const ADVANCE_COUNTER_QUERY: &str = formatcp!(
@@ -70,9 +77,11 @@ impl JobIdRangeReservation for MariaDbStorageConnector {
             table = JOB_ID_ALLOCATOR_TABLE_NAME,
         );
 
+        let lock_wait_sec = lock_wait_timeout.as_millis().div_ceil(1000).max(1);
+        let select_counter_query = format!("{SELECT_COUNTER_QUERY_PREFIX} {lock_wait_sec};");
         let mut tx = self.pool.begin().await?;
         self.check_fence(&mut tx).await?;
-        let first = sqlx::query_scalar::<_, JobId>(SELECT_COUNTER_QUERY)
+        let first = sqlx::query_scalar::<_, JobId>(&select_counter_query)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {

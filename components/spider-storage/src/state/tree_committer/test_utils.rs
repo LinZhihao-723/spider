@@ -131,6 +131,7 @@ impl<InboundQueueSenderType: InboundQueueSender + 'static> TestTree<InboundQueue
                     db.clone(),
                     JobIdAllocatorConfig::default(),
                     task_tracker.clone(),
+                    shutdown_handle.clone(),
                 ),
                 inbound_queue_sender,
                 shutdown_handle: shutdown_handle.clone(),

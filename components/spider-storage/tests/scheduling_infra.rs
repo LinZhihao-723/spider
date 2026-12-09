@@ -170,7 +170,11 @@ pub struct NoopDbConnector {}
 
 #[async_trait]
 impl JobIdRangeReservation for NoopDbConnector {
-    async fn reserve_job_id_range(&self, num_ids: NonZeroU64) -> Result<JobIdRange, DbError> {
+    async fn reserve_job_id_range(
+        &self,
+        num_ids: NonZeroU64,
+        _lock_wait_timeout: Duration,
+    ) -> Result<JobIdRange, DbError> {
         static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
         JobIdRange::new(
@@ -398,6 +402,7 @@ pub async fn run_workload<DbConnectorType: InternalJobOrchestration + 'static>(
                 db_connector,
                 JobIdAllocatorConfig::default(),
                 task_tracker.clone(),
+                shutdown_handle.clone(),
             ),
             inbound_queue_sender,
             shutdown_handle: shutdown_handle.clone(),

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU64;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use spider_core::job::JobState;
@@ -535,6 +536,8 @@ pub trait JobIdRangeReservation: Clone + Send + Sync {
     /// # Parameters
     ///
     /// * `num_ids` - The number of IDs to reserve.
+    /// * `lock_wait_timeout` - How long the reservation waits for the job ID counter's lock at
+    ///   most.
     ///
     /// # Returns
     ///
@@ -549,13 +552,18 @@ pub trait JobIdRangeReservation: Clone + Send + Sync {
     ///   * The job ID counter does not exist.
     ///   * The range ends beyond the largest job ID.
     ///   * The storage fence row does not exist.
-    /// * [`DbError::Sql`] if a DB operation fails.
-    async fn reserve_job_id_range(&self, num_ids: NonZeroU64) -> Result<JobIdRange, DbError>;
+    /// * [`DbError::Sql`] if a DB operation fails, or if the reservation waits for the job ID
+    ///   counter's lock for longer than `lock_wait_timeout`.
+    async fn reserve_job_id_range(
+        &self,
+        num_ids: NonZeroU64,
+        lock_wait_timeout: Duration,
+    ) -> Result<JobIdRange, DbError>;
 }
 
 /// Defines the internal storage interface for job storage in the database.
 #[async_trait]
-pub trait InternalJobOrchestration: JobIdRangeReservation + Clone + Send + Sync {
+pub trait InternalJobOrchestration: JobIdRangeReservation {
     /// Writes one tree transition in a single fenced database transaction.
     ///
     /// Every update is guarded by its exact `from` state, and every child is inserted under its

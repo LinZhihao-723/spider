@@ -701,6 +701,7 @@ mod tests {
     use crate::db::TreeTransition;
     use crate::db::mariadb::fence::FencePredicate;
     use crate::mariadb_test_infra::IsolatedTestDb;
+    use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
     use crate::mariadb_test_infra::register_job;
@@ -996,7 +997,10 @@ mod tests {
                     JobState::BlockingOnChildren,
                 )],
                 child_insertions: vec![ChildJobInsertion {
-                    id: storage.reserve_job_id_range(NonZeroU64::MIN).await?.first(),
+                    id: storage
+                        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+                        .await?
+                        .first(),
                     parent_id,
                     root_id: parent_id,
                     depth: 1,
@@ -1055,6 +1059,7 @@ mod fence_tests {
     use crate::job_submission::ValidatedJobSubmission;
     use crate::job_submission::create_validated_submission;
     use crate::mariadb_test_infra::IsolatedTestDb;
+    use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
     use crate::mariadb_test_infra::has_mysql_error_number;
@@ -1165,7 +1170,10 @@ mod fence_tests {
                 )
                 .await?;
                 let newer = connect(&config).await;
-                let new_job_id = newer.reserve_job_id_range(NonZeroU64::MIN).await?.first();
+                let new_job_id = newer
+                    .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+                    .await?
+                    .first();
 
                 let result = match write {
                     StaleWrite::Register => holder

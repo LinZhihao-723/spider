@@ -25,6 +25,9 @@ use super::storage::db::MariaDbStorageConnector;
 use super::storage::db::ResourceGroupManagement;
 use super::storage::job_submission::ValidatedCompressedJobSubmission;
 
+/// How long a test's job ID range reservation waits for the job ID counter's lock at most.
+pub const TEST_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A uniquely named database that exists for the duration of one test.
 ///
 /// The database is dropped by [`Self::drop_database`], or otherwise when the value is dropped,
@@ -395,7 +398,10 @@ pub async fn register_job(
     resource_group_id: ResourceGroupId,
     compressed_job_submission: &ValidatedCompressedJobSubmission,
 ) -> Result<JobId, DbError> {
-    let job_id = storage.reserve_job_id_range(NonZeroU64::MIN).await?.first();
+    let job_id = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     storage
         .register(job_id, resource_group_id, compressed_job_submission)
         .await?;

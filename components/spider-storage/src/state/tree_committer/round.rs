@@ -125,6 +125,11 @@ impl<
     ///
     /// # Errors
     ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::ChildIdCountMismatch`], as [`CacheError`], if the allocator returns a
+    ///   number of child job IDs other than the number of registered children. Nothing was written.
+    ///
     /// ## Forwarded from calls
     ///
     /// * [`TreeStructure::plan_events`]'s errors.
@@ -157,10 +162,16 @@ impl<
             // reader that sees a job's new state also sees the new states of the jobs below it.
             transitions.sort_by_key(|transition| Reverse(self.jcb(transition.job_id).depth()));
             let child_ids = if round.has_child_registration() {
-                self.env
-                    .job_id_allocator
-                    .allocate(round.num_registered_children())
-                    .await?
+                let num_children = round.num_registered_children();
+                let child_ids = self.env.job_id_allocator.allocate(num_children).await?;
+                if child_ids.len() != num_children {
+                    return Err(InternalError::ChildIdCountMismatch {
+                        num_child_ids: child_ids.len(),
+                        num_children,
+                    }
+                    .into());
+                }
+                child_ids
             } else {
                 Vec::new()
             };
@@ -287,8 +298,6 @@ impl<
     ///
     /// ## Returned directly
     ///
-    /// * [`InternalError::ChildIdCountMismatch`], as [`CacheError`], if the number of `child_ids`
-    ///   differs from the number of registered children.
     /// * [`InternalError::RegistrationMismatch`] if a registering event carries more children than
     ///   `child_ids` has left.
     ///
@@ -302,13 +311,11 @@ impl<
         child_ids: &[JobId],
     ) -> Result<Vec<Publication>, CacheError> {
         let num_children = round.num_registered_children();
-        if child_ids.len() != num_children {
-            return Err(InternalError::ChildIdCountMismatch {
-                num_child_ids: child_ids.len(),
-                num_children,
-            }
-            .into());
-        }
+        debug_assert_eq!(
+            child_ids.len(),
+            num_children,
+            "the round should have checked its child job ID count before its write"
+        );
         let mut jcbs = Vec::with_capacity(num_children);
         let mut publications = Vec::with_capacity(num_children);
         let mut remaining_child_ids = child_ids;
@@ -823,6 +830,7 @@ mod tests {
                     MockDbConnector::default(),
                     JobIdAllocatorConfig::default(),
                     task_tracker.clone(),
+                    shutdown_handle.clone(),
                 ),
                 inbound_queue_sender: MockInboundQueueSender,
                 shutdown_handle: shutdown_handle.clone(),

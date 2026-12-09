@@ -19,6 +19,7 @@ use spider_storage::db::TreeTransition;
 use sqlx::Row;
 
 use super::mariadb_infra::IsolatedTestDb;
+use super::mariadb_infra::TEST_LOCK_WAIT_TIMEOUT;
 use super::mariadb_infra::create_raw_pool;
 use super::mariadb_infra::create_test_resource_group;
 use super::mariadb_infra::register_job;
@@ -662,7 +663,11 @@ async fn reserve_job_ids(
 ) -> Result<Vec<JobId>, DbError> {
     let num_ids = NonZeroU64::new(u64::try_from(num_ids).expect("a `usize` should fit in a `u64`"))
         .expect("at least one ID should be reserved");
-    let first = storage.reserve_job_id_range(num_ids).await?.first().get();
+    let first = storage
+        .reserve_job_id_range(num_ids, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first()
+        .get();
     Ok((first..first + num_ids.get()).map(JobId::from).collect())
 }
 
