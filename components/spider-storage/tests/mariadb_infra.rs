@@ -38,6 +38,7 @@ pub struct IsolatedTestDb {
     test_username: String,
     root_options: MySqlConnectOptions,
     is_dropped: bool,
+    is_persistent: bool,
 }
 
 impl IsolatedTestDb {
@@ -61,6 +62,15 @@ impl IsolatedTestDb {
             .port(base_config.port)
             .username("root")
             .password(&mariadb_root_password());
+        if let Ok(name) = std::env::var("SPIDER_BENCH_EXISTING_DATABASE") {
+            return Self {
+                name,
+                test_username: base_config.credentials.username,
+                root_options,
+                is_dropped: false,
+                is_persistent: true,
+            };
+        }
         let mut root_connection = root_options.connect().await.expect(
             "failed to connect as `root` with the password in `MARIADB_ROOT_PASSWORD`, or in \
              `SPIDER_STORAGE_DB_PASSWORD` if it is unset",
@@ -76,6 +86,7 @@ impl IsolatedTestDb {
             test_username: base_config.credentials.username,
             root_options,
             is_dropped: false,
+            is_persistent: false,
         };
         sqlx::raw_sql(&format!(
             "GRANT ALL PRIVILEGES ON `{name}`.* TO '{username}'@'%';",
@@ -142,6 +153,10 @@ impl IsolatedTestDb {
     /// Panics if the database drop fails, or forwards [`Self::assert_no_leaked_transaction`]'s
     /// panics.
     pub async fn drop_database(mut self) {
+        if self.is_persistent {
+            self.is_dropped = true;
+            return;
+        }
         self.assert_no_leaked_transaction();
         drop_isolated_test_db(&self.root_options, &self.name, &self.test_username)
             .await
@@ -211,7 +226,7 @@ impl IsolatedTestDb {
 
 impl Drop for IsolatedTestDb {
     fn drop(&mut self) {
-        if self.is_dropped {
+        if self.is_dropped || self.is_persistent {
             return;
         }
         let root_options = self.root_options.clone();
