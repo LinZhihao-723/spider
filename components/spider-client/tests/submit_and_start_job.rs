@@ -149,7 +149,7 @@ fn submit_response(job_id: u64, state: storage::JobState) -> storage::SubmitJobR
 /// * [`SpiderClient::submit_and_start_job`]'s errors.
 async fn submit(
     client: &SpiderClient,
-    token: SubmissionToken,
+    token: &mut SubmissionToken,
 ) -> Result<SubmittedJob, ClientError> {
     client
         .submit_and_start_job(
@@ -174,17 +174,26 @@ async fn retries_of_a_submission_repeat_its_token_and_payload() -> anyhow::Resul
             Ok(submit_response(7, storage::JobState::Running)),
         ]);
     let client = serve(server.clone()).await?;
-    let token = SubmissionToken::generate();
+    let mut token = SubmissionToken::generate();
 
-    let submitted = submit(&client, token).await?;
+    let submitted = submit(&client, &mut token).await?;
 
     assert_eq!(submitted.job_id.get(), 7);
     assert_eq!(submitted.state, JobState::Running);
+    assert!(!token.is_fresh());
     let requests = server
         .requests
         .lock()
         .expect("requests lock is not poisoned");
     assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.first_attempt)
+            .collect::<Vec<_>>(),
+        [true, false, false],
+        "only the first RPC of a generated token should be a first attempt"
+    );
     let expected_graph = TaskGraph::default().to_zstd_compressed_json()?;
     let expected_input = TaskGraphInputBuilder::new()
         .build()
@@ -212,7 +221,7 @@ async fn the_reply_state_is_returned_as_the_server_sent_it() -> anyhow::Result<(
         .push_back(Ok(submit_response(9, storage::JobState::Succeeded)));
     let client = serve(server).await?;
 
-    let submitted = submit(&client, SubmissionToken::generate()).await?;
+    let submitted = submit(&client, &mut SubmissionToken::generate()).await?;
 
     assert_eq!(submitted.job_id.get(), 9);
     assert_eq!(submitted.state, JobState::Succeeded);
@@ -236,10 +245,10 @@ async fn statuses_and_states_are_mapped_through_the_shared_job_call_conversions(
             Ok(submit_response(1, storage::JobState::Unspecified)),
         ]);
     let client = serve(server.clone()).await?;
-    let token = SubmissionToken::generate();
+    let mut token = SubmissionToken::generate();
 
     assert!(matches!(
-        submit(&client, token).await,
+        submit(&client, &mut token).await,
         Err(ClientError::Unauthenticated(_))
     ));
     assert_eq!(
@@ -252,7 +261,7 @@ async fn statuses_and_states_are_mapped_through_the_shared_job_call_conversions(
     );
 
     assert!(matches!(
-        submit(&client, token).await,
+        submit(&client, &mut token).await,
         Err(ClientError::Transport(_))
     ));
     assert_eq!(
@@ -265,8 +274,67 @@ async fn statuses_and_states_are_mapped_through_the_shared_job_call_conversions(
     );
 
     assert!(matches!(
-        submit(&client, token).await,
+        submit(&client, &mut token).await,
         Err(ClientError::UnspecifiedJobState)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_token_is_a_first_attempt_only_on_the_first_rpc_of_the_first_call_with_it()
+-> anyhow::Result<()> {
+    let server = ScriptedServer::default();
+    server
+        .script
+        .lock()
+        .expect("script lock is not poisoned")
+        .extend([
+            Err(Status::unavailable("a")),
+            Err(Status::unavailable("b")),
+            Err(Status::unavailable("c")),
+            Err(Status::unavailable("d")),
+            Err(Status::unavailable("e")),
+            Ok(submit_response(3, storage::JobState::Running)),
+            Ok(submit_response(3, storage::JobState::Running)),
+            Ok(submit_response(4, storage::JobState::Running)),
+        ]);
+    let client = serve(server.clone()).await?;
+    let mut token = SubmissionToken::generate();
+
+    assert!(matches!(
+        submit(&client, &mut token).await,
+        Err(ClientError::Transport(_))
+    ));
+    assert!(!token.is_fresh());
+    assert_eq!(submit(&client, &mut token).await?.job_id.get(), 3);
+    let mut stored_token = SubmissionToken::from_bytes(*token.as_bytes());
+    assert_eq!(submit(&client, &mut stored_token).await?.job_id.get(), 3);
+    let mut repeated_token = SubmissionToken::generate().repeated();
+    assert_eq!(submit(&client, &mut repeated_token).await?.job_id.get(), 4);
+
+    let first_attempts: Vec<bool> = server
+        .requests
+        .lock()
+        .expect("requests lock is not poisoned")
+        .iter()
+        .map(|request| request.first_attempt)
+        .collect();
+    assert_eq!(
+        first_attempts,
+        [true, false, false, false, false, false, false, false],
+        "only the first RPC of the first call with a generated token should be a first attempt"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancelled_call_leaves_its_token_no_longer_fresh() -> anyhow::Result<()> {
+    let client = serve(ScriptedServer::default()).await?;
+    let mut token = SubmissionToken::generate();
+
+    let call = tokio::time::timeout(Duration::ZERO, submit(&client, &mut token)).await;
+
+    assert!(call.is_err(), "the call should be cancelled, got {call:?}");
+    assert!(!token.is_fresh());
     Ok(())
 }

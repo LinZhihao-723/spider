@@ -1,5 +1,7 @@
 use std::fmt::Debug;
 use std::fmt::Display;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::marker::PhantomData;
 
 use serde::Deserialize;
@@ -178,10 +180,12 @@ pub type TaskInstanceId = u64;
 /// A caller-generated token that names one logical job submission.
 ///
 /// The caller generates it once per submission and repeats it on every retry of that submission, so
-/// that storage creates at most one job per token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// that storage creates at most one job per token. A token is fresh if it was just generated and no
+/// submission has been sent with it yet; tokens are equal and hash alike by their bytes alone.
+#[derive(Debug, Clone, Copy)]
 pub struct SubmissionToken {
     bytes: [u8; Self::LEN],
+    fresh: bool,
 }
 
 impl SubmissionToken {
@@ -192,20 +196,27 @@ impl SubmissionToken {
     ///
     /// # Returns
     ///
-    /// A token of random bytes, for a new submission.
+    /// A fresh token of random bytes, for a new submission.
     #[must_use]
     pub fn generate() -> Self {
-        Self::from_bytes(rand::random())
+        Self {
+            bytes: rand::random(),
+            fresh: true,
+        }
     }
 
     /// Factory function.
     ///
     /// # Returns
     ///
-    /// The token of `bytes`, for example of a submission whose token the caller persisted.
+    /// The token of `bytes`, which is not fresh, for example of a submission whose token the caller
+    /// persisted.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
-        Self { bytes }
+        Self {
+            bytes,
+            fresh: false,
+        }
     }
 
     /// # Returns
@@ -214,6 +225,36 @@ impl SubmissionToken {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.bytes
+    }
+
+    /// # Returns
+    ///
+    /// Whether the token is fresh: generated, and not sent in a submission yet.
+    #[must_use]
+    pub const fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// # Returns
+    ///
+    /// The token of the same bytes, which is not fresh, for a submission that repeats this token.
+    #[must_use]
+    pub const fn repeated(self) -> Self {
+        Self::from_bytes(self.bytes)
+    }
+}
+
+impl PartialEq for SubmissionToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for SubmissionToken {}
+
+impl Hash for SubmissionToken {
+    fn hash<HasherType: Hasher>(&self, state: &mut HasherType) {
+        self.bytes.hash(state);
     }
 }
 
@@ -269,8 +310,34 @@ pub type SignedJobId = SignedId<JobIdMarker>;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hash;
+    use std::hash::Hasher;
+
     use super::JobId;
     use super::ResourceGroupId;
+    use super::SubmissionToken;
+
+    #[test]
+    fn only_a_generated_token_is_fresh_and_freshness_does_not_change_equality_or_hash() {
+        let generated = SubmissionToken::generate();
+        let repeated = generated.repeated();
+        let from_bytes = SubmissionToken::from_bytes(*generated.as_bytes());
+
+        assert!(generated.is_fresh());
+        assert!(!repeated.is_fresh());
+        assert!(!from_bytes.is_fresh());
+        assert_eq!(repeated.as_bytes(), generated.as_bytes());
+        assert_eq!(generated, repeated);
+        assert_eq!(generated, from_bytes);
+        let hash = |token: &SubmissionToken| {
+            let mut hasher = DefaultHasher::new();
+            token.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&generated), hash(&repeated));
+        assert_ne!(generated, SubmissionToken::generate().repeated());
+    }
 
     #[test]
     fn id_serializes_as_u64() {

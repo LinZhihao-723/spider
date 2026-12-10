@@ -45,6 +45,10 @@ pub struct SubmitJobRequestPayload {
 
     /// The token that the caller repeats on every retry of the submission.
     pub submission_token: SubmissionToken,
+
+    /// Whether the request is the first attempt of a submission whose token the caller has just
+    /// generated.
+    pub first_attempt: bool,
 }
 
 /// Unpacks [`RegisterJobRequest`] into a tuple containing:
@@ -85,6 +89,7 @@ impl RequestUnpack for SubmitJobRequest {
             compressed_serialized_task_graph: self.compressed_serialized_task_graph,
             compressed_serialized_task_graph_input: self.compressed_serialized_task_graph_input,
             submission_token: SubmissionToken::from_bytes(submission_token),
+            first_attempt: self.first_attempt,
         })
     }
 }
@@ -299,6 +304,7 @@ const fn invalid_argument(message: String) -> UnpackError {
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
     use spider_core::job::submission::CompressedJobSubmission;
     use tonic::Status;
 
@@ -386,6 +392,7 @@ mod tests {
             compressed_serialized_task_graph: vec![1, 2],
             compressed_serialized_task_graph_input: vec![3],
             submission_token,
+            first_attempt: true,
         };
         let token_bytes: [u8; SubmissionToken::LEN] = std::array::from_fn(|index| {
             u8::try_from(index).expect("a token's byte index should fit in a byte")
@@ -397,6 +404,7 @@ mod tests {
                 compressed_serialized_task_graph: vec![1, 2],
                 compressed_serialized_task_graph_input: vec![3],
                 submission_token: SubmissionToken::from_bytes(token_bytes),
+                first_attempt: true,
             }
         );
         for len in [0, SubmissionToken::LEN - 1, SubmissionToken::LEN + 1] {
@@ -409,6 +417,22 @@ mod tests {
                 "a token of {len} bytes"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn submit_job_without_the_first_attempt_field_unpacks_as_a_repeat() -> Result<(), Status> {
+        let encoded = SubmitJobRequest {
+            resource_group_id: 5,
+            compressed_serialized_task_graph: vec![1, 2],
+            compressed_serialized_task_graph_input: vec![3],
+            submission_token: vec![7; SubmissionToken::LEN],
+            first_attempt: false,
+        }
+        .encode_to_vec();
+        let request = SubmitJobRequest::decode(encoded.as_slice())
+            .map_err(|error| Status::internal(error.to_string()))?;
+        assert!(!request.unpack()?.first_attempt);
         Ok(())
     }
 

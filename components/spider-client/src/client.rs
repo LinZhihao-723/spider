@@ -77,10 +77,16 @@ impl SpiderClient {
 
     /// Registers and starts a job in one RPC.
     ///
-    /// The caller draws `submission_token` once per logical submission, for example with
-    /// [`SubmissionToken::generate`]. Every automatic retry sends the same token, and the caller
-    /// can repeat the call with it after any error: the storage server creates at most one job per
-    /// token, and answers an already created job with its current state.
+    /// The caller keeps one `submission_token` variable per logical submission, created with
+    /// [`SubmissionToken::generate`] or, for a token it stored, with
+    /// [`SubmissionToken::from_bytes`], and passes it to every call for that submission. The first
+    /// call with a generated token sends its first attempt, which the storage server creates
+    /// without looking the token up, and marks the token as no longer fresh before it sends
+    /// anything; every later call and every automatic retry is a repeat. So the caller can repeat
+    /// the call with the same variable after any error: the storage server then creates at most one
+    /// job for the token, and answers an already created job with its current state. A copy of a
+    /// generated token, taken before the first call and passed to another call, sends a first
+    /// attempt again and may create a second job.
     ///
     /// # Returns
     ///
@@ -108,7 +114,7 @@ impl SpiderClient {
         resource_group_id: ResourceGroupId,
         task_graph: &TaskGraph,
         task_graph_input: &TaskGraphInput,
-        submission_token: SubmissionToken,
+        submission_token: &mut SubmissionToken,
     ) -> Result<SubmittedJob, ClientError> {
         self.job_orchestration
             .submit_and_start_job(
@@ -435,7 +441,7 @@ fn assert_client_futures_send(
     client: &SpiderClient,
     resource_group_id: ResourceGroupId,
     job_id: JobId,
-    submission_token: SubmissionToken,
+    submission_token: &mut SubmissionToken,
     task_graph: &TaskGraph,
     task_graph_input: &TaskGraphInput,
     credentials: ExternalResourceGroupCredentials,

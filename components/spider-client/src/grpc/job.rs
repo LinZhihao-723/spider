@@ -113,7 +113,9 @@ impl JobOrchestrationClient {
     }
 
     /// Serializes and zstd-compresses the task graph and task graph input, then registers and
-    /// starts the job in one RPC, sending `submission_token` on every attempt.
+    /// starts the job in one RPC, sending `submission_token` on every attempt. The first attempt is
+    /// sent as a first attempt if `submission_token` is fresh, and `submission_token` is no longer
+    /// fresh once the call starts; every retry is sent as a repeat.
     ///
     /// # Returns
     ///
@@ -140,8 +142,11 @@ impl JobOrchestrationClient {
         resource_group_id: ResourceGroupId,
         task_graph: &TaskGraph,
         task_graph_input: &TaskGraphInput,
-        submission_token: SubmissionToken,
+        submission_token: &mut SubmissionToken,
     ) -> Result<SubmittedJob, ClientError> {
+        let mut first_attempt = submission_token.is_fresh();
+        *submission_token = submission_token.repeated();
+        let submission_token = *submission_token;
         let compressed_serialized_task_graph = task_graph
             .to_zstd_compressed_json()
             .map_err(|error| ClientError::Serialization(error.to_string()))?;
@@ -157,6 +162,7 @@ impl JobOrchestrationClient {
                 compressed_serialized_task_graph_input: compressed_serialized_task_graph_input
                     .clone(),
                 submission_token: submission_token.as_bytes().to_vec(),
+                first_attempt: std::mem::take(&mut first_attempt),
             };
             async move { client.submit_job(request).await }
         })

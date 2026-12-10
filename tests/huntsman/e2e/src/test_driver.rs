@@ -243,7 +243,7 @@ async fn submit_and_start_job(
                 resource_group_id,
                 &task_graph,
                 &task_graph_input,
-                SubmissionToken::generate(),
+                &mut SubmissionToken::generate(),
             )
             .await?;
         Ok(submitted.job_id)

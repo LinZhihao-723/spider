@@ -25,6 +25,10 @@ pub struct SubmitJobRequest {
     /// it.
     #[prost(bytes = "vec", tag = "4")]
     pub submission_token: ::prost::alloc::vec::Vec<u8>,
+    /// Whether this request is the first attempt of a submission whose token the caller has just
+    /// generated. Storage then skips the lookup of the token among the committed submissions.
+    #[prost(bool, tag = "5")]
+    pub first_attempt: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SubmitJobResponse {

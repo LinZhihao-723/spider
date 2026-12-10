@@ -588,9 +588,11 @@ impl<
             compressed_serialized_task_graph,
             compressed_serialized_task_graph_input,
             submission_token,
+            first_attempt,
         } = request.into_inner().unpack()?;
         tracing::info!(
             rg_id = resource_group_id.get(),
+            first_attempt,
             "Job submission request received."
         );
 
@@ -601,7 +603,7 @@ impl<
                 compressed_serialized_task_graph,
                 compressed_serialized_task_graph_input,
                 submission_token,
-                false,
+                first_attempt,
             )
             .await
         {
@@ -1279,7 +1281,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_job_answers_a_submission_and_its_repeat_with_one_running_job()
+    async fn submit_job_answers_a_first_attempt_and_its_repeat_with_one_running_job()
     -> anyhow::Result<()> {
         let grpc = create_test_grpc_service(ShutdownHandle::new());
         let resource_group_id = grpc
@@ -1298,6 +1300,7 @@ mod tests {
                 &create_test_task_graph_input(),
             ),
             submission_token: SubmissionToken::generate().as_bytes().to_vec(),
+            first_attempt: true,
         };
 
         let response = grpc
@@ -1309,10 +1312,21 @@ mod tests {
             i32::from(storage::JobState::from(JobState::Running))
         );
         let repeat = grpc
-            .submit_job(Request::new(request.clone()))
+            .submit_job(Request::new(storage::SubmitJobRequest {
+                first_attempt: false,
+                ..request.clone()
+            }))
             .await?
             .into_inner();
         assert_eq!(repeat, response);
+        let another_first_attempt = grpc
+            .submit_job(Request::new(request.clone()))
+            .await?
+            .into_inner();
+        assert_ne!(
+            another_first_attempt.job_id, response.job_id,
+            "a first attempt should not look its token up"
+        );
 
         let status = grpc
             .submit_job(Request::new(storage::SubmitJobRequest {
@@ -1363,6 +1377,7 @@ mod tests {
                     &create_test_task_graph_input(),
                 ),
                 submission_token: token.as_bytes().to_vec(),
+                first_attempt: false,
             }))
             .await
             .expect_err("a corrupted read of the token's job must fail the submission");
