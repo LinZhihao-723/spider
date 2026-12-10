@@ -653,12 +653,6 @@ impl InternalJobOrchestration for MockDbConnector {
         if let Some(error) = injected_error {
             return Err(error);
         }
-        if !self
-            .resource_groups
-            .contains_key(&insertion.resource_group_id)
-        {
-            return Err(DbError::ResourceGroupNotFound(insertion.resource_group_id));
-        }
         Ok(
             match self
                 .submissions
@@ -715,6 +709,17 @@ impl InternalJobOrchestration for MockDbConnector {
 
     fn max_row_payload(&self) -> u64 {
         MOCK_MAX_ROW_PAYLOAD
+    }
+
+    async fn ensure_resource_group_exists(
+        &self,
+        resource_group_id: ResourceGroupId,
+    ) -> Result<(), DbError> {
+        if self.resource_groups.contains_key(&resource_group_id) {
+            Ok(())
+        } else {
+            Err(DbError::ResourceGroupNotFound(resource_group_id))
+        }
     }
 
     async fn delete_expired_terminated_jobs(

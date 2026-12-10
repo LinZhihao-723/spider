@@ -229,6 +229,13 @@ impl InternalJobOrchestration for NoopDbConnector {
         4 * 1024 * 1024
     }
 
+    async fn ensure_resource_group_exists(
+        &self,
+        _resource_group_id: ResourceGroupId,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+
     async fn delete_expired_terminated_jobs(
         &self,
         _expire_after_sec: u64,

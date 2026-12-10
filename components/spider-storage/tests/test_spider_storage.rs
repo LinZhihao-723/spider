@@ -24,6 +24,7 @@ mod mariadb_test;
 mod point_of_no_return_test;
 mod pool_config_test;
 mod registration_test;
+mod resource_group_cache_test;
 mod round_trip_test;
 mod runtime_recovery_test;
 mod submission_test;

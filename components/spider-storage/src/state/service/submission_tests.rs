@@ -2,6 +2,7 @@
 //! submitted job, and the handling of submission tokens and failures before the hand-off.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rand::Rng;
@@ -41,6 +42,7 @@ use crate::state::service::ServiceState;
 use crate::state::service::ServiceStateParams;
 use crate::state::service::test_utils::TEST_SESSION_ID;
 use crate::state::service::test_utils::create_test_job_submission;
+use crate::state::test_utils::MOCK_FIRST_JOB_ID;
 use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
 use crate::state::test_utils::MockDbCall;
 use crate::state::test_utils::MockDbConnector;
@@ -713,6 +715,13 @@ async fn a_submission_that_fails_before_its_hand_off_creates_nothing_and_release
             "{description}: the submission gave {result:?}"
         );
         submitter.assert_nothing_created(description).await;
+        if resource_group_id != submitter.resource_group_id {
+            assert_eq!(
+                submitter.db.next_job_id.load(Ordering::Relaxed),
+                MOCK_FIRST_JOB_ID,
+                "{description}: no job ID should be reserved"
+            );
+        }
         let retried = answer(submitter.submit(token)).await;
         assert!(
             matches!(

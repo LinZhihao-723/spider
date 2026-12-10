@@ -36,6 +36,7 @@ use crate::db::mariadb::job_id::raise_job_id_counter;
 pub use crate::db::mariadb::leak_check::LEAKED_TRANSACTION_CHECK_QUERY;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use crate::db::mariadb::leak_check::num_leaked_transactions;
+use crate::db::mariadb::resource_group::KnownResourceGroups;
 use crate::db::mariadb::schema::SESSIONS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
 use crate::db::mariadb::schema::create_tables;
@@ -50,12 +51,13 @@ pub struct MariaDbStorageConnector {
     fence_id: u64,
     max_statement_payload: u64,
     max_row_payload: u64,
+    known_resource_groups: KnownResourceGroups,
 }
 
 impl MariaDbStorageConnector {
     /// Connects to database, initializes tables, fences off every storage session that connected
-    /// earlier with the same fence ID, and raises the job ID counter above every job ID handed out
-    /// before.
+    /// earlier with the same fence ID, raises the job ID counter above every job ID handed out
+    /// before, and loads the IDs of the existing resource groups.
     ///
     /// # Returns
     ///
@@ -70,6 +72,7 @@ impl MariaDbStorageConnector {
     /// * [`sqlx::query::Query::execute`]'s errors.
     /// * [`bump_fence`]'s errors.
     /// * [`raise_job_id_counter`]'s errors.
+    /// * [`KnownResourceGroups::load`]'s errors.
     /// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
     pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
         const BUMP_SESSION_ID_QUERY: &str = formatcp!(
@@ -98,6 +101,7 @@ impl MariaDbStorageConnector {
         );
         bump_fence(&pool, fence_id, session_id).await?;
         raise_job_id_counter(&pool).await?;
+        let known_resource_groups = KnownResourceGroups::load(&pool).await?;
         let max_allowed_packet: u64 = sqlx::query_scalar(SELECT_MAX_ALLOWED_PACKET_QUERY)
             .fetch_one(&pool)
             .await?;
@@ -108,6 +112,7 @@ impl MariaDbStorageConnector {
             fence_id,
             max_statement_payload: MAX_STATEMENT_PAYLOAD.min(max_allowed_packet / 2),
             max_row_payload: max_allowed_packet.saturating_sub(MAX_STATEMENT_OVERHEAD),
+            known_resource_groups,
         })
     }
 

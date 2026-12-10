@@ -328,6 +328,7 @@ impl<
     ///
     /// * [`Self::spawn_body_to_completion`]'s errors.
     /// * [`Self::answer_with_submitted_job`]'s errors.
+    /// * [`InternalJobOrchestration::ensure_resource_group_exists`]'s errors.
     /// * [`JobIdAllocator::allocate_one`]'s errors.
     /// * [`SharedJobControlBlock::create_started`]'s errors.
     /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
@@ -373,6 +374,10 @@ impl<
             if this.inner.shutdown_handle.is_cancelled() {
                 return Err(Self::stopping_error());
             }
+            this.inner
+                .db
+                .ensure_resource_group_exists(resource_group_id)
+                .await?;
             let job_id = this.job_id_allocator().allocate_one().await?;
             let (tree, receivers) = TreeControlBlock::new(this.inner.shutdown_handle.clone());
             let (jcb, compressed_job_submission) = SharedJobControlBlock::create_started(

@@ -17,10 +17,9 @@ use crate::db::mariadb::mysql_error::has_mysql_error_number;
 use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::schema::JOB_SUBMISSION_TOKENS_TABLE_NAME;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
-use crate::db::mariadb::schema::RESOURCE_GROUPS_TABLE_NAME;
 
 /// The open creation transaction of a submitted root job, which holds this storage session's fence
-/// and a shared lock on the job's resource group, and has found no job for its submission token.
+/// and has found no job for its submission token.
 pub struct OpenRootCreation {
     tx: Transaction<'static, MySql>,
     insertion: RootJobInsertion,
@@ -28,8 +27,7 @@ pub struct OpenRootCreation {
 
 impl MariaDbStorageConnector {
     /// Begins the creation transaction of `insertion`, checks this connector's session fence in it,
-    /// locks `insertion`'s resource group in share mode, and looks `insertion`'s submission token
-    /// up. A transaction that finds the token rolls back.
+    /// and looks `insertion`'s submission token up. A transaction that finds the token rolls back.
     ///
     /// # Returns
     ///
@@ -37,24 +35,15 @@ impl MariaDbStorageConnector {
     ///
     /// # Errors
     ///
-    /// ## Returned directly
-    ///
-    /// * [`DbError::ResourceGroupNotFound`] if `insertion`'s resource group does not exist.
-    ///
     /// ## Forwarded from calls
     ///
     /// * [`sqlx::Pool::begin`]'s errors.
     /// * [`Self::check_fence`]'s errors.
-    /// * [`sqlx::query::QueryScalar::fetch_optional`]'s errors.
     /// * [`sqlx::query::QueryAs::fetch_optional`]'s errors.
     pub(super) async fn open_root_creation_transaction(
         &self,
         insertion: RootJobInsertion,
     ) -> Result<SubmissionLookup<OpenRootCreation>, DbError> {
-        const LOCK_RESOURCE_GROUP_QUERY: &str = formatcp!(
-            "SELECT `id` FROM `{table}` WHERE `id` = ? LOCK IN SHARE MODE;",
-            table = RESOURCE_GROUPS_TABLE_NAME,
-        );
         const SELECT_SUBMITTED_JOB_QUERY: &str = formatcp!(
             "SELECT `token`.`job_id`, `job`.`resource_group_id` FROM `{tokens_table}` AS `token` \
              JOIN `{jobs_table}` AS `job` ON `job`.`id` = `token`.`job_id` WHERE `token`.`token` \
@@ -65,12 +54,6 @@ impl MariaDbStorageConnector {
 
         let mut tx = self.pool.begin().await?;
         self.check_fence(&mut tx).await?;
-        let resource_group_id = insertion.resource_group_id;
-        sqlx::query_scalar::<_, ResourceGroupId>(LOCK_RESOURCE_GROUP_QUERY)
-            .bind(resource_group_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(DbError::ResourceGroupNotFound(resource_group_id))?;
         let submitted_job =
             sqlx::query_as::<_, (JobId, ResourceGroupId)>(SELECT_SUBMITTED_JOB_QUERY)
                 .bind(insertion.submission_token.as_bytes().as_slice())
@@ -140,7 +123,7 @@ impl MariaDbStorageConnector {
 }
 
 /// Classifies `error`, the failure of an insert of `what` in a creation transaction, whose keys the
-/// creation checked or allocated and whose resource group it holds locked.
+/// creation checked or allocated and whose resource group the service found before.
 ///
 /// # Returns
 ///

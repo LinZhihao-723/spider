@@ -283,6 +283,13 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         self.max_row_payload
     }
 
+    async fn ensure_resource_group_exists(
+        &self,
+        resource_group_id: ResourceGroupId,
+    ) -> Result<(), DbError> {
+        self.ensure_known_resource_group(resource_group_id).await
+    }
+
     async fn delete_expired_terminated_jobs(
         &self,
         expire_after_sec: u64,

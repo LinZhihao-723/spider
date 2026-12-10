@@ -1143,6 +1143,7 @@ mod tests {
     use crate::db::mariadb::batch::Statement;
     use crate::db::mariadb::batch::batch_budget;
     use crate::db::mariadb::fence::FencePredicate;
+    use crate::db::mariadb::resource_group::KnownResourceGroups;
     use crate::db::mariadb::schema::DepthColumn;
     use crate::job_submission::ValidatedCompressedJobSubmission;
     use crate::mariadb_test_infra::IsolatedTestDb;
@@ -1913,6 +1914,7 @@ mod tests {
             fence_id: 3,
             max_statement_payload,
             max_row_payload,
+            known_resource_groups: KnownResourceGroups::default(),
         }
     }
 

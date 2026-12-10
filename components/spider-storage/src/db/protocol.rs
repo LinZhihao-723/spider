@@ -722,8 +722,8 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     }
 
     /// Opens the creation transaction of a submitted root job: begins a database transaction that
-    /// holds this storage session's fence and a shared lock on the job's resource group until it
-    /// ends, then looks the job's submission token up. Nothing is written.
+    /// holds this storage session's fence until it ends, then looks the job's submission token up.
+    /// Nothing is written.
     ///
     /// # Parameters
     ///
@@ -742,7 +742,6 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ///
     /// ## Returned directly
     ///
-    /// * [`DbError::ResourceGroupNotFound`] if the root job's resource group does not exist.
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
     /// * [`DbError::CorruptedDbState`] if the storage fence row does not exist.
     /// * [`DbError::Sql`] if a DB operation fails.
@@ -781,6 +780,24 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     /// transaction writes: of one child job's or one submitted root job's compressed serialized
     /// submission, and of one job's serialized outputs and error message together.
     fn max_row_payload(&self) -> u64;
+
+    /// Checks that a resource group exists, without any I/O for a resource group that this
+    /// connector loaded, created or found before.
+    ///
+    /// # Parameters
+    ///
+    /// * `resource_group_id` - The ID of the resource group to check.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ResourceGroupNotFound`] if the resource group does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn ensure_resource_group_exists(
+        &self,
+        resource_group_id: ResourceGroupId,
+    ) -> Result<(), DbError>;
 
     /// Deletes all expired terminated jobs.
     ///
