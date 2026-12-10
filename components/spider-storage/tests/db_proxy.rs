@@ -1,6 +1,6 @@
 //! A TCP proxy between a test's database pool and `MariaDB` that records each client's commands.
 //!
-//! The proxy also records which commands the server has answered, and can delay the packets of
+//! The proxy also records when each command was sent and answered, and can delay the packets of
 //! either direction, hold the server's responses and cut a connection at a chosen query. Spider's
 //! database connections are plaintext, so the proxy reads the protocol's packets: a command is a
 //! client packet of sequence ID 0, and the server's answer to a command starts with a packet of
@@ -112,7 +112,27 @@ impl DbProxy {
     /// connection.
     #[must_use]
     pub fn num_answered_round_trips(&self) -> usize {
-        self.count_commands(|command| command.is_round_trip() && command.is_answered)
+        self.count_commands(|command| command.is_round_trip() && command.is_answered())
+    }
+
+    /// # Returns
+    ///
+    /// Whether a client waits for the server's answer to a command on a connection that it hasn't
+    /// closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the records' mutex is poisoned.
+    #[must_use]
+    pub fn has_unanswered_command(&self) -> bool {
+        self.shared
+            .connections
+            .lock()
+            .expect("the proxy's records should not be poisoned")
+            .iter()
+            .filter(|connection| !connection.is_closed())
+            .flat_map(|connection| &connection.commands)
+            .any(|command| command.kind.expects_response() && !command.is_answered())
     }
 
     /// # Returns
@@ -304,11 +324,22 @@ pub struct Command {
     /// them.
     pub sequence: u64,
 
-    /// Whether the server's answer to the command has reached the client.
-    pub is_answered: bool,
+    /// When the proxy read the command from the client.
+    pub sent_at: Instant,
+
+    /// When the server's answer to the command reached the client, if it has.
+    pub answered_at: Option<Instant>,
 }
 
 impl Command {
+    /// # Returns
+    ///
+    /// Whether the server's answer to the command has reached the client.
+    #[must_use]
+    pub const fn is_answered(&self) -> bool {
+        self.answered_at.is_some()
+    }
+
     /// # Returns
     ///
     /// Whether the command is a round trip of the code that uses the connection: whether the client
@@ -478,6 +509,9 @@ async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
     else {
         return;
     };
+    if client.set_nodelay(true).is_err() || server.set_nodelay(true).is_err() {
+        return;
+    }
     let index = {
         let mut connections = shared
             .connections
@@ -550,7 +584,8 @@ async fn read_requests(
                     kind,
                     query,
                     sequence,
-                    is_answered: false,
+                    sent_at: Instant::now(),
+                    answered_at: None,
                 });
             });
             if is_cut {
@@ -606,9 +641,9 @@ async fn write_packets(
                 if let Some(command) = record
                     .commands
                     .iter_mut()
-                    .find(|command| command.kind.expects_response() && !command.is_answered)
+                    .find(|command| command.kind.expects_response() && !command.is_answered())
                 {
-                    command.is_answered = true;
+                    command.answered_at = Some(Instant::now());
                 }
             });
         }

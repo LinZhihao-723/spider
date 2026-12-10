@@ -38,8 +38,8 @@ impl PreparedTreeTransition {
     /// Groups the updates of `transition` into guarded statements (see [`UpdateStatement::group`])
     /// and cuts its child insertions into insertion chunks (see [`chunk_child_insertions`]), both
     /// within `max_payload` and `max_row_payload`. Unless the transition writes one row in one
-    /// autocommit statement, plans its statements' round trips (see [`plan_update_steps`]) within
-    /// the batch budget of `max_payload` (see [`batch_budget`]).
+    /// autocommit statement, plans the round trips of its job state updates (see
+    /// [`plan_update_steps`]) within the batch budget of `max_payload` (see [`batch_budget`]).
     ///
     /// # Returns
     ///

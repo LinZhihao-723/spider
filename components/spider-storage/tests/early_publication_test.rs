@@ -253,7 +253,9 @@ async fn a_fenced_off_round_publishes_its_children_writes_nothing_and_shuts_down
     .await;
     let round_commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
     assert!(
-        round_commands.first().is_some_and(|open| open.is_answered),
+        round_commands
+            .first()
+            .is_some_and(super::db_proxy::Command::is_answered),
         "the fenced-off round should have opened its transaction, got {round_commands:?}"
     );
     assert!(
