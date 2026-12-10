@@ -121,9 +121,7 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`ManualTransaction::begin`]'s errors.
-    /// * [`BatchResults::next`]'s errors.
-    /// * [`Self::check_fence_read`]'s errors.
+    /// * [`Self::begin_fenced_transaction`]'s errors.
     pub(super) async fn open_pending_root_creation(
         &self,
         pending: PendingRootCreation,
@@ -132,12 +130,7 @@ impl MariaDbStorageConnector {
             PendingRootCreation::Open(open) => return Ok(open),
             PendingRootCreation::Deferred(insertion) => insertion,
         };
-        let (transaction, ()) = ManualTransaction::begin(
-            &self.pool,
-            &Batch::new(vec![self.fence_read_statement()]),
-            |results| self.check_fence_read(results.next()?),
-        )
-        .await?;
+        let transaction = self.begin_fenced_transaction().await?;
         Ok(OpenRootCreation {
             transaction,
             insertion,

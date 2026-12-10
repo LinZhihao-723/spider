@@ -163,6 +163,14 @@ impl DbProxy {
 
     /// # Returns
     ///
+    /// The sequence that the next command that the proxy reads gets.
+    #[must_use]
+    pub fn next_command_sequence(&self) -> u64 {
+        self.shared.next_command_sequence.load(Ordering::Relaxed)
+    }
+
+    /// # Returns
+    ///
     /// The commands that a client sent on one connection from the latest query on any connection
     /// that starts with `prefix` on, in order, or an empty list if no client sent such a query.
     /// Since a transaction owns its connection until it ends, these are a transaction's commands if

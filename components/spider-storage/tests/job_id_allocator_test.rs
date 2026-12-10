@@ -1,5 +1,6 @@
-//! Job ID allocation on `MariaDB`: the fenced range reservation, the counter's startup raise over
-//! the IDs of an older binary, and reservations and allocations while the counter's row is locked.
+//! Job ID allocation on `MariaDB`: the fenced range reservation, its round trips and its overflow
+//! check, the counter's startup raise over the IDs of an older binary, and reservations and
+//! allocations while the counter's row is locked.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -19,17 +20,27 @@ use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::TreeTransition;
 use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::StorageServerError;
+use sqlx::MySqlPool;
 use sqlx::Row;
 
+use super::db_proxy::CommandKind;
+use super::db_proxy::ConnectionRecord;
+use super::db_proxy::DbProxy;
 use super::mariadb_infra::IsolatedTestDb;
 use super::mariadb_infra::TEST_LOCK_WAIT_TIMEOUT;
 use super::mariadb_infra::create_raw_pool;
 use super::mariadb_infra::create_test_resource_group;
 use super::mariadb_infra::has_mysql_error_number;
 use super::mariadb_infra::register_job;
+use super::mariadb_infra::test_fence_id;
+use super::runtime_infra::HOOK_TIMEOUT;
 use super::runtime_infra::JobShape;
+use super::runtime_infra::ROUND_OPEN_PREFIX;
 use super::runtime_infra::TestEnv;
 use super::task_graph_builder::submission_with_input;
+
+/// The start of the batch that reads and advances the job ID counter.
+const COUNTER_ADVANCE_PREFIX: &str = "SELECT `next_id` FROM `job_id_allocator`";
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
@@ -350,4 +361,280 @@ async fn a_reservation_stops_waiting_for_a_locked_job_id_counter_after_its_lock_
     drop(storage);
     isolated_test_db.drop_database().await;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_reservation_opens_with_its_fence_read_and_commits_with_its_counter_advance()
+-> anyhow::Result<()> {
+    const NUM_IDS: NonZeroU64 = NonZeroU64::new(4096).expect("4096 is not zero");
+
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let proxy = DbProxy::start(&config).await;
+    let storage = MariaDbStorageConnector::connect(&proxy.config(&config)).await?;
+    let expected_queries = [
+        format!(
+            "{ROUND_OPEN_PREFIX} WHERE `id` = {} LOCK IN SHARE MODE",
+            test_fence_id(&config)
+        ),
+        format!(
+            "{COUNTER_ADVANCE_PREFIX} WHERE `id` = 0 FOR UPDATE WAIT 5; UPDATE `job_id_allocator` \
+             SET `next_id` = `next_id` + 4096 WHERE `id` = 0 AND `next_id` <= {}; COMMIT",
+            u64::MAX - NUM_IDS.get()
+        ),
+    ];
+
+    let mut previous_end: Option<JobId> = None;
+    for _ in 0..2 {
+        let range = storage
+            .reserve_job_id_range(NUM_IDS, TEST_LOCK_WAIT_TIMEOUT)
+            .await?;
+        if let Some(previous_end) = previous_end {
+            assert_eq!(range.first(), previous_end);
+        }
+        previous_end = Some(range.end());
+
+        let connection = wait_for_reservation_end(&proxy).await;
+        assert_eq!(
+            reservation_queries(&connection),
+            expected_queries,
+            "a reservation should take two round trips, both text queries, on a cold connection \
+             as on a warm one"
+        );
+        assert!(
+            !connection.is_closed(),
+            "a committed reservation should return its connection to the pool"
+        );
+    }
+
+    drop((storage, proxy));
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn an_advance_beyond_the_largest_job_id_is_corruption_that_writes_nothing_and_is_fatal()
+-> anyhow::Result<()> {
+    const OVERFLOWING_COUNTER: u64 = u64::MAX - 1;
+    const RANGE_SIZE: u64 = 1024;
+
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let pool = create_raw_pool(&config).await;
+    let proxy = DbProxy::start(&config).await;
+    let storage = MariaDbStorageConnector::connect(&proxy.config(&config)).await?;
+    set_job_id_counter(&pool, OVERFLOWING_COUNTER).await?;
+
+    let result = storage
+        .reserve_job_id_range(
+            NonZeroU64::new(2).expect("2 is not zero"),
+            TEST_LOCK_WAIT_TIMEOUT,
+        )
+        .await;
+    assert!(
+        matches!(
+            &result,
+            Err(DbError::CorruptedDbState(message))
+                if message == &format!(
+                    "the 2 job IDs from `{OVERFLOWING_COUNTER}` end beyond the largest job ID"
+                )
+        ),
+        "a reservation beyond the largest job ID gave {result:?}"
+    );
+    assert_eq!(read_job_id_counter(&pool).await?, OVERFLOWING_COUNTER);
+    let connection = wait_for_reservation_end(&proxy).await;
+    assert_eq!(reservation_queries(&connection).len(), 2);
+    assert!(
+        connection.is_closed(),
+        "a reservation that found a corrupted counter should close its connection although its \
+         `COMMIT` succeeded"
+    );
+
+    let range = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?;
+    assert_eq!(
+        (range.first().get(), range.end().get()),
+        (OVERFLOWING_COUNTER, u64::MAX)
+    );
+    assert_eq!(read_job_id_counter(&pool).await?, u64::MAX);
+    pool.close().await;
+    drop((storage, proxy));
+    isolated_test_db.drop_database().await;
+
+    let env = TestEnv::start_with_job_id_allocator(JobIdAllocatorConfig::new(
+        RANGE_SIZE,
+        1,
+        TEST_LOCK_WAIT_TIMEOUT,
+    )?)
+    .await;
+    let parent_id = env.start_root(&JobShape::ONE_TASK).await;
+    set_job_id_counter(&env.pool, OVERFLOWING_COUNTER).await?;
+    let task_instance_id = env.create_instance(parent_id, TaskId::Index(0)).await;
+    let result = env
+        .task_success(
+            parent_id,
+            0,
+            task_instance_id,
+            b"parent",
+            vec![JobShape::ONE_TASK.child(); usize::try_from(RANGE_SIZE)?],
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "a round whose ID allocation needs a range beyond the largest job ID gave {result:?}"
+    );
+    assert!(
+        env.is_fatal(),
+        "a reservation beyond the largest job ID should shut the service down"
+    );
+    assert_eq!(read_job_id_counter(&env.pool).await?, OVERFLOWING_COUNTER);
+    assert_eq!(env.row_state(parent_id).await, JobState::Running);
+    assert_eq!(env.children_of(parent_id).await, Vec::<JobId>::new());
+    env.finish().await;
+    Ok(())
+}
+
+/// Waits until the latest reservation through `proxy` has ended on its connection: until the pool
+/// has taken the connection back or the connection is closed.
+///
+/// # Returns
+///
+/// The record of the reservation's connection.
+///
+/// # Panics
+///
+/// Panics if no reservation reached the proxy, or if the reservation doesn't end within
+/// [`HOOK_TIMEOUT`].
+async fn wait_for_reservation_end(proxy: &DbProxy) -> ConnectionRecord {
+    tokio::time::timeout(HOOK_TIMEOUT, async {
+        loop {
+            let connection = latest_reservation_connection(proxy);
+            let advance = connection
+                .commands
+                .iter()
+                .rposition(|command| {
+                    command
+                        .query
+                        .as_deref()
+                        .is_some_and(|query| query.starts_with(COUNTER_ADVANCE_PREFIX))
+                })
+                .expect("the reservation's connection should hold its counter advance");
+            let is_released = connection.commands[advance..]
+                .iter()
+                .any(|command| command.kind == CommandKind::Ping);
+            if is_released || connection.is_closed() {
+                return connection;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reservation should end on its connection within the timeout")
+}
+
+/// # Returns
+///
+/// The record of the connection on which the latest reservation through `proxy` advanced the job ID
+/// counter.
+///
+/// # Panics
+///
+/// Panics if no reservation reached the proxy.
+fn latest_reservation_connection(proxy: &DbProxy) -> ConnectionRecord {
+    proxy
+        .connections()
+        .into_iter()
+        .filter_map(|connection| {
+            let sequence = connection
+                .commands
+                .iter()
+                .filter(|command| {
+                    command
+                        .query
+                        .as_deref()
+                        .is_some_and(|query| query.starts_with(COUNTER_ADVANCE_PREFIX))
+                })
+                .map(|command| command.sequence)
+                .max()?;
+            Some((sequence, connection))
+        })
+        .max_by_key(|(sequence, _)| *sequence)
+        .map(|(_, connection)| connection)
+        .expect("a reservation should have reached the proxy")
+}
+
+/// # Returns
+///
+/// The commands of the latest reservation on `connection`, from its open to its counter advance, as
+/// their SQL texts, or `"<kind>"` for a command that isn't a text query. A prepared statement shows
+/// as its preparation and its execution.
+///
+/// # Panics
+///
+/// Panics if `connection` holds no reservation.
+fn reservation_queries(connection: &ConnectionRecord) -> Vec<String> {
+    let advance = connection
+        .commands
+        .iter()
+        .rposition(|command| {
+            command
+                .query
+                .as_deref()
+                .is_some_and(|query| query.starts_with(COUNTER_ADVANCE_PREFIX))
+        })
+        .expect("the connection should hold a counter advance");
+    let open = connection.commands[..advance]
+        .iter()
+        .rposition(|command| {
+            command
+                .query
+                .as_deref()
+                .is_some_and(|query| query.starts_with(ROUND_OPEN_PREFIX))
+        })
+        .expect("the connection should hold the reservation's open");
+    connection.commands[open..=advance]
+        .iter()
+        .filter(|command| command.is_round_trip())
+        .map(|command| {
+            command
+                .query
+                .clone()
+                .unwrap_or_else(|| format!("<{:?}>", command.kind))
+        })
+        .collect()
+}
+
+/// Sets the job ID counter to `next_id`.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::Query::execute`]'s errors.
+async fn set_job_id_counter(pool: &MySqlPool, next_id: u64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE `job_id_allocator` SET `next_id` = ? WHERE `id` = 0;")
+        .bind(next_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// # Returns
+///
+/// The job ID counter on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
+async fn read_job_id_counter(pool: &MySqlPool) -> anyhow::Result<u64> {
+    Ok(
+        sqlx::query_scalar("SELECT `next_id` FROM `job_id_allocator` WHERE `id` = 0;")
+            .fetch_one(pool)
+            .await?,
+    )
 }

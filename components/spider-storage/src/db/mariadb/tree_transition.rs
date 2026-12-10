@@ -130,9 +130,7 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`ManualTransaction::begin`]'s errors.
-    /// * [`BatchResults::next`](crate::db::mariadb::batch::BatchResults::next)'s errors.
-    /// * [`Self::check_fence_read`]'s errors.
+    /// * [`Self::begin_fenced_transaction`]'s errors.
     pub(super) async fn open_bound_tree_transition(
         &self,
         bound: BoundTreeTransition,
@@ -140,12 +138,7 @@ impl MariaDbStorageConnector {
         let write = match bound.write {
             BoundWrite::SingleRowUpdate(statement) => OpenWrite::SingleRowUpdate(statement),
             BoundWrite::Transaction(write) => {
-                let (transaction, ()) = ManualTransaction::begin(
-                    &self.pool,
-                    &Batch::new(vec![self.fence_read_statement()]),
-                    |results| self.check_fence_read(results.next()?),
-                )
-                .await?;
+                let transaction = self.begin_fenced_transaction().await?;
                 OpenWrite::Transaction { transaction, write }
             }
         };

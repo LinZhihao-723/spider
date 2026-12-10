@@ -1,6 +1,7 @@
 //! How many database round trips a child-set round and a job submission take before they publish
-//! and in all, and how long a child-set round takes to publish and to reply, on `MariaDB`, counted
-//! and delayed by a proxy between the runtime and the database.
+//! and in all, also when a round's job ID allocation waits for a reservation, and how long a
+//! child-set round takes to publish and to reply, on `MariaDB`, counted and delayed by a proxy
+//! between the runtime and the database.
 
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use spider_storage::db::DbError;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::ResourceGroupManagement;
 use spider_storage::state::JobCreationConfig;
+use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::StorageServerError;
 use spider_storage::state::SubmittedJob;
 use spider_storage::task_instance_pool::TaskInstancePoolConfig;
@@ -58,6 +60,9 @@ const COUNTED_RESPONSE_DELAY: Duration = Duration::from_millis(50);
 
 /// The shortest round trip in a latency measurement.
 const ROUND_TRIP: Duration = ONE_WAY_DELAY.saturating_mul(2);
+
+/// The start of the batch of a job ID reservation that reads and advances the job ID counter.
+const COUNTER_ADVANCE_PREFIX: &str = "SELECT `next_id` FROM `job_id_allocator`";
 
 /// The round trips of one submission and its result.
 struct SubmissionRoundTrips {
@@ -137,6 +142,7 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
         ));
         reached(&receive_pause, 1).await;
         wait_until_quiet(proxy).await;
+        let start = proxy.next_command_sequence();
         proxy.hold_responses();
         receive_pause.release();
         reached(&publication_pause, 1).await;
@@ -149,7 +155,7 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
         assert_eq!(child_ids.len(), num_children);
         env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks_of(&child_ids))
             .await;
-        wait_until_sent(proxy).await;
+        wait_until_sent(proxy, start).await;
         let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
         assert!(
             matches!(open.as_slice(), [command] if !command.is_answered()),
@@ -174,7 +180,7 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
         );
 
         proxy.release_responses();
-        wait_until_answered(proxy).await;
+        wait_until_answered(proxy, start).await;
         assert_eq!(
             proxy.commands_since_query(ROUND_OPEN_PREFIX).len(),
             1,
@@ -265,6 +271,105 @@ async fn a_child_set_round_publishes_without_waiting_for_a_round_trip_and_replie
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
+async fn a_child_set_round_that_needs_a_reservation_publishes_after_its_two_round_trips()
+-> anyhow::Result<()> {
+    const RANGE_SIZE: u64 = 1024;
+    const NUM_CHILDREN: usize = 2;
+
+    let env = TestEnv::start_with_config(TestRuntimeConfig {
+        job_id_allocator: JobIdAllocatorConfig::new(RANGE_SIZE, 1, HOOK_TIMEOUT)?,
+        ..quiet_config(true)
+    })
+    .await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    let filler_id = env.start_root(&JobShape::ONE_TASK).await;
+    let root_id = env.start_root(&JobShape::ONE_TASK).await;
+    let num_filler_children = usize::try_from(RANGE_SIZE)? - 3;
+    let filler_children = env
+        .register_children(
+            filler_id,
+            b"filler",
+            &vec![JobShape::ONE_TASK; num_filler_children],
+        )
+        .await;
+    assert_eq!(filler_children.len(), num_filler_children);
+    let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
+    let receive_pause = env.pause(HookPoint::CommitterBeforeReceive, HookFilter::job(root_id));
+    warm_up_pool(&env, proxy).await;
+    let publication_pause = env.pause(
+        HookPoint::CommitterRoundAfterEarlyPublication,
+        HookFilter::job(root_id),
+    );
+
+    let registration = tokio::spawn(env.task_success(
+        root_id,
+        0,
+        task_instance_id,
+        &value(0x10, 0),
+        vec![JobShape::ONE_TASK.child(); NUM_CHILDREN],
+    ));
+    reached(&receive_pause, 1).await;
+    wait_until_quiet(proxy).await;
+    let start = proxy.next_command_sequence();
+    proxy.hold_responses();
+    receive_pause.release();
+    wait_for_round_trip_since(proxy, start).await;
+    tokio::time::sleep(COUNTED_RESPONSE_DELAY).await;
+    assert_eq!(
+        callers_round_trips(proxy, start, false),
+        [fence_only_open(&env)],
+        "while its reservation's open is unanswered, the round should send nothing else"
+    );
+    assert_eq!(
+        publication_pause.hits(),
+        0,
+        "the round should not publish before its reservation"
+    );
+
+    proxy.set_delays(Duration::ZERO, COUNTED_RESPONSE_DELAY);
+    proxy.release_responses();
+    reached(&publication_pause, 1).await;
+    let answered_before_publication = callers_round_trips(proxy, start, true);
+    publication_pause.release();
+    assert_eq!(join(registration).await?, JobState::BlockingOnChildren);
+    proxy.set_delays(Duration::ZERO, Duration::ZERO);
+    wait_until_quiet(proxy).await;
+
+    assert!(
+        matches!(
+            answered_before_publication.as_slice(),
+            [open, advance] if *open == fence_only_open(&env)
+                && advance.starts_with(COUNTER_ADVANCE_PREFIX)
+        ),
+        "the round should publish after its reservation's two round trips, its open and its \
+         counter advance, got {answered_before_publication:?}"
+    );
+    let all_round_trips = callers_round_trips(proxy, start, false);
+    assert_eq!(
+        all_round_trips.len(),
+        2 + expected_round_trips(NUM_CHILDREN),
+        "the round should take its reservation's two round trips and its own, got \
+         {all_round_trips:?}"
+    );
+    let child_ids = env.children_of(root_id).await;
+    assert_eq!(child_ids.len(), NUM_CHILDREN);
+    assert!(
+        child_ids.iter().all(|child_id| filler_children
+            .iter()
+            .chain([&filler_id, &root_id])
+            .all(|job_id| child_id.get() > job_id.get())),
+        "the round's children {child_ids:?} should come after every earlier job"
+    );
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
 async fn a_child_set_round_without_early_publication_takes_the_same_round_trips()
 -> anyhow::Result<()> {
     for num_children in [1, 607] {
@@ -318,6 +423,7 @@ async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -
         HookFilter::default(),
     );
     wait_until_quiet(proxy).await;
+    let start = proxy.next_command_sequence();
     proxy.hold_responses();
     let num_answered_round_trips = proxy.num_answered_round_trips();
 
@@ -335,7 +441,7 @@ async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -
         num_answered_round_trips,
         "the first attempt should publish its job before any round trip is answered"
     );
-    wait_until_sent(proxy).await;
+    wait_until_sent(proxy, start).await;
     let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
     assert!(
         matches!(open.as_slice(), [command] if !command.is_answered()),
@@ -350,7 +456,7 @@ async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -
     assert_eq!(before_insert.hits(), 0);
 
     proxy.release_responses();
-    wait_until_answered(proxy).await;
+    wait_until_answered(proxy, start).await;
     assert_eq!(
         proxy.commands_since_query(ROUND_OPEN_PREFIX).len(),
         1,
@@ -518,7 +624,7 @@ async fn measure_submission(
 ) -> SubmissionRoundTrips {
     let proxy = env.db_proxy.as_ref().expect("the env should have a proxy");
     wait_until_quiet(proxy).await;
-    let start = next_command_sequence(proxy);
+    let start = proxy.next_command_sequence();
     let publication_pause = env.pause(
         HookPoint::CommitterCreateRootAfterEarlyPublication,
         HookFilter::default(),
@@ -555,19 +661,6 @@ async fn wait_until_finished<OutputType>(handle: &tokio::task::JoinHandle<Output
 
 /// # Returns
 ///
-/// The sequence that the next command that `proxy` reads gets, at least.
-fn next_command_sequence(proxy: &DbProxy) -> u64 {
-    proxy
-        .connections()
-        .iter()
-        .flat_map(|connection| &connection.commands)
-        .map(|command| command.sequence + 1)
-        .max()
-        .unwrap_or(0)
-}
-
-/// # Returns
-///
 /// The round trips that a caller of the database took from the command of sequence `start` on, on
 /// every connection of `proxy`, only the answered ones if `answered_only`: every round trip but the
 /// preparation of a statement that its connection had not prepared yet, the setup of a new
@@ -576,17 +669,44 @@ fn num_callers_round_trips(proxy: &DbProxy, start: u64, answered_only: bool) -> 
     proxy
         .connections()
         .iter()
-        .flat_map(|connection| connection.commands.clone())
-        .filter(|command| {
-            command.sequence >= start
-                && command.is_round_trip()
-                && command.kind != CommandKind::StmtPrepare
-                && (!answered_only || command.is_answered())
-                && !command.query.as_deref().is_some_and(|query| {
-                    query == "ROLLBACK" || query.starts_with("SET SESSION wait_timeout")
-                })
-        })
+        .flat_map(|connection| &connection.commands)
+        .filter(|command| is_callers_round_trip(command, start, answered_only))
         .count()
+}
+
+/// # Returns
+///
+/// Whether `command` is a round trip that [`num_callers_round_trips`] counts.
+fn is_callers_round_trip(command: &Command, start: u64, answered_only: bool) -> bool {
+    command.sequence >= start
+        && command.is_round_trip()
+        && command.kind != CommandKind::StmtPrepare
+        && (!answered_only || command.is_answered())
+        && !command.query.as_deref().is_some_and(|query| {
+            query == "ROLLBACK" || query.starts_with("SET SESSION wait_timeout")
+        })
+}
+
+/// # Returns
+///
+/// The round trips that [`num_callers_round_trips`] counts, as the SQL texts of their queries, or
+/// `"<kind>"` for a command that isn't a text query, in the order the proxy read them.
+fn callers_round_trips(proxy: &DbProxy, start: u64, answered_only: bool) -> Vec<String> {
+    let mut commands: Vec<Command> = proxy
+        .connections()
+        .iter()
+        .flat_map(|connection| connection.commands.clone())
+        .filter(|command| is_callers_round_trip(command, start, answered_only))
+        .collect();
+    commands.sort_by_key(|command| command.sequence);
+    commands
+        .into_iter()
+        .map(|command| {
+            command
+                .query
+                .unwrap_or_else(|| format!("<{:?}>", command.kind))
+        })
+        .collect()
 }
 
 /// # Returns
@@ -600,15 +720,23 @@ fn fence_only_open(env: &TestEnv) -> String {
     )
 }
 
-/// Starts a [`TestEnv`] whose runtime reaches the database through a proxy and publishes new jobs
-/// early if `early_publication`. The runtime's pool doesn't check released connections for leaked
-/// transactions, and its task instance pool runs no GC after the first one at its start.
+/// Starts a [`TestEnv`] with [`quiet_config`].
 ///
 /// # Returns
 ///
 /// The started environment.
 async fn start(early_publication: bool) -> TestEnv {
-    TestEnv::start_with_config(TestRuntimeConfig {
+    TestEnv::start_with_config(quiet_config(early_publication)).await
+}
+
+/// # Returns
+///
+/// The configuration of a [`TestEnv`] whose runtime reaches the database through a proxy and
+/// publishes new jobs early if `early_publication`. The runtime's pool doesn't check released
+/// connections for leaked transactions, and its task instance pool runs no GC after the first one
+/// at its start.
+fn quiet_config(early_publication: bool) -> TestRuntimeConfig {
+    TestRuntimeConfig {
         task_instance_pool: TaskInstancePoolConfig {
             gc_interval_sec: QUIET_GC_INTERVAL_SEC,
             ..TaskInstancePoolConfig::default()
@@ -617,8 +745,7 @@ async fn start(early_publication: bool) -> TestEnv {
         disables_leaked_transaction_check: true,
         routes_db_through_proxy: true,
         ..TestRuntimeConfig::default()
-    })
-    .await
+    }
 }
 
 /// Opens at least [`NUM_WARM_CONNECTIONS`] connections in `env`'s pool, through `proxy`, by reading
@@ -715,35 +842,53 @@ fn round_trips_until_commit(commands: &[Command]) -> impl Iterator<Item = &Comma
         .filter(|command| command.is_round_trip())
 }
 
-/// Waits until the proxy has seen the open of a round.
-///
-/// # Panics
-///
-/// Panics if the open doesn't arrive within [`HOOK_TIMEOUT`].
-async fn wait_until_sent(proxy: &DbProxy) {
-    wait_for_open(proxy, |_| true).await;
-}
-
-/// Waits until the server's answer to the open of the last round has reached the runtime.
-///
-/// # Panics
-///
-/// Panics if the answer doesn't arrive within [`HOOK_TIMEOUT`].
-async fn wait_until_answered(proxy: &DbProxy) {
-    wait_for_open(proxy, Command::is_answered).await;
-}
-
-/// Waits until the proxy has seen the open of a round, and `predicate` accepts the last one.
+/// Waits until a caller of the database has sent a round trip through `proxy` from the command of
+/// sequence `start` on.
 ///
 /// # Panics
 ///
 /// Panics if that doesn't happen within [`HOOK_TIMEOUT`].
-async fn wait_for_open(proxy: &DbProxy, predicate: fn(&Command) -> bool) {
+async fn wait_for_round_trip_since(proxy: &DbProxy, start: u64) {
+    tokio::time::timeout(HOOK_TIMEOUT, async {
+        while callers_round_trips(proxy, start, false).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a round trip should reach the proxy within the timeout");
+}
+
+/// Waits until the proxy has seen the open of a round from the command of sequence `start` on.
+///
+/// # Panics
+///
+/// Panics if the open doesn't arrive within [`HOOK_TIMEOUT`].
+async fn wait_until_sent(proxy: &DbProxy, start: u64) {
+    wait_for_open(proxy, start, |_| true).await;
+}
+
+/// Waits until the server's answer to the open of the last round, sent from the command of sequence
+/// `start` on, has reached the runtime.
+///
+/// # Panics
+///
+/// Panics if the answer doesn't arrive within [`HOOK_TIMEOUT`].
+async fn wait_until_answered(proxy: &DbProxy, start: u64) {
+    wait_for_open(proxy, start, Command::is_answered).await;
+}
+
+/// Waits until the proxy has seen the open of a round from the command of sequence `start` on, and
+/// `predicate` accepts the last one.
+///
+/// # Panics
+///
+/// Panics if that doesn't happen within [`HOOK_TIMEOUT`].
+async fn wait_for_open(proxy: &DbProxy, start: u64, predicate: fn(&Command) -> bool) {
     tokio::time::timeout(HOOK_TIMEOUT, async {
         while !proxy
             .commands_since_query(ROUND_OPEN_PREFIX)
             .first()
-            .is_some_and(predicate)
+            .is_some_and(|open| open.sequence >= start && predicate(open))
         {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

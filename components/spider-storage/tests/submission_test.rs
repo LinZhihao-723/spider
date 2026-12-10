@@ -302,17 +302,20 @@ async fn crash_before_a_creation_commits(
         HookPoint::CommitterCreateRootBeforeInsert,
         HookFilter::default(),
     );
-    if let Some(proxy) = env.db_proxy.as_ref() {
+    let start = env.db_proxy.as_ref().map(|proxy| {
+        let start = proxy.next_command_sequence();
         proxy.hold_responses();
-    }
+        start
+    });
 
     let result = env
         .submit_attempt(env.resource_group_id, token, first_attempt)
         .await;
-    if let Some(proxy) = env.db_proxy.as_ref() {
+    if let (Some(proxy), Some(start)) = (env.db_proxy.as_ref(), start) {
         let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
         assert!(
-            open.iter().all(|command| !command.is_answered()),
+            open.iter()
+                .all(|command| command.sequence < start || !command.is_answered()),
             "the creation should crash before its open is answered, got {open:?}"
         );
         assert_eq!(before_insert.hits(), 0);
