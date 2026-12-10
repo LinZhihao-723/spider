@@ -1,7 +1,7 @@
-//! Which error a tree transition's write returns, and what it sends and commits, when a statement
-//! of one of its text batches fails or misses its rows, and how a write with a prepared statement
-//! among its text batches is sent, on `MariaDB` through a proxy that records and cuts the
-//! connector's commands.
+//! Which error a tree transition's write or a submitted root job's creation returns, and what it
+//! sends and commits, when a statement of one of its text batches fails or misses its rows, and how
+//! a write with a prepared statement among its text batches is sent, on `MariaDB` through a proxy
+//! that records and cuts the connector's commands.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -10,12 +10,15 @@ use std::time::Duration;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_storage::db::ChildJobInsertion;
 use spider_storage::db::DbError;
 use spider_storage::db::InternalJobOrchestration;
 use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::JobStateUpdate;
 use spider_storage::db::MariaDbStorageConnector;
+use spider_storage::db::RootJobInsertion;
+use spider_storage::db::SubmissionLookup;
 use spider_storage::db::TreeTransition;
 use sqlx::MySqlPool;
 use tokio::time::Instant;
@@ -34,6 +37,9 @@ const UPDATE_PREFIX: &str = "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = "
 
 /// The start of the SQL text of a child job insertion.
 const CHILD_INSERTION_PREFIX: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `parent_id`";
+
+/// The start of the SQL text of a submitted root job's insertion.
+const ROOT_JOB_INSERTION_PREFIX: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
 
 /// How the parent of a registration round is changed by raw SQL before the round.
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +173,96 @@ impl Fixture {
                 },
                 &[child_id],
             )
+            .await
+    }
+
+    /// Creates the root job `job_id` with `token` in the fixture's resource group, as a first
+    /// attempt if `first_attempt`: opens its creation transaction, unless the creation is a
+    /// deferred first attempt, and finishes it.
+    ///
+    /// # Returns
+    ///
+    /// The result of finishing the creation on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`anyhow::Error`] if the creation of a repeat finds a job for `token`.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
+    /// * [`InternalJobOrchestration::ensure_root_creation_open`]'s errors.
+    async fn create_root_job(
+        &self,
+        job_id: JobId,
+        token: SubmissionToken,
+        first_attempt: bool,
+    ) -> anyhow::Result<Result<(), DbError>> {
+        let (_, _, submission) = submission_with_input(b"root").into_parts();
+        let insertion = RootJobInsertion {
+            job_id,
+            resource_group_id: self.resource_group_id,
+            compressed_job_submission: submission,
+            submission_token: token,
+            first_attempt,
+        };
+        let pending = if first_attempt {
+            self.storage.defer_root_creation(insertion)
+        } else {
+            let SubmissionLookup::Unsubmitted(pending) =
+                self.storage.open_root_creation(insertion).await?
+            else {
+                anyhow::bail!("a new token should find no job");
+            };
+            pending
+        };
+        let open = self.storage.ensure_root_creation_open(pending).await?;
+        Ok(self.storage.finish_root_creation(open).await)
+    }
+
+    /// Inserts a row of `token` for `job_id`, which has no job row, directly, so that a lookup of
+    /// `token` joined with its job finds nothing.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::Pool::acquire`]'s errors.
+    /// * [`sqlx::query::Query::execute`]'s errors.
+    /// * [`sqlx::pool::PoolConnection::close`]'s errors.
+    async fn insert_dangling_token_row(
+        &self,
+        token: SubmissionToken,
+        job_id: JobId,
+    ) -> anyhow::Result<()> {
+        let mut connection = self.pool.acquire().await?;
+        sqlx::query("SET SESSION foreign_key_checks = 0;")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::query("INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (?, ?);")
+            .bind(token.as_bytes().as_slice())
+            .bind(job_id)
+            .execute(&mut *connection)
+            .await?;
+        connection.close().await?;
+        Ok(())
+    }
+
+    /// # Returns
+    ///
+    /// The job of `token`'s row, or `None` if it has none, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::QueryScalar::fetch_optional`]'s errors.
+    async fn token_job(&self, token: SubmissionToken) -> Result<Option<JobId>, sqlx::Error> {
+        sqlx::query_scalar("SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ?;")
+            .bind(token.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
             .await
     }
 
@@ -467,6 +563,107 @@ async fn a_round_with_an_error_message_batches_the_updates_around_its_prepared_u
             expected,
             "the committed row of job {job_id:?}"
         );
+    }
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_creations_colliding_job_row_or_token_fails_at_its_own_insert_and_commits_nothing()
+-> anyhow::Result<()> {
+    let fixture = Fixture::create(4).await?;
+    let existing_id = fixture.running_job().await?;
+
+    for (job_collides, token_collides, first_attempt, expected) in [
+        (true, false, false, "the submitted job's row"),
+        (true, false, true, "the submitted job's row"),
+        (false, true, false, "the submitted job's submission token"),
+        (true, true, false, "the submitted job's row"),
+    ] {
+        let what = format!(
+            "job collides {job_collides}, token collides {token_collides}, first attempt \
+             {first_attempt}"
+        );
+        let job_id = if job_collides {
+            existing_id
+        } else {
+            fixture.reserve_job_id().await?
+        };
+        let token = SubmissionToken::generate();
+        let dangling_id = fixture.reserve_job_id().await?;
+        if token_collides {
+            fixture
+                .insert_dangling_token_row(token, dangling_id)
+                .await?;
+        }
+        let result = fixture
+            .create_root_job(job_id, token, first_attempt)
+            .await?;
+
+        assert!(
+            matches!(
+                &result,
+                Err(DbError::CorruptedDbState(message))
+                    if message.starts_with(&format!("inserting {expected} broke a key"))
+            ),
+            "{what}: the creation should fail at {expected}, got {result:?}"
+        );
+        let round_trips = fixture.last_transaction_round_trips();
+        assert!(
+            matches!(
+                round_trips.as_slice(),
+                [_, close] if close.starts_with(ROOT_JOB_INSERTION_PREFIX)
+                    && close.ends_with("; COMMIT")
+            ),
+            "{what}: the creation should send its inserts and its commit in one batch, got \
+             {round_trips:?}"
+        );
+        let expected_state = if job_collides {
+            Some(JobState::Running)
+        } else {
+            None
+        };
+        assert_eq!(fixture.row_state(job_id).await?, expected_state, "{what}");
+        let expected_token_job = token_collides.then_some(dangling_id);
+        assert_eq!(
+            fixture.token_job(token).await?,
+            expected_token_job,
+            "{what}"
+        );
+    }
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_connection_cut_at_a_creations_close_batch_is_an_sql_error_and_commits_nothing()
+-> anyhow::Result<()> {
+    let fixture = Fixture::create(4).await?;
+    for first_attempt in [false, true] {
+        let job_id = fixture.reserve_job_id().await?;
+        let token = SubmissionToken::generate();
+        fixture
+            .proxy
+            .cut_connection_at_query(ROOT_JOB_INSERTION_PREFIX);
+
+        let result = fixture
+            .create_root_job(job_id, token, first_attempt)
+            .await?;
+
+        assert!(
+            matches!(&result, Err(DbError::Sql(_))),
+            "first attempt {first_attempt}: a connection cut at the close batch should be an SQL \
+             error, got {result:?}"
+        );
+        assert_eq!(fixture.row_state(job_id).await?, None);
+        assert_eq!(fixture.token_job(token).await?, None);
+        fixture
+            .create_root_job(job_id, token, first_attempt)
+            .await??;
+        assert_eq!(fixture.row_state(job_id).await?, Some(JobState::Running));
+        assert_eq!(fixture.token_job(token).await?, Some(job_id));
     }
     fixture.finish().await;
     Ok(())

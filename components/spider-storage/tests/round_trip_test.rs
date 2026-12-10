@@ -73,6 +73,9 @@ const CHILD_INSERTION_PREFIX: &str =
 /// What a `COMMIT` that rides on a text batch adds to the batch's SQL text.
 const RIDING_COMMIT: &str = "; COMMIT";
 
+/// The start of the SQL text of a submitted root job's insertion.
+const ROOT_JOB_INSERTION_PREFIX: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
+
 /// The start of the SQL text of a job state update.
 const UPDATE_PREFIX: &str = "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ";
 
@@ -547,10 +550,9 @@ async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -
     let created = join(submission).await?;
     assert_eq!(created.job_id, job_id);
     assert_eq!(before_insert.hits(), 1);
-    assert_eq!(
-        num_warm_round_trips(&proxy.commands_since_query(ROUND_OPEN_PREFIX)),
-        3,
-        "a first attempt should take its open, its job's insert and its commit"
+    assert_close_batch(
+        &proxy.commands_since_query(ROUND_OPEN_PREFIX),
+        "a first attempt",
     );
     env.audit().await;
     env.finish().await;
@@ -572,15 +574,16 @@ async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_an
 
     let created = measure_submission(&env, resource_group_id, token, true)
         .await
-        .expect_round_trips(Some(0), 3, "a first attempt in a known resource group")?;
+        .expect_round_trips(Some(0), 2, "a first attempt in a known resource group")?;
     measure_submission(&env, resource_group_id, token, false)
         .await
         .expect_round_trips(None, 1, "a repeat of a token whose job is cached")?;
     measure_submission(&env, resource_group_id, SubmissionToken::generate(), false)
         .await
-        .expect_round_trips(Some(1), 3, "a repeat of a new token")?;
-    let repeat_open = proxy
-        .commands_since_query(ROUND_OPEN_PREFIX)
+        .expect_round_trips(Some(1), 2, "a repeat of a new token")?;
+    let repeat = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+    assert_close_batch(&repeat, "a repeat of a new token");
+    let repeat_open = repeat
         .first()
         .and_then(|command| command.query.clone())
         .context("the repeat should have opened its creation")?;
@@ -602,10 +605,10 @@ async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_an
     for (expected_before_publication, expected_total, what) in [
         (
             1,
-            4,
+            3,
             "a first attempt in a resource group that another connector created",
         ),
-        (0, 3, "a first attempt in a resource group found before"),
+        (0, 2, "a first attempt in a resource group found before"),
     ] {
         measure_submission(
             &env,
@@ -677,7 +680,7 @@ async fn a_submission_without_early_publication_takes_the_same_round_trips_in_al
             first_attempt,
         )
         .await
-        .expect_round_trips(None, 3, &format!("first attempt {first_attempt}"))?;
+        .expect_round_trips(None, 2, &format!("first attempt {first_attempt}"))?;
     }
     env.finish().await;
     Ok(())
@@ -786,6 +789,39 @@ fn callers_round_trips(proxy: &DbProxy, start: u64, answered_only: bool) -> Vec<
                 .unwrap_or_else(|| format!("<{:?}>", command.kind))
         })
         .collect()
+}
+
+/// Asserts that `commands`, the commands of the creation transaction of `what` from its open on,
+/// are its open and one text batch of its job's insert, its submission token's statements and its
+/// `COMMIT`, without a prepared statement.
+///
+/// # Panics
+///
+/// Panics if the assertion fails.
+fn assert_close_batch(commands: &[Command], what: &str) {
+    let queries: Vec<&str> = commands
+        .iter()
+        .filter(|command| command.is_round_trip())
+        .map(|command| command.query.as_deref().unwrap_or("<not a text query>"))
+        .collect();
+    assert!(
+        matches!(
+            queries.as_slice(),
+            [open, close] if open.starts_with(ROUND_OPEN_PREFIX)
+                && close.starts_with(ROOT_JOB_INSERTION_PREFIX)
+                && close.contains("; INSERT INTO `job_submission_tokens` ")
+                && close.ends_with(RIDING_COMMIT)
+        ),
+        "{what} should take its open and one text batch of its inserts and its `COMMIT`, got \
+         {queries:?}"
+    );
+    assert!(
+        commands.iter().all(|command| !matches!(
+            command.kind,
+            CommandKind::StmtPrepare | CommandKind::StmtExecute
+        )),
+        "{what} should prepare nothing"
+    );
 }
 
 /// # Returns

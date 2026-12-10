@@ -199,7 +199,11 @@ async fn a_root_creation_in_a_known_resource_group_whose_row_is_gone_is_corrupti
         let open = storage.ensure_root_creation_open(pending).await?;
         let result = storage.finish_root_creation(open).await;
         assert!(
-            matches!(result, Err(DbError::CorruptedDbState(_))),
+            matches!(
+                &result,
+                Err(DbError::CorruptedDbState(message))
+                    if message.starts_with("inserting the submitted job's row broke a key")
+            ),
             "{what}: a root job inserted into a deleted resource group should break an invariant, \
              got {result:?}"
         );
