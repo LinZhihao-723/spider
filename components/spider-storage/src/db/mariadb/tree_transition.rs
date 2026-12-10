@@ -5,6 +5,7 @@ use spider_core::types::io::SerializedTaskOutputs;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
 use sqlx::QueryBuilder;
+use sqlx::mysql::MySqlQueryResult;
 
 use crate::db::ChildJobInsertion;
 use crate::db::DbError;
@@ -15,6 +16,7 @@ use crate::db::mariadb::SELECT_MAX_ALLOWED_PACKET_QUERY;
 use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::BatchPlanItem;
 use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::batch_budget;
 use crate::db::mariadb::batch::plan_batches;
 use crate::db::mariadb::fence::FencePredicate;
@@ -25,6 +27,7 @@ use crate::db::mariadb::mysql_error::is_payload_rejection;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
 
 /// A tree transition checked against the database's payload limits and cut into the statements that
 /// write it.
@@ -271,18 +274,22 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::query::Query::execute`]'s errors.
+    /// * [`watch_command`]'s errors.
     async fn execute_fenced_update_statement(
         &self,
         connection: &mut MySqlConnection,
         statement: &UpdateStatement,
     ) -> Result<u64, DbError> {
-        Ok(self
-            .build_single_row_update_query(statement)
-            .build()
-            .execute(connection)
-            .await?
-            .rows_affected())
+        let mut query_builder = self.build_single_row_update_query(statement);
+        let done = watch_command(
+            "single_row_update",
+            statement.kind(),
+            None,
+            query_builder.build().execute(connection),
+            |done: &MySqlQueryResult| Some(done.rows_affected()),
+        )
+        .await?;
+        Ok(done.rows_affected())
     }
 
     /// Builds `statement` as an autocommit statement that requires that the fence row holds this
@@ -503,7 +510,7 @@ impl UpdateStatement {
         if self.error_message.is_some() {
             return None;
         }
-        let mut statement = Statement::new(UPDATE_PREFIX).job_state(self.to);
+        let mut statement = Statement::new(StatementKind::Update, UPDATE_PREFIX).job_state(self.to);
         if self.to.is_terminal() {
             statement = statement.sql(ENDED_AT_ASSIGNMENT);
         }
@@ -515,6 +522,20 @@ impl UpdateStatement {
             statement = statement.id(*job_id);
         }
         Some(statement.sql(") AND `state` = ").job_state(self.from))
+    }
+
+    /// # Returns
+    ///
+    /// The statement's kind: an update of an error message if it carries one, or else an update of
+    /// outputs if it carries them, or else a plain update.
+    const fn kind(&self) -> StatementKind {
+        if self.error_message.is_some() {
+            return StatementKind::UpdateErrorMessage;
+        }
+        match self.rows {
+            UpdateRows::WithOutputs(_) => StatementKind::UpdateOutputs,
+            UpdateRows::WithoutOutputs(_) => StatementKind::Update,
+        }
     }
 
     /// Checks that `matched_rows`, the number of rows that the statement matched, covers every one
@@ -781,6 +802,16 @@ impl<'write_lifetime> TransactionStatement<'write_lifetime> {
         }
     }
 
+    /// # Returns
+    ///
+    /// The statement's kind.
+    const fn kind(self) -> StatementKind {
+        match self {
+            Self::Update(statement) => statement.kind(),
+            Self::Insert(_) => StatementKind::InsertChildren,
+        }
+    }
+
     /// Runs the statement as a prepared statement in `transaction` and checks that it wrote every
     /// one of its rows.
     ///
@@ -797,7 +828,7 @@ impl<'write_lifetime> TransactionStatement<'write_lifetime> {
     /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
     async fn execute(self, transaction: &mut ManualTransaction) -> Result<(), DbError> {
         let num_written_rows = transaction
-            .execute_prepared(self.build_query().build())
+            .execute_prepared(self.kind(), self.build_query().build())
             .await?
             .rows_affected();
         match self {

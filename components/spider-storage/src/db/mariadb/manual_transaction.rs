@@ -17,9 +17,11 @@ use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::BatchError;
 use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::batch::StreamOutcome;
 use crate::db::mariadb::batch::render;
+use crate::db::mariadb::slow_command::CommandWatch;
 
 /// The owner of a pooled connection inside a transaction that it began itself.
 ///
@@ -28,7 +30,8 @@ use crate::db::mariadb::batch::render;
 /// error, a cancelled command or a drop, it closes the connection, so that the server rolls the
 /// transaction back. A command that failed or whose future was dropped before its results were
 /// drained poisons the guard: every later command fails with [`BatchError::Poisoned`] without being
-/// sent.
+/// sent. A command that takes long is logged by its statements' kinds and sizes, never by its SQL
+/// text.
 pub(super) struct ManualTransaction {
     connection: Option<PoolConnection<MySql>>,
     in_flight: bool,
@@ -67,10 +70,12 @@ impl ManualTransaction {
             connection: Some(connection),
             in_flight: false,
         };
-        let begin = Statement::new("BEGIN");
-        let sql = render(iter::once(&begin).chain(batch.statements()));
+        let begin = Statement::new(StatementKind::Begin, "BEGIN");
         let output = transaction
-            .send(&sql)
+            .send(
+                "transaction.begin",
+                iter::once(&begin).chain(batch.statements()).collect(),
+            )
             .await?
             .read(1, batch.statements().len(), 0, read)?;
         Ok((transaction, output))
@@ -99,13 +104,12 @@ impl ManualTransaction {
         batch: &Batch,
         read: impl FnOnce(&mut BatchResults) -> Result<Output, ErrorType>,
     ) -> Result<Output, ErrorType> {
-        let sql = render(batch.statements());
-        self.send(&sql)
+        self.send("transaction.run", batch.statements().iter().collect())
             .await?
             .read(0, batch.statements().len(), 0, read)
     }
 
-    /// Runs a prepared statement inside the transaction.
+    /// Runs `query`, a prepared statement of `kind`, inside the transaction.
     ///
     /// # Returns
     ///
@@ -119,10 +123,13 @@ impl ManualTransaction {
     /// * [`Query::execute`]'s errors.
     pub(super) async fn execute_prepared(
         &mut self,
+        kind: StatementKind,
         query: Query<'_, MySql, MySqlArguments>,
     ) -> Result<MySqlQueryResult, BatchError> {
         let connection = self.start_command()?;
+        let mut watch = CommandWatch::start("transaction.execute_prepared", vec![kind], None);
         let result = query.execute(&mut **connection).await?;
+        watch.record_rows_affected(result.rows_affected());
         self.in_flight = false;
         Ok(result)
     }
@@ -152,9 +159,14 @@ impl ManualTransaction {
         read: impl FnOnce(&mut BatchResults) -> Result<Output, ErrorType>,
     ) -> Result<Output, ErrorType> {
         let statements = batch.map_or(&[][..], Batch::statements);
-        let commit = Statement::new("COMMIT");
-        let sql = render(statements.iter().chain(iter::once(&commit)));
-        let output = self.send(&sql).await?.read(0, statements.len(), 1, read)?;
+        let commit = Statement::new(StatementKind::Commit, "COMMIT");
+        let output = self
+            .send(
+                "transaction.commit",
+                statements.iter().chain(iter::once(&commit)).collect(),
+            )
+            .await?
+            .read(0, statements.len(), 1, read)?;
         self.release();
         Ok(output)
     }
@@ -172,8 +184,8 @@ impl ManualTransaction {
     /// Rolls the transaction back, then returns the connection to the pool; closes the connection
     /// instead if the rollback fails.
     async fn roll_back(mut self) {
-        let rollback = Statement::new("ROLLBACK");
-        let result = match self.send(rollback.as_str()).await {
+        let rollback = Statement::new(StatementKind::Rollback, "ROLLBACK");
+        let result = match self.send("transaction.roll_back", vec![&rollback]).await {
             Ok(outcome) => outcome.read(0, 0, 1, |_| Ok::<(), BatchError>(())),
             Err(e) => Err(e),
         };
@@ -187,7 +199,8 @@ impl ManualTransaction {
         self.release();
     }
 
-    /// Sends the text query `sql` and drains its result stream until the stream ends.
+    /// Sends `statements` as one text query, the command labelled `command`, and drains its result
+    /// stream until the stream ends.
     ///
     /// # Returns
     ///
@@ -199,9 +212,22 @@ impl ManualTransaction {
     /// ## Forwarded from calls
     ///
     /// * [`Self::start_command`]'s errors.
-    async fn send(&mut self, sql: &str) -> Result<StreamOutcome, BatchError> {
+    async fn send(
+        &mut self,
+        command: &'static str,
+        statements: Vec<&Statement>,
+    ) -> Result<StreamOutcome, BatchError> {
         let connection = self.start_command()?;
-        let mut stream = sqlx::raw_sql(sql).fetch_many(&mut **connection);
+        let sql = render(statements.iter().copied());
+        let mut watch = CommandWatch::start(
+            command,
+            statements
+                .iter()
+                .map(|statement| statement.kind())
+                .collect(),
+            Some(sql.len()),
+        );
+        let mut stream = sqlx::raw_sql(&sql).fetch_many(&mut **connection);
         let mut results = Vec::new();
         let mut rows = Vec::new();
         let failure = loop {
@@ -216,6 +242,8 @@ impl ManualTransaction {
             }
         };
         drop(stream);
+        watch.record_rows_affected(results.iter().map(StatementResult::rows_affected).sum());
+        drop(watch);
         if failure.is_none() {
             self.in_flight = false;
         }
@@ -284,6 +312,7 @@ mod tests {
     use crate::db::mariadb::batch::BatchError;
     use crate::db::mariadb::batch::BatchResults;
     use crate::db::mariadb::batch::Statement;
+    use crate::db::mariadb::batch::StatementKind;
     use crate::db::num_leaked_transactions;
     use crate::db_proxy_test_infra::CommandKind;
     use crate::db_proxy_test_infra::ConnectionRecord;
@@ -409,7 +438,7 @@ mod tests {
         ///
         /// The statement that reads this connector's fence row and locks it in share mode.
         fn fence_read(&self) -> Statement {
-            Statement::new("SELECT `session_id` FROM `storage_fence` WHERE `id` = ")
+            Statement::test("SELECT `session_id` FROM `storage_fence` WHERE `id` = ")
                 .decimal(self.connector.fence_id)
                 .sql(" LOCK IN SHARE MODE")
         }
@@ -421,8 +450,8 @@ mod tests {
         fn open_batch(&self, marker: u64) -> Batch {
             Batch::new(vec![
                 self.fence_read(),
-                Statement::new("SELECT CONNECTION_ID()"),
-                Statement::new("SELECT ").decimal(marker),
+                Statement::test("SELECT CONNECTION_ID()"),
+                Statement::test("SELECT ").decimal(marker),
             ])
         }
 
@@ -558,7 +587,7 @@ mod tests {
                 return marker;
             }
             let (transaction, _, marker) = self.begin().await;
-            let close = Batch::new(vec![Statement::new("DO 0")]);
+            let close = Batch::new(vec![Statement::test("DO 0")]);
             let result = within_step_timeout(transaction.commit(Some(&close), failing_read)).await;
             assert!(matches!(result, Err(ReaderError::Check)), "{result:?}");
             marker
@@ -575,7 +604,7 @@ mod tests {
         ///
         /// Panics if the guard doesn't return the statement's error.
         async fn exit_with_a_statement_error(&self, in_commit: bool) -> u64 {
-            let failing = Statement::new("SELECT * FROM `no_such_table`");
+            let failing = Statement::test("SELECT * FROM `no_such_table`");
             if !in_commit {
                 let marker = new_marker();
                 let mut batch = self.open_batch(marker).statements().to_vec();
@@ -590,7 +619,7 @@ mod tests {
                 return marker;
             }
             let (transaction, _, marker) = self.begin().await;
-            let close = Batch::new(vec![Statement::new("DO 0"), failing]);
+            let close = Batch::new(vec![Statement::test("DO 0"), failing]);
             let result =
                 within_step_timeout(transaction.commit(Some(&close), read_statements(2))).await;
             assert!(is_mysql_error(&result, 1146), "{:?}", result.err());
@@ -621,7 +650,7 @@ mod tests {
             let (mut transaction, _, marker) = self.begin().await;
             transaction
                 .run(
-                    &Batch::new(vec![Statement::new(
+                    &Batch::new(vec![Statement::test(
                         "SET SESSION innodb_lock_wait_timeout = 1",
                     )]),
                     read_statements(1),
@@ -629,6 +658,7 @@ mod tests {
                 .await?;
             let result = within_step_timeout(
                 transaction.execute_prepared(
+                    StatementKind::Test,
                     sqlx::query(
                         "INSERT INTO `jobs` (`id`, `resource_group_id`, \
                          `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) \
@@ -656,9 +686,9 @@ mod tests {
             match poison {
                 Poison::CancelledRun => {
                     let batch = Batch::new(vec![
-                        Statement::new("SELECT 1"),
-                        Statement::new("SELECT SLEEP(2)"),
-                        Statement::new("DO 0"),
+                        Statement::test("SELECT 1"),
+                        Statement::test("SELECT SLEEP(2)"),
+                        Statement::test("DO 0"),
                     ]);
                     let run = transaction
                         .run(&batch, |_: &mut BatchResults| -> Result<(), BatchError> {
@@ -671,7 +701,8 @@ mod tests {
                     );
                 }
                 Poison::CancelledPreparedStatement => {
-                    let execute = transaction.execute_prepared(sqlx::query("SELECT SLEEP(2)"));
+                    let execute = transaction
+                        .execute_prepared(StatementKind::Test, sqlx::query("SELECT SLEEP(2)"));
                     assert!(
                         tokio::time::timeout(Duration::from_millis(500), execute)
                             .await
@@ -681,7 +712,7 @@ mod tests {
                 Poison::FailedRun => {
                     let result = transaction
                         .run(
-                            &Batch::new(vec![Statement::new("SELECT * FROM `no_such_table`")]),
+                            &Batch::new(vec![Statement::test("SELECT * FROM `no_such_table`")]),
                             |results: &mut BatchResults| -> Result<(), BatchError> {
                                 results.next()?;
                                 Ok(())
@@ -693,6 +724,7 @@ mod tests {
                 Poison::FailedPreparedStatement => {
                     let result = transaction
                         .execute_prepared(
+                            StatementKind::Test,
                             sqlx::query(
                                 "INSERT INTO `storage_fence` (`id`, `session_id`) VALUES (?, 0)",
                             )
@@ -717,7 +749,7 @@ mod tests {
         async fn exit_by_dropping_the_owning_future(&self) -> u64 {
             let marker = new_marker();
             let batch = self.open_batch(marker);
-            let sleep = Batch::new(vec![Statement::new("SELECT SLEEP(3)")]);
+            let sleep = Batch::new(vec![Statement::test("SELECT SLEEP(3)")]);
             let owner = async {
                 let (mut transaction, ()) =
                     ManualTransaction::begin(&self.pool, &batch, read_statements(3)).await?;
@@ -798,8 +830,8 @@ mod tests {
             let num_rows = transaction
                 .run(
                     &Batch::new(vec![
-                        Statement::new("SELECT 1 UNION ALL SELECT 2"),
-                        Statement::new("DO 0"),
+                        Statement::test("SELECT 1 UNION ALL SELECT 2"),
+                        Statement::test("DO 0"),
                     ]),
                     |results: &mut BatchResults| -> Result<usize, BatchError> {
                         let num_rows = results.next()?.into_rows().len();
@@ -814,6 +846,7 @@ mod tests {
             let before_insert = test_db.proxy.num_round_trips();
             transaction
                 .execute_prepared(
+                    StatementKind::Test,
                     sqlx::query(
                         "INSERT INTO `jobs` (`id`, `resource_group_id`, \
                          `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) \
@@ -826,19 +859,17 @@ mod tests {
                 )
                 .await?;
             assert_eq!(test_db.proxy.num_round_trips() - before_insert, 2);
+            let update =
+                || sqlx::query("UPDATE `jobs` SET `num_retries` = 1 WHERE `id` = ?").bind(job_id);
             let before_update = test_db.proxy.num_round_trips();
             let num_updated_rows = transaction
-                .execute_prepared(
-                    sqlx::query("UPDATE `jobs` SET `num_retries` = 1 WHERE `id` = ?").bind(job_id),
-                )
+                .execute_prepared(StatementKind::Test, update())
                 .await?
                 .rows_affected();
             assert_eq!(num_updated_rows, 1);
             let before_second_update = test_db.proxy.num_round_trips();
             transaction
-                .execute_prepared(
-                    sqlx::query("UPDATE `jobs` SET `num_retries` = 1 WHERE `id` = ?").bind(job_id),
-                )
+                .execute_prepared(StatementKind::Test, update())
                 .await?;
             assert_eq!(test_db.proxy.num_round_trips() - before_second_update, 1);
             assert_eq!(before_second_update - before_update, 2);
@@ -846,9 +877,10 @@ mod tests {
             let before_commit = test_db.proxy.num_round_trips();
             let num_matched_rows = within_step_timeout(transaction.commit(
                 Some(&Batch::new(vec![
-                    Statement::new("UPDATE `jobs` SET `num_retries` = 2 WHERE `id` = ")
+                        Statement::test("UPDATE `jobs` SET `num_retries` = 2 WHERE `id` = ",
+                        )
                         .decimal(u64::from(job_id)),
-                ])),
+                    ])),
                 |results: &mut BatchResults| -> Result<u64, BatchError> {
                     Ok(results.next()?.rows_affected())
                 },
@@ -922,7 +954,7 @@ mod tests {
                     }
                     FailingExit::KilledMidBatch => {
                         let (mut transaction, connection_id, marker) = test_db.begin().await;
-                        let sleep = Batch::new(vec![Statement::new("SELECT SLEEP(3)")]);
+                        let sleep = Batch::new(vec![Statement::test("SELECT SLEEP(3)")]);
                         let kill = async {
                             tokio::time::sleep(Duration::from_millis(300)).await;
                             test_db.kill(connection_id).await;
@@ -993,7 +1025,7 @@ mod tests {
                         PoisonedUse::Run => {
                             let result = transaction
                                 .run(
-                                    &Batch::new(vec![Statement::new("DO 0")]),
+                                    &Batch::new(vec![Statement::test("DO 0")]),
                                     |_: &mut BatchResults| -> Result<(), BatchError> { Ok(()) },
                                 )
                                 .await;
@@ -1001,7 +1033,9 @@ mod tests {
                             drop(transaction);
                         }
                         PoisonedUse::PreparedStatement => {
-                            let result = transaction.execute_prepared(sqlx::query("DO 0")).await;
+                            let result = transaction
+                                .execute_prepared(StatementKind::Test, sqlx::query("DO 0"))
+                                .await;
                             assert!(matches!(result, Err(BatchError::Poisoned)));
                             drop(transaction);
                         }

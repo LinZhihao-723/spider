@@ -24,6 +24,7 @@ use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::BatchError;
 use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::batch::render;
 use crate::db::mariadb::job_id::counter_advance_batch;
@@ -115,7 +116,7 @@ impl TestDb {
     /// A statement that inserts job `job_id` of this database's resource group with literal
     /// payloads.
     fn insert_job(&self, job_id: JobId) -> Statement {
-        Statement::new(
+        Statement::test(
             "INSERT INTO `jobs` (`id`, `resource_group_id`, `compressed_serialized_task_graph`, \
              `compressed_serialized_job_inputs`) VALUES (",
         )
@@ -129,7 +130,7 @@ impl TestDb {
     ///
     /// A statement that reads this connector's fence row and locks it in share mode.
     fn fence_read(&self) -> Statement {
-        Statement::new("SELECT `session_id` FROM `storage_fence` WHERE `id` = ")
+        Statement::test("SELECT `session_id` FROM `storage_fence` WHERE `id` = ")
             .decimal(self.connector.fence_id)
             .sql(" LOCK IN SHARE MODE")
     }
@@ -263,10 +264,10 @@ async fn a_failing_statement_stops_the_batch_before_its_commit() -> anyhow::Resu
         let (results, failure) = drain(
             &mut connection,
             &[
-                Statement::new("BEGIN"),
+                Statement::test("BEGIN"),
                 test_db.insert_job(job_ids[1]),
                 insert_token(token, job_ids[1]),
-                Statement::new("COMMIT"),
+                Statement::test("COMMIT"),
             ],
         )
         .await;
@@ -280,8 +281,8 @@ async fn a_failing_statement_stops_the_batch_before_its_commit() -> anyhow::Resu
         let (results, failure) = drain(
             &mut connection,
             &[
-                Statement::new("BEGIN"),
-                Statement::new(
+                Statement::test("BEGIN"),
+                Statement::test(
                     "INSERT INTO `jobs` (`id`, `resource_group_id`, \
                      `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) \
                      VALUES (",
@@ -291,7 +292,7 @@ async fn a_failing_statement_stops_the_batch_before_its_commit() -> anyhow::Resu
                 .decimal(u64::MAX)
                 .sql(", X'01', X'02')"),
                 insert_token(rand::random(), job_ids[1]),
-                Statement::new("COMMIT"),
+                Statement::test("COMMIT"),
             ],
         )
         .await;
@@ -415,9 +416,9 @@ async fn a_failed_statement_leaves_the_transaction_open_with_the_earlier_stateme
         let (results, failure) = drain(
             &mut connection,
             &[
-                Statement::new("BEGIN"),
+                Statement::test("BEGIN"),
                 test_db.fence_read(),
-                Statement::new("SELECT * FROM `no_such_table`"),
+                Statement::test("SELECT * FROM `no_such_table`"),
             ],
         )
         .await;
@@ -518,7 +519,7 @@ async fn hex_literals_store_the_same_bytes_as_binds() -> anyhow::Result<()> {
         let (_, failure) = drain(
             &mut connection,
             &[
-                Statement::new(
+                Statement::test(
                     "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
                      `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) \
                      VALUES (",
@@ -533,7 +534,7 @@ async fn hex_literals_store_the_same_bytes_as_binds() -> anyhow::Result<()> {
                 .sql(", ")
                 .hex(&inputs)
                 .sql(")"),
-                Statement::new("UPDATE `jobs` SET `serialized_job_outputs` = ")
+                Statement::test("UPDATE `jobs` SET `serialized_job_outputs` = ")
                     .hex(&outputs)
                     .sql(" WHERE `id` = ")
                     .id(job_ids[1]),
@@ -723,10 +724,10 @@ async fn a_lenient_token_insert_absorbs_a_duplicate_and_its_read_back_names_the_
             let (results, failure) = drain(
                 &mut connection,
                 &[
-                    Statement::new("BEGIN"),
+                    Statement::test("BEGIN"),
                     lenient_insert_token(token, job_id),
                     read_back_token(token),
-                    Statement::new("COMMIT"),
+                    Statement::test("COMMIT"),
                 ],
             )
             .await;
@@ -946,7 +947,7 @@ async fn open_creation(
         guard_pool,
         &Batch::new(vec![
             test_db.fence_read(),
-            Statement::new("SELECT CAST(@@innodb_snapshot_isolation AS UNSIGNED)"),
+            Statement::test("SELECT CAST(@@innodb_snapshot_isolation AS UNSIGNED)"),
         ]),
         |results: &mut BatchResults| -> Result<bool, BatchError> {
             results.next()?;
@@ -960,7 +961,10 @@ async fn open_creation(
     .await
     .expect("beginning the creation should succeed");
     transaction
-        .execute_prepared(sqlx::query(test_db.insert_job(creating_job).as_str()))
+        .execute_prepared(
+            StatementKind::Test,
+            sqlx::query(test_db.insert_job(creating_job).as_str()),
+        )
         .await
         .expect("inserting the job should succeed");
     (transaction, snapshot_isolation)
@@ -1066,7 +1070,7 @@ async fn commit_creation(
 ///
 /// A statement that inserts the token row of `token` for job `job_id`.
 fn insert_token(token: [u8; 16], job_id: JobId) -> Statement {
-    Statement::new("INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (")
+    Statement::test("INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (")
         .hex(&token)
         .sql(", ")
         .id(job_id)
@@ -1085,7 +1089,7 @@ fn lenient_insert_token(token: [u8; 16], job_id: JobId) -> Statement {
 ///
 /// A statement that reads the job ID of the token row of `token`.
 fn read_back_token(token: [u8; 16]) -> Statement {
-    Statement::new("SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ").hex(&token)
+    Statement::test("SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ").hex(&token)
 }
 
 /// # Returns
@@ -1094,9 +1098,9 @@ fn read_back_token(token: [u8; 16]) -> Statement {
 /// for the counter's lock: [`counter_advance_batch`]'s statements between `BEGIN` and `COMMIT`.
 fn reservation() -> Vec<Statement> {
     let advance = counter_advance_batch(RESERVATION_NUM_IDS, 1);
-    std::iter::once(Statement::new("BEGIN"))
+    std::iter::once(Statement::test("BEGIN"))
         .chain(advance.statements().iter().cloned())
-        .chain(std::iter::once(Statement::new("COMMIT")))
+        .chain(std::iter::once(Statement::test("COMMIT")))
         .collect()
 }
 
@@ -1104,7 +1108,7 @@ fn reservation() -> Vec<Statement> {
 ///
 /// `bytes` as a hexadecimal literal.
 fn hex(bytes: &[u8]) -> String {
-    Statement::new("").hex(bytes).as_str().to_owned()
+    Statement::test("").hex(bytes).as_str().to_owned()
 }
 
 /// Sends `statements` as one batch on `connection` and drains its result stream.

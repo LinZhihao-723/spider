@@ -10,6 +10,7 @@ use spider_core::types::io::TaskOutput;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
 use sqlx::mysql::MySqlArguments;
+use sqlx::mysql::MySqlQueryResult;
 use sqlx::query::Query;
 
 use crate::db::ChildStateCount;
@@ -23,6 +24,7 @@ use crate::db::SubmissionLookup;
 use crate::db::TreeTransition;
 use crate::db::error::ExpectedStates;
 use crate::db::mariadb::MariaDbStorageConnector;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::mysql_error::MYSQL_ER_BAD_NULL_ERROR;
 use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
@@ -32,6 +34,7 @@ use crate::db::mariadb::root_creation::PendingRootCreation;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
 use crate::db::mariadb::tree_transition::BoundTreeTransition;
 use crate::db::mariadb::tree_transition::OpenTreeTransition;
 use crate::db::mariadb::tree_transition::PreparedTreeTransition;
@@ -91,8 +94,7 @@ impl MariaDbStorageConnector {
     /// ## Forwarded from calls
     ///
     /// * [`Self::probe_fence`]'s errors.
-    /// * [`sqlx::query::Query::execute`]'s errors, as [`DbError::Sql`], for any error other than
-    ///   the ones above.
+    /// * [`watch_command`]'s errors, as [`DbError::Sql`], for any error other than the ones above.
     async fn insert_job_with_fence(
         &self,
         connection: &mut MySqlConnection,
@@ -100,11 +102,16 @@ impl MariaDbStorageConnector {
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
     ) -> Result<(), DbError> {
-        match self
-            .fenced_register_query(job_id, resource_group_id, compressed_job_submission)
-            .execute(&mut *connection)
-            .await
-        {
+        let insertion = watch_command(
+            "register_job.insert",
+            StatementKind::InsertJob,
+            None,
+            self.fenced_register_query(job_id, resource_group_id, compressed_job_submission)
+                .execute(&mut *connection),
+            |done: &MySqlQueryResult| Some(done.rows_affected()),
+        )
+        .await;
+        match insertion {
             Ok(_) => Ok(()),
             Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_BAD_NULL_ERROR]) => {
                 self.probe_fence(connection).await?;

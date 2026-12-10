@@ -10,11 +10,13 @@ use crate::db::DbError;
 use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::db::mariadb::mysql_error::is_access_denied;
 use crate::db::mariadb::mysql_error::is_lock_wait_timeout;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
 
 impl MariaDbStorageConnector {
     /// Checks that no newer storage session has fenced the current session off.
@@ -51,7 +53,7 @@ impl MariaDbStorageConnector {
             table = STORAGE_FENCE_TABLE_NAME,
         );
 
-        Statement::new(QUERY_PREFIX)
+        Statement::new(StatementKind::ReadFence, QUERY_PREFIX)
             .decimal(self.fence_id)
             .sql(" LOCK IN SHARE MODE")
     }
@@ -100,7 +102,7 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::query::QueryScalar::fetch_optional`]'s errors.
+    /// * [`watch_command`]'s errors.
     /// * [`Self::ensure_fence_holds`]'s errors.
     pub(super) async fn probe_fence(
         &self,
@@ -111,10 +113,16 @@ impl MariaDbStorageConnector {
             table = STORAGE_FENCE_TABLE_NAME,
         );
 
-        let fence_session_id = sqlx::query_scalar::<_, SessionId>(QUERY)
-            .bind(self.fence_id)
-            .fetch_optional(connection)
-            .await?;
+        let fence_session_id = watch_command(
+            "fence.probe",
+            StatementKind::ProbeFence,
+            None,
+            sqlx::query_scalar::<_, SessionId>(QUERY)
+                .bind(self.fence_id)
+                .fetch_optional(connection),
+            |_| None,
+        )
+        .await?;
         self.ensure_fence_holds(fence_session_id)
     }
 

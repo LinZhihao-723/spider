@@ -13,9 +13,11 @@ use crate::db::DbError;
 use crate::db::ResourceGroupManagement;
 use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::run_read_committed_tx;
 use crate::db::mariadb::schema::RESOURCE_GROUPS_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
 
 /// The IDs of resource groups that exist in the database, shared by a connector's clones.
 ///
@@ -63,7 +65,7 @@ impl KnownResourceGroups {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::raw_sql::RawSql::fetch_all`]'s errors.
+    /// * [`watch_command`]'s errors.
     pub(super) async fn ensure_exists(
         &self,
         pool: &MySqlPool,
@@ -75,8 +77,16 @@ impl KnownResourceGroups {
         if self.ids.contains(&resource_group_id) {
             return Ok(());
         }
-        let statement = Statement::new(QUERY_PREFIX).id(resource_group_id);
-        let rows = sqlx::raw_sql(statement.as_str()).fetch_all(pool).await?;
+        let statement =
+            Statement::new(StatementKind::ReadResourceGroup, QUERY_PREFIX).id(resource_group_id);
+        let rows = watch_command(
+            "resource_group.read",
+            statement.kind(),
+            Some(statement.len()),
+            sqlx::raw_sql(statement.as_str()).fetch_all(pool),
+            |_| None,
+        )
+        .await?;
         if rows.is_empty() {
             return Err(DbError::ResourceGroupNotFound(resource_group_id));
         }

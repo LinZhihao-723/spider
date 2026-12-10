@@ -14,6 +14,7 @@ use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
@@ -80,8 +81,11 @@ impl MariaDbStorageConnector {
         let mut statements = vec![self.fence_read_statement()];
         if !insertion.first_attempt {
             statements.push(
-                Statement::new(SELECT_SUBMITTED_JOB_QUERY_PREFIX)
-                    .hex(insertion.submission_token.as_bytes()),
+                Statement::new(
+                    StatementKind::ReadSubmittedJob,
+                    SELECT_SUBMITTED_JOB_QUERY_PREFIX,
+                )
+                .hex(insertion.submission_token.as_bytes()),
             );
         }
         let (transaction, submitted_job) =
@@ -173,6 +177,7 @@ impl MariaDbStorageConnector {
         } = insertion;
         transaction
             .execute_prepared(
+                StatementKind::InsertJob,
                 sqlx::query(INSERT_JOB_QUERY)
                     .bind(job_id)
                     .bind(resource_group_id)
@@ -215,7 +220,7 @@ fn token_insertion_batch(
     const SELECT_TOKEN_JOB_QUERY_PREFIX: &str =
         formatcp!("SELECT `job_id` FROM `{JOB_SUBMISSION_TOKENS_TABLE_NAME}` WHERE `token` = ");
 
-    let insert = Statement::new(INSERT_TOKEN_QUERY_PREFIX)
+    let insert = Statement::new(StatementKind::InsertToken, INSERT_TOKEN_QUERY_PREFIX)
         .hex(submission_token.as_bytes())
         .sql(", ")
         .id(job_id)
@@ -225,7 +230,8 @@ fn token_insertion_batch(
     }
     Batch::new(vec![
         insert.sql(" ON DUPLICATE KEY UPDATE `token` = `token`"),
-        Statement::new(SELECT_TOKEN_JOB_QUERY_PREFIX).hex(submission_token.as_bytes()),
+        Statement::new(StatementKind::ReadToken, SELECT_TOKEN_JOB_QUERY_PREFIX)
+            .hex(submission_token.as_bytes()),
     ])
 }
 

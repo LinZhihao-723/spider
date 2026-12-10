@@ -15,6 +15,7 @@ use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::schema::JOB_ID_ALLOCATOR_TABLE_NAME;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
@@ -83,8 +84,9 @@ pub(super) fn counter_advance_batch(num_ids: NonZeroU64, lock_wait_sec: u64) -> 
         formatcp!(" WHERE `id` = {JOB_ID_COUNTER_ROW_ID} AND `next_id` <= ");
 
     Batch::new(vec![
-        Statement::new(SELECT_COUNTER_QUERY_PREFIX).decimal(lock_wait_sec),
-        Statement::new(ADVANCE_COUNTER_QUERY_PREFIX)
+        Statement::new(StatementKind::ReadCounter, SELECT_COUNTER_QUERY_PREFIX)
+            .decimal(lock_wait_sec),
+        Statement::new(StatementKind::AdvanceCounter, ADVANCE_COUNTER_QUERY_PREFIX)
             .decimal(num_ids.get())
             .sql(ADVANCE_COUNTER_QUERY_PREDICATE)
             .decimal(u64::MAX - num_ids.get()),

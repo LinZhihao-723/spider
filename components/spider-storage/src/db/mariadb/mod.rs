@@ -13,6 +13,7 @@ mod resource_group;
 mod root_creation;
 mod scheduler;
 mod schema;
+mod slow_command;
 mod tree_transition;
 
 use std::time::Duration;
@@ -20,6 +21,7 @@ use std::time::Duration;
 use const_format::formatcp;
 use secrecy::ExposeSecret;
 use spider_core::types::id::SessionId;
+use sqlx::ConnectOptions;
 use sqlx::Connection;
 use sqlx::Executor;
 use sqlx::MySqlPool;
@@ -117,7 +119,7 @@ impl MariaDbStorageConnector {
     }
 
     /// Connects a pool to the database of `config`, whose every new connection sets the session's
-    /// wait timeout in one round trip.
+    /// wait timeout in one round trip, and whose connections log no SQL text.
     ///
     /// # Returns
     ///
@@ -137,7 +139,8 @@ impl MariaDbStorageConnector {
             .port(config.port)
             .database(&config.name)
             .username(&config.credentials.username)
-            .password(config.credentials.password.expose_secret());
+            .password(config.credentials.password.expose_secret())
+            .disable_statement_logging();
         let pool_options = Self::pool_options(config).after_connect(|connection, _| {
             Box::pin(async move {
                 connection

@@ -2,6 +2,7 @@
 //! round trip, and the reader of their per-statement results.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::fmt::Debug;
 use std::ops::Range;
 
@@ -38,10 +39,50 @@ impl From<BatchError> for DbError {
     }
 }
 
+/// What a statement of a database command does, which names the statement in a log in place of its
+/// SQL text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum StatementKind {
+    Begin,
+    Commit,
+    Rollback,
+    ReadFence,
+    ProbeFence,
+    ReadSubmittedJob,
+    InsertToken,
+    ReadToken,
+    ReadCounter,
+    AdvanceCounter,
+    ReadResourceGroup,
+    Update,
+    UpdateOutputs,
+    UpdateErrorMessage,
+    InsertChildren,
+    InsertJob,
+
+    /// A statement that only a test sends.
+    #[cfg(test)]
+    Test,
+}
+
+impl StatementKind {
+    /// # Returns
+    ///
+    /// The kind's label in a log.
+    pub(super) fn label(self) -> &'static str {
+        self.into()
+    }
+}
+
 /// One statement of a batch, rendered from constant SQL and typed literals only, so that no string
 /// is ever interpolated into it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its [`Debug`] output shows its kind and length only, never its text, so that a payload in the
+/// text never reaches a log.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Statement {
+    kind: StatementKind,
     text: String,
 }
 
@@ -50,9 +91,10 @@ impl Statement {
     ///
     /// # Returns
     ///
-    /// A statement that starts with the constant SQL `sql`.
-    pub(super) fn new(sql: &'static str) -> Self {
+    /// A statement of `kind` that starts with the constant SQL `sql`.
+    pub(super) fn new(kind: StatementKind, sql: &'static str) -> Self {
         Self {
+            kind,
             text: sql.to_owned(),
         }
     }
@@ -112,6 +154,13 @@ impl Statement {
 
     /// # Returns
     ///
+    /// The statement's kind.
+    pub(super) const fn kind(&self) -> StatementKind {
+        self.kind
+    }
+
+    /// # Returns
+    ///
     /// The number of bytes of the statement's SQL text.
     pub(super) const fn len(&self) -> usize {
         self.text.len()
@@ -125,8 +174,32 @@ impl Statement {
     }
 }
 
+#[cfg(test)]
+impl Statement {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A statement of [`StatementKind::Test`] that starts with the constant SQL `sql`.
+    pub(super) fn test(sql: &'static str) -> Self {
+        Self::new(StatementKind::Test, sql)
+    }
+}
+
+impl Debug for Statement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Statement")
+            .field("kind", &self.kind)
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Statements that are sent together, in order, as one text query.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its [`Debug`] output shows its statements' kinds and lengths only.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Batch {
     statements: Vec<Statement>,
 }
@@ -151,12 +224,18 @@ impl Batch {
     /// # Returns
     ///
     /// The number of bytes of the batch's SQL text.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the tests measure a whole batch so far")
-    )]
     pub(super) fn len(&self) -> usize {
         rendered_len(self.statements.iter().map(Statement::len))
+    }
+}
+
+impl Debug for Batch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Batch")
+            .field("statements", &self.statements)
+            .field("len", &self.len())
+            .finish()
     }
 }
 
@@ -496,10 +575,6 @@ const STATEMENT_SEPARATOR: &str = "; ";
 /// # Returns
 ///
 /// The number of bytes of the SQL text of statements of `statement_lengths`, rendered as one batch.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only the tests measure a whole batch so far")
-)]
 fn rendered_len(statement_lengths: impl ExactSizeIterator<Item = usize>) -> usize {
     let num_separators = statement_lengths.len().saturating_sub(1);
     statement_lengths.sum::<usize>() + num_separators * STATEMENT_SEPARATOR.len()
@@ -536,6 +611,7 @@ mod tests {
     use super::BatchResults;
     use super::STATEMENT_SEPARATOR;
     use super::Statement;
+    use super::StatementKind;
     use super::StatementResult;
     use super::StreamOutcome;
     use super::batch_budget;
@@ -590,7 +666,7 @@ mod tests {
             0x1a, 0x99,
         ]);
 
-        let statement = Statement::new("SELECT ")
+        let statement = Statement::test("SELECT ")
             .decimal(u64::MAX)
             .sql(", ")
             .decimal(0)
@@ -608,10 +684,36 @@ mod tests {
         assert_eq!(statement.len(), statement.as_str().len());
         for state in JobState::iter() {
             assert_eq!(
-                Statement::new("").job_state(state).as_str(),
+                Statement::test("").job_state(state).as_str(),
                 format!("'{state}'")
             );
         }
+    }
+
+    #[test]
+    fn a_batchs_debug_output_shows_its_statements_kinds_and_lengths_but_not_their_text() {
+        let payload: Vec<u8> = (0..=u8::MAX).collect();
+        let statement = Statement::new(StatementKind::InsertJob, "INSERT INTO t VALUES (")
+            .hex(&payload)
+            .sql(")");
+        let batch = Batch::new(vec![
+            statement.clone(),
+            Statement::new(StatementKind::Commit, "COMMIT"),
+        ]);
+
+        let debug = format!("{batch:?}");
+
+        assert_eq!(
+            debug,
+            format!(
+                "Batch {{ statements: [Statement {{ kind: InsertJob, len: {}, .. }}, Statement {{ \
+                 kind: Commit, len: 6, .. }}], len: {} }}",
+                statement.len(),
+                statement.len() + 2 + 6
+            )
+        );
+        assert!(!debug.contains("X'"));
+        assert!(!format!("{statement:?}").contains("INSERT"));
     }
 
     #[test]
@@ -630,7 +732,7 @@ mod tests {
                 let bytes: Vec<u8> = (0..rng.random_range(0..40)).map(|_| rng.random()).collect();
                 let state = states[rng.random_range(0..states.len())];
                 statements.push(
-                    Statement::new("UPDATE t SET a = ")
+                    Statement::test("UPDATE t SET a = ")
                         .decimal(decimal)
                         .sql(", b = ")
                         .hex(&bytes)

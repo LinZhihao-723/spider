@@ -5,6 +5,11 @@ use spider_storage as storage;
     reason = "the library's own tests use the rest of the proxy"
 )]
 mod db_proxy;
+#[expect(
+    dead_code,
+    reason = "the library's own tests read the captured events' fields by name"
+)]
+mod log_capture;
 mod mariadb_infra;
 mod runtime_infra;
 mod scheduling_infra;
@@ -21,6 +26,7 @@ mod job_tree_cancel_test;
 mod job_tree_completion_test;
 mod job_tree_ordering_test;
 mod job_tree_recovery_test;
+mod log_redaction_test;
 mod mariadb_test;
 mod point_of_no_return_test;
 mod pool_config_test;
