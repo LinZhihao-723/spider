@@ -3,8 +3,10 @@
 
 use std::future::Future;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
+use const_format::formatcp;
 use futures_util::StreamExt;
 use secrecy::ExposeSecret;
 use spider_core::job::JobState;
@@ -18,6 +20,8 @@ use sqlx::MySqlPool;
 use sqlx::mysql::MySqlConnectOptions;
 
 use crate::DatabaseConfig;
+use crate::db::ChildJobInsertion;
+use crate::db::DbError;
 use crate::db::JobIdRangeReservation;
 use crate::db::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Batch;
@@ -30,12 +34,16 @@ use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::batch::render;
 use crate::db::mariadb::job_id::counter_advance_batch;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
+use crate::db::mariadb::tree_transition::child_insertion_text;
+use crate::db::mariadb::tree_transition::guarded_update_text;
+use crate::db::num_leaked_transactions;
 use crate::mariadb_test_infra::IsolatedTestDb;
 use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
 use crate::mariadb_test_infra::create_raw_pool;
 use crate::mariadb_test_infra::create_test_resource_group;
 use crate::mariadb_test_infra::has_mysql_error_number;
 use crate::mariadb_test_infra::root_credentials;
+use crate::state::test_utils::create_test_prepared_child;
 
 /// How long a whole test may take before it fails, instead of hanging on a wait that no step
 /// timeout bounds.
@@ -46,6 +54,17 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The number of job IDs that the experiments' reservations reserve.
 const RESERVATION_NUM_IDS: NonZeroU64 = NonZeroU64::new(4096).expect("4096 is not zero");
+
+/// The message of the error that a row-count assertion raises.
+const ROW_COUNT_ASSERTION_MESSAGE: &str =
+    "spider: a guarded job update matched a different number of rows";
+
+/// The `MySQL` error number of an unhandled user-defined exception, which a row-count assertion
+/// raises.
+const ER_SIGNAL_EXCEPTION: u16 = 1644;
+
+/// The ID of a job that no experiment creates.
+const MISSING_JOB_ID: JobId = JobId::from(u64::MAX);
 
 /// A test database whose storage tables exist, with a resource group, a pool without the storage
 /// connector's setup for the experiments' own sessions, and a pool of `root` sessions.
@@ -205,6 +224,97 @@ impl TestDb {
             .is_some()
     }
 
+    /// # Returns
+    ///
+    /// `num_jobs` new jobs of this database's resource group, committed in [`JobState::Running`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if an insert or the update of the jobs' state fails.
+    async fn running_jobs(&self, num_jobs: u64) -> Vec<JobId> {
+        let job_ids = self.job_ids(num_jobs).await;
+        for &job_id in &job_ids {
+            self.commit_job(job_id, None).await;
+            self.set_job_state(job_id, JobState::Running).await;
+        }
+        job_ids
+    }
+
+    /// Commits the state `state` of job `job_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the update fails.
+    async fn set_job_state(&self, job_id: JobId, state: JobState) {
+        sqlx::query("UPDATE `jobs` SET `state` = ? WHERE `id` = ?")
+            .bind(state)
+            .bind(job_id)
+            .execute(&self.raw_pool)
+            .await
+            .expect("setting a job's state should succeed");
+    }
+
+    /// # Returns
+    ///
+    /// A tuple containing:
+    ///
+    /// * The committed state of job `job_id`, if the job exists, read in a new session.
+    /// * The number of its committed children, read in a new session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the read fails.
+    async fn committed_job(&self, job_id: JobId) -> (Option<JobState>, i64) {
+        let state = sqlx::query_scalar("SELECT `state` FROM `jobs` WHERE `id` = ?")
+            .bind(job_id)
+            .fetch_optional(&self.raw_pool)
+            .await
+            .expect("the job read should succeed");
+        let num_children = sqlx::query_scalar("SELECT COUNT(*) FROM `jobs` WHERE `parent_id` = ?")
+            .bind(job_id)
+            .fetch_one(&self.raw_pool)
+            .await
+            .expect("the child count should succeed");
+        (state, num_children)
+    }
+
+    /// Installs a `BEFORE UPDATE` trigger and an `AFTER UPDATE` trigger on `jobs`, the second of
+    /// which updates three rows of another table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a statement fails.
+    async fn install_job_triggers(&self) {
+        sqlx::raw_sql(
+            "CREATE TABLE `trigger_side` (`id` INT PRIMARY KEY, `n` INT NOT NULL); INSERT INTO \
+             `trigger_side` VALUES (1, 0), (2, 0), (3, 0); CREATE TRIGGER `jobs_before_update` \
+             BEFORE UPDATE ON `jobs` FOR EACH ROW SET NEW.`max_num_retries` = \
+             NEW.`max_num_retries`; CREATE TRIGGER `jobs_after_update` AFTER UPDATE ON `jobs` FOR \
+             EACH ROW UPDATE `trigger_side` SET `n` = `n` + 1",
+        )
+        .execute(&self.root_pool)
+        .await
+        .expect("installing the triggers should succeed");
+    }
+
+    /// # Returns
+    ///
+    /// A statement that inserts a child of `parent_id` under `child_id` with production text.
+    async fn insert_child(&self, child_id: JobId, parent_id: JobId) -> Statement {
+        child_insertion_text(vec![(
+            child_id,
+            ChildJobInsertion {
+                parent_id,
+                root_id: parent_id,
+                depth: 1,
+                resource_group_id: self.rg_id,
+                compressed_job_submission: Arc::clone(
+                    create_test_prepared_child(0).await.submission(),
+                ),
+            },
+        )])
+    }
+
     /// Waits until a transaction on this database is waiting for a lock.
     ///
     /// # Panics
@@ -250,6 +360,119 @@ struct ConcurrentCreation {
     token: [u8; 16],
     concurrent_token: ConcurrentToken,
     snapshot_isolation: bool,
+}
+
+/// A round of a row-count experiment: the guarded update of a parent, which may miss, then the
+/// update of another job, then the insert of a child of the parent.
+struct AssertedRound {
+    parent: JobId,
+    other: JobId,
+    child: JobId,
+    parent_ids: Vec<JobId>,
+    num_rows: u64,
+}
+
+impl AssertedRound {
+    /// Factory function.
+    ///
+    /// Commits a running parent and another running job, and sets the round up to miss as `miss`
+    /// says, if given.
+    ///
+    /// # Returns
+    ///
+    /// The round.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a statement fails.
+    async fn create(test_db: &TestDb, miss: Option<Miss>) -> Self {
+        let job_ids = test_db.running_jobs(2).await;
+        let (parent, other) = (job_ids[0], job_ids[1]);
+        let child = test_db.job_ids(1).await[0];
+        let (parent_ids, num_rows) = match miss {
+            None => (vec![parent], 1),
+            Some(Miss::WrongState) => {
+                test_db.set_job_state(parent, JobState::Ready).await;
+                (vec![parent], 1)
+            }
+            Some(Miss::MissingRow) => (vec![MISSING_JOB_ID], 1),
+            Some(Miss::OneOfTwo) => (vec![parent, MISSING_JOB_ID], 2),
+        };
+        Self {
+            parent,
+            other,
+            child,
+            parent_ids,
+            num_rows,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The round's statements in one transaction that commits, each update followed by
+    /// `assertion`'s statement: the parent's update to [`JobState::BlockingOnChildren`] with
+    /// `outputs`, the other job's update to [`JobState::Cancelled`], and the child's insert.
+    async fn statements(
+        &self,
+        test_db: &TestDb,
+        assertion: Assertion,
+        outputs: &[u8],
+    ) -> Vec<Statement> {
+        let mut statements = vec![
+            Statement::test("BEGIN"),
+            guarded_update_text(
+                JobState::Running,
+                JobState::BlockingOnChildren,
+                &self.parent_ids,
+                Some(outputs),
+            ),
+        ];
+        statements.extend(assertion.statement(self.num_rows));
+        statements.push(guarded_update_text(
+            JobState::Running,
+            JobState::Cancelled,
+            &[self.other],
+            None,
+        ));
+        statements.extend(assertion.statement(1));
+        statements.push(test_db.insert_child(self.child, self.parent).await);
+        statements.push(Statement::test("COMMIT"));
+        statements
+    }
+}
+
+/// How a guarded update of a row-count experiment misses.
+#[derive(Clone, Copy, Debug)]
+enum Miss {
+    WrongState,
+    MissingRow,
+    OneOfTwo,
+}
+
+/// What follows a guarded update of a row-count experiment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Assertion {
+    Signal,
+    None,
+    DoIf,
+}
+
+impl Assertion {
+    /// # Returns
+    ///
+    /// The statement that asserts that the previous update matched `num_rows` rows, if any: the
+    /// row-count assertion, or the form that doesn't raise on a mismatch.
+    fn statement(self, num_rows: u64) -> Option<Statement> {
+        match self {
+            Self::Signal => Some(row_count_assertion(num_rows)),
+            Self::None => None,
+            Self::DoIf => Some(
+                Statement::test("DO IF(ROW_COUNT() = ")
+                    .decimal(num_rows)
+                    .sql(", 0, (SELECT 1 UNION ALL SELECT 2))"),
+            ),
+        }
+    }
 }
 
 #[tokio::test]
@@ -1065,6 +1288,428 @@ async fn commit_creation(
         )
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn row_count_is_the_matched_count_of_the_ok_packet_after_a_guarded_update()
+-> anyhow::Result<()> {
+    within_test_timeout(async {
+        let test_db = TestDb::create().await;
+        let outputs: Vec<u8> = (0..=u8::MAX).collect();
+        for with_triggers in [false, true] {
+            if with_triggers {
+                test_db.install_job_triggers().await;
+            }
+            let job_ids = test_db.running_jobs(3).await;
+            for outputs in [None, Some(outputs.as_slice())] {
+                let update = |from: JobState, to: JobState, job_ids: &[JobId]| {
+                    guarded_update_text(from, to, job_ids, outputs)
+                };
+                let unchanged = update(JobState::Running, JobState::Running, &job_ids[..1]);
+                let cases = [
+                    (
+                        "all rows",
+                        vec![update(JobState::Running, JobState::Succeeded, &job_ids)],
+                        vec![3],
+                    ),
+                    (
+                        "a row matched, then matched and left unchanged",
+                        vec![unchanged.clone(), unchanged],
+                        vec![1, 1],
+                    ),
+                    (
+                        "a row in another state",
+                        vec![update(JobState::Ready, JobState::Running, &job_ids[..1])],
+                        vec![0],
+                    ),
+                    (
+                        "a missing row",
+                        vec![update(
+                            JobState::Running,
+                            JobState::Succeeded,
+                            &[MISSING_JOB_ID],
+                        )],
+                        vec![0],
+                    ),
+                    (
+                        "two of three rows",
+                        vec![update(
+                            JobState::Running,
+                            JobState::Succeeded,
+                            &[job_ids[0], job_ids[1], MISSING_JOB_ID],
+                        )],
+                        vec![2],
+                    ),
+                ];
+                for (name, updates, expected) in cases {
+                    let mut statements = vec![Statement::test("BEGIN")];
+                    for update in updates {
+                        statements.push(update);
+                        statements.push(Statement::test("SELECT ROW_COUNT()"));
+                    }
+                    statements.push(Statement::test("ROLLBACK"));
+                    let mut connection = test_db.raw_pool.acquire().await?;
+
+                    let (results, failure) = drain(&mut connection, &statements).await;
+
+                    let what = format!(
+                        "{name}, outputs {}, triggers {with_triggers}",
+                        outputs.is_some()
+                    );
+                    assert!(failure.is_none(), "{what}: {failure:?}");
+                    let mut results = results.into_iter().skip(1);
+                    for expected in expected {
+                        let ok_count = results.next().map(|result| result.rows_affected());
+                        let row_count = results
+                            .next()
+                            .map(StatementResult::into_optional_scalar::<i64>)
+                            .transpose()?
+                            .flatten();
+                        assert_eq!(ok_count, Some(expected), "{what}");
+                        assert_eq!(row_count, i64::try_from(expected).ok(), "{what}");
+                    }
+                }
+            }
+        }
+
+        test_db.database.drop_database().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_row_count_assertion_stops_a_missed_round_before_its_commit_and_a_hit_commits()
+-> anyhow::Result<()> {
+    within_test_timeout(async {
+        let test_db = TestDb::create().await;
+        let outputs: Vec<u8> = (0..=u8::MAX).collect();
+        for with_triggers in [false, true] {
+            if with_triggers {
+                test_db.install_job_triggers().await;
+            }
+            for miss in [
+                None,
+                Some(Miss::WrongState),
+                Some(Miss::MissingRow),
+                Some(Miss::OneOfTwo),
+            ] {
+                for assertion in [Assertion::Signal, Assertion::None, Assertion::DoIf] {
+                    let what = format!("{miss:?}, {assertion:?}, triggers {with_triggers}");
+                    let round = AssertedRound::create(&test_db, miss).await;
+                    let (parent, other, child) = (round.parent, round.other, round.child);
+                    let before = test_db.committed_job(parent).await;
+                    let statements = round.statements(&test_db, assertion, &outputs).await;
+                    let mut connection = test_db.connect().await;
+
+                    let (results, failure) = drain(&mut connection, &statements).await;
+
+                    if miss.is_none() || assertion != Assertion::Signal {
+                        assert!(failure.is_none(), "{what}: {failure:?}");
+                        assert_eq!(results.len(), statements.len(), "{what}");
+                        assert_eq!(in_transaction(&mut connection).await, 0, "{what}");
+                        assert_eq!(test_db.committed_job(parent).await.1, 1, "{what}");
+                        assert_eq!(
+                            test_db.committed_job(other).await.0,
+                            Some(JobState::Cancelled),
+                            "{what}"
+                        );
+                        connection.close().await?;
+                        continue;
+                    }
+                    assert_eq!(
+                        results
+                            .iter()
+                            .map(StatementResult::rows_affected)
+                            .collect::<Vec<_>>(),
+                        [0, round.num_rows - 1],
+                        "{what}"
+                    );
+                    assert!(
+                        failure.as_ref().is_some_and(is_row_count_assertion),
+                        "{what}: {failure:?}"
+                    );
+                    assert_eq!(in_transaction(&mut connection).await, 1, "{what}");
+                    let num_children: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM `jobs` WHERE `id` = ?")
+                            .bind(child)
+                            .fetch_one(&mut connection)
+                            .await?;
+                    let other_state: JobState =
+                        sqlx::query_scalar("SELECT `state` FROM `jobs` WHERE `id` = ?")
+                            .bind(other)
+                            .fetch_one(&mut connection)
+                            .await?;
+                    assert_eq!(
+                        (num_children, other_state),
+                        (0, JobState::Running),
+                        "{what}"
+                    );
+                    connection.close().await?;
+                    assert_eq!(test_db.committed_job(parent).await, before, "{what}");
+                    assert_eq!(
+                        test_db.committed_job(other).await.0,
+                        Some(JobState::Running),
+                        "{what}"
+                    );
+                    assert!(!test_db.job_exists(child).await, "{what}");
+                }
+            }
+        }
+
+        test_db.database.drop_database().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_row_count_assertion_on_the_guard_commits_a_hit_and_reports_a_miss_by_the_ok_count()
+-> anyhow::Result<()> {
+    within_test_timeout(async {
+        let test_db = TestDb::create().await;
+        for miss in [false, true] {
+            let job_ids = test_db.running_jobs(3).await;
+            let (parent, other, child) = (job_ids[0], job_ids[1], job_ids[2]);
+            sqlx::query("DELETE FROM `jobs` WHERE `id` = ?")
+                .bind(child)
+                .execute(&test_db.raw_pool)
+                .await?;
+            if miss {
+                test_db.set_job_state(parent, JobState::Ready).await;
+            }
+            let write = Batch::new(vec![
+                guarded_update_text(
+                    JobState::Running,
+                    JobState::BlockingOnChildren,
+                    &[parent],
+                    Some(&[7]),
+                ),
+                row_count_assertion(1),
+                guarded_update_text(JobState::Running, JobState::Cancelled, &[other], None),
+                row_count_assertion(1),
+                test_db.insert_child(child, parent).await,
+            ]);
+            let (transaction, ()) = ManualTransaction::begin(
+                &test_db.connector.pool,
+                &Batch::new(vec![test_db.fence_read()]),
+                |results| {
+                    results.next()?;
+                    Ok::<(), DbError>(())
+                },
+            )
+            .await?;
+
+            let result = transaction
+                .commit(Some(&write), |results| {
+                    for _ in 0..2 {
+                        let matched = results.next()?.rows_affected();
+                        if matched != 1 {
+                            return Err(DbError::CorruptedDbState(format!(
+                                "a guarded update matched {matched} rows"
+                            )));
+                        }
+                        results.next()?;
+                    }
+                    results.next()?;
+                    Ok(())
+                })
+                .await;
+
+            if miss {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(DbError::CorruptedDbState(message))
+                            if message == "a guarded update matched 0 rows"
+                    ),
+                    "{result:?}"
+                );
+                assert!(!test_db.job_exists(child).await);
+                assert_eq!(
+                    test_db.committed_job(other).await.0,
+                    Some(JobState::Running)
+                );
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(
+                    test_db.committed_job(parent).await,
+                    (Some(JobState::BlockingOnChildren), 1)
+                );
+            }
+            assert_eq!(num_leaked_transactions(&test_db.config.name), 0);
+        }
+
+        test_db.database.drop_database().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn the_connection_check_raises_the_assertion_after_an_update_that_matches_and_locks_nothing()
+-> anyhow::Result<()> {
+    within_test_timeout(async {
+        let test_db = TestDb::create().await;
+        test_db.running_jobs(2).await;
+        let mut locker = test_db.connect().await;
+        sqlx::raw_sql("BEGIN; SELECT `id` FROM `jobs` FOR UPDATE")
+            .execute(&mut locker)
+            .await?;
+        let mut connection = test_db.connect().await;
+        sqlx::raw_sql("SET SESSION innodb_lock_wait_timeout = 1")
+            .execute(&mut connection)
+            .await?;
+
+        let (results, failure) = drain(&mut connection, &connection_check(Assertion::Signal)).await;
+
+        assert_eq!(
+            results
+                .iter()
+                .map(StatementResult::rows_affected)
+                .collect::<Vec<_>>(),
+            [0, 0]
+        );
+        assert!(
+            failure.as_ref().is_some_and(is_row_count_assertion),
+            "{failure:?}"
+        );
+        assert_eq!(in_transaction(&mut connection).await, 0);
+        let (results, failure) = drain(&mut connection, &connection_check(Assertion::DoIf)).await;
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(results.len(), 3);
+
+        sqlx::raw_sql("ROLLBACK").execute(&mut locker).await?;
+        drop((connection, locker));
+        test_db.database.drop_database().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_row_count_assertion_writes_no_binary_log_event() -> anyhow::Result<()> {
+    within_test_timeout(async {
+        if std::env::var("SPIDER_TEST_REQUIRE_LOG_BIN").as_deref() != Ok("1") {
+            println!(
+                "Not selected: set `SPIDER_TEST_REQUIRE_LOG_BIN=1` and point the test at a server \
+                 started with `--log-bin`."
+            );
+            return Ok(());
+        }
+        let test_db = TestDb::create().await;
+        let mut connection = test_db.root_pool.acquire().await?;
+        let log_bin: i64 = sqlx::query_scalar("SELECT @@log_bin")
+            .fetch_one(&mut *connection)
+            .await?;
+        assert_eq!(log_bin, 1, "the server's binary log should be on");
+
+        for binlog_format in ["ROW", "MIXED", "STATEMENT"] {
+            sqlx::raw_sql(&format!("SET SESSION binlog_format = '{binlog_format}'"))
+                .execute(&mut *connection)
+                .await?;
+            let job_ids = test_db.running_jobs(2).await;
+            test_db.set_job_state(job_ids[1], JobState::Ready).await;
+            let (log_file, log_position): (String, u64) = sqlx::query_as("SHOW MASTER STATUS")
+                .fetch_one(&mut *connection)
+                .await
+                .map(|row: (String, u64, String, String)| (row.0, row.1))?;
+
+            for (job_id, is_hit) in [(job_ids[0], true), (job_ids[1], false)] {
+                let (results, failure) = drain(
+                    &mut connection,
+                    &[
+                        Statement::test("BEGIN"),
+                        guarded_update_text(
+                            JobState::Running,
+                            JobState::Succeeded,
+                            &[job_id],
+                            Some(&[7]),
+                        ),
+                        row_count_assertion(1),
+                        Statement::test("COMMIT"),
+                    ],
+                )
+                .await;
+                if is_hit {
+                    assert!(failure.is_none(), "{binlog_format}: {failure:?}");
+                    assert_eq!(results.len(), 4, "{binlog_format}");
+                } else {
+                    assert!(
+                        failure.as_ref().is_some_and(is_row_count_assertion),
+                        "{binlog_format}: {failure:?}"
+                    );
+                    sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
+                }
+            }
+
+            let events: Vec<(String, String)> = sqlx::query_as(&format!(
+                "SHOW BINLOG EVENTS IN '{log_file}' FROM {log_position}"
+            ))
+            .fetch_all(&mut *connection)
+            .await
+            .map(|rows: Vec<(String, u64, String, u32, u64, String)>| {
+                rows.into_iter().map(|row| (row.2, row.5)).collect()
+            })?;
+            println!("{binlog_format}: {events:?}");
+            assert!(
+                events.iter().any(|(event_type, _)| event_type == "Xid"),
+                "{binlog_format}: the hit should be logged: {events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|(_, info)| !info.contains("ROW_COUNT") && !info.contains("SIGNAL")),
+                "{binlog_format}: {events:?}"
+            );
+        }
+
+        drop(connection);
+        test_db.database.drop_database().await;
+        Ok(())
+    })
+    .await
+}
+
+/// # Returns
+///
+/// The statement that raises [`ROW_COUNT_ASSERTION_MESSAGE`] unless the previous statement matched
+/// exactly `num_rows` rows.
+fn row_count_assertion(num_rows: u64) -> Statement {
+    Statement::test("BEGIN NOT ATOMIC IF ROW_COUNT() <> ")
+        .decimal(num_rows)
+        .sql(formatcp!(
+            " THEN SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = {ER_SIGNAL_EXCEPTION}, MESSAGE_TEXT \
+             = '{ROW_COUNT_ASSERTION_MESSAGE}'; END IF; END"
+        ))
+}
+
+/// # Returns
+///
+/// The check of a connection's row-count assertions with `assertion`: an update that matches no
+/// row, then an assertion of 0 rows, which must pass, and an assertion of 1 row, which must raise.
+fn connection_check(assertion: Assertion) -> Vec<Statement> {
+    std::iter::once(Statement::test(
+        "UPDATE `jobs` SET `state` = `state` WHERE FALSE",
+    ))
+    .chain(assertion.statement(0))
+    .chain(assertion.statement(1))
+    .collect()
+}
+
+/// # Returns
+///
+/// Whether `error` is the error of a row-count assertion.
+fn is_row_count_assertion(error: &sqlx::Error) -> bool {
+    has_mysql_error_number(error, ER_SIGNAL_EXCEPTION)
+        && error
+            .as_database_error()
+            .is_some_and(|error| error.message() == ROW_COUNT_ASSERTION_MESSAGE)
 }
 
 /// # Returns

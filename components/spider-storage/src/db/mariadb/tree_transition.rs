@@ -322,6 +322,75 @@ pub(super) const MAX_STATEMENT_OVERHEAD: u64 = 64 * 1024;
 /// The maximum number of IDs in one statement's `IN` list.
 pub(super) const IN_LIST_MAX_IDS: usize = 500;
 
+/// Renders the guarded update of `job_ids` from `from` to `to`, which sets the same `outputs` on
+/// each row if given, as a transaction's text batch runs it.
+///
+/// # Returns
+///
+/// The rendered statement.
+///
+/// # Panics
+///
+/// Panics if `job_ids` holds more than [`IN_LIST_MAX_IDS`] IDs.
+#[cfg(test)]
+pub(super) fn guarded_update_text(
+    from: JobState,
+    to: JobState,
+    job_ids: &[JobId],
+    outputs: Option<&[u8]>,
+) -> Statement {
+    assert!(
+        job_ids.len() <= IN_LIST_MAX_IDS,
+        "one guarded update should fit its rows"
+    );
+    let rows = outputs.map_or_else(
+        || UpdateRows::WithoutOutputs(job_ids.to_vec()),
+        |outputs| {
+            UpdateRows::WithOutputs(
+                job_ids
+                    .iter()
+                    .map(|job_id| OutputsRow {
+                        job_id: *job_id,
+                        serialized_outputs: outputs.to_vec(),
+                    })
+                    .collect(),
+            )
+        },
+    );
+    UpdateStatement {
+        from,
+        to,
+        error_message: None,
+        rows,
+    }
+    .to_text_statement()
+    .expect("an update without an error message should have a text")
+}
+
+/// Renders the child job insertion of `rows`, each insertion under its ID, as a transaction's text
+/// batch runs it.
+///
+/// # Returns
+///
+/// The rendered statement.
+///
+/// # Panics
+///
+/// Panics if an insertion's depth doesn't fit in the `depth` column.
+#[cfg(test)]
+pub(super) fn child_insertion_text(rows: Vec<(JobId, ChildJobInsertion)>) -> Statement {
+    let chunk: Vec<ChildJobRow> = rows
+        .into_iter()
+        .map(|(id, insertion)| ChildJobRow {
+            id,
+            depth: DepthColumn::try_from(insertion.depth)
+                .expect("the child's depth should fit in the `depth` column"),
+            insertion,
+        })
+        .collect();
+    write_child_insertion_text(&chunk)
+}
+
 /// The start of a job state update, up to the new state.
 const UPDATE_PREFIX: &str = formatcp!(
     "UPDATE `{table}` FORCE INDEX (PRIMARY) SET `state` = ",
