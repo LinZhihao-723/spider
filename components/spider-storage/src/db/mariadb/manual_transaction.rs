@@ -24,6 +24,9 @@ use crate::db::mariadb::batch::StreamOutcome;
 use crate::db::mariadb::batch::render;
 use crate::db::mariadb::slow_command::CommandWatch;
 
+/// The SQL text of the statement that commits a transaction.
+pub(super) const COMMIT_STATEMENT: &str = "COMMIT";
+
 /// The owner of a pooled connection inside a transaction that it began itself.
 ///
 /// The guard is the only code that sends a command on its connection. It releases the connection to
@@ -160,7 +163,7 @@ impl ManualTransaction {
         read: impl FnOnce(&mut BatchResults) -> Result<Output, ErrorType>,
     ) -> Result<Output, ErrorType> {
         let statements = batch.map_or(&[][..], Batch::statements);
-        let commit = Statement::new(StatementKind::Commit, "COMMIT");
+        let commit = Statement::new(StatementKind::Commit, COMMIT_STATEMENT);
         let output = self
             .send(
                 "transaction.commit",

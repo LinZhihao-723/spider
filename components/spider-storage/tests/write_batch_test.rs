@@ -1,0 +1,378 @@
+//! Which error a tree transition's write returns, and what it sends and commits, when a statement
+//! of one of its text batches fails or misses its rows, on `MariaDB` through a proxy that records
+//! and cuts the connector's commands.
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use spider_core::job::JobState;
+use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
+use spider_storage::db::ChildJobInsertion;
+use spider_storage::db::DbError;
+use spider_storage::db::InternalJobOrchestration;
+use spider_storage::db::JobIdRangeReservation;
+use spider_storage::db::JobStateUpdate;
+use spider_storage::db::MariaDbStorageConnector;
+use spider_storage::db::TreeTransition;
+use sqlx::MySqlPool;
+use tokio::time::Instant;
+
+use super::db_proxy::DbProxy;
+use super::mariadb_infra::IsolatedTestDb;
+use super::mariadb_infra::TEST_LOCK_WAIT_TIMEOUT;
+use super::mariadb_infra::create_raw_pool;
+use super::mariadb_infra::create_test_resource_group;
+use super::mariadb_infra::register_job;
+use super::runtime_infra::ROUND_OPEN_PREFIX;
+use super::task_graph_builder::submission_with_input;
+
+/// The start of the SQL text of a job state update.
+const UPDATE_PREFIX: &str = "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ";
+
+/// The start of the SQL text of a child job insertion.
+const CHILD_INSERTION_PREFIX: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `parent_id`";
+
+/// How the parent of a registration round is changed by raw SQL before the round.
+#[derive(Clone, Copy, Debug)]
+enum ParentChange {
+    Moved,
+    Deleted,
+}
+
+/// A connector that reaches its isolated database through a proxy, a pool that reaches it directly,
+/// and a resource group of it.
+struct Fixture {
+    isolated_test_db: IsolatedTestDb,
+    proxy: DbProxy,
+    storage: MariaDbStorageConnector,
+    pool: MySqlPool,
+    resource_group_id: ResourceGroupId,
+}
+
+impl Fixture {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The fixture of a new isolated database whose connector's pool holds at most
+    /// `max_connections` connections, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`MariaDbStorageConnector::connect`]'s errors.
+    async fn create(max_connections: u32) -> anyhow::Result<Self> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let proxy = DbProxy::start(&config).await;
+        let storage = MariaDbStorageConnector::connect(&{
+            let mut proxied = proxy.config(&config);
+            proxied.max_connections = max_connections;
+            proxied
+        })
+        .await?;
+        let pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        Ok(Self {
+            isolated_test_db,
+            proxy,
+            storage,
+            pool,
+            resource_group_id,
+        })
+    }
+
+    /// Registers a job and starts it.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the running job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`register_job`]'s errors.
+    /// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
+    async fn running_job(&self) -> anyhow::Result<JobId> {
+        let (_, _, submission) = submission_with_input(b"parent").into_parts();
+        let job_id = register_job(&self.storage, self.resource_group_id, &submission).await?;
+        self.storage
+            .apply_tree_transition(
+                TreeTransition {
+                    updates: vec![JobStateUpdate::new(
+                        job_id,
+                        JobState::Ready,
+                        JobState::Running,
+                    )],
+                    child_insertions: Vec::new(),
+                },
+                &[],
+            )
+            .await?;
+        Ok(job_id)
+    }
+
+    /// Reserves one job ID.
+    ///
+    /// # Returns
+    ///
+    /// The reserved ID on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobIdRangeReservation::reserve_job_id_range`]'s errors.
+    async fn reserve_job_id(&self) -> Result<JobId, DbError> {
+        Ok(self
+            .storage
+            .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+            .await?
+            .first())
+    }
+
+    /// Writes the registration round of `parent_id`: its update to [`JobState::BlockingOnChildren`]
+    /// with outputs, and one child under `child_id`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
+    async fn register_child(&self, parent_id: JobId, child_id: JobId) -> Result<(), DbError> {
+        let (_, _, submission) = submission_with_input(b"child").into_parts();
+        self.storage
+            .apply_tree_transition(
+                TreeTransition {
+                    updates: vec![JobStateUpdate {
+                        outputs: Some(vec![vec![0x5a; 64]]),
+                        ..JobStateUpdate::new(
+                            parent_id,
+                            JobState::Running,
+                            JobState::BlockingOnChildren,
+                        )
+                    }],
+                    child_insertions: vec![ChildJobInsertion {
+                        parent_id,
+                        root_id: parent_id,
+                        depth: 1,
+                        resource_group_id: self.resource_group_id,
+                        compressed_job_submission: Arc::new(submission),
+                    }],
+                },
+                &[child_id],
+            )
+            .await
+    }
+
+    /// # Returns
+    ///
+    /// The state of `job_id`'s row, or `None` if it has none, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::QueryScalar::fetch_optional`]'s errors.
+    async fn row_state(&self, job_id: JobId) -> Result<Option<JobState>, sqlx::Error> {
+        sqlx::query_scalar("SELECT `state` FROM `jobs` WHERE `id` = ?;")
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// # Returns
+    ///
+    /// The number of rows of children of `parent_id` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
+    async fn num_children(&self, parent_id: JobId) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM `jobs` WHERE `parent_id` = ?;")
+            .bind(parent_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    /// # Returns
+    ///
+    /// The round trips of the last transaction that the connector opened, as the SQL texts of their
+    /// queries, or `"<kind>"` for a command that isn't a text query.
+    fn last_transaction_round_trips(&self) -> Vec<String> {
+        self.proxy
+            .commands_since_query(ROUND_OPEN_PREFIX)
+            .into_iter()
+            .filter(super::db_proxy::Command::is_round_trip)
+            .map(|command| {
+                command
+                    .query
+                    .unwrap_or_else(|| format!("<{:?}>", command.kind))
+            })
+            .collect()
+    }
+
+    /// Drops the fixture's database.
+    async fn finish(self) {
+        self.pool.close().await;
+        drop(self.storage);
+        drop(self.proxy);
+        self.isolated_test_db.drop_database().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_registration_round_whose_parent_missed_its_update_sends_nothing_after_the_update()
+-> anyhow::Result<()> {
+    let fixture = Fixture::create(4).await?;
+    for (change, child_collides) in [
+        (ParentChange::Moved, false),
+        (ParentChange::Deleted, false),
+        (ParentChange::Moved, true),
+    ] {
+        let what = format!("{change:?}, the child's ID colliding: {child_collides}");
+        let parent_id = fixture.running_job().await?;
+        let child_id = if child_collides {
+            fixture.running_job().await?
+        } else {
+            fixture.reserve_job_id().await?
+        };
+        match change {
+            ParentChange::Moved => {
+                sqlx::query("UPDATE `jobs` SET `state` = ? WHERE `id` = ?;")
+                    .bind(JobState::Ready)
+                    .bind(parent_id)
+                    .execute(&fixture.pool)
+                    .await?;
+            }
+            ParentChange::Deleted => {
+                sqlx::query("DELETE FROM `jobs` WHERE `id` = ?;")
+                    .bind(parent_id)
+                    .execute(&fixture.pool)
+                    .await?;
+            }
+        }
+
+        let result = fixture.register_child(parent_id, child_id).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(DbError::CorruptedDbState(message))
+                    if message.contains("to move to BlockingOnChildren, but only 0 of them matched")
+            ),
+            "{what}: the round should return its parent's guard miss, got {result:?}"
+        );
+        let round_trips = fixture.last_transaction_round_trips();
+        assert!(
+            matches!(
+                round_trips.as_slice(),
+                [open, update] if open.starts_with(ROUND_OPEN_PREFIX)
+                    && update.starts_with(UPDATE_PREFIX)
+                    && !update.contains("INSERT")
+                    && !update.contains("COMMIT")
+            ),
+            "{what}: the round should send nothing after its update batch, got {round_trips:?}"
+        );
+        assert_eq!(
+            fixture.row_state(parent_id).await?,
+            match change {
+                ParentChange::Moved => Some(JobState::Ready),
+                ParentChange::Deleted => None,
+            },
+            "{what}"
+        );
+        assert_eq!(fixture.num_children(parent_id).await?, 0, "{what}");
+        if child_collides {
+            assert_eq!(
+                fixture.row_state(child_id).await?,
+                Some(JobState::Running),
+                "{what}"
+            );
+        }
+    }
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_child_id_collision_at_the_batch_with_the_commit_commits_nothing() -> anyhow::Result<()> {
+    let fixture = Fixture::create(4).await?;
+    let parent_id = fixture.running_job().await?;
+    let existing_id = fixture.running_job().await?;
+
+    let result = fixture.register_child(parent_id, existing_id).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(DbError::CorruptedDbState(message)) if message.contains("handed out twice")
+        ),
+        "a colliding child ID should be corruption, got {result:?}"
+    );
+    let round_trips = fixture.last_transaction_round_trips();
+    assert!(
+        matches!(
+            round_trips.as_slice(),
+            [_, update, insertion] if update.starts_with(UPDATE_PREFIX)
+                && insertion.starts_with(CHILD_INSERTION_PREFIX)
+                && insertion.ends_with("; COMMIT")
+        ),
+        "the `COMMIT` should ride on the child's insertion, got {round_trips:?}"
+    );
+    assert_eq!(fixture.row_state(parent_id).await?, Some(JobState::Running));
+    assert_eq!(fixture.num_children(parent_id).await?, 0);
+    let child_id = fixture.reserve_job_id().await?;
+    fixture.register_child(parent_id, child_id).await?;
+    assert_eq!(
+        fixture.row_state(parent_id).await?,
+        Some(JobState::BlockingOnChildren)
+    );
+    assert_eq!(fixture.num_children(parent_id).await?, 1);
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_connection_cut_at_a_write_batch_is_an_sql_error_and_commits_nothing()
+-> anyhow::Result<()> {
+    for (prefix, max_connections) in [(UPDATE_PREFIX, 4), (CHILD_INSERTION_PREFIX, 1)] {
+        let fixture = Fixture::create(max_connections).await?;
+        let parent_id = fixture.running_job().await?;
+        let child_id = fixture.reserve_job_id().await?;
+        fixture.proxy.cut_connection_at_query(prefix);
+
+        let started_at = Instant::now();
+        let result = fixture.register_child(parent_id, child_id).await;
+        let elapsed = started_at.elapsed();
+
+        assert!(
+            matches!(&result, Err(DbError::Sql(_))),
+            "a connection cut at `{prefix}` should be an SQL error, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "with {max_connections} pooled connections, the error at `{prefix}` should be \
+             classified without waiting for a connection, took {elapsed:?}"
+        );
+        assert_eq!(fixture.row_state(parent_id).await?, Some(JobState::Running));
+        assert_eq!(fixture.num_children(parent_id).await?, 0);
+        fixture.register_child(parent_id, child_id).await?;
+        assert_eq!(
+            fixture.row_state(parent_id).await?,
+            Some(JobState::BlockingOnChildren),
+            "after a cut at `{prefix}`, the pool should write the round again"
+        );
+        fixture.finish().await;
+    }
+    Ok(())
+}

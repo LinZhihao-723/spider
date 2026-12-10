@@ -1,7 +1,7 @@
-//! How many database round trips a child-set round and a job submission take before they publish
-//! and in all, also when a round's job ID allocation waits for a reservation, and how long a
-//! child-set round takes to publish and to reply, on `MariaDB`, counted and delayed by a proxy
-//! between the runtime and the database.
+//! How many database round trips a child-set round, a tree end and a job submission take before
+//! they publish and in all, also when a round's job ID allocation waits for a reservation, and how
+//! long a child-set round takes to publish and to reply, on `MariaDB`, counted and delayed by a
+//! proxy between the runtime and the database.
 
 use std::time::Duration;
 
@@ -60,6 +60,21 @@ const COUNTED_RESPONSE_DELAY: Duration = Duration::from_millis(50);
 
 /// The shortest round trip in a latency measurement.
 const ROUND_TRIP: Duration = ONE_WAY_DELAY.saturating_mul(2);
+
+/// The most bytes of SQL text of one text batch of the runtime's storage, whose database's
+/// `max_allowed_packet` doesn't lower it.
+const BATCH_BUDGET: usize = 64 * 1024;
+
+/// The start of the SQL text of a child job insertion, up to its first row.
+const CHILD_INSERTION_PREFIX: &str =
+    "INSERT INTO `jobs` (`id`, `resource_group_id`, `parent_id`, `root_id`, `depth`, `state`, \
+     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) VALUES ";
+
+/// What a `COMMIT` that rides on a text batch adds to the batch's SQL text.
+const RIDING_COMMIT: &str = "; COMMIT";
+
+/// The start of the SQL text of a job state update.
+const UPDATE_PREFIX: &str = "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ";
 
 /// The start of the batch of a job ID reservation that reads and advances the job ID counter.
 const COUNTER_ADVANCE_PREFIX: &str = "SELECT `next_id` FROM `job_id_allocator`";
@@ -192,11 +207,13 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
         assert_eq!(join(registration).await?, JobState::BlockingOnChildren);
         assert_eq!(env.children_of(root_id).await, child_ids);
         assert_eq!(write_hook.hits(), 1);
-        assert_eq!(
-            num_warm_round_trips(&proxy.commands_since_query(ROUND_OPEN_PREFIX)),
-            expected_round_trips(num_children),
-            "with {num_children} children"
-        );
+        assert_child_set_round_trips(
+            &env,
+            root_id,
+            &proxy.commands_since_query(ROUND_OPEN_PREFIX),
+            &format!("with {num_children} children"),
+        )
+        .await;
         env.audit().await;
         env.finish().await;
     }
@@ -244,11 +261,13 @@ async fn a_child_set_round_publishes_without_waiting_for_a_round_trip_and_replie
              report, took {publication_latency:?}"
         );
         let round_commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
-        assert_eq!(
-            num_warm_round_trips(&round_commands),
-            expected_round_trips(num_children),
-            "with {num_children} children"
-        );
+        assert_child_set_round_trips(
+            &env,
+            root_id,
+            &round_commands,
+            &format!("with {num_children} children"),
+        )
+        .await;
         let round_trip_time = round_trips_until_commit(&round_commands)
             .map(|command| {
                 command
@@ -350,7 +369,7 @@ async fn a_child_set_round_that_needs_a_reservation_publishes_after_its_two_roun
     let all_round_trips = callers_round_trips(proxy, start, false);
     assert_eq!(
         all_round_trips.len(),
-        2 + expected_round_trips(NUM_CHILDREN),
+        2 + expected_round_trips(&child_insertion_lengths(&env, root_id).await),
         "the round should take its reservation's two round trips and its own, got \
          {all_round_trips:?}"
     );
@@ -393,14 +412,74 @@ async fn a_child_set_round_without_early_publication_takes_the_same_round_trips(
             .await;
         assert_eq!(child_ids.len(), num_children);
         assert_eq!(publication_hook.hits(), 0);
-        assert_eq!(
-            num_warm_round_trips(&proxy.commands_since_query(ROUND_OPEN_PREFIX)),
-            expected_round_trips(num_children),
-            "with {num_children} children"
-        );
+        assert_child_set_round_trips(
+            &env,
+            root_id,
+            &proxy.commands_since_query(ROUND_OPEN_PREFIX),
+            &format!("with {num_children} children"),
+        )
+        .await;
         env.audit().await;
         env.finish().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_tree_end_writes_its_child_and_its_root_in_one_text_batch_before_its_commit()
+-> anyhow::Result<()> {
+    let env = start(true).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    let root_id = env.start_root(&JobShape::ONE_TASK).await;
+    let child_ids = env
+        .register_children(root_id, &value(0x10, 0), &[JobShape::ONE_TASK])
+        .await;
+    let [child_id] = child_ids.as_slice() else {
+        anyhow::bail!("the root should have one child, got {child_ids:?}");
+    };
+    warm_up_pool(&env, proxy).await;
+    wait_until_quiet(proxy).await;
+    let start = proxy.next_command_sequence();
+
+    assert_eq!(
+        env.run_task(*child_id, 0, &value(0x20, 0)).await,
+        JobState::Succeeded
+    );
+    env.assert_job_state(root_id, JobState::Succeeded).await;
+
+    let commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+    assert!(
+        commands.first().is_some_and(|open| open.sequence >= start),
+        "the tree end should open a transaction"
+    );
+    let queries: Vec<&str> = round_trips_until_commit(&commands)
+        .map(|command| command.query.as_deref().unwrap_or("<not a text query>"))
+        .collect();
+    assert!(
+        matches!(
+            queries.as_slice(),
+            [open, write, "COMMIT"] if open.starts_with(ROUND_OPEN_PREFIX)
+                && write.starts_with(UPDATE_PREFIX)
+                && write.matches(UPDATE_PREFIX).count() == 2
+                && write.contains(", `serialized_job_outputs` = CASE `id` WHEN ")
+        ),
+        "the tree end should take its open, one text batch of the child's update with outputs and \
+         the root's update, and its `COMMIT`, got {queries:?}"
+    );
+    assert!(
+        commands.iter().all(|command| !matches!(
+            command.kind,
+            CommandKind::StmtPrepare | CommandKind::StmtExecute
+        )),
+        "the tree end should prepare nothing"
+    );
+    assert!(env.has_outputs(*child_id).await);
+    env.audit().await;
+    env.finish().await;
     Ok(())
 }
 
@@ -797,12 +876,134 @@ async fn wait_until_quiet(proxy: &DbProxy) {
     });
 }
 
+/// Checks the round trips of a child-set round of `parent_id`, described by `what`, whose
+/// transaction sent `commands`: on a warm connection, its open, one text batch of its parent's
+/// update, and its child job insertions with its `COMMIT` as [`expected_round_trips`] counts them
+/// from the insertions' lengths. Every update and insertion is one text query of its own kind, and
+/// a round whose insertions fit one text batch with the `COMMIT` sends no prepared statement.
+///
+/// # Panics
+///
+/// Panics if the checks fail.
+async fn assert_child_set_round_trips(
+    env: &TestEnv,
+    parent_id: JobId,
+    commands: &[Command],
+    what: &str,
+) {
+    let insertion_lengths = child_insertion_lengths(env, parent_id).await;
+    println!("{what}: the child job insertions take {insertion_lengths:?} bytes of SQL text");
+    assert_eq!(
+        num_warm_round_trips(commands),
+        expected_round_trips(&insertion_lengths),
+        "{what}"
+    );
+    let queries: Vec<&str> = round_trips_until_commit(commands)
+        .filter_map(|command| command.query.as_deref())
+        .collect();
+    assert!(
+        queries
+            .get(1)
+            .is_some_and(|query| query.starts_with(UPDATE_PREFIX)),
+        "{what}: the parent's update should be the first write, got {queries:?}"
+    );
+    let is_mixed =
+        |query: &&str| query.contains("UPDATE `jobs`") && query.contains("INSERT INTO `jobs`");
+    assert!(
+        !queries.iter().any(is_mixed),
+        "{what}: no text query should hold both an update and an insertion"
+    );
+    let last_len = *insertion_lengths
+        .last()
+        .expect("the round should insert a child");
+    if last_len + RIDING_COMMIT.len() > BATCH_BUDGET {
+        return;
+    }
+    let last_query = queries.last().expect("the round should send a query");
+    assert!(
+        last_query.starts_with(CHILD_INSERTION_PREFIX) && last_query.ends_with(RIDING_COMMIT),
+        "{what}: the `COMMIT` should ride on the last insertion"
+    );
+    assert_eq!(last_query.len(), last_len + RIDING_COMMIT.len(), "{what}");
+    if insertion_lengths.len() == 1 {
+        assert!(
+            commands.iter().all(|command| !matches!(
+                command.kind,
+                CommandKind::StmtPrepare | CommandKind::StmtExecute
+            )),
+            "{what}: a round whose write fits its text batches should prepare nothing"
+        );
+    }
+}
+
 /// # Returns
 ///
-/// The round trips that a child-set round of `num_children` one-task children takes on a warm
-/// connection: its open, its parent's update with outputs, its child job insertions and its commit.
-const fn expected_round_trips(num_children: usize) -> usize {
-    1 + 1 + num_children.div_ceil(MAX_CHILDREN_PER_INSERTION) + 1
+/// The round trips that a child-set round whose child job insertions take `insertion_lengths` bytes
+/// of SQL text takes on a warm connection: its open, its parent's update, one per child job
+/// insertion but the last, and the last insertion with the `COMMIT` riding on it if both fit one
+/// text batch, or else the two apart.
+///
+/// # Panics
+///
+/// Panics if `insertion_lengths` is empty, or an insertion but the last fits one text batch.
+fn expected_round_trips(insertion_lengths: &[usize]) -> usize {
+    let (last_len, other_lengths) = insertion_lengths
+        .split_last()
+        .expect("the round should insert a child");
+    assert!(
+        other_lengths.iter().all(|len| *len > BATCH_BUDGET),
+        "every insertion but the last should exceed one text batch, got {insertion_lengths:?}"
+    );
+    let last_round_trips = if last_len + RIDING_COMMIT.len() <= BATCH_BUDGET {
+        1
+    } else {
+        2
+    };
+    1 + 1 + other_lengths.len() + last_round_trips
+}
+
+/// # Returns
+///
+/// The bytes of SQL text of each child job insertion of `parent_id`'s child-set round, as a text
+/// batch renders it, computed from the children's rows: the children by ascending ID, in chunks of
+/// [`MAX_CHILDREN_PER_INSERTION`].
+///
+/// # Panics
+///
+/// Panics if the rows can't be read.
+async fn child_insertion_lengths(env: &TestEnv, parent_id: JobId) -> Vec<usize> {
+    let rows: Vec<(u64, u64, u64, u64, u16, u64, u64)> = sqlx::query_as(
+        "SELECT `id`, `resource_group_id`, `parent_id`, `root_id`, `depth`, \
+         CAST(LENGTH(`compressed_serialized_task_graph`) AS UNSIGNED), \
+         CAST(LENGTH(`compressed_serialized_job_inputs`) AS UNSIGNED) FROM `jobs` WHERE \
+         `parent_id` = ? ORDER BY `id`;",
+    )
+    .bind(parent_id)
+    .fetch_all(&env.pool)
+    .await
+    .expect("the child rows should be read");
+    let digits = |value: u64| value.to_string().len();
+    let hex = |num_bytes: u64| 3 + 2 * usize::try_from(num_bytes).expect("a size should fit");
+    rows.chunks(MAX_CHILDREN_PER_INSERTION)
+        .map(|chunk| {
+            let rows_len: usize = chunk
+                .iter()
+                .map(
+                    |(id, resource_group_id, parent_id, root_id, depth, graph, inputs)| {
+                        "(, , , , , 'Running', , )".len()
+                            + digits(*id)
+                            + digits(*resource_group_id)
+                            + digits(*parent_id)
+                            + digits(*root_id)
+                            + digits(u64::from(*depth))
+                            + hex(*graph)
+                            + hex(*inputs)
+                    },
+                )
+                .sum();
+            CHILD_INSERTION_PREFIX.len() + rows_len + ", ".len() * (chunk.len() - 1)
+        })
+        .collect()
 }
 
 /// # Returns

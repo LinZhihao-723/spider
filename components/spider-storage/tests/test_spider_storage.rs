@@ -37,3 +37,4 @@ mod runtime_recovery_test;
 mod submission_test;
 mod tree_transition_test;
 mod visibility_test;
+mod write_batch_test;

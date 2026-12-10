@@ -241,13 +241,6 @@ impl Debug for Statement {
 
 /// The length of a statement's SQL text, computed from its constant SQL and the sizes of its
 /// literals without rendering the text.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the write plan of payload statements in text batches is not wired in yet"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct StatementLength {
     len: usize,
@@ -257,13 +250,6 @@ impl StatementLength {
     /// # Returns
     ///
     /// The number of bytes of the statement's SQL text.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the write plan of payload statements in text batches is not wired in yet"
-        )
-    )]
     pub(super) const fn get(self) -> usize {
         self.len
     }
@@ -672,27 +658,20 @@ pub(super) fn render<'statement_lifetime>(
     text
 }
 
+/// # Returns
+///
+/// The number of bytes of the SQL text of statements of `statement_lengths`, rendered as one batch.
+pub(super) fn rendered_len(statement_lengths: impl ExactSizeIterator<Item = usize>) -> usize {
+    let num_separators = statement_lengths.len().saturating_sub(1);
+    statement_lengths.sum::<usize>() + num_separators * STATEMENT_SEPARATOR.len()
+}
+
 /// What separates two statements in a batch's SQL text.
 const STATEMENT_SEPARATOR: &str = "; ";
 
 /// # Returns
 ///
-/// The number of bytes of the SQL text of statements of `statement_lengths`, rendered as one batch.
-fn rendered_len(statement_lengths: impl ExactSizeIterator<Item = usize>) -> usize {
-    let num_separators = statement_lengths.len().saturating_sub(1);
-    statement_lengths.sum::<usize>() + num_separators * STATEMENT_SEPARATOR.len()
-}
-
-/// # Returns
-///
 /// The number of bytes of `value` as a decimal literal.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the write plan of payload statements in text batches is not wired in yet"
-    )
-)]
 const fn decimal_literal_len(mut value: u64) -> usize {
     let mut len = 1;
     while value >= 10 {
