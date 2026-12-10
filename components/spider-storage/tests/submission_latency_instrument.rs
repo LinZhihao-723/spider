@@ -56,7 +56,10 @@ use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
 
 fn env_count(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn num_warmup() -> usize {
@@ -97,14 +100,15 @@ impl Clock {
     fn system_us() -> f64 {
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64() * 1e6)
-            .unwrap_or(0.0)
+            .map_or(0.0, |d| d.as_secs_f64() * 1e6)
     }
 
     /// The offset of the realtime clock from the monotonic clock, in microseconds.
     fn offset_us(&self) -> f64 {
-        (Self::system_us() - self.base_system_us)
-            - Instant::now().duration_since(self.base_instant).as_secs_f64() * 1e6
+        Instant::now()
+            .duration_since(self.base_instant)
+            .as_secs_f64()
+            .mul_add(-1e6, Self::system_us() - self.base_system_us)
     }
 }
 
@@ -116,8 +120,8 @@ fn us(duration: Duration) -> f64 {
 /// record of an archive ID, a storage path and a query, with random hexadecimal fields.
 fn task_input(seed: usize) -> Vec<u8> {
     let mut text = format!(
-        "{{\"archive_id\":\"{:032x}\",\"storage\":\"s3://clp-archives/default/{:016x}\",\
-         \"query\":\"{:064x}\",\"begin_ts\":{},\"end_ts\":{},\"ignore_case\":false,",
+        "{{\"archive_id\":\"{:032x}\",\"storage\":\"s3://clp-archives/default/{:016x}\",\"query\":\
+         \"{:064x}\",\"begin_ts\":{},\"end_ts\":{},\"ignore_case\":false,",
         rand::random::<u128>(),
         rand::random::<u64>(),
         rand::random::<u128>(),
@@ -125,7 +129,12 @@ fn task_input(seed: usize) -> Vec<u8> {
         seed + 1,
     );
     while text.len() < TASK_INPUT_BYTES - 2 {
-        let _ = write!(text, "\"f{}\":\"{:08x}\",", text.len(), rand::random::<u32>());
+        let _ = write!(
+            text,
+            "\"f{}\":\"{:08x}\",",
+            text.len(),
+            rand::random::<u32>()
+        );
     }
     text.truncate(TASK_INPUT_BYTES - 2);
     text.push_str("\"}");
@@ -233,6 +242,7 @@ async fn measure_m1(env: &TestEnv, clock: &Clock, rows: &mut Vec<Row>) {
                             graph,
                             inputs,
                             SubmissionToken::generate(),
+                            true,
                         )
                         .await
                         .expect("submit should succeed");
@@ -244,12 +254,18 @@ async fn measure_m1(env: &TestEnv, clock: &Clock, rows: &mut Vec<Row>) {
                         .await
                         .expect("register should succeed");
                     let t_mid = Instant::now();
-                    env.service.start_job(job_id).await.expect("start should succeed");
+                    env.service
+                        .start_job(job_id)
+                        .await
+                        .expect("start should succeed");
                     (job_id, Instant::now(), Some(t_mid))
                 };
                 let (t_first, first_job_id) = poller.await.expect("poller should join");
                 let offset_after = clock.offset_us();
-                assert_eq!(first_job_id, job_id, "the first lane entry should be this job's");
+                assert_eq!(
+                    first_job_id, job_id,
+                    "the first lane entry should be this job's"
+                );
                 if iteration >= num_warmup() {
                     rows.push(Row {
                         cell: if is_submit { "M1b" } else { "M1a" },
@@ -283,7 +299,10 @@ async fn measure_m2(env: &TestEnv, clock: &Clock, rows: &mut Vec<Row>) {
                 )
                 .await
                 .expect("register should succeed");
-            env.service.start_job(root_id).await.expect("start should succeed");
+            env.service
+                .start_job(root_id)
+                .await
+                .expect("start should succeed");
             drain_task_lane(env, 1).await;
             let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
             let children = vec![CompressedJobSubmission {
@@ -410,9 +429,12 @@ async fn measure_build(env: &TestEnv, rows: &mut Vec<Row>) {
             validated_us.push(us(t0.elapsed()));
 
             let submission = copy();
-            let validated_for_graph = ValidatedJobSubmission::create(submission).expect("validation");
+            let validated_for_graph =
+                ValidatedJobSubmission::create(submission).expect("validation");
             let t0 = Instant::now();
-            let task_graph = TaskGraph::create(validated_for_graph).await.expect("task graph");
+            let task_graph = TaskGraph::create(validated_for_graph)
+                .await
+                .expect("task graph");
             task_graph_us.push(us(t0.elapsed()));
             drop(task_graph);
 
@@ -466,12 +488,13 @@ async fn measure_build(env: &TestEnv, rows: &mut Vec<Row>) {
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let rank = p * (sorted.len() - 1) as f64;
     let (low, high) = (rank.floor() as usize, rank.ceil() as usize);
-    sorted[low] + (sorted[high] - sorted[low]) * (rank - rank.floor())
+    (sorted[high] - sorted[low]).mul_add(rank - rank.floor(), sorted[low])
 }
 
 fn table(rows: &[Row]) -> String {
     let mut out = String::from(
-        "| cell | k | metric | n | median (us) | p10 | p90 | mean |\n|---|---|---|---|---|---|---|---|\n",
+        "| cell | k | metric | n | median (us) | p10 | p90 | mean \
+         |\n|---|---|---|---|---|---|---|---|\n",
     );
     let mut keys: Vec<(&str, usize)> = rows.iter().map(|r| (r.cell, r.k)).collect();
     keys.dedup();
@@ -524,6 +547,7 @@ async fn submission_latency_instrument() {
             ..TaskInstancePoolConfig::default()
         },
         job_creation: JobCreationConfig { early_publication },
+        disables_leaked_transaction_check: true,
         ..TestRuntimeConfig::default()
     })
     .await;
@@ -535,7 +559,8 @@ async fn submission_latency_instrument() {
     env.finish().await;
 
     let flag = u8::from(early_publication);
-    let mut csv = String::from("label,flag,cell,k,iteration,accepted,t_first_us,t_ret_us,t_mid_us\n");
+    let mut csv =
+        String::from("label,flag,cell,k,iteration,accepted,t_first_us,t_ret_us,t_mid_us\n");
     for row in &rows {
         let _ = writeln!(
             csv,
