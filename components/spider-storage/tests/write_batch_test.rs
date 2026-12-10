@@ -1,6 +1,7 @@
 //! Which error a tree transition's write returns, and what it sends and commits, when a statement
-//! of one of its text batches fails or misses its rows, on `MariaDB` through a proxy that records
-//! and cuts the connector's commands.
+//! of one of its text batches fails or misses its rows, and how a write with a prepared statement
+//! among its text batches is sent, on `MariaDB` through a proxy that records and cuts the
+//! connector's commands.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -374,5 +375,99 @@ async fn a_connection_cut_at_a_write_batch_is_an_sql_error_and_commits_nothing()
         );
         fixture.finish().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_round_with_an_error_message_batches_the_updates_around_its_prepared_update()
+-> anyhow::Result<()> {
+    let fixture = Fixture::create(4).await?;
+    let succeeded = fixture.running_job().await?;
+    let commit_ready = fixture.running_job().await?;
+    let cancelled = fixture.running_job().await?;
+    let failed_with_message = fixture.running_job().await?;
+    let failed = fixture.running_job().await?;
+    let with_outputs = |job_id: JobId, to: JobState, byte: u8| JobStateUpdate {
+        outputs: Some(vec![vec![byte; 64]]),
+        ..JobStateUpdate::new(job_id, JobState::Running, to)
+    };
+
+    fixture
+        .storage
+        .apply_tree_transition(
+            TreeTransition {
+                updates: vec![
+                    with_outputs(succeeded, JobState::Succeeded, 0x11),
+                    with_outputs(commit_ready, JobState::CommitReady, 0x22),
+                    JobStateUpdate::new(cancelled, JobState::Running, JobState::Cancelled),
+                    JobStateUpdate {
+                        error_message: Some("the task failed".to_owned()),
+                        ..JobStateUpdate::new(
+                            failed_with_message,
+                            JobState::Running,
+                            JobState::Failed,
+                        )
+                    },
+                    JobStateUpdate::new(failed, JobState::Running, JobState::Failed),
+                ],
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
+        .await?;
+
+    let round_trips = fixture.last_transaction_round_trips();
+    let num_updates = |query: &str| query.matches(UPDATE_PREFIX).count();
+    let warm_round_trips: Vec<&String> = round_trips
+        .iter()
+        .filter(|round_trip| round_trip.as_str() != "<StmtPrepare>")
+        .collect();
+    assert!(
+        matches!(
+            warm_round_trips.as_slice(),
+            [open, outputs_and_plain, error_message, plain, commit]
+                if open.starts_with(ROUND_OPEN_PREFIX)
+                    && outputs_and_plain.starts_with(UPDATE_PREFIX)
+                    && num_updates(outputs_and_plain) == 3
+                    && outputs_and_plain.contains("`serialized_job_outputs` = CASE `id`")
+                    && error_message.as_str() == "<StmtExecute>"
+                    && plain.starts_with(UPDATE_PREFIX)
+                    && num_updates(plain) == 1
+                    && commit.as_str() == "COMMIT"
+        ),
+        "the round should batch its outputs and plain updates before its error message update, \
+         prepare that one, batch the plain update after it, and commit alone, got {round_trips:?}"
+    );
+    assert!(
+        round_trips.len() - warm_round_trips.len() <= 1,
+        "the round should prepare at most its error message update, got {round_trips:?}"
+    );
+
+    for (job_id, expected) in [
+        (succeeded, (JobState::Succeeded, true, None)),
+        (commit_ready, (JobState::CommitReady, true, None)),
+        (cancelled, (JobState::Cancelled, false, None)),
+        (
+            failed_with_message,
+            (JobState::Failed, false, Some("the task failed".to_owned())),
+        ),
+        (failed, (JobState::Failed, false, None)),
+    ] {
+        let (state, outputs, error_message): (JobState, Option<Vec<u8>>, Option<String>) =
+            sqlx::query_as(
+                "SELECT `state`, `serialized_job_outputs`, `error_message` FROM `jobs` WHERE `id` \
+                 = ?;",
+            )
+            .bind(job_id)
+            .fetch_one(&fixture.pool)
+            .await?;
+        assert_eq!(
+            (state, outputs.is_some(), error_message),
+            expected,
+            "the committed row of job {job_id:?}"
+        );
+    }
+    fixture.finish().await;
     Ok(())
 }
