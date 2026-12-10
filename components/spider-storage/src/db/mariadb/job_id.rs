@@ -65,30 +65,6 @@ pub(super) async fn raise_job_id_counter(pool: &MySqlPool) -> Result<(), DbError
     Ok(())
 }
 
-#[async_trait]
-impl JobIdRangeReservation for MariaDbStorageConnector {
-    /// The wait for the counter's lock is bounded on the server, rounded up to whole seconds and at
-    /// least one second, so that an abandoned reservation releases its pooled connection soon.
-    async fn reserve_job_id_range(
-        &self,
-        num_ids: NonZeroU64,
-        lock_wait_timeout: Duration,
-    ) -> Result<JobIdRange, DbError> {
-        let lock_wait_sec =
-            u64::try_from(lock_wait_timeout.as_millis().div_ceil(1000).max(1)).unwrap_or(u64::MAX);
-        let transaction = self.begin_fenced_transaction().await?;
-        transaction
-            .commit(
-                Some(&counter_advance_batch(num_ids, lock_wait_sec)),
-                |results| read_reserved_range(results, num_ids),
-            )
-            .await
-    }
-}
-
-/// The key of the job ID counter's only row.
-const JOB_ID_COUNTER_ROW_ID: u8 = 0;
-
 /// # Returns
 ///
 /// The batch that locks the job ID counter, waiting for its lock for `lock_wait_sec` seconds at
@@ -114,6 +90,30 @@ pub(super) fn counter_advance_batch(num_ids: NonZeroU64, lock_wait_sec: u64) -> 
             .decimal(u64::MAX - num_ids.get()),
     ])
 }
+
+#[async_trait]
+impl JobIdRangeReservation for MariaDbStorageConnector {
+    /// The wait for the counter's lock is bounded on the server, rounded up to whole seconds and at
+    /// least one second, so that an abandoned reservation releases its pooled connection soon.
+    async fn reserve_job_id_range(
+        &self,
+        num_ids: NonZeroU64,
+        lock_wait_timeout: Duration,
+    ) -> Result<JobIdRange, DbError> {
+        let lock_wait_sec =
+            u64::try_from(lock_wait_timeout.as_millis().div_ceil(1000).max(1)).unwrap_or(u64::MAX);
+        let transaction = self.begin_fenced_transaction().await?;
+        transaction
+            .commit(
+                Some(&counter_advance_batch(num_ids, lock_wait_sec)),
+                |results| read_reserved_range(results, num_ids),
+            )
+            .await
+    }
+}
+
+/// The key of the job ID counter's only row.
+const JOB_ID_COUNTER_ROW_ID: u8 = 0;
 
 /// Reads the results of [`counter_advance_batch`] for a reservation of `num_ids` IDs, and checks
 /// them in statement order.
