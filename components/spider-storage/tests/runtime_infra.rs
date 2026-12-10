@@ -382,17 +382,40 @@ impl TestEnv {
         token: SubmissionToken,
         first_attempt: bool,
     ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
-        let service = self.service.clone();
         let (graph, inputs) = JobShape::ONE_TASK.build();
-        let compressed_graph =
-            compress_task_graph(&graph).expect("task graph compression should succeed");
-        let compressed_inputs =
-            compress_job_inputs(&inputs).expect("input compression should succeed");
+        self.submit_compressed_attempt(
+            resource_group_id,
+            CompressedJobSubmission {
+                compressed_serialized_task_graph: compress_task_graph(&graph)
+                    .expect("task graph compression should succeed"),
+                compressed_serialized_job_inputs: compress_job_inputs(&inputs)
+                    .expect("input compression should succeed"),
+            },
+            token,
+            first_attempt,
+        )
+    }
+
+    /// # Returns
+    ///
+    /// A future that submits `submission` in `resource_group_id` with `token`, as a first attempt
+    /// if `first_attempt`. The future:
+    ///
+    /// * Resolves to [`ServiceState::submit_job`]'s return values.
+    /// * Panics if the submission isn't answered within [`RPC_TIMEOUT`].
+    pub fn submit_compressed_attempt(
+        &self,
+        resource_group_id: ResourceGroupId,
+        submission: CompressedJobSubmission,
+        token: SubmissionToken,
+        first_attempt: bool,
+    ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
+        let service = self.service.clone();
         async move {
             bounded_rpc(service.submit_job(
                 resource_group_id,
-                compressed_graph,
-                compressed_inputs,
+                submission.compressed_serialized_task_graph,
+                submission.compressed_serialized_job_inputs,
                 token,
                 first_attempt,
             ))

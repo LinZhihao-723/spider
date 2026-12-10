@@ -11,10 +11,12 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
+use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_storage::db::DbError;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::ResourceGroupManagement;
+use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::state::JobCreationConfig;
 use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::StorageServerError;
@@ -37,6 +39,10 @@ use crate::runtime_infra::TestRuntimeConfig;
 use crate::runtime_infra::join;
 use crate::runtime_infra::reached;
 use crate::runtime_infra::value;
+use crate::task_graph_builder::build_flat_task_graph;
+use crate::task_graph_builder::compress_job_inputs;
+use crate::task_graph_builder::compress_task_graph;
+use crate::task_graph_builder::incompressible;
 
 /// The interval of the task instance pool's GC: long enough that, after the first GC at the
 /// runtime's start, none runs during a test.
@@ -75,6 +81,17 @@ const RIDING_COMMIT: &str = "; COMMIT";
 
 /// The start of the SQL text of a submitted root job's insertion.
 const ROOT_JOB_INSERTION_PREFIX: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
+
+/// The start of the SQL text of a submission token's insertion.
+const TOKEN_INSERTION_PREFIX: &str = "INSERT INTO `job_submission_tokens` ";
+
+/// The bytes of incompressible input of a submitted one-task job whose creation fits one text
+/// batch.
+const WITHIN_BUDGET_INPUT_SIZE: u64 = 5_000;
+
+/// The bytes of incompressible input of a submitted one-task job whose insertion's text exceeds one
+/// text batch.
+const OVER_BUDGET_INPUT_SIZE: u64 = 40_000;
 
 /// The start of the SQL text of a job state update.
 const UPDATE_PREFIX: &str = "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ";
@@ -686,6 +703,70 @@ async fn a_submission_without_early_publication_takes_the_same_round_trips_in_al
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_over_the_batch_budget_prepares_its_jobs_insert_in_its_place()
+-> anyhow::Result<()> {
+    let env = start(true).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    warm_up_pool(&env, proxy).await;
+
+    for (input_size, expected_total) in [(WITHIN_BUDGET_INPUT_SIZE, 2), (OVER_BUDGET_INPUT_SIZE, 3)]
+    {
+        let what = format!("a first attempt with {input_size} bytes of incompressible input");
+        measure_submission_of(
+            &env,
+            env.submit_compressed_attempt(
+                env.resource_group_id,
+                one_task_job_with_input(&incompressible(input_size)),
+                SubmissionToken::generate(),
+                true,
+            ),
+        )
+        .await
+        .expect_round_trips(Some(0), expected_total, &what)?;
+        let commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+        if input_size == WITHIN_BUDGET_INPUT_SIZE {
+            assert_close_batch(&commands, &what);
+            continue;
+        }
+        let round_trips: Vec<String> = commands
+            .iter()
+            .filter(|command| command.is_round_trip() && command.kind != CommandKind::StmtPrepare)
+            .map(|command| {
+                command
+                    .query
+                    .clone()
+                    .unwrap_or_else(|| format!("<{:?}>", command.kind))
+            })
+            .collect();
+        assert!(
+            matches!(
+                round_trips.as_slice(),
+                [open, execute, close] if open.starts_with(ROUND_OPEN_PREFIX)
+                    && execute == "<StmtExecute>"
+                    && close.starts_with(TOKEN_INSERTION_PREFIX)
+                    && close.ends_with(RIDING_COMMIT)
+            ),
+            "{what} should take its open, its job's prepared insert and one text batch of its \
+             token's statements and its `COMMIT`, got {round_trips:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .filter(|command| command.kind == CommandKind::StmtPrepare)
+                .count()
+                <= 1,
+            "{what} should prepare at most its job's insert"
+        );
+    }
+    env.finish().await;
+    Ok(())
+}
+
 /// Submits a job of [`JobShape::ONE_TASK`] to `env` in `resource_group_id` with `token`, as a first
 /// attempt if `first_attempt`, and counts the submission's round trips on a quiet proxy. The proxy
 /// delays every response by [`COUNTED_RESPONSE_DELAY`], so that a round trip that the submission
@@ -704,6 +785,28 @@ async fn measure_submission(
     token: SubmissionToken,
     first_attempt: bool,
 ) -> SubmissionRoundTrips {
+    measure_submission_of(
+        env,
+        env.submit_attempt(resource_group_id, token, first_attempt),
+    )
+    .await
+}
+
+/// Runs `submission`, a submission to `env`, and counts its round trips on a quiet proxy. The proxy
+/// delays every response by [`COUNTED_RESPONSE_DELAY`], so that a round trip that the submission
+/// sends while it publishes its job is answered only after the publication.
+///
+/// # Returns
+///
+/// The submission's round trips and its result.
+///
+/// # Panics
+///
+/// Panics if `env` has no proxy, or if the submission panics or isn't answered in time.
+async fn measure_submission_of(
+    env: &TestEnv,
+    submission: impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + 'static,
+) -> SubmissionRoundTrips {
     let proxy = env.db_proxy.as_ref().expect("the env should have a proxy");
     wait_until_quiet(proxy).await;
     let start = proxy.next_command_sequence();
@@ -713,7 +816,7 @@ async fn measure_submission(
     );
     proxy.set_delays(Duration::ZERO, COUNTED_RESPONSE_DELAY);
 
-    let submission = tokio::spawn(env.submit_attempt(resource_group_id, token, first_attempt));
+    let submission = tokio::spawn(submission);
     let before_publication = tokio::select! {
         biased;
         () = reached(&publication_pause, 1) => Some(num_callers_round_trips(proxy, start, true)),
@@ -1138,4 +1241,25 @@ async fn wait_for_open(proxy: &DbProxy, start: u64, predicate: fn(&Command) -> b
             proxy.connections()
         )
     });
+}
+
+/// # Returns
+///
+/// A job of one task whose only input is `input`.
+///
+/// # Panics
+///
+/// Panics if the job fails to build or compress.
+fn one_task_job_with_input(input: &[u8]) -> CompressedJobSubmission {
+    let (graph, _) = build_flat_task_graph(1, 0, false, false);
+    let mut inputs = TaskGraphInputBuilder::new();
+    inputs
+        .append_task_input(input)
+        .expect("task input appending should succeed");
+    CompressedJobSubmission {
+        compressed_serialized_task_graph: compress_task_graph(&graph)
+            .expect("task graph compression should succeed"),
+        compressed_serialized_job_inputs: compress_job_inputs(&inputs.build())
+            .expect("input compression should succeed"),
+    }
 }
