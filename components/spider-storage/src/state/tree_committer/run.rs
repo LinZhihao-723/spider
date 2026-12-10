@@ -67,13 +67,14 @@ pub fn spawn_committer<
 ///
 /// # Type Parameters
 ///
-/// * `OpenRootCreationType` - The type of the root's open creation transaction.
-pub(in crate::state) struct RootCreation<OpenRootCreationType> {
+/// * `PendingRootCreationType` - The type of the root's pending creation.
+pub(in crate::state) struct RootCreation<PendingRootCreationType> {
     /// The indices of the root's ready tasks, which the round publishes.
     pub(in crate::state) ready_task_indices: Vec<TaskIndex>,
 
-    /// The root's open creation transaction, which the round finishes.
-    pub(in crate::state) open: OpenRootCreationType,
+    /// The root's pending creation, whose transaction the round opens if it is not open yet, then
+    /// finishes.
+    pub(in crate::state) pending: PendingRootCreationType,
 }
 
 /// Spawns into `task_tracker` the committer of the one-job tree rooted at `root`, a provisional
@@ -99,7 +100,7 @@ pub(in crate::state) fn spawn_root_creation<
     env: Arc<CommitterEnv<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>>,
     root: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     receivers: EventReceivers,
-    creation: RootCreation<DbConnectorType::OpenRootCreation>,
+    creation: RootCreation<DbConnectorType::PendingRootCreation>,
     creation_reply: oneshot::Sender<JobState>,
 ) {
     task_tracker.spawn(run_committer(
@@ -305,7 +306,7 @@ async fn run_committer<
     root_id: JobId,
     committer: CommitterFutureType,
     receivers: EventReceivers,
-    creation: Option<RootCreation<DbConnectorType::OpenRootCreation>>,
+    creation: Option<RootCreation<DbConnectorType::PendingRootCreation>>,
     creation_reply: Option<oneshot::Sender<JobState>>,
 ) {
     let shutdown_handle = env.shutdown_handle.clone();

@@ -348,8 +348,8 @@ impl TestEnv {
 
     /// # Returns
     ///
-    /// A future that submits a job of [`JobShape::ONE_TASK`] in `resource_group_id` with `token`.
-    /// The future:
+    /// A future that submits a job of [`JobShape::ONE_TASK`] in `resource_group_id` with `token`,
+    /// not as a first attempt. The future:
     ///
     /// * Resolves to [`ServiceState::submit_job`]'s return values.
     /// * Panics if the submission isn't answered within [`RPC_TIMEOUT`].
@@ -361,6 +361,26 @@ impl TestEnv {
         &self,
         resource_group_id: ResourceGroupId,
         token: SubmissionToken,
+    ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
+        self.submit_attempt(resource_group_id, token, false)
+    }
+
+    /// # Returns
+    ///
+    /// A future that submits a job of [`JobShape::ONE_TASK`] in `resource_group_id` with `token`,
+    /// as a first attempt if `first_attempt`. The future:
+    ///
+    /// * Resolves to [`ServiceState::submit_job`]'s return values.
+    /// * Panics if the submission isn't answered within [`RPC_TIMEOUT`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the job fails to compress.
+    pub fn submit_attempt(
+        &self,
+        resource_group_id: ResourceGroupId,
+        token: SubmissionToken,
+        first_attempt: bool,
     ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
         let service = self.service.clone();
         let (graph, inputs) = JobShape::ONE_TASK.build();
@@ -374,6 +394,7 @@ impl TestEnv {
                 compressed_graph,
                 compressed_inputs,
                 token,
+                first_attempt,
             ))
             .await
         }

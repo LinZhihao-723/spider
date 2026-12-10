@@ -347,6 +347,7 @@ async fn create_roots(
                     compressed_graph,
                     compressed_inputs,
                     SubmissionToken::generate(),
+                    false,
                 )
                 .await
                 .map(|submitted| submitted.job_id)

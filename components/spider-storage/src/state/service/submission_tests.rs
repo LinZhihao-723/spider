@@ -161,7 +161,8 @@ impl<SenderType: InboundQueueSender + 'static> TestSubmitter<SenderType> {
         }
     }
 
-    /// Submits a one-task job in `resource_group_id` with `token`, in a spawned task.
+    /// Submits a one-task job in `resource_group_id` with `token`, as a first attempt if
+    /// `first_attempt`, in a spawned task.
     ///
     /// # Returns
     ///
@@ -170,6 +171,7 @@ impl<SenderType: InboundQueueSender + 'static> TestSubmitter<SenderType> {
         &self,
         resource_group_id: ResourceGroupId,
         token: SubmissionToken,
+        first_attempt: bool,
     ) -> JoinHandle<Result<SubmittedJob, StorageServerError>> {
         let (compressed_graph, compressed_inputs) = create_test_job_submission();
         let service = self.service.clone();
@@ -180,12 +182,14 @@ impl<SenderType: InboundQueueSender + 'static> TestSubmitter<SenderType> {
                     compressed_graph,
                     compressed_inputs,
                     token,
+                    first_attempt,
                 )
                 .await
         })
     }
 
-    /// Submits a one-task job in the submitter's resource group with `token`, in a spawned task.
+    /// Submits a one-task job in the submitter's resource group with `token`, not as a first
+    /// attempt, in a spawned task.
     ///
     /// # Returns
     ///
@@ -194,7 +198,20 @@ impl<SenderType: InboundQueueSender + 'static> TestSubmitter<SenderType> {
         &self,
         token: SubmissionToken,
     ) -> JoinHandle<Result<SubmittedJob, StorageServerError>> {
-        self.submit_in(self.resource_group_id, token)
+        self.submit_in(self.resource_group_id, token, false)
+    }
+
+    /// Submits a one-task job in the submitter's resource group with `token`, as a first attempt,
+    /// in a spawned task.
+    ///
+    /// # Returns
+    ///
+    /// The handle of the submission's task, which yields the submission's result.
+    fn submit_first_attempt(
+        &self,
+        token: SubmissionToken,
+    ) -> JoinHandle<Result<SubmittedJob, StorageServerError>> {
+        self.submit_in(self.resource_group_id, token, true)
     }
 
     /// # Returns
@@ -479,6 +496,100 @@ async fn a_failed_creation_round_shuts_the_service_down_and_never_shows_its_job(
 }
 
 #[tokio::test]
+async fn only_a_first_attempt_with_early_publication_publishes_its_job_while_its_creation_opens()
+-> anyhow::Result<()> {
+    for (early_publication, first_attempt) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let what = format!("early publication {early_publication}, first attempt {first_attempt}");
+        let submitter = TestSubmitter::new(early_publication).await;
+        let token = SubmissionToken::generate();
+        let mut pause = submitter.db.pause_next(MockDbCall::OpenRootCreation);
+
+        let submission = submitter.submit_in(submitter.resource_group_id, token, first_attempt);
+        pause.reached().await;
+        let cached_jobs = submitter.service.cached_jobs().await;
+        let published_while_open = if early_publication && first_attempt {
+            let [jcb] = cached_jobs.as_slice() else {
+                panic!(
+                    "{what}: one job should be cached, got {}",
+                    cached_jobs.len()
+                );
+            };
+            assert_eq!(jcb.visibility(), Visibility::Provisional, "{what}");
+            vec![jcb.id()]
+        } else {
+            assert!(cached_jobs.is_empty(), "{what}: nothing should be cached");
+            Vec::new()
+        };
+        assert_eq!(
+            submitter.poll_task_lane().await,
+            published_while_open,
+            "{what}: the tasks published while the creation opens"
+        );
+        assert!(submitter.db.states.is_empty(), "{what}");
+        assert!(!submission.is_finished(), "{what}");
+
+        pause.release();
+        let created = answer(submission).await?;
+        assert_eq!(created.state, JobState::Running, "{what}");
+        assert_eq!(
+            submitter
+                .db
+                .submissions
+                .get(&token)
+                .map(|submission| submission.job_id),
+            Some(created.job_id),
+            "{what}"
+        );
+        assert!(!submitter.service.inner.shutdown_handle.is_cancelled());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_open_of_a_first_attempts_creation_after_its_publication_is_fatal()
+-> anyhow::Result<()> {
+    for error in [
+        DbError::Sql(sqlx::Error::PoolTimedOut),
+        DbError::Fenced {
+            current: TEST_SESSION_ID,
+            newer: TEST_SESSION_ID + 1,
+        },
+        DbError::CorruptedDbState("the storage fence row is gone".to_owned()),
+    ] {
+        let what = format!("{error:?}");
+        let submitter = TestSubmitter::new(true).await;
+        submitter.db.inject_root_creation_open_error(error);
+        let token = SubmissionToken::generate();
+
+        let result = answer(submitter.submit_first_attempt(token)).await;
+        assert!(
+            matches!(
+                result,
+                Err(StorageServerError::Cache(CacheError::Internal(
+                    InternalError::TreePoisoned
+                )))
+            ),
+            "{what}: a first attempt whose creation fails to open gave {result:?}"
+        );
+        assert!(submitter.service.inner.shutdown_handle.is_fatal(), "{what}");
+        let cached_jobs = submitter.service.cached_jobs().await;
+        let [jcb] = cached_jobs.as_slice() else {
+            panic!(
+                "{what}: the published job should stay cached, got {} jobs",
+                cached_jobs.len()
+            );
+        };
+        assert_eq!(jcb.visibility(), Visibility::Provisional, "{what}");
+        assert_eq!(submitter.poll_task_lane().await, vec![jcb.id()], "{what}");
+        assert!(submitter.db.states.is_empty(), "{what}");
+        assert!(submitter.db.submissions.is_empty(), "{what}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_submission_without_early_publication_is_answered_before_its_tasks_are_published()
 -> anyhow::Result<()> {
     let gate = Arc::new(Semaphore::new(0));
@@ -512,7 +623,7 @@ async fn concurrent_submissions_of_one_token_create_one_job_and_share_it_within_
     let first = submitter.submit(token);
     pause.reached().await;
     let same_group = submitter.submit(token);
-    let other_group = submitter.submit_in(other_resource_group_id, token);
+    let other_group = submitter.submit_in(other_resource_group_id, token, false);
     tokio::time::sleep(EMPTY_POLL_WAIT).await;
     assert!(!same_group.is_finished() && !other_group.is_finished());
 
@@ -601,7 +712,8 @@ async fn a_repeated_submission_token_is_answered_with_its_jobs_current_state() -
         cancelled,
         "a repeat whose job left the cache should read the job's row"
     );
-    let other_group_result = answer(submitter.submit_in(other_resource_group_id, token)).await;
+    let other_group_result =
+        answer(submitter.submit_in(other_resource_group_id, token, false)).await;
     assert!(
         matches!(other_group_result, Err(StorageServerError::BadRequest(_))),
         "a repeat in another resource group gave {other_group_result:?}"
@@ -707,6 +819,7 @@ async fn a_submission_that_fails_before_its_hand_off_creates_nothing_and_release
                 compressed_graph,
                 compressed_inputs,
                 token,
+                false,
             ),
         )
         .await?;

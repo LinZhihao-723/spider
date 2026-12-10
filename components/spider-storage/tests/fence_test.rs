@@ -87,6 +87,7 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
                     resource_group_id: rg_id,
                     compressed_job_submission: flat_submission().into_parts().2,
                     submission_token: SubmissionToken::generate(),
+                    first_attempt: false,
                 })
                 .await
                 .map(|_| ()),

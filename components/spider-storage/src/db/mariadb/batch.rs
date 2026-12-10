@@ -95,13 +95,6 @@ impl Statement {
     /// # Returns
     ///
     /// This statement followed by `bytes` as a hexadecimal literal.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the submission token's batches are its first users"
-        )
-    )]
     pub(super) fn hex(mut self, bytes: &[u8]) -> Self {
         const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 

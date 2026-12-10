@@ -109,9 +109,11 @@ impl<
         (committer, receivers)
     }
 
-    /// Runs the creation round of the tree's root, a provisional submitted root job whose creation
-    /// transaction is open: caches the root, publishes its ready tasks with early publication,
-    /// inserts the root and commits it, then marks the root committed.
+    /// Runs the creation round of the tree's root, a provisional submitted root job: caches the
+    /// root and, with early publication, publishes its ready tasks, while it opens the root's
+    /// creation transaction if the transaction is not open yet (see
+    /// [`Self::open_and_publish_created_root`]); then, once the transaction is open, inserts the
+    /// root and commits it, then marks the root committed.
     ///
     /// # Returns
     ///
@@ -123,25 +125,15 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s errors.
-    /// * [`Self::publish_created_root`]'s errors.
+    /// * [`Self::open_and_publish_created_root`]'s errors.
     /// * [`InternalJobOrchestration::finish_root_creation`]'s errors.
     pub(super) async fn create_root(
         &self,
-        creation: RootCreation<DbConnectorType::OpenRootCreation>,
+        creation: RootCreation<DbConnectorType::PendingRootCreation>,
     ) -> Result<Option<Vec<TaskIndex>>, CacheError> {
-        let RootCreation {
-            ready_task_indices,
-            open,
-        } = creation;
         let root = self.jcb(self.structure.root_id()).clone();
-        self.env.job_cache.insert_many(vec![root.clone()]).await?;
-        let unpublished_ready_task_indices = if self.env.job_creation.early_publication {
-            self.publish_created_root(ready_task_indices).await?;
-            None
-        } else {
-            Some(ready_task_indices)
-        };
+        let (open, unpublished_ready_task_indices) =
+            self.open_and_publish_created_root(&root, creation).await?;
         self.hit_root_hook(HookPoint::CommitterCreateRootBeforeInsert)
             .await;
         self.env.db.finish_root_creation(open).await?;
@@ -301,6 +293,56 @@ impl<
     /// Whether the committer's tree has no job left.
     pub(super) fn is_quiescent(&self) -> bool {
         self.structure.is_quiescent()
+    }
+
+    /// Ensures that `creation`'s transaction is open while it caches `root`, the tree's root, and,
+    /// with early publication, publishes the root's ready tasks. The opening is polled first, so
+    /// that a deferred opening is sent before the root is cached, and the publication never waits
+    /// for it.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The root's open creation transaction.
+    /// * The indices of the root's ready tasks if they are not published yet (without early
+    ///   publication).
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The opening's errors: [`InternalJobOrchestration::ensure_root_creation_open`]'s errors.
+    /// * If the opening succeeds, the caching's and the publication's errors:
+    ///   [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s and
+    ///   [`Self::publish_created_root`]'s errors.
+    async fn open_and_publish_created_root(
+        &self,
+        root: &SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+        creation: RootCreation<DbConnectorType::PendingRootCreation>,
+    ) -> Result<(DbConnectorType::OpenRootCreation, Option<Vec<TaskIndex>>), CacheError> {
+        let RootCreation {
+            ready_task_indices,
+            pending,
+        } = creation;
+        let publication = async {
+            self.env.job_cache.insert_many(vec![root.clone()]).await?;
+            if !self.env.job_creation.early_publication {
+                return Ok::<_, CacheError>(Some(ready_task_indices));
+            }
+            self.publish_created_root(ready_task_indices).await?;
+            self.hit_root_hook(HookPoint::CommitterCreateRootAfterEarlyPublication)
+                .await;
+            Ok(None)
+        };
+        let (open, unpublished_ready_task_indices) = tokio::join!(
+            biased;
+            self.env.db.ensure_root_creation_open(pending),
+            publication
+        );
+        // yscope-linter: allow(errors-doc-opaque): the opening's and the publication's errors,
+        // which `# Errors` lists
+        Ok((open?, unpublished_ready_task_indices?))
     }
 
     /// Opens `bound`, the round's bound tree transition. With early publication, if `round`

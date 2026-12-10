@@ -1,14 +1,22 @@
-//! How many database round trips a child-set round takes before it publishes its children and in
-//! all, and how long it takes to publish and to reply, on `MariaDB`, counted and delayed by a proxy
-//! between the runtime and the database.
+//! How many database round trips a child-set round and a job submission take before they publish
+//! and in all, and how long a child-set round takes to publish and to reply, on `MariaDB`, counted
+//! and delayed by a proxy between the runtime and the database.
 
 use std::time::Duration;
 
 use anyhow::Context;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
+use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_storage::db::DbError;
+use spider_storage::db::MariaDbStorageConnector;
+use spider_storage::db::ResourceGroupManagement;
 use spider_storage::state::JobCreationConfig;
+use spider_storage::state::StorageServerError;
+use spider_storage::state::SubmittedJob;
 use spider_storage::task_instance_pool::TaskInstancePoolConfig;
 use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
@@ -44,8 +52,59 @@ const NUM_WARM_CONNECTIONS: usize = 4;
 /// stays far below one round trip under a parallel test run.
 const ONE_WAY_DELAY: Duration = Duration::from_millis(25);
 
+/// The delay that the proxy adds to each response while a test counts a submission's round trips,
+/// far longer than a submission's in-process work before its publication.
+const COUNTED_RESPONSE_DELAY: Duration = Duration::from_millis(50);
+
 /// The shortest round trip in a latency measurement.
 const ROUND_TRIP: Duration = ONE_WAY_DELAY.saturating_mul(2);
+
+/// The round trips of one submission and its result.
+struct SubmissionRoundTrips {
+    /// The round trips answered before the submission published its job, or `None` if it published
+    /// nothing before its reply.
+    before_publication: Option<usize>,
+
+    /// Every round trip that the submission took.
+    total: usize,
+
+    result: Result<SubmittedJob, StorageServerError>,
+}
+
+impl SubmissionRoundTrips {
+    /// Checks the round trips of a successful submission, described by `what`.
+    ///
+    /// # Returns
+    ///
+    /// The submitted job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The submission's error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the round trips aren't `expected_before_publication` and `expected_total`.
+    fn expect_round_trips(
+        self,
+        expected_before_publication: Option<usize>,
+        expected_total: usize,
+        what: &str,
+    ) -> anyhow::Result<SubmittedJob> {
+        // yscope-linter: allow(errors-doc-opaque): the submission's error, which `# Errors` lists
+        let submitted = self
+            .result
+            .with_context(|| format!("{what}: the submission should succeed"))?;
+        assert_eq!(
+            (self.before_publication, self.total),
+            (expected_before_publication, expected_total),
+            "{what}: the round trips before the publication and in all"
+        );
+        Ok(submitted)
+    }
+}
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
@@ -240,6 +299,307 @@ async fn a_child_set_round_without_early_publication_takes_the_same_round_trips(
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -> anyhow::Result<()>
+{
+    let env = start(true).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    warm_up_pool(&env, proxy).await;
+    let publication_pause = env.pause(
+        HookPoint::CommitterCreateRootAfterEarlyPublication,
+        HookFilter::default(),
+    );
+    let before_insert = env.observe(
+        HookPoint::CommitterCreateRootBeforeInsert,
+        HookFilter::default(),
+    );
+    wait_until_quiet(proxy).await;
+    proxy.hold_responses();
+    let num_answered_round_trips = proxy.num_answered_round_trips();
+
+    let submission =
+        tokio::spawn(env.submit_attempt(env.resource_group_id, SubmissionToken::generate(), true));
+    reached(&publication_pause, 1).await;
+    let job_id = publication_pause
+        .last_context()
+        .and_then(|context| context.job_ids.first().copied())
+        .context("the publication should be about the submitted job")?;
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+        .await;
+    assert_eq!(
+        proxy.num_answered_round_trips(),
+        num_answered_round_trips,
+        "the first attempt should publish its job before any round trip is answered"
+    );
+    wait_until_sent(proxy).await;
+    let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+    assert!(
+        matches!(open.as_slice(), [command] if !command.is_answered()),
+        "the first attempt should publish with its open sent and unanswered, and nothing else \
+         sent, got {open:?}"
+    );
+    assert_eq!(
+        open.first().and_then(|command| command.query.as_deref()),
+        Some(fence_only_open(&env).as_str()),
+        "a first attempt's open should carry its `BEGIN` and its fence read only"
+    );
+    assert_eq!(before_insert.hits(), 0);
+
+    proxy.release_responses();
+    wait_until_answered(proxy).await;
+    assert_eq!(
+        proxy.commands_since_query(ROUND_OPEN_PREFIX).len(),
+        1,
+        "the creation should send nothing after its open while its publication is paused"
+    );
+    assert_eq!(before_insert.hits(), 0);
+    publication_pause.release();
+
+    let created = join(submission).await?;
+    assert_eq!(created.job_id, job_id);
+    assert_eq!(before_insert.hits(), 1);
+    assert_eq!(
+        num_warm_round_trips(&proxy.commands_since_query(ROUND_OPEN_PREFIX)),
+        3,
+        "a first attempt should take its open, its job's insert and its commit"
+    );
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_and_in_all()
+-> anyhow::Result<()> {
+    let env = start(true).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    warm_up_pool(&env, proxy).await;
+    let resource_group_id = env.resource_group_id;
+    let token = SubmissionToken::generate();
+
+    let created = measure_submission(&env, resource_group_id, token, true)
+        .await
+        .expect_round_trips(Some(0), 3, "a first attempt in a known resource group")?;
+    measure_submission(&env, resource_group_id, token, false)
+        .await
+        .expect_round_trips(None, 1, "a repeat of a token whose job is cached")?;
+    measure_submission(&env, resource_group_id, SubmissionToken::generate(), false)
+        .await
+        .expect_round_trips(Some(1), 3, "a repeat of a new token")?;
+    let repeat_open = proxy
+        .commands_since_query(ROUND_OPEN_PREFIX)
+        .first()
+        .and_then(|command| command.query.clone())
+        .context("the repeat should have opened its creation")?;
+    assert!(
+        repeat_open.starts_with(&format!(
+            "{}; SELECT `token`.`job_id`",
+            fence_only_open(&env)
+        )),
+        "a repeat's open should look its token up, got {repeat_open}"
+    );
+
+    let other = MariaDbStorageConnector::connect(&env.isolated_test_db.config()).await?;
+    let other_resource_group_id = other
+        .add(ExternalResourceGroupCredentials::new(
+            format!("round-trip-test-{}", rand::random::<u64>()),
+            b"test-password".to_vec(),
+        ))
+        .await?;
+    for (expected_before_publication, expected_total, what) in [
+        (
+            1,
+            4,
+            "a first attempt in a resource group that another connector created",
+        ),
+        (0, 3, "a first attempt in a resource group found before"),
+    ] {
+        measure_submission(
+            &env,
+            other_resource_group_id,
+            SubmissionToken::generate(),
+            true,
+        )
+        .await
+        .expect_round_trips(Some(expected_before_publication), expected_total, what)?;
+    }
+    for first_attempt in [true, false, true] {
+        let absent = measure_submission(
+            &env,
+            ResourceGroupId::from(u64::MAX),
+            SubmissionToken::generate(),
+            first_attempt,
+        )
+        .await;
+        assert_eq!(
+            (absent.before_publication, absent.total),
+            (None, 1),
+            "a submission in an absent resource group, first attempt {first_attempt}"
+        );
+        assert!(
+            matches!(
+                absent.result,
+                Err(StorageServerError::Db(DbError::ResourceGroupNotFound(_)))
+            ),
+            "a submission in an absent resource group gave {:?}",
+            absent.result
+        );
+    }
+
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(created.job_id))
+        .await;
+    assert_eq!(
+        env.run_task(created.job_id, 0, &value(0x10, 0)).await,
+        JobState::Succeeded
+    );
+    let env = env.restart().await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    warm_up_pool(&env, proxy).await;
+    measure_submission(&env, resource_group_id, token, false)
+        .await
+        .expect_round_trips(None, 2, "a repeat of a token whose job is no longer cached")?;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_submission_without_early_publication_takes_the_same_round_trips_in_all()
+-> anyhow::Result<()> {
+    let env = start(false).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    warm_up_pool(&env, proxy).await;
+
+    for first_attempt in [true, false] {
+        measure_submission(
+            &env,
+            env.resource_group_id,
+            SubmissionToken::generate(),
+            first_attempt,
+        )
+        .await
+        .expect_round_trips(None, 3, &format!("first attempt {first_attempt}"))?;
+    }
+    env.finish().await;
+    Ok(())
+}
+
+/// Submits a job of [`JobShape::ONE_TASK`] to `env` in `resource_group_id` with `token`, as a first
+/// attempt if `first_attempt`, and counts the submission's round trips on a quiet proxy. The proxy
+/// delays every response by [`COUNTED_RESPONSE_DELAY`], so that a round trip that the submission
+/// sends while it publishes its job is answered only after the publication.
+///
+/// # Returns
+///
+/// The submission's round trips and its result.
+///
+/// # Panics
+///
+/// Panics if `env` has no proxy, or if the submission panics or isn't answered in time.
+async fn measure_submission(
+    env: &TestEnv,
+    resource_group_id: ResourceGroupId,
+    token: SubmissionToken,
+    first_attempt: bool,
+) -> SubmissionRoundTrips {
+    let proxy = env.db_proxy.as_ref().expect("the env should have a proxy");
+    wait_until_quiet(proxy).await;
+    let start = next_command_sequence(proxy);
+    let publication_pause = env.pause(
+        HookPoint::CommitterCreateRootAfterEarlyPublication,
+        HookFilter::default(),
+    );
+    proxy.set_delays(Duration::ZERO, COUNTED_RESPONSE_DELAY);
+
+    let submission = tokio::spawn(env.submit_attempt(resource_group_id, token, first_attempt));
+    let before_publication = tokio::select! {
+        biased;
+        () = reached(&publication_pause, 1) => Some(num_callers_round_trips(proxy, start, true)),
+        () = wait_until_finished(&submission) => None,
+    };
+    drop(publication_pause);
+    let result = join(submission).await;
+    proxy.set_delays(Duration::ZERO, Duration::ZERO);
+    wait_until_quiet(proxy).await;
+    SubmissionRoundTrips {
+        before_publication,
+        total: num_callers_round_trips(proxy, start, false),
+        result,
+    }
+}
+
+/// Waits until `handle`'s task has finished.
+///
+/// # Type Parameters
+///
+/// * `OutputType` - The output type of `handle`'s task.
+async fn wait_until_finished<OutputType>(handle: &tokio::task::JoinHandle<OutputType>) {
+    while !handle.is_finished() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// # Returns
+///
+/// The sequence that the next command that `proxy` reads gets, at least.
+fn next_command_sequence(proxy: &DbProxy) -> u64 {
+    proxy
+        .connections()
+        .iter()
+        .flat_map(|connection| &connection.commands)
+        .map(|command| command.sequence + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// # Returns
+///
+/// The round trips that a caller of the database took from the command of sequence `start` on, on
+/// every connection of `proxy`, only the answered ones if `answered_only`: every round trip but the
+/// preparation of a statement that its connection had not prepared yet, the setup of a new
+/// connection and the rollback in the background of a transaction that found a submitted token.
+fn num_callers_round_trips(proxy: &DbProxy, start: u64, answered_only: bool) -> usize {
+    proxy
+        .connections()
+        .iter()
+        .flat_map(|connection| connection.commands.clone())
+        .filter(|command| {
+            command.sequence >= start
+                && command.is_round_trip()
+                && command.kind != CommandKind::StmtPrepare
+                && (!answered_only || command.is_answered())
+                && !command.query.as_deref().is_some_and(|query| {
+                    query == "ROLLBACK" || query.starts_with("SET SESSION wait_timeout")
+                })
+        })
+        .count()
+}
+
+/// # Returns
+///
+/// The query that opens a creation transaction of `env` without a token lookup: its `BEGIN` and its
+/// fence read.
+fn fence_only_open(env: &TestEnv) -> String {
+    format!(
+        "{ROUND_OPEN_PREFIX} WHERE `id` = {} LOCK IN SHARE MODE",
+        test_fence_id(&env.config.db)
+    )
+}
+
 /// Starts a [`TestEnv`] whose runtime reaches the database through a proxy and publishes new jobs
 /// early if `early_publication`. The runtime's pool doesn't check released connections for leaked
 /// transactions, and its task instance pool runs no GC after the first one at its start.
@@ -334,7 +694,8 @@ fn num_warm_round_trips(commands: &[Command]) -> usize {
 
 /// # Returns
 ///
-/// The round trips of `commands` up to the transaction's `COMMIT`, which is the last of them.
+/// The round trips of `commands` up to the one that commits the transaction, alone or at the end of
+/// a batch, which is the last of them.
 ///
 /// # Panics
 ///
@@ -342,7 +703,12 @@ fn num_warm_round_trips(commands: &[Command]) -> usize {
 fn round_trips_until_commit(commands: &[Command]) -> impl Iterator<Item = &Command> {
     let commit = commands
         .iter()
-        .position(|command| command.query.as_deref() == Some("COMMIT"))
+        .position(|command| {
+            command
+                .query
+                .as_deref()
+                .is_some_and(|query| query == "COMMIT" || query.ends_with("; COMMIT"))
+        })
         .expect("the transaction should end with a `COMMIT`");
     commands[..=commit]
         .iter()

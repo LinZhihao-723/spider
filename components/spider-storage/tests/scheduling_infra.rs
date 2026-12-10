@@ -192,6 +192,7 @@ impl InternalJobOrchestration for NoopDbConnector {
     type BoundTreeTransition = ();
     type OpenRootCreation = ();
     type OpenTreeTransition = ();
+    type PendingRootCreation = ();
     type PreparedTreeTransition = ();
 
     fn prepare_tree_transition(&self, _transition: TreeTransition) -> Result<(), DbError> {
@@ -215,6 +216,12 @@ impl InternalJobOrchestration for NoopDbConnector {
         _insertion: RootJobInsertion,
     ) -> Result<SubmissionLookup<()>, DbError> {
         Ok(SubmissionLookup::Unsubmitted(()))
+    }
+
+    fn defer_root_creation(&self, _insertion: RootJobInsertion) {}
+
+    async fn ensure_root_creation_open(&self, _pending: ()) -> Result<(), DbError> {
+        Ok(())
     }
 
     async fn finish_root_creation(&self, _open: ()) -> Result<(), DbError> {

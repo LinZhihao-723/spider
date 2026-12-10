@@ -297,15 +297,20 @@ impl<
         .await
     }
 
-    /// Submits a job: registers it and starts it, creating at most one job per `submission_token`.
+    /// Submits a job: registers it and starts it, creating at most one job per `submission_token`
+    /// unless the submission is a `first_attempt`.
     ///
     /// A new job is created [`JobState::Running`] and handed to its tree's committer, whose
     /// creation round caches it as provisional, publishes its ready tasks if early publication is
     /// enabled, inserts it with `submission_token` and marks it committed. The submission is
     /// answered once the job is committed; without early publication, the job's ready tasks are
-    /// published once the submission is answered. A submission whose token names a job already,
-    /// created by this process or an earlier one, or by a concurrent submission of the token,
-    /// creates nothing and is answered with that job.
+    /// published once the submission is answered. A submission whose token names a job of a
+    /// concurrent submission of the token creates nothing and is answered with that job, and so
+    /// does a submission that is not a `first_attempt` whose token names a job created by this
+    /// process or an earlier one. A `first_attempt` doesn't look its token up in the database: with
+    /// early publication, its creation transaction opens only in the creation round, while the
+    /// job's ready tasks are published; if a job of its token exists, the new job is created
+    /// without a token row.
     ///
     /// # Returns
     ///
@@ -332,7 +337,7 @@ impl<
     /// * [`JobIdAllocator::allocate_one`]'s errors.
     /// * [`SharedJobControlBlock::create_started`]'s errors.
     /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
-    /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
+    /// * [`Self::open_or_defer_root_creation`]'s errors.
     /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
     pub async fn submit_job(
         &self,
@@ -340,6 +345,7 @@ impl<
         compressed_serialized_task_graph: Vec<u8>,
         compressed_serialized_task_graph_input: Vec<u8>,
         submission_token: SubmissionToken,
+        first_attempt: bool,
     ) -> Result<SubmittedJob, StorageServerError> {
         let job_submission = ValidatedJobSubmission::create(CompressedJobSubmission {
             compressed_serialized_task_graph,
@@ -397,18 +403,17 @@ impl<
                 ));
             }
 
-            let open = match this
-                .inner
-                .db
-                .open_root_creation(RootJobInsertion {
+            let lookup = this
+                .open_or_defer_root_creation(RootJobInsertion {
                     job_id,
                     resource_group_id,
                     compressed_job_submission,
                     submission_token,
+                    first_attempt,
                 })
-                .await?
-            {
-                SubmissionLookup::Unsubmitted(open) => open,
+                .await?;
+            let pending = match lookup {
+                SubmissionLookup::Unsubmitted(pending) => pending,
                 SubmissionLookup::Submitted {
                     job_id: submitted_job_id,
                     resource_group_id: submitted_resource_group_id,
@@ -430,7 +435,7 @@ impl<
                 receivers,
                 RootCreation {
                     ready_task_indices,
-                    open,
+                    pending,
                 },
                 creation_reply,
             );
@@ -1675,6 +1680,31 @@ impl<
     /// The error of a handler that the service's shutdown stopped.
     fn stopping_error() -> StorageServerError {
         StorageServerError::Stopping("storage is shutting down".to_owned())
+    }
+
+    /// Opens the creation transaction of `insertion`, a submitted root job, unless `insertion` is a
+    /// first attempt and early publication is enabled, in which case the opening is deferred to the
+    /// job's creation round.
+    ///
+    /// # Returns
+    ///
+    /// What the opening finds for the submission's token on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
+    async fn open_or_defer_root_creation(
+        &self,
+        insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<DbConnectorType::PendingRootCreation>, DbError> {
+        if insertion.first_attempt && self.inner.committer_env.job_creation.early_publication {
+            return Ok(SubmissionLookup::Unsubmitted(
+                self.inner.db.defer_root_creation(insertion),
+            ));
+        }
+        self.inner.db.open_root_creation(insertion).await
     }
 }
 

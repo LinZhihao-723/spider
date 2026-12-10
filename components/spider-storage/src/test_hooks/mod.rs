@@ -109,8 +109,13 @@ pub enum HookPoint {
     /// that writes one row in one autocommit statement, right before that statement.
     CommitterRoundBeforeDbWrite,
 
-    /// In the creation round of a submitted root job, before the root's row is inserted into the
-    /// database.
+    /// In the creation round of a submitted root job with early publication, after the root's ready
+    /// tasks are published, while the root's creation transaction may still be opening: nothing is
+    /// guaranteed about the database.
+    CommitterCreateRootAfterEarlyPublication,
+
+    /// In the creation round of a submitted root job, after the root's creation transaction is open
+    /// and its fence check has passed, before the root's row is inserted into the database.
     CommitterCreateRootBeforeInsert,
 
     /// In the creation round of a submitted root job, after the transaction that inserts the root's

@@ -139,6 +139,12 @@ pub struct MockOpenTreeTransition {
     child_ids: Vec<JobId>,
 }
 
+/// A submitted root job's creation that [`MockDbConnector`] has opened or deferred.
+pub enum MockPendingRootCreation {
+    Open(MockOpenRootCreation),
+    Deferred(RootJobInsertion),
+}
+
 /// A submitted root job's creation transaction that [`MockDbConnector`] has opened.
 pub struct MockOpenRootCreation {
     insertion: RootJobInsertion,
@@ -403,6 +409,28 @@ impl MockDbConnector {
         }
     }
 
+    /// Opens a submitted root job's creation transaction, after the test releases it if it is
+    /// paused as [`MockDbCall::OpenRootCreation`].
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The next error injected by [`Self::inject_root_creation_open_error`].
+    async fn open_root_creation_transaction(&self) -> Result<(), DbError> {
+        self.wait_if_paused(MockDbCall::OpenRootCreation).await;
+        let injected_error = self
+            .injected_root_creation_open_errors
+            .lock()
+            .expect("the injected root creation open errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            // yscope-linter: allow(errors-doc-opaque): the injected error, which `# Errors` lists
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Counts a read of a job's row, after the test releases it if it is paused as `call`.
     async fn start_job_read(&self, call: MockDbCall) {
         self.wait_if_paused(call).await;
@@ -528,6 +556,7 @@ impl InternalJobOrchestration for MockDbConnector {
     type BoundTreeTransition = MockBoundTreeTransition;
     type OpenRootCreation = MockOpenRootCreation;
     type OpenTreeTransition = MockOpenTreeTransition;
+    type PendingRootCreation = MockPendingRootCreation;
     type PreparedTreeTransition = MockPreparedTreeTransition;
 
     fn prepare_tree_transition(
@@ -643,32 +672,46 @@ impl InternalJobOrchestration for MockDbConnector {
     async fn open_root_creation(
         &self,
         insertion: RootJobInsertion,
-    ) -> Result<SubmissionLookup<MockOpenRootCreation>, DbError> {
-        self.wait_if_paused(MockDbCall::OpenRootCreation).await;
-        let injected_error = self
-            .injected_root_creation_open_errors
-            .lock()
-            .expect("the injected root creation open errors' mutex should not be poisoned")
-            .pop_front();
-        if let Some(error) = injected_error {
-            return Err(error);
-        }
-        Ok(
-            match self
-                .submissions
+    ) -> Result<SubmissionLookup<MockPendingRootCreation>, DbError> {
+        self.open_root_creation_transaction().await?;
+        let submission = if insertion.first_attempt {
+            None
+        } else {
+            self.submissions
                 .get(&insertion.submission_token)
                 .map(|submission| *submission)
-            {
-                Some(MockSubmission {
-                    job_id,
-                    resource_group_id,
-                }) => SubmissionLookup::Submitted {
-                    job_id,
-                    resource_group_id,
-                },
-                None => SubmissionLookup::Unsubmitted(MockOpenRootCreation { insertion }),
+        };
+        Ok(match submission {
+            Some(MockSubmission {
+                job_id,
+                resource_group_id,
+            }) => SubmissionLookup::Submitted {
+                job_id,
+                resource_group_id,
             },
-        )
+            None => {
+                SubmissionLookup::Unsubmitted(MockPendingRootCreation::Open(MockOpenRootCreation {
+                    insertion,
+                }))
+            }
+        })
+    }
+
+    fn defer_root_creation(&self, insertion: RootJobInsertion) -> MockPendingRootCreation {
+        MockPendingRootCreation::Deferred(insertion)
+    }
+
+    async fn ensure_root_creation_open(
+        &self,
+        pending: MockPendingRootCreation,
+    ) -> Result<MockOpenRootCreation, DbError> {
+        match pending {
+            MockPendingRootCreation::Open(open) => Ok(open),
+            MockPendingRootCreation::Deferred(insertion) => {
+                self.open_root_creation_transaction().await?;
+                Ok(MockOpenRootCreation { insertion })
+            }
+        }
     }
 
     async fn finish_root_creation(&self, open: MockOpenRootCreation) -> Result<(), DbError> {
@@ -685,21 +728,21 @@ impl InternalJobOrchestration for MockDbConnector {
             job_id,
             resource_group_id,
             submission_token,
+            first_attempt,
             ..
         } = open.insertion;
-        if self.submissions.contains_key(&submission_token) {
+        if !first_attempt && self.submissions.contains_key(&submission_token) {
             return Err(DbError::CorruptedDbState(format!(
                 "the submission token of job `{job_id}` names a job already"
             )));
         }
         self.insert_job(job_id, JobState::Running)?;
-        self.submissions.insert(
-            submission_token,
-            MockSubmission {
+        self.submissions
+            .entry(submission_token)
+            .or_insert(MockSubmission {
                 job_id,
                 resource_group_id,
-            },
-        );
+            });
         Ok(())
     }
 

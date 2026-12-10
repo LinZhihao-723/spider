@@ -28,6 +28,7 @@ use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
 use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::root_creation::OpenRootCreation;
+use crate::db::mariadb::root_creation::PendingRootCreation;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
@@ -236,6 +237,7 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
     type BoundTreeTransition = BoundTreeTransition;
     type OpenRootCreation = OpenRootCreation;
     type OpenTreeTransition = OpenTreeTransition;
+    type PendingRootCreation = PendingRootCreation;
     type PreparedTreeTransition = PreparedTreeTransition;
 
     fn prepare_tree_transition(
@@ -267,8 +269,19 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
     async fn open_root_creation(
         &self,
         insertion: RootJobInsertion,
-    ) -> Result<SubmissionLookup<OpenRootCreation>, DbError> {
+    ) -> Result<SubmissionLookup<PendingRootCreation>, DbError> {
         self.open_root_creation_transaction(insertion).await
+    }
+
+    fn defer_root_creation(&self, insertion: RootJobInsertion) -> PendingRootCreation {
+        PendingRootCreation::Deferred(insertion)
+    }
+
+    async fn ensure_root_creation_open(
+        &self,
+        pending: PendingRootCreation,
+    ) -> Result<OpenRootCreation, DbError> {
+        self.open_pending_root_creation(pending).await
     }
 
     async fn finish_root_creation(&self, open: OpenRootCreation) -> Result<(), DbError> {

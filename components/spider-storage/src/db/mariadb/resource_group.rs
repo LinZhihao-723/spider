@@ -56,13 +56,6 @@ impl KnownResourceGroups {
 }
 
 impl MariaDbStorageConnector {
-    /// Adds `resource_group_id` to the known resource groups without checking that the database
-    /// holds it, so that a test can make the known resource groups name an absent resource group.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn insert_unchecked_known_resource_group(&self, resource_group_id: ResourceGroupId) {
-        self.known_resource_groups.insert(resource_group_id);
-    }
-
     /// Checks that `resource_group_id` names a resource group: in the known resource groups if it
     /// is there, without any I/O, or else in the database, in one round trip, adding it to the
     /// known resource groups if the database holds it.
