@@ -525,6 +525,10 @@ async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_after_any_earl
                 "a registration whose transaction fails to open with {error_message} gave \
                  {registration:?}"
             );
+            assert!(
+                tree.db.next_job_id.load(Ordering::Relaxed) > MOCK_FIRST_JOB_ID,
+                "a round should allocate its child job IDs before it opens its transaction"
+            );
             tree.wait_for_exit().await;
             assert!(tree.shutdown_handle.is_fatal());
             assert_eq!(
@@ -1124,16 +1128,30 @@ mod hooked {
             if early_publication {
                 publication_pause.reached(1, TIMEOUT).await?;
             }
-            open_pause.release();
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), write_pause.reached(1, TIMEOUT))
                     .await
-                    .is_err()
-                    == early_publication,
-                "with early publication {early_publication}, the write should wait for the \
-                 publication exactly with early publication"
+                    .is_err(),
+                "with early publication {early_publication}, the write should wait for its open"
             );
-            publication_pause.release();
+            assert_eq!(
+                write_pause.hits(),
+                0,
+                "with early publication {early_publication}, the write should wait for its open"
+            );
+            open_pause.release();
+            if early_publication {
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(50),
+                        write_pause.reached(1, TIMEOUT)
+                    )
+                    .await
+                    .is_err(),
+                    "the write should wait for its early publication"
+                );
+                publication_pause.release();
+            }
             write_pause.reached(1, TIMEOUT).await?;
             assert!(
                 tree.db.parents.is_empty(),

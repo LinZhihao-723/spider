@@ -14,18 +14,16 @@ use spider_storage::test_hooks::HookPoint;
 use crate::db_proxy::Command;
 use crate::db_proxy::CommandKind;
 use crate::db_proxy::DbProxy;
+use crate::mariadb_infra::test_fence_id;
 use crate::runtime_infra::HOOK_TIMEOUT;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
+use crate::runtime_infra::ROUND_OPEN_PREFIX;
 use crate::runtime_infra::TestEnv;
 use crate::runtime_infra::TestRuntimeConfig;
 use crate::runtime_infra::join;
 use crate::runtime_infra::reached;
 use crate::runtime_infra::value;
-
-/// The start of the query that opens a round's transaction: its `BEGIN` and its fence read, in one
-/// batch.
-const ROUND_OPEN_PREFIX: &str = "BEGIN; SELECT `session_id` FROM `storage_fence`";
 
 /// The most child job rows that one child job insertion carries.
 const MAX_CHILDREN_PER_INSERTION: usize = 500;
@@ -69,13 +67,25 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
             .map(|(child_id, _)| child_id)
             .collect();
         assert_eq!(child_ids.len(), num_children);
-        env.drain_lane(Lane::Task, &ready_tasks(&child_ids)).await;
+        env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks_of(&child_ids))
+            .await;
         wait_until_sent(proxy).await;
         let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
         assert!(
             matches!(open.as_slice(), [command] if !command.is_answered),
             "with {num_children} children, the round should publish with its open sent and \
              unanswered, and nothing else sent, got {open:?}"
+        );
+        assert_eq!(
+            open.first().and_then(|command| command.query.as_deref()),
+            Some(
+                format!(
+                    "{ROUND_OPEN_PREFIX} WHERE `id` = {} LOCK IN SHARE MODE",
+                    test_fence_id(&env.config.db)
+                )
+                .as_str()
+            ),
+            "the round's open should carry its `BEGIN` and its fence read only"
         );
         assert_eq!(
             write_hook.hits(),
@@ -220,14 +230,4 @@ async fn wait_for_open(proxy: &DbProxy, predicate: fn(&Command) -> bool) {
     })
     .await
     .expect("the round's open should reach the proxy's state within the timeout");
-}
-
-/// # Returns
-///
-/// The ready task of each of `child_ids`, one-task jobs, in order.
-fn ready_tasks(child_ids: &[JobId]) -> Vec<(JobId, TaskId)> {
-    child_ids
-        .iter()
-        .flat_map(|child_id| JobShape::ONE_TASK.ready_tasks(*child_id))
-        .collect()
 }

@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
@@ -55,6 +57,7 @@ impl DbProxy {
             upstream_host: upstream.host.clone(),
             upstream_port: upstream.port,
             connections: Mutex::default(),
+            next_command_sequence: AtomicU64::new(0),
             responses_held: watch::Sender::new(false),
             cut_query_prefix: Mutex::default(),
             delays: Mutex::default(),
@@ -140,10 +143,10 @@ impl DbProxy {
 
     /// # Returns
     ///
-    /// The commands that a client sent on one connection from the last query that starts with
-    /// `prefix` on, in order, or an empty list if no client sent such a query. Since a transaction
-    /// owns its connection until it ends, these are a transaction's commands if `prefix` starts its
-    /// first query.
+    /// The commands that a client sent on one connection from the latest query on any connection
+    /// that starts with `prefix` on, in order, or an empty list if no client sent such a query.
+    /// Since a transaction owns its connection until it ends, these are a transaction's commands if
+    /// `prefix` starts its first query.
     ///
     /// # Panics
     ///
@@ -164,10 +167,10 @@ impl DbProxy {
                         .as_deref()
                         .is_some_and(|query| query.starts_with(prefix))
                 })?;
-                Some(connection.commands[start..].to_vec())
+                Some(&connection.commands[start..])
             })
-            .next_back()
-            .unwrap_or_default()
+            .max_by_key(|commands| commands.first().map(|command| command.sequence))
+            .map_or_else(Vec::new, <[Command]>::to_vec)
     }
 
     /// Holds every response of the server from now on until [`Self::release_responses`].
@@ -297,6 +300,10 @@ pub struct Command {
     /// The SQL text of a [`CommandKind::Query`].
     pub query: Option<String>,
 
+    /// The command's position among the commands of every connection, in the order the proxy read
+    /// them.
+    pub sequence: u64,
+
     /// Whether the server's answer to the command has reached the client.
     pub is_answered: bool,
 }
@@ -360,6 +367,7 @@ struct Shared {
     upstream_host: String,
     upstream_port: u16,
     connections: Mutex<Vec<ConnectionRecord>>,
+    next_command_sequence: AtomicU64,
     responses_held: watch::Sender<bool>,
     cut_query_prefix: Mutex<Option<String>>,
     delays: Mutex<Delays>,
@@ -536,10 +544,12 @@ async fn read_requests(
             let query = (kind == CommandKind::Query)
                 .then(|| String::from_utf8_lossy(packet.get(5..).unwrap_or_default()).into_owned());
             let is_cut = query.as_deref().is_some_and(|query| shared.take_cut(query));
+            let sequence = shared.next_command_sequence.fetch_add(1, Ordering::Relaxed);
             shared.update_record(index, |record| {
                 record.commands.push(Command {
                     kind,
                     query,
+                    sequence,
                     is_answered: false,
                 });
             });

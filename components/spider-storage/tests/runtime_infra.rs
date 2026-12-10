@@ -65,6 +65,10 @@ use crate::task_graph_builder::compress_task_graph;
 /// on a paused hook to return.
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The start of the query that opens a child-set round's transaction: its `BEGIN` and its fence
+/// read, in one batch.
+pub const ROUND_OPEN_PREFIX: &str = "BEGIN; SELECT `session_id` FROM `storage_fence`";
+
 /// The runtime type that [`TestEnv`] runs.
 pub type TestRuntime =
     Runtime<InboundQueueSenderHandle, MariaDbStorageConnector, TaskInstancePoolHandle>;
@@ -1642,6 +1646,18 @@ impl JobShape {
         let num_ready_tasks = if self.is_chain { 1 } else { self.num_tasks };
         (0..num_ready_tasks)
             .map(|task_index| (job_id, TaskId::Index(task_index)))
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The task-lane entries that the starts of `job_ids`, jobs of this shape, publish, job by job
+    /// in order, as [`Self::ready_tasks`] gives them for each.
+    #[must_use]
+    pub fn ready_tasks_of(&self, job_ids: &[JobId]) -> Vec<(JobId, TaskId)> {
+        job_ids
+            .iter()
+            .flat_map(|job_id| self.ready_tasks(*job_id))
             .collect()
     }
 }

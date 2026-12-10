@@ -22,6 +22,7 @@ use crate::db_proxy::CommandKind;
 use crate::runtime_infra::JobResult;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
+use crate::runtime_infra::ROUND_OPEN_PREFIX;
 use crate::runtime_infra::TestEnv;
 use crate::runtime_infra::TestRuntimeConfig;
 use crate::runtime_infra::join;
@@ -30,10 +31,6 @@ use crate::runtime_infra::value;
 
 /// The number of children that each test's root registers.
 const NUM_CHILDREN: usize = 3;
-
-/// The start of the query that opens a round's transaction: its `BEGIN` and its fence read, in one
-/// batch.
-const ROUND_OPEN_PREFIX: &str = "BEGIN; SELECT `session_id` FROM `storage_fence`";
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
@@ -147,11 +144,11 @@ async fn a_crash_after_an_early_published_round_commits_recovers_its_children_an
     for child_id in &provisional_child_ids {
         env.assert_job_state(*child_id, JobState::Running).await;
     }
-    let ready_tasks: Vec<(JobId, TaskId)> = provisional_child_ids
-        .iter()
-        .flat_map(|child_id| JobShape::ONE_TASK.ready_tasks(*child_id))
-        .collect();
-    env.drain_lane(Lane::Task, &ready_tasks).await;
+    env.drain_lane(
+        Lane::Task,
+        &JobShape::ONE_TASK.ready_tasks_of(&provisional_child_ids),
+    )
+    .await;
     env.assert_lanes_empty().await;
     run_children_to_success(&env, root_id, &provisional_child_ids).await;
     env.audit().await;
@@ -249,8 +246,11 @@ async fn a_fenced_off_round_publishes_its_children_writes_nothing_and_shuts_down
     assert_poisoned_or_stopping(&registration, "the fenced-off registration");
     assert!(env.is_fatal());
     let provisional_child_ids = provisional_children(&env, root_id).await;
-    env.drain_lane(Lane::Task, &ready_tasks(&provisional_child_ids))
-        .await;
+    env.drain_lane(
+        Lane::Task,
+        &JobShape::ONE_TASK.ready_tasks_of(&provisional_child_ids),
+    )
+    .await;
     let round_commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
     assert!(
         round_commands.first().is_some_and(|open| open.is_answered),
@@ -301,8 +301,11 @@ async fn a_broken_connection_at_the_open_after_early_publication_shuts_the_servi
     assert!(env.is_fatal());
     assert_eq!(write_hook.hits(), 0);
     let provisional_child_ids = provisional_children(&env, root_id).await;
-    env.drain_lane(Lane::Task, &ready_tasks(&provisional_child_ids))
-        .await;
+    env.drain_lane(
+        Lane::Task,
+        &JobShape::ONE_TASK.ready_tasks_of(&provisional_child_ids),
+    )
+    .await;
     assert_eq!(env.children_of(root_id).await, Vec::new());
     assert_eq!(env.row_state(root_id).await, JobState::Running);
 
@@ -360,16 +363,6 @@ async fn rerun_parent(env: &TestEnv, root_id: JobId, provisional_child_ids: &[Jo
          {provisional_child_ids:?}"
     );
     run_children_to_success(env, root_id, &child_ids).await;
-}
-
-/// # Returns
-///
-/// The ready task of each of `child_ids`, one-task jobs, in order.
-fn ready_tasks(child_ids: &[JobId]) -> Vec<(JobId, TaskId)> {
-    child_ids
-        .iter()
-        .flat_map(|child_id| JobShape::ONE_TASK.ready_tasks(*child_id))
-        .collect()
 }
 
 /// Asserts that `result` is [`InternalError::TreePoisoned`], or the shutdown that the poisoned tree
