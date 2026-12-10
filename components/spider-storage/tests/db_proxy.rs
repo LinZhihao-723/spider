@@ -214,6 +214,8 @@ impl DbProxy {
     /// Makes the proxy cut the next connection on which a client sends a query that starts with
     /// `prefix`: the proxy records the query, doesn't pass it on, and closes both sides of the
     /// connection, as a network failure would. Later connections and queries are proxied as before.
+    /// Only the prefix selects the query, so a caller must rule out other senders of a query with
+    /// the same prefix, such as a job ID reservation's open for a round's or a creation's open.
     ///
     /// # Panics
     ///

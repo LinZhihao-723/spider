@@ -26,6 +26,7 @@ use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::batch::render;
+use crate::db::mariadb::job_id::counter_advance_batch;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::mariadb_test_infra::IsolatedTestDb;
 use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
@@ -40,6 +41,9 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long one step of an experiment may take before it fails.
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The number of job IDs that the experiments' reservations reserve.
+const RESERVATION_NUM_IDS: NonZeroU64 = NonZeroU64::new(4096).expect("4096 is not zero");
 
 /// A test database whose storage tables exist, with a resource group, a pool without the storage
 /// connector's setup for the experiments' own sessions, and a pool of `root` sessions.
@@ -299,22 +303,7 @@ async fn a_failing_statement_stops_the_batch_before_its_commit() -> anyhow::Resu
         sqlx::raw_sql("DELETE FROM `job_id_allocator`")
             .execute(&mut *connection)
             .await?;
-        let (results, failure) = drain(
-            &mut connection,
-            &[
-                Statement::new("BEGIN"),
-                Statement::new(
-                    "SELECT `next_id` FROM `job_id_allocator` WHERE `id` = 0 FOR UPDATE WAIT 1",
-                ),
-                Statement::new(
-                    "UPDATE `job_id_allocator` SET `next_id` = `next_id` + 4096 WHERE `id` = 0 \
-                     AND `next_id` <= ",
-                )
-                .decimal(u64::MAX - 4096),
-                Statement::new("COMMIT"),
-            ],
-        )
-        .await;
+        let (results, failure) = drain(&mut connection, &reservation()).await;
         assert!(failure.is_none(), "{failure:?}");
         let mut results = results.into_iter().skip(1);
         assert_eq!(
@@ -672,22 +661,11 @@ async fn an_advance_that_would_overflow_the_counter_matches_no_row() -> anyhow::
     within_test_timeout(async {
         let test_db = TestDb::create().await;
         let mut connection = test_db.raw_pool.acquire().await?;
-        let reservation = [
-            Statement::new("BEGIN"),
-            Statement::new(
-                "SELECT `next_id` FROM `job_id_allocator` WHERE `id` = 0 FOR UPDATE WAIT 1",
-            ),
-            Statement::new(
-                "UPDATE `job_id_allocator` SET `next_id` = `next_id` + 4096 WHERE `id` = 0 AND \
-                 `next_id` <= ",
-            )
-            .decimal(u64::MAX - 4096),
-            Statement::new("COMMIT"),
-        ];
+        let reservation = reservation();
 
         for (counter, expected_num_rows, expected_counter) in [
             (u64::MAX - 1, 0, u64::MAX - 1),
-            (u64::MAX - 4096, 1, u64::MAX),
+            (u64::MAX - RESERVATION_NUM_IDS.get(), 1, u64::MAX),
         ] {
             set_job_id_counter(&mut connection, counter).await;
 
@@ -1108,6 +1086,18 @@ fn lenient_insert_token(token: [u8; 16], job_id: JobId) -> Statement {
 /// A statement that reads the job ID of the token row of `token`.
 fn read_back_token(token: [u8; 16]) -> Statement {
     Statement::new("SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ").hex(&token)
+}
+
+/// # Returns
+///
+/// The statements of a reservation of [`RESERVATION_NUM_IDS`] job IDs that waits one second at most
+/// for the counter's lock: [`counter_advance_batch`]'s statements between `BEGIN` and `COMMIT`.
+fn reservation() -> Vec<Statement> {
+    let advance = counter_advance_batch(RESERVATION_NUM_IDS, 1);
+    std::iter::once(Statement::new("BEGIN"))
+        .chain(advance.statements().iter().cloned())
+        .chain(std::iter::once(Statement::new("COMMIT")))
+        .collect()
 }
 
 /// # Returns

@@ -292,6 +292,10 @@ async fn a_broken_connection_at_the_open_after_early_publication_shuts_the_servi
         .context("the env should have a proxy")?;
     let root_id = env.start_root(&JobShape::ONE_TASK).await;
     let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
+    let reservation_hook = env.observe(
+        HookPoint::JobIdAllocatorBeforeReserve,
+        HookFilter::default(),
+    );
     proxy.cut_connection_at_query(ROUND_OPEN_PREFIX);
     let write_hook = env.observe(
         HookPoint::CommitterRoundBeforeDbWrite,
@@ -302,6 +306,11 @@ async fn a_broken_connection_at_the_open_after_early_publication_shuts_the_servi
     assert_poisoned_or_stopping(&registration, "the registration whose open failed");
     assert!(env.is_fatal());
     assert_eq!(write_hook.hits(), 0);
+    assert_eq!(
+        reservation_hook.hits(),
+        0,
+        "no reservation should share the cut open's text"
+    );
     let provisional_child_ids = provisional_children(&env, root_id).await;
     env.drain_lane(
         Lane::Task,

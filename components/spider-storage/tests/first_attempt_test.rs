@@ -218,12 +218,21 @@ async fn a_broken_connection_at_the_creation_open_is_fatal_only_after_the_jobs_p
             .context("the env should have a proxy")?;
         let token = SubmissionToken::generate();
         let publication = observe_publication(&env);
+        let reservation_hook = env.observe(
+            HookPoint::JobIdAllocatorBeforeReserve,
+            HookFilter::default(),
+        );
         proxy.cut_connection_at_query(ROUND_OPEN_PREFIX);
 
         let result = env
             .submit_attempt(env.resource_group_id, token, first_attempt)
             .await;
         let what = format!("first attempt {first_attempt}");
+        assert_eq!(
+            reservation_hook.hits(),
+            0,
+            "{what}: no reservation should share the cut open's text"
+        );
         let env = if first_attempt {
             assert_poisoned(&result);
             assert!(env.is_fatal(), "{what}");

@@ -94,7 +94,7 @@ const JOB_ID_COUNTER_ROW_ID: u8 = 0;
 /// The batch that locks the job ID counter, waiting for its lock for `lock_wait_sec` seconds at
 /// most, reads it, and advances it by `num_ids` unless the advance would go beyond the largest job
 /// ID.
-fn counter_advance_batch(num_ids: NonZeroU64, lock_wait_sec: u64) -> Batch {
+pub(super) fn counter_advance_batch(num_ids: NonZeroU64, lock_wait_sec: u64) -> Batch {
     const SELECT_COUNTER_QUERY_PREFIX: &str = formatcp!(
         "SELECT `next_id` FROM `{table}` WHERE `id` = {JOB_ID_COUNTER_ROW_ID} FOR UPDATE WAIT ",
         table = JOB_ID_ALLOCATOR_TABLE_NAME,
