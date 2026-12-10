@@ -32,6 +32,7 @@ use crate::job_submission::compress_task_graph;
 use crate::state::JobCache;
 use crate::state::JobCreationConfig;
 use crate::state::test_utils::MOCK_FIRST_JOB_ID;
+use crate::state::test_utils::MockDbCall;
 use crate::state::test_utils::MockInboundQueueSender;
 use crate::state::test_utils::MockTaskInstancePoolConnector;
 use crate::state::test_utils::create_test_checked_success_report;
@@ -486,8 +487,9 @@ async fn a_failed_child_id_allocation_poisons_the_tree_before_any_write() -> any
 }
 
 #[tokio::test]
-async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_before_any_write()
+async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_after_any_early_publication()
 -> anyhow::Result<()> {
+    const NUM_CHILDREN: usize = 2;
     for early_publication in [false, true] {
         for error in [
             DbError::Sql(sqlx::Error::PoolTimedOut),
@@ -508,8 +510,12 @@ async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_before_any_wri
             inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
             let error_message = error.to_string();
             tree.db.inject_open_error(error);
+            let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+                .take(NUM_CHILDREN)
+                .map(JobId::from)
+                .collect();
 
-            let children = create_test_prepared_children(2).await;
+            let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
             let registration = reply(tree.submit(registration(children))).await;
             assert!(
                 matches!(
@@ -519,10 +525,8 @@ async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_before_any_wri
                 "a registration whose transaction fails to open with {error_message} gave \
                  {registration:?}"
             );
-            assert!(
-                tree.db.next_job_id.load(Ordering::Relaxed) > MOCK_FIRST_JOB_ID,
-                "a round should allocate its child job IDs before it opens its transaction"
-            );
+            tree.wait_for_exit().await;
+            assert!(tree.shutdown_handle.is_fatal());
             assert_eq!(
                 tree.db.states.get(&ROOT_ID).map(|state| *state),
                 Some(JobState::Running),
@@ -533,22 +537,95 @@ async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_before_any_wri
                 "a round whose transaction fails to open with {error_message} should insert no \
                  child"
             );
+            let (expected_cached_children, expected_published_children) = if early_publication {
+                (
+                    child_ids
+                        .iter()
+                        .map(|child_id| (*child_id, Visibility::Provisional))
+                        .collect(),
+                    tree.first_task_entries(&child_ids),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             assert_eq!(
                 tree.cached_jobs().await,
-                [(ROOT_ID, Visibility::Committed)],
-                "a round whose transaction fails to open with {error_message} should cache no \
-                 child"
+                std::iter::once((ROOT_ID, Visibility::Committed))
+                    .chain(expected_cached_children)
+                    .collect::<Vec<_>>(),
+                "a round whose transaction fails to open with {error_message} should cache its \
+                 children exactly with early publication"
             );
             assert_eq!(
-                inbound_queue_receiver.recv_tasks(1, Duration::ZERO).await?,
-                [],
-                "a round whose transaction fails to open with {error_message} should publish \
-                 nothing"
+                inbound_queue_receiver
+                    .recv_tasks(NUM_CHILDREN + 1, Duration::ZERO)
+                    .await?,
+                expected_published_children,
+                "a round whose transaction fails to open with {error_message} should publish its \
+                 children exactly with early publication"
             );
-            tree.wait_for_exit().await;
-            assert!(tree.shutdown_handle.is_fatal());
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_round_with_early_publication_publishes_its_children_while_its_transaction_opens()
+-> anyhow::Result<()> {
+    const NUM_CHILDREN: usize = 2;
+    let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+    let tree = TestTree::spawn_with_job_creation(
+        false,
+        false,
+        inbound_queue_sender,
+        JobCreationConfig {
+            early_publication: true,
+        },
+    )
+    .await;
+    reply(tree.submit(start())).await?;
+    inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+    let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+        .take(NUM_CHILDREN)
+        .map(JobId::from)
+        .collect();
+
+    let mut open_pause = tree.db.pause_next(MockDbCall::OpenTreeTransition);
+    let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+    let registration = tree.submit(registration(children));
+    tokio::pin!(registration);
+    open_pause.reached().await;
+    assert_eq!(
+        inbound_queue_receiver
+            .recv_tasks(NUM_CHILDREN, TIMEOUT)
+            .await?,
+        tree.first_task_entries(&child_ids),
+        "the children should be published while their round's transaction opens"
+    );
+    assert!(
+        tree.db.parents.is_empty(),
+        "a child should have no row while its round's transaction opens"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut registration)
+            .await
+            .is_err(),
+        "a registration should not be answered before its round's transaction opens"
+    );
+    open_pause.release();
+
+    let registration = reply(registration).await;
+    assert!(
+        matches!(
+            registration,
+            Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+        ),
+        "a registration published while its transaction opened gave {registration:?}"
+    );
+    assert_eq!(tree.db.parents.len(), NUM_CHILDREN);
+    tree.shutdown_handle.shut_down_gracefully();
+    tree.wait_for_exit().await;
+    assert!(!tree.shutdown_handle.is_fatal());
     Ok(())
 }
 
@@ -1021,6 +1098,66 @@ mod hooked {
         tree.shutdown_handle.shut_down_gracefully();
         tree.wait_for_exit().await;
         assert!(!tree.shutdown_handle.is_fatal());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rounds_write_waits_for_its_open_and_its_early_publication() -> anyhow::Result<()> {
+        for early_publication in [false, true] {
+            let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+            let tree = TestTree::spawn_with_job_creation(
+                false,
+                false,
+                inbound_queue_sender,
+                JobCreationConfig { early_publication },
+            )
+            .await;
+            reply(tree.submit(start())).await?;
+            inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+
+            let mut open_pause = tree.db.pause_next(MockDbCall::OpenTreeTransition);
+            let publication_pause = tree.arm_pause(HookPoint::CommitterRoundAfterEarlyPublication);
+            let write_pause = tree.arm_pause(HookPoint::CommitterRoundBeforeDbWrite);
+            let registration = tree.submit(registration(create_test_prepared_children(2).await));
+            tokio::pin!(registration);
+            open_pause.reached().await;
+            if early_publication {
+                publication_pause.reached(1, TIMEOUT).await?;
+            }
+            open_pause.release();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), write_pause.reached(1, TIMEOUT))
+                    .await
+                    .is_err()
+                    == early_publication,
+                "with early publication {early_publication}, the write should wait for the \
+                 publication exactly with early publication"
+            );
+            publication_pause.release();
+            write_pause.reached(1, TIMEOUT).await?;
+            assert!(
+                tree.db.parents.is_empty(),
+                "nothing should be written before the write's hook"
+            );
+            write_pause.release();
+
+            let registration = reply(registration).await;
+            assert!(
+                matches!(
+                    registration,
+                    Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+                ),
+                "with early publication {early_publication}, a registration gave {registration:?}"
+            );
+            assert_eq!(
+                publication_pause.hits(),
+                usize::from(early_publication),
+                "the publication hook should fire exactly with early publication"
+            );
+            tree.shutdown_handle.shut_down_gracefully();
+            tree.wait_for_exit().await;
+            assert!(!tree.shutdown_handle.is_fatal());
+        }
         Ok(())
     }
 

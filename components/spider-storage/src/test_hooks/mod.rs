@@ -100,8 +100,14 @@ pub enum HookPoint {
     CommitterRoundAfterDbWrite,
 
     /// In a round of a tree's committer that registers children with early publication, after the
-    /// children's initial ready tasks are published, before the round's database write.
+    /// children's initial ready tasks are published, while the round's database transaction may
+    /// still be opening: nothing is guaranteed about the database.
     CommitterRoundAfterEarlyPublication,
+
+    /// In a round of a tree's committer that writes to the database, after the round's database
+    /// transaction is open and its fence check has passed, before anything is written. For a round
+    /// that writes one row in one autocommit statement, right before that statement.
+    CommitterRoundBeforeDbWrite,
 
     /// In the creation round of a submitted root job, before the root's row is inserted into the
     /// database.

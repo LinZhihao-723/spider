@@ -1,9 +1,10 @@
 //! A TCP proxy between a test's database pool and `MariaDB` that records each client's commands.
 //!
 //! The proxy also records which commands the server has answered, and can delay the packets of
-//! either direction and hold the server's responses. Spider's database connections are plaintext,
-//! so the proxy reads the protocol's packets: a command is a client packet of sequence ID 0, and
-//! the server's answer to a command starts with a packet of sequence ID 1.
+//! either direction, hold the server's responses and cut a connection at a chosen query. Spider's
+//! database connections are plaintext, so the proxy reads the protocol's packets: a command is a
+//! client packet of sequence ID 0, and the server's answer to a command starts with a packet of
+//! sequence ID 1.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -16,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
@@ -54,6 +56,7 @@ impl DbProxy {
             upstream_port: upstream.port,
             connections: Mutex::default(),
             responses_held: watch::Sender::new(false),
+            cut_query_prefix: Mutex::default(),
             delays: Mutex::default(),
         });
         let accept_task = tokio::spawn(accept_connections(listener, Arc::clone(&shared)));
@@ -135,6 +138,38 @@ impl DbProxy {
         self.count_commands(|command| command.kind == kind)
     }
 
+    /// # Returns
+    ///
+    /// The commands that a client sent on one connection from the last query that starts with
+    /// `prefix` on, in order, or an empty list if no client sent such a query. Since a transaction
+    /// owns its connection until it ends, these are a transaction's commands if `prefix` starts its
+    /// first query.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the records' mutex is poisoned.
+    #[must_use]
+    pub fn commands_since_query(&self, prefix: &str) -> Vec<Command> {
+        let connections = self
+            .shared
+            .connections
+            .lock()
+            .expect("the proxy's records should not be poisoned");
+        connections
+            .iter()
+            .filter_map(|connection| {
+                let start = connection.commands.iter().rposition(|command| {
+                    command
+                        .query
+                        .as_deref()
+                        .is_some_and(|query| query.starts_with(prefix))
+                })?;
+                Some(connection.commands[start..].to_vec())
+            })
+            .next_back()
+            .unwrap_or_default()
+    }
+
     /// Holds every response of the server from now on until [`Self::release_responses`].
     pub fn hold_responses(&self) {
         self.shared.responses_held.send_replace(true);
@@ -143,6 +178,22 @@ impl DbProxy {
     /// Lets the held responses of the server and every later one through.
     pub fn release_responses(&self) {
         self.shared.responses_held.send_replace(false);
+    }
+
+    /// Makes the proxy cut the next connection on which a client sends a query that starts with
+    /// `prefix`: the proxy records the query, doesn't pass it on, and closes both sides of the
+    /// connection, as a network failure would. Later connections and queries are proxied as before.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the cut's query prefix is poisoned.
+    pub fn cut_connection_at_query(&self, prefix: &str) {
+        *self
+            .shared
+            .cut_query_prefix
+            .lock()
+            .expect("the proxy's cut query prefix should not be poisoned") =
+            Some(prefix.to_owned());
     }
 
     /// Delays every packet that the proxy reads from now on, by `request` from a client and by
@@ -310,6 +361,7 @@ struct Shared {
     upstream_port: u16,
     connections: Mutex<Vec<ConnectionRecord>>,
     responses_held: watch::Sender<bool>,
+    cut_query_prefix: Mutex<Option<String>>,
     delays: Mutex<Delays>,
 }
 
@@ -327,6 +379,30 @@ impl Shared {
         if let Some(record) = connections.get_mut(index) {
             update(record);
         }
+    }
+
+    /// Takes the cut that the test armed, if `query` starts with its prefix.
+    ///
+    /// # Returns
+    ///
+    /// Whether the proxy cuts the connection at `query`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the cut's query prefix is poisoned.
+    fn take_cut(&self, query: &str) -> bool {
+        let mut cut_query_prefix = self
+            .cut_query_prefix
+            .lock()
+            .expect("the proxy's cut query prefix should not be poisoned");
+        if !cut_query_prefix
+            .as_deref()
+            .is_some_and(|prefix| query.starts_with(prefix))
+        {
+            return false;
+        }
+        *cut_query_prefix = None;
+        true
     }
 
     /// # Returns
@@ -386,7 +462,8 @@ async fn accept_connections(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
-/// Proxies `client`'s connection to the upstream server until both sides have closed it.
+/// Proxies `client`'s connection to the upstream server until both sides have closed it, or until
+/// the proxy cuts it (see [`DbProxy::cut_connection_at_query`]).
 async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
     let Ok(server) =
         TcpStream::connect((shared.upstream_host.as_str(), shared.upstream_port)).await
@@ -405,10 +482,12 @@ async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
     let (server_reader, server_writer) = server.into_split();
     let (request_sender, request_receiver) = mpsc::unbounded_channel();
     let (response_sender, response_receiver) = mpsc::unbounded_channel();
+    let (cut_sender, cut_receiver) = oneshot::channel();
     let mut pumps = JoinSet::new();
     pumps.spawn(read_requests(
         client_reader,
         request_sender,
+        cut_sender,
         Arc::clone(&shared),
         index,
     ));
@@ -423,13 +502,19 @@ async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
         response_receiver,
         Some((shared, index)),
     ));
-    while pumps.join_next().await.is_some() {}
+    tokio::select! {
+        () = async { while pumps.join_next().await.is_some() {} } => {}
+        Ok(()) = cut_receiver => {}
+    }
 }
 
-/// Reads the client's packets, records its commands, and passes the packets on.
+/// Reads the client's packets, records its commands, and passes the packets on. Stops at the query
+/// that the test cuts the connection at, without passing it on, and asks `cut` to cut the
+/// connection.
 async fn read_requests(
     mut client_reader: OwnedReadHalf,
     sender: mpsc::UnboundedSender<DelayedPacket>,
+    cut: oneshot::Sender<()>,
     shared: Arc<Shared>,
     index: usize,
 ) {
@@ -450,6 +535,7 @@ async fn read_requests(
             let kind = CommandKind::from_byte(command_byte);
             let query = (kind == CommandKind::Query)
                 .then(|| String::from_utf8_lossy(packet.get(5..).unwrap_or_default()).into_owned());
+            let is_cut = query.as_deref().is_some_and(|query| shared.take_cut(query));
             shared.update_record(index, |record| {
                 record.commands.push(Command {
                     kind,
@@ -457,6 +543,10 @@ async fn read_requests(
                     is_answered: false,
                 });
             });
+            if is_cut {
+                let _ = cut.send(());
+                return;
+            }
         }
         let deadline = shared.deadline(Direction::Request);
         if sender.send(DelayedPacket { deadline, packet }).is_err() {

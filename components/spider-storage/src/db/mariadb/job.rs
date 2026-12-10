@@ -31,6 +31,7 @@ use crate::db::mariadb::root_creation::OpenRootCreation;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::tree_transition::BoundTreeTransition;
 use crate::db::mariadb::tree_transition::OpenTreeTransition;
 use crate::db::mariadb::tree_transition::PreparedTreeTransition;
 use crate::job_submission::CompressedJobSubmission;
@@ -232,6 +233,7 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for MariaDbStorageConnector {
+    type BoundTreeTransition = BoundTreeTransition;
     type OpenRootCreation = OpenRootCreation;
     type OpenTreeTransition = OpenTreeTransition;
     type PreparedTreeTransition = PreparedTreeTransition;
@@ -243,13 +245,19 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         PreparedTreeTransition::new(transition, self.max_statement_payload, self.max_row_payload)
     }
 
-    async fn open_tree_transition(
+    fn bind_tree_transition(
         &self,
         prepared: PreparedTreeTransition,
         child_ids: &[JobId],
+    ) -> Result<BoundTreeTransition, DbError> {
+        prepared.bind_child_ids(child_ids)
+    }
+
+    async fn open_tree_transition(
+        &self,
+        bound: BoundTreeTransition,
     ) -> Result<OpenTreeTransition, DbError> {
-        self.open_prepared_tree_transition(prepared, child_ids)
-            .await
+        self.open_bound_tree_transition(bound).await
     }
 
     async fn write_tree_transition(&self, open: OpenTreeTransition) -> Result<(), DbError> {

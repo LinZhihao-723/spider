@@ -162,6 +162,13 @@ impl ManualTransaction {
     /// Rolls the transaction back in a spawned task, which returns the connection to the pool if
     /// the rollback succeeds and closes it otherwise. A poisoned guard sends nothing and closes the
     /// connection at once.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the submission's open, which rolls a found token back, is its first user"
+        )
+    )]
     pub(super) fn roll_back_in_background(self) {
         if self.in_flight {
             return;
@@ -171,6 +178,13 @@ impl ManualTransaction {
 
     /// Rolls the transaction back, then returns the connection to the pool; closes the connection
     /// instead if the rollback fails.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the submission's open, which rolls a found token back, is its first user"
+        )
+    )]
     async fn roll_back(mut self) {
         let rollback = Statement::new("ROLLBACK");
         let result = match self.send(rollback.as_str()).await {

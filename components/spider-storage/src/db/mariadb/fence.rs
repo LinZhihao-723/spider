@@ -8,6 +8,8 @@ use sqlx::MySqlPool;
 
 use crate::db::DbError;
 use crate::db::mariadb::MariaDbStorageConnector;
+use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::mysql_error::is_access_denied;
 use crate::db::mariadb::mysql_error::is_lock_wait_timeout;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
@@ -35,6 +37,34 @@ impl MariaDbStorageConnector {
             .fetch_optional(connection)
             .await?;
         self.ensure_fence_holds(fence_session_id)
+    }
+
+    /// # Returns
+    ///
+    /// The statement that reads this connector's fence row and takes a shared lock on it, for a
+    /// text batch.
+    pub(super) fn fence_read_statement(&self) -> Statement {
+        const QUERY_PREFIX: &str = formatcp!(
+            "SELECT `session_id` FROM `{table}` WHERE `id` = ",
+            table = STORAGE_FENCE_TABLE_NAME,
+        );
+
+        Statement::new(QUERY_PREFIX)
+            .decimal(self.fence_id)
+            .sql(" LOCK IN SHARE MODE")
+    }
+
+    /// Checks `result`, the result of [`Self::fence_read_statement`] in a text batch, as
+    /// [`Self::check_fence`] checks its read.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`StatementResult::into_optional_scalar`]'s errors.
+    /// * [`Self::ensure_fence_holds`]'s errors.
+    pub(super) fn check_fence_read(&self, result: StatementResult) -> Result<(), DbError> {
+        self.ensure_fence_holds(result.into_optional_scalar::<SessionId>()?)
     }
 
     /// Reads the fence row without locking it to tell why a previous write with the fence in its

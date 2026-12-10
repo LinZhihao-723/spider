@@ -94,7 +94,10 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         (
             "open_tree_transition",
             older
-                .open_tree_transition(older.prepare_tree_transition(transition.clone())?, &[])
+                .open_tree_transition(older.bind_tree_transition(
+                    older.prepare_tree_transition(transition.clone())?,
+                    &[],
+                )?)
                 .await
                 .map(|_| ()),
         ),
@@ -613,17 +616,15 @@ async fn an_open_tree_transition_holds_the_fence_until_it_is_written() -> anyhow
     let job_submission = flat_submission();
     let first_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
     let second_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
+    let prepared = storage.prepare_tree_transition(TreeTransition {
+        updates: [first_job_id, second_job_id]
+            .into_iter()
+            .map(|job_id| JobStateUpdate::new(job_id, JobState::Ready, JobState::Running))
+            .collect(),
+        child_insertions: Vec::new(),
+    })?;
     let open = storage
-        .open_tree_transition(
-            storage.prepare_tree_transition(TreeTransition {
-                updates: [first_job_id, second_job_id]
-                    .into_iter()
-                    .map(|job_id| JobStateUpdate::new(job_id, JobState::Ready, JobState::Running))
-                    .collect(),
-                child_insertions: Vec::new(),
-            })?,
-            &[],
-        )
+        .open_tree_transition(storage.bind_tree_transition(prepared, &[])?)
         .await?;
 
     let newer_connect_join_handle =

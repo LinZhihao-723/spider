@@ -5,7 +5,6 @@ use spider_core::types::io::SerializedTaskOutputs;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
 use sqlx::QueryBuilder;
-use sqlx::Transaction;
 
 use crate::db::ChildJobInsertion;
 use crate::db::DbError;
@@ -13,7 +12,13 @@ use crate::db::JobStateUpdate;
 use crate::db::TreeTransition;
 use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::SELECT_MAX_ALLOWED_PACKET_QUERY;
+use crate::db::mariadb::batch::Batch;
+use crate::db::mariadb::batch::BatchPlanItem;
+use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::batch_budget;
+use crate::db::mariadb::batch::plan_batches;
 use crate::db::mariadb::fence::FencePredicate;
+use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::db::mariadb::mysql_error::is_connection_loss;
 use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::mysql_error::is_payload_rejection;
@@ -32,7 +37,9 @@ impl PreparedTreeTransition {
     ///
     /// Groups the updates of `transition` into guarded statements (see [`UpdateStatement::group`])
     /// and cuts its child insertions into insertion chunks (see [`chunk_child_insertions`]), both
-    /// within `max_payload` and `max_row_payload`.
+    /// within `max_payload` and `max_row_payload`. Unless the transition writes one row in one
+    /// autocommit statement, plans its statements' round trips (see [`plan_update_steps`]) within
+    /// the batch budget of `max_payload` (see [`batch_budget`]).
     ///
     /// # Returns
     ///
@@ -60,25 +67,60 @@ impl PreparedTreeTransition {
             PreparedWrite::SingleRowUpdate(statements.pop().expect("one statement should exist"))
         } else {
             PreparedWrite::Transaction {
-                statements,
+                update_steps: plan_update_steps(statements, batch_budget(max_payload)),
                 insert_chunks,
             }
         };
         Ok(Self { write })
     }
+
+    /// Binds the child job rows of the transition to `child_ids`, in order.
+    ///
+    /// # Returns
+    ///
+    /// The bound transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ensure_no_child_ids`]'s errors.
+    /// * [`bind_child_ids`]'s errors.
+    pub(super) fn bind_child_ids(
+        self,
+        child_ids: &[JobId],
+    ) -> Result<BoundTreeTransition, DbError> {
+        let write = match self.write {
+            PreparedWrite::SingleRowUpdate(statement) => {
+                ensure_no_child_ids(child_ids)?;
+                BoundWrite::SingleRowUpdate(statement)
+            }
+            PreparedWrite::Transaction {
+                update_steps,
+                insert_chunks,
+            } => BoundWrite::Transaction(TransactionWrite {
+                update_steps,
+                insert_chunks: bind_child_ids(insert_chunks, child_ids)?,
+            }),
+        };
+        Ok(BoundTreeTransition { write })
+    }
 }
 
-/// An open tree transition: a prepared tree transition whose child job rows are bound to their IDs
-/// and that, unless it writes in one autocommit statement, holds an open, fenced database
-/// transaction.
+/// A prepared tree transition whose child job rows are bound to their IDs.
+pub struct BoundTreeTransition {
+    write: BoundWrite,
+}
+
+/// An open tree transition: a bound tree transition that, unless it writes in one autocommit
+/// statement, holds an open, fenced database transaction.
 pub struct OpenTreeTransition {
     write: OpenWrite,
 }
 
 impl MariaDbStorageConnector {
-    /// Binds the child job rows of `prepared` to `child_ids`, in order, and, unless `prepared`
-    /// writes one row in one autocommit statement, begins a transaction and checks this connector's
-    /// session fence in it.
+    /// Opens `bound`: unless it writes one row in one autocommit statement, begins a transaction
+    /// and checks this connector's session fence in it, in one round trip.
     ///
     /// # Returns
     ///
@@ -88,20 +130,23 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`PreparedWrite::bind_child_ids`]'s errors.
-    /// * [`sqlx::Pool::begin`]'s errors.
-    /// * [`Self::check_fence`]'s errors.
-    pub(super) async fn open_prepared_tree_transition(
+    /// * [`ManualTransaction::begin`]'s errors.
+    /// * [`BatchResults::next`](crate::db::mariadb::batch::BatchResults::next)'s errors.
+    /// * [`Self::check_fence_read`]'s errors.
+    pub(super) async fn open_bound_tree_transition(
         &self,
-        prepared: PreparedTreeTransition,
-        child_ids: &[JobId],
+        bound: BoundTreeTransition,
     ) -> Result<OpenTreeTransition, DbError> {
-        let write = match prepared.write.bind_child_ids(child_ids)? {
+        let write = match bound.write {
             BoundWrite::SingleRowUpdate(statement) => OpenWrite::SingleRowUpdate(statement),
             BoundWrite::Transaction(write) => {
-                let mut tx = self.pool.begin().await?;
-                self.check_fence(&mut tx).await?;
-                OpenWrite::Transaction { tx, write }
+                let (transaction, ()) = ManualTransaction::begin(
+                    &self.pool,
+                    &Batch::new(vec![self.fence_read_statement()]),
+                    |results| self.check_fence_read(results.next()?),
+                )
+                .await?;
+                OpenWrite::Transaction { transaction, write }
             }
         };
         Ok(OpenTreeTransition { write })
@@ -109,13 +154,15 @@ impl MariaDbStorageConnector {
 
     /// Writes `open`: its one guarded row update as one autocommit statement with the fence in the
     /// statement, or its job state updates and then its child job rows in its transaction, which it
-    /// commits.
+    /// commits. Each run of updates that [`plan_update_steps`] batched is sent as one text batch;
+    /// every other statement is sent as a prepared statement, in its place.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`Self::apply_single_row_update_in_statement`]'s errors.
+    /// * [`UpdateStep::execute`]'s errors.
     /// * [`TransactionStatement::execute`]'s errors, which, for a child job insertion,
     ///   [`Self::classify_child_insertion_failure`] maps: a [`DbError::Sql`] into
     ///   [`DbError::PayloadRejected`] if the database rejects a child insertion's payload as too
@@ -123,29 +170,31 @@ impl MariaDbStorageConnector {
     ///   database's current `max_allowed_packet`, into [`DbError::CorruptedDbState`] if a child's
     ///   ID is the ID of an existing job, and into [`DbError::Sql`] otherwise.
     ///   [`DbError::CorruptedDbState`] is forwarded unchanged.
-    /// * [`sqlx::Transaction::commit`]'s errors.
+    /// * [`ManualTransaction::commit`]'s errors.
     pub(super) async fn write_open_tree_transition(
         &self,
         open: OpenTreeTransition,
     ) -> Result<(), DbError> {
-        let (mut tx, write) = match open.write {
+        let (mut transaction, write) = match open.write {
             OpenWrite::SingleRowUpdate(statement) => {
                 return self.apply_single_row_update_in_statement(&statement).await;
             }
-            OpenWrite::Transaction { tx, write } => (tx, write),
+            OpenWrite::Transaction { transaction, write } => (transaction, write),
         };
-        for statement in write.statements() {
-            let Err(e) = statement.execute(&mut tx).await else {
+        for step in &write.update_steps {
+            step.execute(&mut transaction).await?;
+        }
+        for chunk in &write.insert_chunks {
+            let Err(e) = TransactionStatement::Insert(chunk)
+                .execute(&mut transaction)
+                .await
+            else {
                 continue;
             };
-            let TransactionStatement::Insert(chunk) = statement else {
-                return Err(e);
-            };
-            drop(tx);
+            drop(transaction);
             return Err(self.classify_child_insertion_failure(chunk, e).await);
         }
-        tx.commit().await?;
-        Ok(())
+        transaction.commit(None, |_| Ok::<(), DbError>(())).await
     }
 
     /// Classifies `error`, the failure of inserting `chunk`, as a payload rejection, a duplicate
@@ -271,6 +320,15 @@ pub(super) const MAX_STATEMENT_OVERHEAD: u64 = 64 * 1024;
 /// The maximum number of IDs in one statement's `IN` list.
 pub(super) const IN_LIST_MAX_IDS: usize = 500;
 
+/// The start of a job state update, up to the new state.
+const UPDATE_PREFIX: &str = formatcp!(
+    "UPDATE `{table}` FORCE INDEX (PRIMARY) SET `state` = ",
+    table = JOBS_TABLE_NAME,
+);
+
+/// The assignment of a job state update that sets the end time of a job that becomes terminal.
+const ENDED_AT_ASSIGNMENT: &str = ", `ended_at` = CURRENT_TIMESTAMP";
+
 /// One guarded `UPDATE` statement of a tree transition: every row moves from the same state to the
 /// same state and gets the same error message.
 #[derive(Debug)]
@@ -394,10 +452,6 @@ impl UpdateStatement {
     ///
     /// The query builder holding the statement's SQL text and binds.
     fn build_query(&self, fence: Option<FencePredicate>) -> QueryBuilder<'_, MySql> {
-        const UPDATE_PREFIX: &str = formatcp!(
-            "UPDATE `{table}` FORCE INDEX (PRIMARY) SET `state` = ",
-            table = JOBS_TABLE_NAME,
-        );
         const FENCE_PREDICATE_PREFIX: &str = formatcp!(
             " AND EXISTS (SELECT 1 FROM `{table}` WHERE `id` = ",
             table = STORAGE_FENCE_TABLE_NAME,
@@ -422,7 +476,7 @@ impl UpdateStatement {
                 .push_bind(error_message);
         }
         if self.to.is_terminal() {
-            query_builder.push(", `ended_at` = CURRENT_TIMESTAMP");
+            query_builder.push(ENDED_AT_ASSIGNMENT);
         }
         query_builder.push(" WHERE `id` IN (");
         let mut job_ids = query_builder.separated(",");
@@ -440,6 +494,34 @@ impl UpdateStatement {
         }
         query_builder.push(';');
         query_builder
+    }
+
+    /// Renders the statement, as it runs in a transaction, for a text batch, if it carries neither
+    /// outputs nor an error message: [`Self::build_query`]'s statement without a fence, with its
+    /// values as literals.
+    ///
+    /// # Returns
+    ///
+    /// The rendered statement, or `None` if the statement carries outputs or an error message.
+    fn to_text_statement(&self) -> Option<Statement> {
+        let UpdateRows::WithoutOutputs(job_ids) = &self.rows else {
+            return None;
+        };
+        if self.error_message.is_some() {
+            return None;
+        }
+        let mut statement = Statement::new(UPDATE_PREFIX).job_state(self.to);
+        if self.to.is_terminal() {
+            statement = statement.sql(ENDED_AT_ASSIGNMENT);
+        }
+        statement = statement.sql(" WHERE `id` IN (");
+        for (index, job_id) in job_ids.iter().enumerate() {
+            if index != 0 {
+                statement = statement.sql(",");
+            }
+            statement = statement.id(*job_id);
+        }
+        Some(statement.sql(") AND `state` = ").job_state(self.from))
     }
 
     /// Checks that `matched_rows`, the number of rows that the statement matched, covers every one
@@ -606,39 +688,9 @@ impl<RowType> UpdateGroup<RowType> {
 enum PreparedWrite {
     SingleRowUpdate(UpdateStatement),
     Transaction {
-        statements: Vec<UpdateStatement>,
+        update_steps: Vec<UpdateStep>,
         insert_chunks: Vec<Vec<PreparedChildRow>>,
     },
-}
-
-impl PreparedWrite {
-    /// Binds the child job rows of the write to `child_ids`, in order.
-    ///
-    /// # Returns
-    ///
-    /// The bound write on success.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`ensure_no_child_ids`]'s errors.
-    /// * [`bind_child_ids`]'s errors.
-    fn bind_child_ids(self, child_ids: &[JobId]) -> Result<BoundWrite, DbError> {
-        match self {
-            Self::SingleRowUpdate(statement) => {
-                ensure_no_child_ids(child_ids)?;
-                Ok(BoundWrite::SingleRowUpdate(statement))
-            }
-            Self::Transaction {
-                statements,
-                insert_chunks,
-            } => Ok(BoundWrite::Transaction(TransactionWrite {
-                statements,
-                insert_chunks: bind_child_ids(insert_chunks, child_ids)?,
-            })),
-        }
-    }
 }
 
 /// How a tree transition whose child job rows are bound to their IDs writes: one guarded row update
@@ -653,31 +705,61 @@ enum BoundWrite {
 enum OpenWrite {
     SingleRowUpdate(UpdateStatement),
     Transaction {
-        tx: Transaction<'static, MySql>,
+        transaction: ManualTransaction,
         write: TransactionWrite,
     },
 }
 
-/// The statements of a tree transition that writes in one transaction.
+/// The statements of a tree transition that writes in one transaction: its job state updates, in
+/// the round trips that run them, then its child job insertions.
 struct TransactionWrite {
-    statements: Vec<UpdateStatement>,
+    update_steps: Vec<UpdateStep>,
     insert_chunks: Vec<Vec<ChildJobRow>>,
 }
 
-impl TransactionWrite {
-    /// # Returns
+/// One round trip of a transaction's job state updates.
+enum UpdateStep {
+    /// Consecutive updates without outputs or an error message, sent as one text batch of their
+    /// rendered statements.
+    Batch {
+        statements: Vec<UpdateStatement>,
+        batch: Batch,
+    },
+
+    /// One update, sent as a prepared statement.
+    Prepared(UpdateStatement),
+}
+
+impl UpdateStep {
+    /// Runs the step's updates in `transaction` and checks, in order, that each matched every one
+    /// of its rows.
     ///
-    /// The statements to run in the transaction, in the order they must run: the job state updates,
-    /// then the child job insertions.
-    fn statements(&self) -> impl Iterator<Item = TransactionStatement<'_>> {
-        self.statements
-            .iter()
-            .map(TransactionStatement::Update)
-            .chain(
-                self.insert_chunks
-                    .iter()
-                    .map(|chunk| TransactionStatement::Insert(chunk)),
-            )
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ManualTransaction::run`]'s errors.
+    /// * [`BatchResults::next`](crate::db::mariadb::batch::BatchResults::next)'s errors.
+    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
+    /// * [`TransactionStatement::execute`]'s errors.
+    async fn execute(&self, transaction: &mut ManualTransaction) -> Result<(), DbError> {
+        match self {
+            Self::Batch { statements, batch } => {
+                transaction
+                    .run(batch, |results| {
+                        for statement in statements {
+                            statement.ensure_every_row_matched(results.next()?.rows_affected())?;
+                        }
+                        Ok(())
+                    })
+                    .await
+            }
+            Self::Prepared(statement) => {
+                TransactionStatement::Update(statement)
+                    .execute(transaction)
+                    .await
+            }
+        }
     }
 }
 
@@ -706,7 +788,8 @@ impl<'write_lifetime> TransactionStatement<'write_lifetime> {
         }
     }
 
-    /// Runs the statement on `connection` and checks that it wrote every one of its rows.
+    /// Runs the statement as a prepared statement in `transaction` and checks that it wrote every
+    /// one of its rows.
     ///
     /// # Errors
     ///
@@ -717,13 +800,11 @@ impl<'write_lifetime> TransactionStatement<'write_lifetime> {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::query::Query::execute`]'s errors.
+    /// * [`ManualTransaction::execute_prepared`]'s errors.
     /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
-    async fn execute(self, connection: &mut MySqlConnection) -> Result<(), DbError> {
-        let num_written_rows = self
-            .build_query()
-            .build()
-            .execute(connection)
+    async fn execute(self, transaction: &mut ManualTransaction) -> Result<(), DbError> {
+        let num_written_rows = transaction
+            .execute_prepared(self.build_query().build())
             .await?
             .rows_affected();
         match self {
@@ -968,6 +1049,62 @@ fn build_child_insertion_query(chunk: &[ChildJobRow]) -> QueryBuilder<'_, MySql>
     query_builder
 }
 
+/// Plans the round trips of `statements`, the job state updates of a transaction, in order: each
+/// maximal run of consecutive updates that [`UpdateStatement::to_text_statement`] renders is split
+/// greedily into text batches within `budget` (see [`plan_batches`]), and every other update, or an
+/// update whose rendered statement alone exceeds `budget`, is sent as a prepared statement in its
+/// place.
+///
+/// # Returns
+///
+/// The steps, which run every update of `statements` once, in order.
+fn plan_update_steps(statements: Vec<UpdateStatement>, budget: usize) -> Vec<UpdateStep> {
+    let mut steps = Vec::new();
+    let mut run = Vec::new();
+    for statement in statements {
+        if let Some(text) = statement.to_text_statement() {
+            run.push((statement, text));
+            continue;
+        }
+        plan_text_run(std::mem::take(&mut run), budget, &mut steps);
+        steps.push(UpdateStep::Prepared(statement));
+    }
+    plan_text_run(run, budget, &mut steps);
+    steps
+}
+
+/// Plans `run`, consecutive updates each with its rendered statement, as the text batches of
+/// [`plan_batches`] within `budget`, and appends the planned steps to `steps`, in order.
+///
+/// # Panics
+///
+/// Panics if [`plan_batches`] doesn't plan every statement of `run` once, in order.
+fn plan_text_run(
+    run: Vec<(UpdateStatement, Statement)>,
+    budget: usize,
+    steps: &mut Vec<UpdateStep>,
+) {
+    let lengths: Vec<usize> = run.iter().map(|(_, text)| text.len()).collect();
+    let mut run = run.into_iter();
+    for item in plan_batches(&lengths, budget) {
+        match item {
+            BatchPlanItem::Batch(range) => {
+                let (statements, texts): (Vec<_>, Vec<_>) = run.by_ref().take(range.len()).unzip();
+                steps.push(UpdateStep::Batch {
+                    statements,
+                    batch: Batch::new(texts),
+                });
+            }
+            BatchPlanItem::Alone(_) => {
+                let (statement, _) = run
+                    .next()
+                    .expect("the plan should cover every statement of the run once");
+                steps.push(UpdateStep::Prepared(statement));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
@@ -988,7 +1125,10 @@ mod tests {
     use super::ChildJobRow;
     use super::IN_LIST_MAX_IDS;
     use super::MAX_STATEMENT_OVERHEAD;
+    use super::TransactionStatement;
+    use super::UpdateRows;
     use super::UpdateStatement;
+    use super::UpdateStep;
     use super::chunk_by_rows_and_payload;
     use super::chunk_child_insertions;
     use super::exceeds_max_allowed_packet;
@@ -1000,6 +1140,8 @@ mod tests {
     use crate::db::JobStateUpdate;
     use crate::db::MariaDbStorageConnector;
     use crate::db::TreeTransition;
+    use crate::db::mariadb::batch::Statement;
+    use crate::db::mariadb::batch::batch_budget;
     use crate::db::mariadb::fence::FencePredicate;
     use crate::db::mariadb::schema::DepthColumn;
     use crate::job_submission::ValidatedCompressedJobSubmission;
@@ -1087,7 +1229,7 @@ mod tests {
                     [],
                 ),
                 CorpusCase {
-                    expected: Ok(2 + 1),
+                    expected: Ok((2 + 1, 1 + 1 + 1)),
                     ..self.case(
                         "two rows of one statement",
                         vec![
@@ -1098,7 +1240,7 @@ mod tests {
                     )
                 },
                 CorpusCase {
-                    expected: Ok(2 + 1 + 1),
+                    expected: Ok((2 + 1 + 1, 1 + 1 + 1 + 1)),
                     ..self.case(
                         "one row and one child",
                         vec![self.blocking(1)],
@@ -1106,12 +1248,32 @@ mod tests {
                     )
                 },
                 CorpusCase {
-                    expected: Ok(2 + 2 + 2 + 1 + 1 + 1),
-                    ..self.case("groups cut by rows and by payload", groups, [])
+                    expected: Ok((2 + 2 + 2 + 1 + 1 + 1, 1 + 2 + 2 + 1 + 1 + 1 + 1)),
+                    ..self.case("groups cut by rows and by payload", groups.clone(), [])
                 },
                 CorpusCase {
                     storage: self.row_limited.clone(),
-                    expected: Ok(2 + 1 + 3),
+                    expected: Ok((2 + 1 + 2 + 1 + 1 + 1, 1 + 1 + 1 + 1 + 1 + 1 + 1)),
+                    ..self.case("groups batched within the budget", groups, [])
+                },
+                CorpusCase {
+                    storage: self.row_limited.clone(),
+                    expected: Ok((2 + 7 + 1 + 1, 1 + 2 + 1 + 1 + 1)),
+                    ..self.case(
+                        "plain runs split by the budget around an error message",
+                        (u64::MAX - 3_499..=u64::MAX)
+                            .map(|id| update(id, JobState::Running, JobState::Cancelled))
+                            .chain([
+                                failure(1, "a"),
+                                update(2, JobState::Ready, JobState::Running),
+                            ])
+                            .collect(),
+                        [],
+                    )
+                },
+                CorpusCase {
+                    storage: self.row_limited.clone(),
+                    expected: Ok((2 + 1 + 3, 1 + 1 + 3 + 1)),
                     ..self.case(
                         "children cut by rows",
                         vec![self.blocking(1)],
@@ -1119,7 +1281,7 @@ mod tests {
                     )
                 },
                 CorpusCase {
-                    expected: Ok(2 + 1 + 3),
+                    expected: Ok((2 + 1 + 3, 1 + 1 + 3 + 1)),
                     ..self.case(
                         "children of two parents cut by payload",
                         vec![self.blocking(1), self.blocking(2)],
@@ -1232,7 +1394,7 @@ mod tests {
                         })
                         .collect(),
                 },
-                expected: Ok(1),
+                expected: Ok((1, 1)),
             }
         }
 
@@ -1248,12 +1410,13 @@ mod tests {
     }
 
     /// A transition of the corpus, with the connector that prepares it and its expected outcome:
-    /// the number of statements that it sends, or the name of the error that preparing it raises.
+    /// the number of statements that it sends and the number of round trips that it sends them in,
+    /// or the name of the error that preparing it raises.
     struct CorpusCase {
         name: &'static str,
         storage: MariaDbStorageConnector,
         transition: TreeTransition,
-        expected: Result<usize, &'static str>,
+        expected: Result<(usize, usize), &'static str>,
     }
 
     /// One statement as the database receives it.
@@ -1281,6 +1444,16 @@ mod tests {
             Self {
                 sql: query.sql().to_owned(),
                 binds: format!("{binds:?}"),
+            }
+        }
+
+        /// # Returns
+        ///
+        /// The statement of a text batch, which has no binds.
+        fn text(statement: &Statement) -> Self {
+            Self {
+                sql: statement.as_str().to_owned(),
+                binds: String::new(),
             }
         }
 
@@ -1535,22 +1708,21 @@ mod tests {
             let split = split_statements(&storage, transition, &child_ids)
                 .map_err(|error| format!("{error:?}"));
             match (&split, expected) {
-                (Ok(statements), Ok(num_statements)) => {
-                    assert_eq!(statements.len(), num_statements, "{name}");
+                (Ok((statements, num_round_trips)), Ok(expected)) => {
+                    assert_eq!((statements.len(), *num_round_trips), expected, "{name}");
                 }
                 (Err(error), Err(variant)) => {
                     assert!(error.starts_with(variant), "{name}: {error}");
                 }
                 (split, expected) => panic!("{name}: expected {expected:?}, got {split:?}"),
             }
-            assert_eq!(split, unsplit, "{name}");
+            assert_eq!(split.map(|(statements, _)| statements), unsplit, "{name}");
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_wrong_number_of_child_ids_is_rejected_before_anything_is_sent() -> anyhow::Result<()>
-    {
+    async fn a_wrong_number_of_child_ids_is_rejected_by_the_bind_step() -> anyhow::Result<()> {
         let storage = unconnected_connector(u64::MAX, u64::MAX);
         let submission = Arc::clone(create_test_prepared_child(0).await.submission());
         let update = JobStateUpdate::new(
@@ -1581,10 +1753,7 @@ mod tests {
         ] {
             let child_ids: Vec<_> = (0..num_child_ids).map(JobId::from).collect();
             let prepared = storage.prepare_tree_transition(transition)?;
-            let error = storage
-                .open_tree_transition(prepared, &child_ids)
-                .await
-                .err();
+            let error = storage.bind_tree_transition(prepared, &child_ids).err();
             assert!(
                 matches!(
                     error,
@@ -1747,47 +1916,66 @@ mod tests {
         }
     }
 
-    /// Prepares `transition` with `storage` and binds its child insertions to `child_ids`, as
-    /// opening it does.
+    /// Prepares `transition` with `storage` and binds its child insertions to `child_ids`.
     ///
     /// # Returns
     ///
-    /// The statements that opening and writing the transition send, in order, on success.
+    /// A tuple on success, containing:
+    ///
+    /// * The statements that opening and writing the transition send, in order, each statement of a
+    ///   text batch on its own.
+    /// * The number of round trips that opening, writing and committing the transition take.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`InternalJobOrchestration::prepare_tree_transition`]'s errors.
-    /// * [`PreparedWrite::bind_child_ids`]'s errors.
+    /// * [`InternalJobOrchestration::bind_tree_transition`]'s errors.
     fn split_statements(
         storage: &MariaDbStorageConnector,
         transition: TreeTransition,
         child_ids: &[JobId],
-    ) -> Result<Vec<RenderedStatement>, DbError> {
+    ) -> Result<(Vec<RenderedStatement>, usize), DbError> {
         let prepared = storage.prepare_tree_transition(transition)?;
-        match prepared.write.bind_child_ids(child_ids)? {
-            BoundWrite::SingleRowUpdate(statement) => Ok(vec![RenderedStatement::new(
-                storage.build_single_row_update_query(&statement),
-            )]),
+        match storage.bind_tree_transition(prepared, child_ids)?.write {
+            BoundWrite::SingleRowUpdate(statement) => Ok((
+                vec![RenderedStatement::new(
+                    storage.build_single_row_update_query(&statement),
+                )],
+                1,
+            )),
             BoundWrite::Transaction(write) => {
                 let mut rendered = vec![
                     RenderedStatement::opening("BEGIN"),
                     RenderedStatement::opening("check_fence"),
                 ];
-                rendered.extend(
-                    write
-                        .statements()
-                        .map(|statement| RenderedStatement::new(statement.build_query())),
-                );
-                Ok(rendered)
+                for step in &write.update_steps {
+                    match step {
+                        UpdateStep::Batch { batch, .. } => {
+                            rendered.extend(batch.statements().iter().map(RenderedStatement::text));
+                        }
+                        UpdateStep::Prepared(statement) => {
+                            rendered.push(RenderedStatement::new(
+                                TransactionStatement::Update(statement).build_query(),
+                            ));
+                        }
+                    }
+                }
+                rendered.extend(write.insert_chunks.iter().map(|chunk| {
+                    RenderedStatement::new(TransactionStatement::Insert(chunk).build_query())
+                }));
+                let num_round_trips = 1 + write.update_steps.len() + write.insert_chunks.len() + 1;
+                Ok((rendered, num_round_trips))
             }
         }
     }
 
     /// Mirrors the unsplit write that preceded the prepare, open and write split: groups the
     /// updates, checks and chunks the child insertions under their IDs, and converts each chunk's
-    /// depths as it inserts the chunk.
+    /// depths as it inserts the chunk. An update without outputs or an error message whose
+    /// statement, with its binds substituted as literals, fits the batch budget of `storage` is
+    /// rendered as that text (see [`substituted_update_text`]).
     ///
     /// # Returns
     ///
@@ -1855,11 +2043,18 @@ mod tests {
             RenderedStatement::opening("BEGIN"),
             RenderedStatement::opening("check_fence"),
         ];
-        rendered.extend(
-            statements
-                .iter()
-                .map(|statement| RenderedStatement::new(statement.build_query(None))),
-        );
+        let budget = batch_budget(storage.max_statement_payload);
+        rendered.extend(statements.iter().map(|statement| {
+            substituted_update_text(statement)
+                .filter(|text| text.len() <= budget)
+                .map_or_else(
+                    || RenderedStatement::new(statement.build_query(None)),
+                    |sql| RenderedStatement {
+                        sql,
+                        binds: String::new(),
+                    },
+                )
+        }));
         for chunk in &insert_chunks {
             let depths = chunk
                 .iter()
@@ -1899,6 +2094,51 @@ mod tests {
             rendered.push(RenderedStatement::new(query_builder));
         }
         Ok(rendered)
+    }
+
+    /// Renders `statement` as the transaction runs it, with each of its binds substituted by the
+    /// literal of its value and without its terminating `;`, if it carries neither outputs nor an
+    /// error message.
+    ///
+    /// # Returns
+    ///
+    /// The rendered text, or `None` if `statement` carries outputs or an error message.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the statement's SQL text doesn't have one placeholder per bind.
+    fn substituted_update_text(statement: &UpdateStatement) -> Option<String> {
+        let UpdateRows::WithoutOutputs(job_ids) = &statement.rows else {
+            return None;
+        };
+        if statement.error_message.is_some() {
+            return None;
+        }
+        let quoted = |state: JobState| format!("'{}'", state.as_str());
+        let mut literals = std::iter::once(quoted(statement.to))
+            .chain(job_ids.iter().map(|job_id| job_id.get().to_string()))
+            .chain(std::iter::once(quoted(statement.from)));
+        let query_builder = statement.build_query(None);
+        let mut text = String::new();
+        for (index, piece) in query_builder.sql().split('?').enumerate() {
+            if index != 0 {
+                text.push_str(
+                    &literals
+                        .next()
+                        .expect("every placeholder should have a bind"),
+                );
+            }
+            text.push_str(piece);
+        }
+        assert!(
+            literals.next().is_none(),
+            "every bind should have a placeholder"
+        );
+        Some(
+            text.strip_suffix(';')
+                .expect("a statement should end with `;`")
+                .to_owned(),
+        )
     }
 }
 

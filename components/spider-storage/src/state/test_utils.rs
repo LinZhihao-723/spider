@@ -125,6 +125,13 @@ pub struct MockPreparedTreeTransition {
     transition: TreeTransition,
 }
 
+/// A tree transition that [`MockDbConnector`] has bound to the ID of each of its child insertions,
+/// in order.
+pub struct MockBoundTreeTransition {
+    transition: TreeTransition,
+    child_ids: Vec<JobId>,
+}
+
 /// A tree transition that [`MockDbConnector`] has opened, with the ID of each of its child
 /// insertions, in order.
 pub struct MockOpenTreeTransition {
@@ -148,6 +155,7 @@ pub struct MockSubmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MockDbCall {
     Register,
+    OpenTreeTransition,
     OpenRootCreation,
     FinishRootCreation,
     GetState,
@@ -219,7 +227,7 @@ pub struct MockDbConnector {
     /// anything.
     pub injected_reservation_errors: Arc<Mutex<VecDeque<DbError>>>,
 
-    /// The errors that the next opens of a prepared tree transition return, in order, before they
+    /// The errors that the next opens of a bound tree transition return, in order, before they
     /// check anything.
     pub injected_open_errors: Arc<Mutex<VecDeque<DbError>>>,
 
@@ -278,7 +286,7 @@ impl MockDbConnector {
             .push_back(error);
     }
 
-    /// Makes the next open of a prepared tree transition return `error` before it checks anything.
+    /// Makes the next open of a bound tree transition return `error` before it checks anything.
     ///
     /// # Panics
     ///
@@ -517,6 +525,7 @@ impl JobIdRangeReservation for MockDbConnector {
 
 #[async_trait::async_trait]
 impl InternalJobOrchestration for MockDbConnector {
+    type BoundTreeTransition = MockBoundTreeTransition;
     type OpenRootCreation = MockOpenRootCreation;
     type OpenTreeTransition = MockOpenTreeTransition;
     type PreparedTreeTransition = MockPreparedTreeTransition;
@@ -554,11 +563,29 @@ impl InternalJobOrchestration for MockDbConnector {
         Ok(MockPreparedTreeTransition { transition })
     }
 
-    async fn open_tree_transition(
+    fn bind_tree_transition(
         &self,
         prepared: MockPreparedTreeTransition,
         child_ids: &[JobId],
+    ) -> Result<MockBoundTreeTransition, DbError> {
+        let num_children = prepared.transition.child_insertions.len();
+        if child_ids.len() != num_children {
+            return Err(DbError::ChildIdCountMismatch {
+                num_child_ids: child_ids.len(),
+                num_children,
+            });
+        }
+        Ok(MockBoundTreeTransition {
+            transition: prepared.transition,
+            child_ids: child_ids.to_vec(),
+        })
+    }
+
+    async fn open_tree_transition(
+        &self,
+        bound: MockBoundTreeTransition,
     ) -> Result<MockOpenTreeTransition, DbError> {
+        self.wait_if_paused(MockDbCall::OpenTreeTransition).await;
         let injected_error = self
             .injected_open_errors
             .lock()
@@ -567,16 +594,9 @@ impl InternalJobOrchestration for MockDbConnector {
         if let Some(error) = injected_error {
             return Err(error);
         }
-        let num_children = prepared.transition.child_insertions.len();
-        if child_ids.len() != num_children {
-            return Err(DbError::ChildIdCountMismatch {
-                num_child_ids: child_ids.len(),
-                num_children,
-            });
-        }
         Ok(MockOpenTreeTransition {
-            transition: prepared.transition,
-            child_ids: child_ids.to_vec(),
+            transition: bound.transition,
+            child_ids: bound.child_ids,
         })
     }
 

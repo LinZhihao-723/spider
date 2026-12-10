@@ -95,6 +95,13 @@ impl Statement {
     /// # Returns
     ///
     /// This statement followed by `bytes` as a hexadecimal literal.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the submission token's batches are its first users"
+        )
+    )]
     pub(super) fn hex(mut self, bytes: &[u8]) -> Self {
         const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -151,6 +158,10 @@ impl Batch {
     /// # Returns
     ///
     /// The number of bytes of the batch's SQL text.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests measure a whole batch so far")
+    )]
     pub(super) fn len(&self) -> usize {
         rendered_len(self.statements.iter().map(Statement::len))
     }
@@ -266,6 +277,13 @@ impl StatementResult {
     /// # Returns
     ///
     /// The statement's rows.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no job path reads a batch's rows beyond the first so far"
+        )
+    )]
     pub(super) fn into_rows(self) -> Vec<MySqlRow> {
         self.rows
     }
@@ -485,6 +503,10 @@ const STATEMENT_SEPARATOR: &str = "; ";
 /// # Returns
 ///
 /// The number of bytes of the SQL text of statements of `statement_lengths`, rendered as one batch.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only the tests measure a whole batch so far")
+)]
 fn rendered_len(statement_lengths: impl ExactSizeIterator<Item = usize>) -> usize {
     let num_separators = statement_lengths.len().saturating_sub(1);
     statement_lengths.sum::<usize>() + num_separators * STATEMENT_SEPARATOR.len()

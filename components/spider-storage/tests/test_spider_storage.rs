@@ -1,5 +1,10 @@
 use spider_storage as storage;
 
+#[expect(
+    dead_code,
+    reason = "the library's own tests use the rest of the proxy"
+)]
+mod db_proxy;
 mod mariadb_infra;
 mod runtime_infra;
 mod scheduling_infra;
@@ -19,6 +24,7 @@ mod mariadb_test;
 mod point_of_no_return_test;
 mod pool_config_test;
 mod registration_test;
+mod round_trip_test;
 mod runtime_recovery_test;
 mod submission_test;
 mod tree_transition_test;

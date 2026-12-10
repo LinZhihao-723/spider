@@ -53,6 +53,7 @@ use spider_storage::test_hooks::TestHooks;
 use sqlx::MySqlPool;
 use tokio::task::JoinHandle;
 
+use crate::db_proxy::DbProxy;
 use crate::mariadb_infra::IsolatedTestDb;
 use crate::mariadb_infra::create_raw_pool;
 use crate::mariadb_infra::root_credentials;
@@ -79,6 +80,7 @@ pub type JobResult = Result<JobState, StorageServerError>;
 /// assertions, a resource group and an execution manager.
 pub struct TestEnv {
     pub isolated_test_db: IsolatedTestDb,
+    pub db_proxy: Option<DbProxy>,
     pub config: RuntimeConfig,
     pub runtime: TestRuntime,
     pub service: TestService,
@@ -160,22 +162,31 @@ impl TestEnv {
             job_creation,
             max_db_connections,
             disables_leaked_transaction_check,
+            routes_db_through_proxy,
         } = config;
         let isolated_test_db = IsolatedTestDb::create().await;
         let db = isolated_test_db.config();
+        let db = DatabaseConfig {
+            max_connections: max_db_connections.unwrap_or(db.max_connections),
+            detects_leaked_transactions: db.detects_leaked_transactions
+                && !disables_leaked_transaction_check,
+            ..db
+        };
+        let pool = create_raw_pool(&db).await;
+        let db_proxy = if routes_db_through_proxy {
+            Some(DbProxy::start(&db).await)
+        } else {
+            None
+        };
         let config = RuntimeConfig {
-            db: DatabaseConfig {
-                max_connections: max_db_connections.unwrap_or(db.max_connections),
-                detects_leaked_transactions: db.detects_leaked_transactions
-                    && !disables_leaked_transaction_check,
-                ..db
-            },
+            db: db_proxy
+                .as_ref()
+                .map_or_else(|| db.clone(), |proxy| proxy.config(&db)),
             task_instance_pool,
             job_cache_gc: JobCacheGcConfig::default(),
             job_id_allocator,
             job_creation,
         };
-        let pool = create_raw_pool(&config.db).await;
         let hooks = TestHooks::default();
         let runtime = Self::start_runtime(&config, hooks.clone()).await;
         let service = runtime.get_service_state();
@@ -193,6 +204,7 @@ impl TestEnv {
             .0;
         Self {
             isolated_test_db,
+            db_proxy,
             config,
             runtime,
             service,
@@ -225,6 +237,7 @@ impl TestEnv {
     pub async fn stop(self) -> StoppedEnv {
         let Self {
             isolated_test_db,
+            db_proxy,
             config,
             runtime,
             service,
@@ -241,6 +254,7 @@ impl TestEnv {
             .expect("the runtime should stop cleanly");
         StoppedEnv {
             isolated_test_db,
+            db_proxy,
             config,
             pool,
             resource_group_id,
@@ -258,7 +272,8 @@ impl TestEnv {
 
     /// Starts a newer storage process on the environment's database and fence ID, with the
     /// `MariaDB` root credentials, so that its fence bump can kill a transaction that the
-    /// environment's runtime holds open.
+    /// environment's runtime holds open. The newer process reaches the database directly, not
+    /// through the environment's proxy.
     ///
     /// # Returns
     ///
@@ -268,8 +283,11 @@ impl TestEnv {
     ///
     /// Panics if the newer process fails to start within [`NEWER_PROCESS_START_TIMEOUT`].
     pub async fn start_newer_process(&self) -> TestRuntime {
+        let direct_db = self.isolated_test_db.config();
         let config = RuntimeConfig {
             db: DatabaseConfig {
+                host: direct_db.host,
+                port: direct_db.port,
                 credentials: root_credentials(),
                 ..self.config.db.clone()
             },
@@ -1457,11 +1475,16 @@ pub struct TestRuntimeConfig {
     /// Whether the runtime's pool skips the leaked-transaction check of each connection that it
     /// takes back. Latency measurements set it: the check costs a round trip per release.
     pub disables_leaked_transaction_check: bool,
+
+    /// Whether the runtime reaches the database through a [`DbProxy`], which the environment keeps
+    /// across restarts. The environment's own pool and newer processes bypass the proxy.
+    pub routes_db_through_proxy: bool,
 }
 
 /// A [`TestEnv`] whose runtime is stopped, so that a test can change rows that no runtime caches.
 pub struct StoppedEnv {
     pub isolated_test_db: IsolatedTestDb,
+    pub db_proxy: Option<DbProxy>,
     pub config: RuntimeConfig,
     pub pool: MySqlPool,
     pub resource_group_id: ResourceGroupId,
@@ -1480,6 +1503,7 @@ impl StoppedEnv {
         let service = runtime.get_service_state();
         TestEnv {
             isolated_test_db: self.isolated_test_db,
+            db_proxy: self.db_proxy,
             config: self.config,
             runtime,
             service,

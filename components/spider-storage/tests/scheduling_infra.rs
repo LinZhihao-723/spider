@@ -189,6 +189,7 @@ impl JobIdRangeReservation for NoopDbConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for NoopDbConnector {
+    type BoundTreeTransition = ();
     type OpenRootCreation = ();
     type OpenTreeTransition = ();
     type PreparedTreeTransition = ();
@@ -197,11 +198,11 @@ impl InternalJobOrchestration for NoopDbConnector {
         Ok(())
     }
 
-    async fn open_tree_transition(
-        &self,
-        _prepared: (),
-        _child_ids: &[JobId],
-    ) -> Result<(), DbError> {
+    fn bind_tree_transition(&self, _prepared: (), _child_ids: &[JobId]) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn open_tree_transition(&self, _bound: ()) -> Result<(), DbError> {
         Ok(())
     }
 

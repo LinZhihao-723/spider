@@ -177,10 +177,11 @@ impl<
     ///
     /// 1. Plans the events in their order.
     /// 2. Prepares the planned state changes and the registered child jobs for the database,
-    ///    allocates the IDs of the registered child jobs, then opens the round's database
-    ///    transaction. With early publication, builds the registered child jobs, caches them as
-    ///    provisional and publishes their ready tasks. Then writes the state changes and the child
-    ///    jobs in the open transaction.
+    ///    allocates the IDs of the registered child jobs and binds the child jobs to them, then
+    ///    opens the round's database transaction. With early publication, builds the registered
+    ///    child jobs, caches them as provisional and publishes their ready tasks while the
+    ///    transaction opens (see [`Self::open_and_publish`]). Then, once the transaction is open,
+    ///    writes the state changes and the child jobs in it.
     /// 3. Updates the numbers of active children in the tree's structure, then applies the state
     ///    changes to the cache, deepest job first and root last, and adds the registered child jobs
     ///    to the tree: with early publication, marks them committed; otherwise, builds and caches
@@ -204,10 +205,10 @@ impl<
     /// * [`PlannedRound::new`]'s errors.
     /// * [`PlannedRound::fail_job_with_oversized_payload`]'s errors.
     /// * [`JobIdAllocator::allocate`](crate::state::JobIdAllocator::allocate)'s errors.
-    /// * [`InternalJobOrchestration::open_tree_transition`]'s errors.
-    /// * [`Self::build_registered_children`]'s errors.
-    /// * [`Self::publish_registered_children`]'s errors.
+    /// * [`InternalJobOrchestration::bind_tree_transition`]'s errors.
+    /// * [`Self::open_and_publish`]'s errors.
     /// * [`InternalJobOrchestration::write_tree_transition`]'s errors.
+    /// * [`Self::build_registered_children`]'s errors.
     /// * [`TreeStructure::apply_num_active_children`]'s errors.
     /// * [`Self::apply_to_cache`]'s errors.
     /// * [`Self::insert_registered_children_into_tree`]'s errors.
@@ -249,23 +250,12 @@ impl<
             } else {
                 Vec::new()
             };
-            let open = self
-                .env
-                .db
-                .open_tree_transition(prepared, &child_ids)
+            let bound = self.env.db.bind_tree_transition(prepared, &child_ids)?;
+            let (open, published_child_sets) = self
+                .open_and_publish(&mut round, bound, &child_ids, &transitions)
                 .await?;
-            let published_child_sets =
-                if self.env.job_creation.early_publication && round.has_child_registration() {
-                    let mut child_sets = self
-                        .build_registered_children(&mut round, &child_ids, Visibility::Provisional)
-                        .await?;
-                    self.publish_registered_children(&mut child_sets).await?;
-                    self.hit_hook(HookPoint::CommitterRoundAfterEarlyPublication, &transitions)
-                        .await;
-                    Some(child_sets)
-                } else {
-                    None
-                };
+            self.hit_hook(HookPoint::CommitterRoundBeforeDbWrite, &transitions)
+                .await;
             self.env.db.write_tree_transition(open).await?;
             self.hit_hook(HookPoint::CommitterRoundAfterDbWrite, &transitions)
                 .await;
@@ -311,6 +301,65 @@ impl<
     /// Whether the committer's tree has no job left.
     pub(super) fn is_quiescent(&self) -> bool {
         self.structure.is_quiescent()
+    }
+
+    /// Opens `bound`, the round's bound tree transition. With early publication, if `round`
+    /// registers children, also builds the registered children, whose IDs are `child_ids`, caches
+    /// them as provisional and publishes their ready tasks, concurrently with the open: the open is
+    /// polled first, so that it is on its way to the database while the children are published, and
+    /// the publication never waits for the database.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The open transition.
+    /// * The published children, or `None` if the round published none.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::open_tree_transition`]'s errors, if the round publishes
+    ///   nothing early.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// If the round publishes its children early:
+    ///
+    /// * The open's errors: [`InternalJobOrchestration::open_tree_transition`]'s errors.
+    /// * If the open succeeds, the publication's errors: [`Self::build_registered_children`]'s and
+    ///   [`Self::publish_registered_children`]'s errors.
+    async fn open_and_publish(
+        &self,
+        round: &mut PlannedRound<'_>,
+        bound: DbConnectorType::BoundTreeTransition,
+        child_ids: &[JobId],
+        transitions: &[Transition],
+    ) -> Result<
+        (
+            DbConnectorType::OpenTreeTransition,
+            Option<Vec<RegisteredChildSet<InboundQueueSenderType, TaskInstancePoolConnectorType>>>,
+        ),
+        CacheError,
+    > {
+        if !self.env.job_creation.early_publication || !round.has_child_registration() {
+            return Ok((self.env.db.open_tree_transition(bound).await?, None));
+        }
+        let publication = async {
+            let mut child_sets = self
+                .build_registered_children(round, child_ids, Visibility::Provisional)
+                .await?;
+            self.publish_registered_children(&mut child_sets).await?;
+            self.hit_hook(HookPoint::CommitterRoundAfterEarlyPublication, transitions)
+                .await;
+            Ok::<_, CacheError>(child_sets)
+        };
+        let (open, child_sets) =
+            tokio::join!(biased; self.env.db.open_tree_transition(bound), publication);
+        // yscope-linter: allow(errors-doc-opaque): the open's and the publication's errors, which
+        // `# Errors` lists
+        Ok((open?, Some(child_sets?)))
     }
 
     /// Applies `transition`, which the round has written to the database, to its job's control
@@ -404,8 +453,8 @@ impl<
         debug_assert_eq!(
             child_ids.len(),
             round.num_registered_children(),
-            "the database should have checked the child job ID count when the round opened its \
-             transaction"
+            "the database should have checked the child job ID count when the round bound its \
+             transition"
         );
         let mut child_sets = Vec::new();
         let mut remaining_child_ids = child_ids;

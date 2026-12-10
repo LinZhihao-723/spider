@@ -580,12 +580,15 @@ pub trait JobIdRangeReservation: Clone + Send + Sync {
 #[async_trait]
 pub trait InternalJobOrchestration: JobIdRangeReservation {
     /// A tree transition that [`Self::prepare_tree_transition`] has checked and cut into its
-    /// statements, ready to be opened. It owns everything it writes.
+    /// statements, ready to be bound. It owns everything it writes.
     type PreparedTreeTransition: Send;
 
-    /// A prepared tree transition that [`Self::open_tree_transition`] has bound to its child job
-    /// IDs and, unless it writes in one autocommit statement, to an open, fenced database
-    /// transaction, ready to be written.
+    /// A prepared tree transition that [`Self::bind_tree_transition`] has bound to its child job
+    /// IDs, ready to be opened.
+    type BoundTreeTransition: Send;
+
+    /// A bound tree transition that [`Self::open_tree_transition`] has, unless it writes in one
+    /// autocommit statement, bound to an open, fenced database transaction, ready to be written.
     type OpenTreeTransition: Send;
 
     /// A submitted root job's creation transaction that [`Self::open_root_creation`] has opened,
@@ -619,14 +622,36 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
         transition: TreeTransition,
     ) -> Result<Self::PreparedTreeTransition, DbError>;
 
-    /// Binds the child insertions of a prepared tree transition to their job IDs and, unless the
-    /// transition writes in one autocommit statement, opens a database transaction that holds this
-    /// storage session's fence until it ends. Nothing is written.
+    /// Binds the child insertions of a prepared tree transition to their job IDs, without any I/O.
     ///
     /// # Parameters
     ///
-    /// * `prepared` - The prepared transition to open.
+    /// * `prepared` - The prepared transition to bind.
     /// * `child_ids` - The ID of each child insertion of the transition, in order.
+    ///
+    /// # Returns
+    ///
+    /// The bound transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ChildIdCountMismatch`] if `child_ids` doesn't have exactly one ID per child
+    ///   insertion.
+    fn bind_tree_transition(
+        &self,
+        prepared: Self::PreparedTreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<Self::BoundTreeTransition, DbError>;
+
+    /// Opens a bound tree transition: unless the transition writes in one autocommit statement,
+    /// opens a database transaction that holds this storage session's fence until it ends. Nothing
+    /// is written.
+    ///
+    /// # Parameters
+    ///
+    /// * `bound` - The bound transition to open.
     ///
     /// # Returns
     ///
@@ -636,15 +661,12 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ///
     /// ## Returned directly
     ///
-    /// * [`DbError::ChildIdCountMismatch`] if `child_ids` doesn't have exactly one ID per child
-    ///   insertion. Nothing is sent to the database then.
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
     /// * [`DbError::CorruptedDbState`] if the storage fence row does not exist.
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn open_tree_transition(
         &self,
-        prepared: Self::PreparedTreeTransition,
-        child_ids: &[JobId],
+        bound: Self::BoundTreeTransition,
     ) -> Result<Self::OpenTreeTransition, DbError>;
 
     /// Writes an open tree transition and commits it.
@@ -672,8 +694,8 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn write_tree_transition(&self, open: Self::OpenTreeTransition) -> Result<(), DbError>;
 
-    /// Writes one tree transition in a single fenced database transaction: prepares it, opens it
-    /// and writes it.
+    /// Writes one tree transition in a single fenced database transaction: prepares it, binds it,
+    /// opens it and writes it.
     ///
     /// # Parameters
     ///
@@ -685,6 +707,7 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     /// ## Forwarded from calls
     ///
     /// * [`Self::prepare_tree_transition`]'s errors.
+    /// * [`Self::bind_tree_transition`]'s errors.
     /// * [`Self::open_tree_transition`]'s errors.
     /// * [`Self::write_tree_transition`]'s errors.
     async fn apply_tree_transition(
@@ -693,7 +716,8 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
         child_ids: &[JobId],
     ) -> Result<(), DbError> {
         let prepared = self.prepare_tree_transition(transition)?;
-        let open = self.open_tree_transition(prepared, child_ids).await?;
+        let bound = self.bind_tree_transition(prepared, child_ids)?;
+        let open = self.open_tree_transition(bound).await?;
         self.write_tree_transition(open).await
     }
 

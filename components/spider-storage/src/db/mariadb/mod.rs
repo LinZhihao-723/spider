@@ -1,10 +1,3 @@
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the job paths that batch their statements have not been moved onto batches yet"
-    )
-)]
 mod batch;
 #[cfg(test)]
 mod batch_semantics_tests;
@@ -14,13 +7,6 @@ mod job;
 mod job_id;
 #[cfg(any(test, feature = "test-hooks"))]
 mod leak_check;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the job paths that open their transactions on the guard have not landed yet"
-    )
-)]
 mod manual_transaction;
 mod mysql_error;
 mod resource_group;

@@ -1,5 +1,5 @@
 //! How a child-set round that publishes its children before its database write recovers from a
-//! crash or a newer storage process, on `MariaDB`.
+//! crash, a newer storage process or a failure to open its transaction, on `MariaDB`.
 
 use anyhow::Context;
 use spider_core::job::JobState;
@@ -18,6 +18,7 @@ use spider_storage::test_hooks::HookCount;
 use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
 
+use crate::db_proxy::CommandKind;
 use crate::runtime_infra::JobResult;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
@@ -30,80 +31,93 @@ use crate::runtime_infra::value;
 /// The number of children that each test's root registers.
 const NUM_CHILDREN: usize = 3;
 
+/// The start of the query that opens a round's transaction: its `BEGIN` and its fence read, in one
+/// batch.
+const ROUND_OPEN_PREFIX: &str = "BEGIN; SELECT `session_id` FROM `storage_fence`";
+
 #[tokio::test]
 #[ignore = "requires MariaDB"]
 async fn a_crash_after_early_publication_leaves_no_child_rows_and_reruns_the_parent()
 -> anyhow::Result<()> {
-    let env = start_with_early_publication().await;
-    let root_id = env.start_root(&JobShape::ONE_TASK).await;
-    let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
-    let crash = env.hooks.arm(
-        HookPoint::CommitterRoundAfterEarlyPublication,
-        HookFilter::job(root_id),
-        HookAction::Panic,
-        HookCount::Once,
-    );
-
-    let registration = register_children(&env, root_id, task_instance_id).await;
-    assert_poisoned(&registration, "the registration");
-    assert_eq!(crash.hits(), 1);
-    assert!(env.is_fatal());
-    let provisional_child_ids = provisional_children(&env, root_id).await;
-    let old_session_id = env.service.session_id();
-
-    let env = env.restart().await;
-    assert_eq!(
-        env.children_of(root_id).await,
-        Vec::new(),
-        "a child published before a crash before its round's write should have no row"
-    );
-    env.assert_job_state(root_id, JobState::Running).await;
-    for child_id in &provisional_child_ids {
-        let stale_session_instance = env
-            .service
-            .create_task_instance(
-                old_session_id,
-                *child_id,
-                TaskId::Index(0),
-                env.execution_manager_id,
-            )
-            .await;
-        assert!(
-            matches!(
-                stale_session_instance,
-                Err(StorageServerError::StaleSession(_))
-            ),
-            "an instance of the provisional child {child_id} in the old session gave \
-             {stale_session_instance:?}"
+    for (crash_point, holds_db_responses) in [
+        (HookPoint::CommitterRoundAfterEarlyPublication, false),
+        (HookPoint::CommitterRoundAfterEarlyPublication, true),
+        (HookPoint::CommitterRoundBeforeDbWrite, false),
+    ] {
+        let env = start_with_early_publication(holds_db_responses).await;
+        let root_id = env.start_root(&JobShape::ONE_TASK).await;
+        let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
+        let crash = env.hooks.arm(
+            crash_point,
+            HookFilter::job(root_id),
+            HookAction::Panic,
+            HookCount::Once,
         );
-        env.assert_not_cached(*child_id, "after the restart").await;
-    }
-    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(root_id))
-        .await;
-    env.assert_lanes_empty().await;
 
-    let child_ids = env
-        .register_children(
-            root_id,
-            &value(0x10, 0),
-            &[JobShape::ONE_TASK; NUM_CHILDREN],
-        )
-        .await;
-    let max_provisional_child_id = provisional_child_ids
-        .iter()
-        .map(Id::get)
-        .max()
-        .context("the crashed round should have published children")?;
-    assert!(
-        child_ids
-            .iter()
-            .all(|child_id| child_id.get() > max_provisional_child_id),
-        "the re-created children {child_ids:?} should have IDs above the provisional children \
-         {provisional_child_ids:?}"
-    );
-    run_children_to_success(&env, root_id, &child_ids).await;
-    env.audit().await;
-    env.finish().await;
+        let registration = if holds_db_responses {
+            let proxy = env
+                .db_proxy
+                .as_ref()
+                .context("the env should have a proxy")?;
+            let receive_pause =
+                env.pause(HookPoint::CommitterBeforeReceive, HookFilter::job(root_id));
+            let registration = tokio::spawn(env.task_success(
+                root_id,
+                0,
+                task_instance_id,
+                &value(0x10, 0),
+                vec![JobShape::ONE_TASK.child(); NUM_CHILDREN],
+            ));
+            reached(&receive_pause, 1).await;
+            proxy.hold_responses();
+            receive_pause.release();
+            let registration = join(registration).await;
+            proxy.release_responses();
+            registration
+        } else {
+            register_children(&env, root_id, task_instance_id).await
+        };
+        assert_poisoned_or_stopping(&registration, "the registration");
+        assert_eq!(crash.hits(), 1);
+        assert!(env.is_fatal());
+        let provisional_child_ids = provisional_children(&env, root_id).await;
+        let old_session_id = env.service.session_id();
+
+        let env = env.restart().await;
+        assert_eq!(
+            env.children_of(root_id).await,
+            Vec::new(),
+            "a child published before a crash at {crash_point:?} (database responses held: \
+             {holds_db_responses}) should have no row"
+        );
+        env.assert_job_state(root_id, JobState::Running).await;
+        for child_id in &provisional_child_ids {
+            let stale_session_instance = env
+                .service
+                .create_task_instance(
+                    old_session_id,
+                    *child_id,
+                    TaskId::Index(0),
+                    env.execution_manager_id,
+                )
+                .await;
+            assert!(
+                matches!(
+                    stale_session_instance,
+                    Err(StorageServerError::StaleSession(_))
+                ),
+                "an instance of the provisional child {child_id} in the old session gave \
+                 {stale_session_instance:?}"
+            );
+            env.assert_not_cached(*child_id, "after the restart").await;
+        }
+        env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(root_id))
+            .await;
+        env.assert_lanes_empty().await;
+        rerun_parent(&env, root_id, &provisional_child_ids).await;
+        env.audit().await;
+        env.finish().await;
+    }
     Ok(())
 }
 
@@ -111,7 +125,7 @@ async fn a_crash_after_early_publication_leaves_no_child_rows_and_reruns_the_par
 #[ignore = "requires MariaDB"]
 async fn a_crash_after_an_early_published_round_commits_recovers_its_children_and_their_tasks()
 -> anyhow::Result<()> {
-    let env = start_with_early_publication().await;
+    let env = start_with_early_publication(false).await;
     let root_id = env.start_root(&JobShape::ONE_TASK).await;
     let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
     let crash = env.hooks.arm(
@@ -147,13 +161,13 @@ async fn a_crash_after_an_early_published_round_commits_recovers_its_children_an
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publication()
+async fn a_newer_process_kills_the_open_transaction_of_a_round_published_early()
 -> anyhow::Result<()> {
-    let env = start_with_early_publication().await;
+    let env = start_with_early_publication(false).await;
     let root_id = env.start_root(&JobShape::ONE_TASK).await;
     let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
-    let publication_pause = env.pause(
-        HookPoint::CommitterRoundAfterEarlyPublication,
+    let write_pause = env.pause(
+        HookPoint::CommitterRoundBeforeDbWrite,
         HookFilter::job(root_id),
     );
     let registration = tokio::spawn(env.task_success(
@@ -163,11 +177,11 @@ async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publicati
         &value(0x10, 0),
         vec![JobShape::ONE_TASK.child(); NUM_CHILDREN],
     ));
-    reached(&publication_pause, 1).await;
+    reached(&write_pause, 1).await;
     let provisional_child_ids = provisional_children(&env, root_id).await;
 
     let rival = env.start_newer_process().await;
-    publication_pause.release();
+    write_pause.release();
 
     let registration = join(registration).await;
     assert!(
@@ -218,19 +232,163 @@ async fn a_newer_process_kills_the_write_of_a_round_paused_after_early_publicati
     Ok(())
 }
 
-/// Starts a [`TestEnv`] whose runtime publishes new jobs early.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_fenced_off_round_publishes_its_children_writes_nothing_and_shuts_down()
+-> anyhow::Result<()> {
+    let env = start_with_early_publication(true).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    let root_id = env.start_root(&JobShape::ONE_TASK).await;
+    let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
+    let rival = env.start_newer_process().await;
+
+    let registration = register_children(&env, root_id, task_instance_id).await;
+    assert_poisoned_or_stopping(&registration, "the fenced-off registration");
+    assert!(env.is_fatal());
+    let provisional_child_ids = provisional_children(&env, root_id).await;
+    env.drain_lane(Lane::Task, &ready_tasks(&provisional_child_ids))
+        .await;
+    let round_commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+    assert!(
+        round_commands.first().is_some_and(|open| open.is_answered),
+        "the fenced-off round should have opened its transaction, got {round_commands:?}"
+    );
+    assert!(
+        round_commands[1..]
+            .iter()
+            .all(|command| command.kind == CommandKind::Quit),
+        "the fenced-off round should send nothing after its fence read but the connection's \
+         close, got {round_commands:?}"
+    );
+    assert_eq!(env.children_of(root_id).await, Vec::new());
+    assert_eq!(env.row_state(root_id).await, JobState::Running);
+    rival
+        .stop()
+        .await
+        .context("the newer process should stop cleanly")?;
+
+    let env = env.restart().await;
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(root_id))
+        .await;
+    rerun_parent(&env, root_id, &provisional_child_ids).await;
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_broken_connection_at_the_open_after_early_publication_shuts_the_service_down()
+-> anyhow::Result<()> {
+    let env = start_with_early_publication(true).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    let root_id = env.start_root(&JobShape::ONE_TASK).await;
+    let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
+    proxy.cut_connection_at_query(ROUND_OPEN_PREFIX);
+    let write_hook = env.observe(
+        HookPoint::CommitterRoundBeforeDbWrite,
+        HookFilter::job(root_id),
+    );
+
+    let registration = register_children(&env, root_id, task_instance_id).await;
+    assert_poisoned_or_stopping(&registration, "the registration whose open failed");
+    assert!(env.is_fatal());
+    assert_eq!(write_hook.hits(), 0);
+    let provisional_child_ids = provisional_children(&env, root_id).await;
+    env.drain_lane(Lane::Task, &ready_tasks(&provisional_child_ids))
+        .await;
+    assert_eq!(env.children_of(root_id).await, Vec::new());
+    assert_eq!(env.row_state(root_id).await, JobState::Running);
+
+    let env = env.restart().await;
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(root_id))
+        .await;
+    rerun_parent(&env, root_id, &provisional_child_ids).await;
+    env.audit().await;
+    env.finish().await;
+    Ok(())
+}
+
+/// Starts a [`TestEnv`] whose runtime publishes new jobs early, and reaches the database through a
+/// proxy if `routes_db_through_proxy`.
 ///
 /// # Returns
 ///
 /// The started environment.
-async fn start_with_early_publication() -> TestEnv {
+async fn start_with_early_publication(routes_db_through_proxy: bool) -> TestEnv {
     TestEnv::start_with_config(TestRuntimeConfig {
         job_creation: JobCreationConfig {
             early_publication: true,
         },
+        routes_db_through_proxy,
         ..TestRuntimeConfig::default()
     })
     .await
+}
+
+/// Registers [`NUM_CHILDREN`] children of `root_id` again, after a restart that found the root
+/// running without children, and runs them and the root to success.
+///
+/// # Panics
+///
+/// Panics if `provisional_child_ids` is empty, if a re-created child's ID isn't above every one of
+/// `provisional_child_ids`, or if a child or the root does not succeed.
+async fn rerun_parent(env: &TestEnv, root_id: JobId, provisional_child_ids: &[JobId]) {
+    let child_ids = env
+        .register_children(
+            root_id,
+            &value(0x10, 0),
+            &[JobShape::ONE_TASK; NUM_CHILDREN],
+        )
+        .await;
+    let max_provisional_child_id = provisional_child_ids
+        .iter()
+        .map(Id::get)
+        .max()
+        .expect("the round should have published children");
+    assert!(
+        child_ids
+            .iter()
+            .all(|child_id| child_id.get() > max_provisional_child_id),
+        "the re-created children {child_ids:?} should have IDs above the provisional children \
+         {provisional_child_ids:?}"
+    );
+    run_children_to_success(env, root_id, &child_ids).await;
+}
+
+/// # Returns
+///
+/// The ready task of each of `child_ids`, one-task jobs, in order.
+fn ready_tasks(child_ids: &[JobId]) -> Vec<(JobId, TaskId)> {
+    child_ids
+        .iter()
+        .flat_map(|child_id| JobShape::ONE_TASK.ready_tasks(*child_id))
+        .collect()
+}
+
+/// Asserts that `result` is [`InternalError::TreePoisoned`], or the shutdown that the poisoned tree
+/// caused if the handler saw the shutdown first.
+///
+/// # Panics
+///
+/// Panics if the assertion fails.
+fn assert_poisoned_or_stopping(result: &JobResult, what: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(
+                StorageServerError::Cache(CacheError::Internal(InternalError::TreePoisoned))
+                    | StorageServerError::Stopping(_)
+            )
+        ),
+        "{what}: the report should fail with a poisoned tree or the shutdown, got {result:?}"
+    );
 }
 
 /// Reports the success of the instance `task_instance_id` of `parent_id`'s task 0, with
