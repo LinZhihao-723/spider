@@ -2087,6 +2087,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

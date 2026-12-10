@@ -1137,6 +1137,10 @@ fn make_job_state_response(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
     use spider_core::job::JobState;
     use spider_core::task::ExecutionPolicy;
     use spider_core::task::TdlContext;
@@ -1184,6 +1188,47 @@ mod tests {
         GrpcServiceState<MockInboundQueueSender, MockDbConnector, MockTaskInstancePoolConnector>;
 
     type ErrorHandler = fn(&TestGrpcServiceState, StorageServerError, &'static str) -> Status;
+
+    /// The log lines that a test's subscriber writes, shared by the subscriber's writers.
+    #[derive(Clone, Default)]
+    struct CapturedLogs {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl CapturedLogs {
+        /// # Returns
+        ///
+        /// The log text written so far on success.
+        ///
+        /// # Errors
+        ///
+        /// ## Forwarded from calls
+        ///
+        /// * [`Mutex::lock`]'s errors.
+        /// * [`String::from_utf8`]'s errors.
+        fn text(&self) -> anyhow::Result<String> {
+            let bytes = self
+                .bytes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("the captured logs' mutex is poisoned"))?
+                .clone();
+            Ok(String::from_utf8(bytes)?)
+        }
+    }
+
+    impl io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes
+                .lock()
+                .map_err(|_| io::Error::other("the captured logs' mutex is poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[tokio::test]
     async fn invalid_success_reports_do_not_complete_termination_tasks() -> anyhow::Result<()> {
@@ -1336,6 +1381,60 @@ mod tests {
             .await
             .expect_err("a submission token of another length must be rejected");
         assert_eq!(status.code(), Code::InvalidArgument);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_job_logs_whether_its_request_is_a_first_attempt() -> anyhow::Result<()> {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let grpc = create_test_grpc_service(ShutdownHandle::new());
+        let resource_group_id = grpc
+            .inner
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                "grpc-submission-log-test".to_owned(),
+                b"test-password".to_vec(),
+            ))
+            .await?;
+        let request = storage::SubmitJobRequest {
+            resource_group_id: resource_group_id.get(),
+            compressed_serialized_task_graph: compress_task_graph(
+                &create_test_task_graph_with_termination_tasks(None, None),
+            ),
+            compressed_serialized_task_graph_input: compress_job_inputs(
+                &create_test_task_graph_input(),
+            ),
+            submission_token: SubmissionToken::generate().as_bytes().to_vec(),
+            first_attempt: true,
+        };
+
+        grpc.submit_job(Request::new(request.clone())).await?;
+        grpc.submit_job(Request::new(storage::SubmitJobRequest {
+            first_attempt: false,
+            ..request
+        }))
+        .await?;
+
+        let text = logs.text()?;
+        let first_attempts: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("Job submission request received."))
+            .map(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("first_attempt="))
+                    .unwrap_or("missing")
+            })
+            .collect();
+        assert_eq!(
+            first_attempts,
+            ["true", "false"],
+            "each submission request's log line should carry its `first_attempt`"
+        );
         Ok(())
     }
 

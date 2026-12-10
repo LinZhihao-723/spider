@@ -25,11 +25,13 @@ use tonic::transport::server::TcpIncoming;
 
 type SubmitResult = Result<storage::SubmitJobResponse, Status>;
 
-/// A job-orchestration server that answers `SubmitJob` from a script and records its requests.
+/// A job-orchestration server that answers `SubmitJob` from a script, or never if `holds_answers`,
+/// and records its requests.
 #[derive(Clone, Default)]
 struct ScriptedServer {
     script: Arc<Mutex<VecDeque<SubmitResult>>>,
     requests: Arc<Mutex<Vec<storage::SubmitJobRequest>>>,
+    holds_answers: bool,
 }
 
 #[tonic::async_trait]
@@ -42,6 +44,9 @@ impl JobOrchestrationService for ScriptedServer {
             .lock()
             .expect("requests lock is not poisoned")
             .push(request.into_inner());
+        if self.holds_answers {
+            std::future::pending::<()>().await;
+        }
         self.script
             .lock()
             .expect("script lock is not poisoned")
@@ -329,10 +334,14 @@ async fn a_token_is_a_first_attempt_only_on_the_first_rpc_of_the_first_call_with
 
 #[tokio::test]
 async fn a_cancelled_call_leaves_its_token_no_longer_fresh() -> anyhow::Result<()> {
-    let client = serve(ScriptedServer::default()).await?;
+    let server = ScriptedServer {
+        holds_answers: true,
+        ..ScriptedServer::default()
+    };
+    let client = serve(server).await?;
     let mut token = SubmissionToken::generate();
 
-    let call = tokio::time::timeout(Duration::ZERO, submit(&client, &mut token)).await;
+    let call = tokio::time::timeout(Duration::from_millis(100), submit(&client, &mut token)).await;
 
     assert!(call.is_err(), "the call should be cancelled, got {call:?}");
     assert!(!token.is_fresh());

@@ -141,7 +141,11 @@ pub struct MockOpenTreeTransition {
 
 /// A submitted root job's creation that [`MockDbConnector`] has opened or deferred.
 pub enum MockPendingRootCreation {
+    /// The creation transaction is open and has found no job for the submission token.
     Open(MockOpenRootCreation),
+
+    /// The creation transaction of a first attempt, which opens once the root's committer runs the
+    /// creation round.
     Deferred(RootJobInsertion),
 }
 

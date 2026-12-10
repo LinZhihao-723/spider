@@ -21,7 +21,8 @@ use crate::db::mariadb::schema::RESOURCE_GROUPS_TABLE_NAME;
 ///
 /// Every ID in it is the ID of a resource group whose row was committed when the ID was added, and
 /// resource groups are never deleted, so every ID in it names an existing resource group.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct KnownResourceGroups {
     ids: Arc<DashSet<ResourceGroupId>>,
 }
@@ -49,16 +50,9 @@ impl KnownResourceGroups {
         })
     }
 
-    /// Adds `resource_group_id`, the ID of a resource group whose row is committed.
-    fn insert(&self, resource_group_id: ResourceGroupId) {
-        self.ids.insert(resource_group_id);
-    }
-}
-
-impl MariaDbStorageConnector {
     /// Checks that `resource_group_id` names a resource group: in the known resource groups if it
-    /// is there, without any I/O, or else in the database, in one round trip, adding it to the
-    /// known resource groups if the database holds it.
+    /// is there, without any I/O, or else in the database of `pool`, in one round trip, adding it
+    /// to the known resource groups if the database holds it.
     ///
     /// # Errors
     ///
@@ -70,25 +64,29 @@ impl MariaDbStorageConnector {
     /// ## Forwarded from calls
     ///
     /// * [`sqlx::raw_sql::RawSql::fetch_all`]'s errors.
-    pub(super) async fn ensure_known_resource_group(
+    pub(super) async fn ensure_exists(
         &self,
+        pool: &MySqlPool,
         resource_group_id: ResourceGroupId,
     ) -> Result<(), DbError> {
         const QUERY_PREFIX: &str =
             formatcp!("SELECT `id` FROM `{RESOURCE_GROUPS_TABLE_NAME}` WHERE `id` = ");
 
-        if self.known_resource_groups.ids.contains(&resource_group_id) {
+        if self.ids.contains(&resource_group_id) {
             return Ok(());
         }
         let statement = Statement::new(QUERY_PREFIX).id(resource_group_id);
-        let rows = sqlx::raw_sql(statement.as_str())
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::raw_sql(statement.as_str()).fetch_all(pool).await?;
         if rows.is_empty() {
             return Err(DbError::ResourceGroupNotFound(resource_group_id));
         }
-        self.known_resource_groups.insert(resource_group_id);
+        self.insert(resource_group_id);
         Ok(())
+    }
+
+    /// Adds `resource_group_id`, the ID of a resource group whose row is committed.
+    fn insert(&self, resource_group_id: ResourceGroupId) {
+        self.ids.insert(resource_group_id);
     }
 }
 

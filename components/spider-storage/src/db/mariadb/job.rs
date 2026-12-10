@@ -300,7 +300,9 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         &self,
         resource_group_id: ResourceGroupId,
     ) -> Result<(), DbError> {
-        self.ensure_known_resource_group(resource_group_id).await
+        self.known_resource_groups
+            .ensure_exists(&self.pool, resource_group_id)
+            .await
     }
 
     async fn delete_expired_terminated_jobs(

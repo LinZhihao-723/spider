@@ -1,15 +1,26 @@
 //! Which resource group checks of a `MariaDB` connector read the database, counted by a proxy
 //! between the connector and the database.
 
+use std::num::NonZeroU64;
+
+use anyhow::bail;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_storage::db::DbError;
 use spider_storage::db::InternalJobOrchestration;
+use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::ResourceGroupManagement;
+use spider_storage::db::RootJobInsertion;
+use spider_storage::db::SubmissionLookup;
 
 use crate::db_proxy::DbProxy;
 use crate::mariadb_infra::IsolatedTestDb;
+use crate::mariadb_infra::TEST_LOCK_WAIT_TIMEOUT;
+use crate::mariadb_infra::create_raw_pool;
+use crate::task_graph_builder::build_flat_task_graph;
+use crate::task_graph_builder::create_validated_submission;
 
 /// The start of the text query that reads one resource group.
 const RESOURCE_GROUP_READ_PREFIX: &str = "SELECT `id` FROM `resource_groups` WHERE `id` = ";
@@ -139,6 +150,66 @@ async fn a_failed_resource_group_creation_or_verification_leaves_the_resource_gr
     }
 
     drop(proxy);
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_root_creation_in_a_known_resource_group_whose_row_is_gone_is_corruption()
+-> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let raw_pool = create_raw_pool(&config).await;
+    let storage = MariaDbStorageConnector::connect(&config).await?;
+    let resource_group_id = storage.add(credentials("deleted", b"password")).await?;
+    sqlx::query("DELETE FROM `resource_groups` WHERE `id` = ?;")
+        .bind(resource_group_id)
+        .execute(&raw_pool)
+        .await?;
+    storage
+        .ensure_resource_group_exists(resource_group_id)
+        .await?;
+
+    for (first_attempt, deferred) in [(false, false), (true, false), (true, true)] {
+        let what = format!("first attempt {first_attempt}, deferred {deferred}");
+        let (graph, task_graph_input) = build_flat_task_graph(1, 1, false, false);
+        let insertion = RootJobInsertion {
+            job_id: storage
+                .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+                .await?
+                .first(),
+            resource_group_id,
+            compressed_job_submission: create_validated_submission(graph, task_graph_input)
+                .into_parts()
+                .2,
+            submission_token: SubmissionToken::generate(),
+            first_attempt,
+        };
+        let pending = if deferred {
+            storage.defer_root_creation(insertion)
+        } else {
+            match storage.open_root_creation(insertion).await? {
+                SubmissionLookup::Unsubmitted(pending) => pending,
+                SubmissionLookup::Submitted { job_id, .. } => {
+                    bail!("{what}: a new token should find no job, found {job_id}")
+                }
+            }
+        };
+        let open = storage.ensure_root_creation_open(pending).await?;
+        let result = storage.finish_root_creation(open).await;
+        assert!(
+            matches!(result, Err(DbError::CorruptedDbState(_))),
+            "{what}: a root job inserted into a deleted resource group should break an invariant, \
+             got {result:?}"
+        );
+    }
+    let num_job_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `jobs`;")
+        .fetch_one(&raw_pool)
+        .await?;
+    assert_eq!(num_job_rows, 0);
+
+    raw_pool.close().await;
     isolated_test_db.drop_database().await;
     Ok(())
 }

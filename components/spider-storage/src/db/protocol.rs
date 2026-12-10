@@ -328,7 +328,8 @@ pub struct RootJobInsertion {
 /// * `PendingRootCreationType` - The type of the pending creation.
 pub enum SubmissionLookup<PendingRootCreationType> {
     /// No job has been created for the token, or the submission is a first attempt, whose token is
-    /// not looked up: the creation transaction is open.
+    /// not looked up: the pending creation, whose transaction is open or, for a deferred first
+    /// attempt, not opened yet.
     Unsubmitted(PendingRootCreationType),
 
     /// A committed job has been created for the token, in `resource_group_id`. Nothing is open.
