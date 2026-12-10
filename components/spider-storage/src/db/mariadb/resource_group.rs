@@ -14,6 +14,7 @@ use crate::db::ResourceGroupManagement;
 use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementKind;
+use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::run_read_committed_tx;
 use crate::db::mariadb::schema::RESOURCE_GROUPS_TABLE_NAME;

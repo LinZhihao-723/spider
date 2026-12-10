@@ -39,6 +39,75 @@ impl From<BatchError> for DbError {
     }
 }
 
+/// The SQL text of a statement under construction, built from constant SQL and typed literals only,
+/// so that no string is ever interpolated into it: either the text itself ([`Statement`]) or only
+/// its length ([`StatementLength`]), so that one statement shape gives both.
+pub(super) trait StatementText: Sized {
+    /// Factory function.
+    ///
+    /// # Parameters
+    ///
+    /// * `kind` - The kind of the statement.
+    /// * `sql` - The constant SQL that the statement starts with.
+    ///
+    /// # Returns
+    ///
+    /// The text of a statement of `kind` that starts with `sql`.
+    fn new(kind: StatementKind, sql: &'static str) -> Self;
+
+    /// # Parameters
+    ///
+    /// * `sql` - The constant SQL to append.
+    ///
+    /// # Returns
+    ///
+    /// This text followed by `sql`.
+    fn sql(self, sql: &'static str) -> Self;
+
+    /// # Parameters
+    ///
+    /// * `value` - The value to append.
+    ///
+    /// # Returns
+    ///
+    /// This text followed by `value` as a decimal literal.
+    fn decimal(self, value: u64) -> Self;
+
+    /// # Parameters
+    ///
+    /// * `state` - The job state to append.
+    ///
+    /// # Returns
+    ///
+    /// This text followed by `state` as a quoted enum literal.
+    fn job_state(self, state: JobState) -> Self;
+
+    /// # Parameters
+    ///
+    /// * `bytes` - The bytes to append.
+    ///
+    /// # Returns
+    ///
+    /// This text followed by `bytes` as a hexadecimal literal, `X'` and two uppercase hexadecimal
+    /// digits per byte and `'`.
+    fn hex(self, bytes: &[u8]) -> Self;
+
+    /// # Type Parameters
+    ///
+    /// * `TypeMarker` - The kind of the ID.
+    ///
+    /// # Parameters
+    ///
+    /// * `id` - The ID to append.
+    ///
+    /// # Returns
+    ///
+    /// This text followed by `id` as a decimal literal.
+    fn id<TypeMarker: Copy + Debug + PartialEq + Eq>(self, id: Id<TypeMarker>) -> Self {
+        self.decimal(id.get())
+    }
+}
+
 /// What a statement of a database command does, which names the statement in a log in place of its
 /// SQL text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
@@ -87,71 +156,6 @@ pub(super) struct Statement {
 }
 
 impl Statement {
-    /// Factory function.
-    ///
-    /// # Returns
-    ///
-    /// A statement of `kind` that starts with the constant SQL `sql`.
-    pub(super) fn new(kind: StatementKind, sql: &'static str) -> Self {
-        Self {
-            kind,
-            text: sql.to_owned(),
-        }
-    }
-
-    /// # Returns
-    ///
-    /// This statement followed by the constant SQL `sql`.
-    pub(super) fn sql(mut self, sql: &'static str) -> Self {
-        self.text.push_str(sql);
-        self
-    }
-
-    /// # Returns
-    ///
-    /// This statement followed by `value` as a decimal literal.
-    pub(super) fn decimal(mut self, value: u64) -> Self {
-        self.text.push_str(&value.to_string());
-        self
-    }
-
-    /// # Type Parameters
-    ///
-    /// * `TypeMarker` - The kind of the ID.
-    ///
-    /// # Returns
-    ///
-    /// This statement followed by `id` as a decimal literal.
-    pub(super) fn id<TypeMarker: Copy + Debug + PartialEq + Eq>(self, id: Id<TypeMarker>) -> Self {
-        self.decimal(id.get())
-    }
-
-    /// # Returns
-    ///
-    /// This statement followed by `state` as a quoted enum literal.
-    pub(super) fn job_state(mut self, state: JobState) -> Self {
-        self.text.push_str(state.as_quoted_str());
-        self
-    }
-
-    /// # Returns
-    ///
-    /// This statement followed by `bytes` as a hexadecimal literal.
-    pub(super) fn hex(mut self, bytes: &[u8]) -> Self {
-        const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-
-        self.text.reserve(3 + 2 * bytes.len());
-        self.text.push_str("X'");
-        for byte in bytes {
-            self.text
-                .push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-            self.text
-                .push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-        }
-        self.text.push('\'');
-        self
-    }
-
     /// # Returns
     ///
     /// The statement's kind.
@@ -186,6 +190,45 @@ impl Statement {
     }
 }
 
+impl StatementText for Statement {
+    fn new(kind: StatementKind, sql: &'static str) -> Self {
+        Self {
+            kind,
+            text: sql.to_owned(),
+        }
+    }
+
+    fn sql(mut self, sql: &'static str) -> Self {
+        self.text.push_str(sql);
+        self
+    }
+
+    fn decimal(mut self, value: u64) -> Self {
+        self.text.push_str(&value.to_string());
+        self
+    }
+
+    fn job_state(mut self, state: JobState) -> Self {
+        self.text.push_str(state.as_quoted_str());
+        self
+    }
+
+    fn hex(mut self, bytes: &[u8]) -> Self {
+        const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
+        self.text.reserve(hex_literal_len(bytes.len()));
+        self.text.push_str("X'");
+        for byte in bytes {
+            self.text
+                .push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+            self.text
+                .push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+        }
+        self.text.push('\'');
+        self
+    }
+}
+
 impl Debug for Statement {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -193,6 +236,66 @@ impl Debug for Statement {
             .field("kind", &self.kind)
             .field("len", &self.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// The length of a statement's SQL text, computed from its constant SQL and the sizes of its
+/// literals without rendering the text.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the write plan of payload statements in text batches is not wired in yet"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StatementLength {
+    len: usize,
+}
+
+impl StatementLength {
+    /// # Returns
+    ///
+    /// The number of bytes of the statement's SQL text.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the write plan of payload statements in text batches is not wired in yet"
+        )
+    )]
+    pub(super) const fn get(self) -> usize {
+        self.len
+    }
+}
+
+impl StatementText for StatementLength {
+    fn new(_: StatementKind, sql: &'static str) -> Self {
+        Self { len: sql.len() }
+    }
+
+    fn sql(self, sql: &'static str) -> Self {
+        Self {
+            len: self.len + sql.len(),
+        }
+    }
+
+    fn decimal(self, value: u64) -> Self {
+        Self {
+            len: self.len + decimal_literal_len(value),
+        }
+    }
+
+    fn job_state(self, state: JobState) -> Self {
+        Self {
+            len: self.len + state.as_quoted_str().len(),
+        }
+    }
+
+    fn hex(self, bytes: &[u8]) -> Self {
+        Self {
+            len: self.len + hex_literal_len(bytes.len()),
+        }
     }
 }
 
@@ -582,6 +685,32 @@ fn rendered_len(statement_lengths: impl ExactSizeIterator<Item = usize>) -> usiz
 
 /// # Returns
 ///
+/// The number of bytes of `value` as a decimal literal.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the write plan of payload statements in text batches is not wired in yet"
+    )
+)]
+const fn decimal_literal_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
+/// # Returns
+///
+/// The number of bytes of a hexadecimal literal of `num_bytes` bytes.
+const fn hex_literal_len(num_bytes: usize) -> usize {
+    3 + 2 * num_bytes
+}
+
+/// # Returns
+///
 /// The error to report for a statement that returned no result: `failure`, the error that ended the
 /// stream, if any; otherwise a [`sqlx::Error::Protocol`].
 fn missing_result(failure: Option<sqlx::Error>) -> sqlx::Error {
@@ -612,7 +741,9 @@ mod tests {
     use super::STATEMENT_SEPARATOR;
     use super::Statement;
     use super::StatementKind;
+    use super::StatementLength;
     use super::StatementResult;
+    use super::StatementText;
     use super::StreamOutcome;
     use super::batch_budget;
     use super::plan_batches;
@@ -781,6 +912,62 @@ mod tests {
             }
             assert_eq!(rest, "");
             assert_eq!(Batch::new(statements).len(), text.len());
+        }
+    }
+
+    #[test]
+    fn a_statements_length_is_computed_as_the_length_of_its_rendered_text() {
+        let seed = rand::random::<u64>();
+        println!("seed = {seed}");
+        let mut rng = StdRng::seed_from_u64(seed);
+        let states: Vec<JobState> = JobState::iter().collect();
+        let mut decimals: Vec<u64> = (0..20).map(|exponent| 10_u64.pow(exponent)).collect();
+        decimals.extend(
+            decimals
+                .clone()
+                .iter()
+                .filter_map(|value| value.checked_sub(1)),
+        );
+        decimals.push(u64::MAX);
+
+        for &decimal in &decimals {
+            let text = Statement::test("").decimal(decimal);
+            let length = StatementLength::new(StatementKind::Test, "").decimal(decimal);
+            assert_eq!(length.get(), text.len(), "{decimal}");
+        }
+        for _ in 0..1000 {
+            let mut text = Statement::test("SELECT ");
+            let mut length = StatementLength::new(StatementKind::Test, "SELECT ");
+            for _ in 0..rng.random_range(0..10) {
+                match rng.random_range(0..4) {
+                    0 => {
+                        text = text.sql(", ");
+                        length = length.sql(", ");
+                    }
+                    1 => {
+                        let decimal = if rng.random_bool(0.5) {
+                            decimals[rng.random_range(0..decimals.len())]
+                        } else {
+                            rng.random()
+                        };
+                        text = text.decimal(decimal);
+                        length = length.decimal(decimal);
+                    }
+                    2 => {
+                        let state = states[rng.random_range(0..states.len())];
+                        text = text.job_state(state);
+                        length = length.job_state(state);
+                    }
+                    _ => {
+                        let bytes: Vec<u8> = (0..rng.random_range(0..300))
+                            .map(|_| rng.random())
+                            .collect();
+                        text = text.hex(&bytes);
+                        length = length.hex(&bytes);
+                    }
+                }
+            }
+            assert_eq!(length.get(), text.len(), "seed = {seed}");
         }
     }
 

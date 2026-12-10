@@ -17,6 +17,7 @@ use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
+use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::schema::JOB_ID_ALLOCATOR_TABLE_NAME;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 

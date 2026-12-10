@@ -26,6 +26,7 @@ use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
+use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::batch::render;
 use crate::db::mariadb::job_id::counter_advance_batch;
 use crate::db::mariadb::manual_transaction::ManualTransaction;

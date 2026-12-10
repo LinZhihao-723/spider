@@ -12,6 +12,7 @@ use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
+use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::db::mariadb::mysql_error::is_access_denied;
 use crate::db::mariadb::mysql_error::is_lock_wait_timeout;

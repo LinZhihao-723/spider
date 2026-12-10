@@ -19,6 +19,7 @@ use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
+use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::batch::StreamOutcome;
 use crate::db::mariadb::batch::render;
 use crate::db::mariadb::slow_command::CommandWatch;
@@ -313,6 +314,7 @@ mod tests {
     use crate::db::mariadb::batch::BatchResults;
     use crate::db::mariadb::batch::Statement;
     use crate::db::mariadb::batch::StatementKind;
+    use crate::db::mariadb::batch::StatementText;
     use crate::db::num_leaked_transactions;
     use crate::db_proxy_test_infra::CommandKind;
     use crate::db_proxy_test_infra::ConnectionRecord;

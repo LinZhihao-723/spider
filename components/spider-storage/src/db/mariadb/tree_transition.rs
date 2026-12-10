@@ -17,6 +17,8 @@ use crate::db::mariadb::batch::Batch;
 use crate::db::mariadb::batch::BatchPlanItem;
 use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementKind;
+use crate::db::mariadb::batch::StatementLength;
+use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::batch::batch_budget;
 use crate::db::mariadb::batch::plan_batches;
 use crate::db::mariadb::fence::FencePredicate;
@@ -329,6 +331,13 @@ const UPDATE_PREFIX: &str = formatcp!(
 /// The assignment of a job state update that sets the end time of a job that becomes terminal.
 const ENDED_AT_ASSIGNMENT: &str = ", `ended_at` = CURRENT_TIMESTAMP";
 
+/// The start of a multi-row child job `INSERT`, up to its `VALUES`.
+const CHILD_INSERTION_PREFIX: &str = formatcp!(
+    "INSERT INTO `{table}` (`id`, `resource_group_id`, `parent_id`, `root_id`, `depth`, `state`, \
+     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) ",
+    table = JOBS_TABLE_NAME,
+);
+
 /// One guarded `UPDATE` statement of a tree transition: every row moves from the same state to the
 /// same state and gets the same error message.
 #[derive(Debug)]
@@ -496,32 +505,68 @@ impl UpdateStatement {
         query_builder
     }
 
-    /// Renders the statement, as it runs in a transaction, for a text batch, if it carries neither
-    /// outputs nor an error message: [`Self::build_query`]'s statement without a fence, with its
-    /// values as literals.
+    /// Renders the statement, as it runs in a transaction, for a text batch, unless it carries an
+    /// error message (see [`Self::write_text`]).
     ///
     /// # Returns
     ///
-    /// The rendered statement, or `None` if the statement carries outputs or an error message.
+    /// The rendered statement, or `None` if the statement carries an error message.
     fn to_text_statement(&self) -> Option<Statement> {
-        let UpdateRows::WithoutOutputs(job_ids) = &self.rows else {
-            return None;
-        };
+        self.write_text()
+    }
+
+    /// # Returns
+    ///
+    /// The number of bytes of [`Self::to_text_statement`]'s statement, computed without rendering
+    /// it, or `None` if the statement carries an error message.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the write plan of payload statements in text batches is not wired in yet"
+        )
+    )]
+    fn text_len(&self) -> Option<usize> {
+        self.write_text::<StatementLength>()
+            .map(StatementLength::get)
+    }
+
+    /// Writes the statement as it runs in a transaction, for a text batch, unless it carries an
+    /// error message: [`Self::build_query`]'s statement without a fence, with its IDs and states as
+    /// literals and its outputs as hexadecimal literals.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `TextType` - What the statement is written as: its text or only its length.
+    ///
+    /// # Returns
+    ///
+    /// The written statement, or `None` if the statement carries an error message.
+    fn write_text<TextType: StatementText>(&self) -> Option<TextType> {
         if self.error_message.is_some() {
             return None;
         }
-        let mut statement = Statement::new(StatementKind::Update, UPDATE_PREFIX).job_state(self.to);
-        if self.to.is_terminal() {
-            statement = statement.sql(ENDED_AT_ASSIGNMENT);
-        }
-        statement = statement.sql(" WHERE `id` IN (");
-        for (index, job_id) in job_ids.iter().enumerate() {
-            if index != 0 {
-                statement = statement.sql(",");
+        let mut text = TextType::new(self.kind(), UPDATE_PREFIX).job_state(self.to);
+        if let UpdateRows::WithOutputs(rows) = &self.rows {
+            text = text.sql(", `serialized_job_outputs` = CASE `id`");
+            for row in rows {
+                text = text
+                    .sql(" WHEN ")
+                    .id(row.job_id)
+                    .sql(" THEN ")
+                    .hex(&row.serialized_outputs);
             }
-            statement = statement.id(*job_id);
+            text = text.sql(" END");
         }
-        Some(statement.sql(") AND `state` = ").job_state(self.from))
+        if self.to.is_terminal() {
+            text = text.sql(ENDED_AT_ASSIGNMENT);
+        }
+        text = text.sql(" WHERE `id` IN (");
+        text = match &self.rows {
+            UpdateRows::WithOutputs(rows) => write_id_list(text, rows.iter().map(|row| row.job_id)),
+            UpdateRows::WithoutOutputs(job_ids) => write_id_list(text, job_ids.iter().copied()),
+        };
+        Some(text.sql(") AND `state` = ").job_state(self.from))
     }
 
     /// # Returns
@@ -1043,13 +1088,7 @@ fn exceeds_max_allowed_packet(chunk: &[ChildJobRow], max_allowed_packet: u64) ->
 ///
 /// The query builder holding the statement's SQL text and binds.
 fn build_child_insertion_query(chunk: &[ChildJobRow]) -> QueryBuilder<'_, MySql> {
-    const INSERT_PREFIX: &str = formatcp!(
-        "INSERT INTO `{table}` (`id`, `resource_group_id`, `parent_id`, `root_id`, `depth`, \
-         `state`, `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) ",
-        table = JOBS_TABLE_NAME,
-    );
-
-    let mut query_builder = QueryBuilder::<MySql>::new(INSERT_PREFIX);
+    let mut query_builder = QueryBuilder::<MySql>::new(CHILD_INSERTION_PREFIX);
     query_builder.push_values(chunk, |mut row_builder, row| {
         row_builder
             .push_bind(row.id)
@@ -1073,11 +1112,79 @@ fn build_child_insertion_query(chunk: &[ChildJobRow]) -> QueryBuilder<'_, MySql>
     query_builder
 }
 
+/// Writes the multi-row child job `INSERT` of `chunk` for a text batch:
+/// [`build_child_insertion_query`]'s statement with its IDs, depths and state as literals and its
+/// payloads as hexadecimal literals.
+///
+/// # Type Parameters
+///
+/// * `TextType` - What the statement is written as: its text or only its length.
+///
+/// # Returns
+///
+/// The written statement.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the write plan of payload statements in text batches is not wired in yet"
+    )
+)]
+fn write_child_insertion_text<TextType: StatementText>(chunk: &[ChildJobRow]) -> TextType {
+    let mut text =
+        TextType::new(StatementKind::InsertChildren, CHILD_INSERTION_PREFIX).sql("VALUES ");
+    for (index, row) in chunk.iter().enumerate() {
+        if index != 0 {
+            text = text.sql(", ");
+        }
+        let submission = &row.insertion.compressed_job_submission;
+        text = text
+            .sql("(")
+            .id(row.id)
+            .sql(", ")
+            .id(row.insertion.resource_group_id)
+            .sql(", ")
+            .id(row.insertion.parent_id)
+            .sql(", ")
+            .id(row.insertion.root_id)
+            .sql(", ")
+            .decimal(u64::from(row.depth))
+            .sql(", ")
+            .job_state(JobState::Running)
+            .sql(", ")
+            .hex(submission.compressed_serialized_task_graph())
+            .sql(", ")
+            .hex(submission.compressed_serialized_job_inputs())
+            .sql(")");
+    }
+    text
+}
+
+/// # Type Parameters
+///
+/// * `TextType` - What the statement is written as: its text or only its length.
+///
+/// # Returns
+///
+/// `text` followed by `job_ids` as decimal literals separated by `,`.
+fn write_id_list<TextType: StatementText>(
+    mut text: TextType,
+    job_ids: impl Iterator<Item = JobId>,
+) -> TextType {
+    for (index, job_id) in job_ids.enumerate() {
+        if index != 0 {
+            text = text.sql(",");
+        }
+        text = text.id(job_id);
+    }
+    text
+}
+
 /// Plans the round trips of `statements`, the job state updates of a transaction, in order: each
-/// maximal run of consecutive updates that [`UpdateStatement::to_text_statement`] renders is split
-/// greedily into text batches within `budget` (see [`plan_batches`]), and every other update, or an
-/// update whose rendered statement alone exceeds `budget`, is sent as a prepared statement in its
-/// place.
+/// maximal run of consecutive updates without outputs that [`UpdateStatement::to_text_statement`]
+/// renders is split greedily into text batches within `budget` (see [`plan_batches`]), and every
+/// other update, or an update whose rendered statement alone exceeds `budget`, is sent as a
+/// prepared statement in its place.
 ///
 /// # Returns
 ///
@@ -1086,7 +1193,11 @@ fn plan_update_steps(statements: Vec<UpdateStatement>, budget: usize) -> Vec<Upd
     let mut steps = Vec::new();
     let mut run = Vec::new();
     for statement in statements {
-        if let Some(text) = statement.to_text_statement() {
+        let text = match statement.rows {
+            UpdateRows::WithOutputs(_) => None,
+            UpdateRows::WithoutOutputs(_) => statement.to_text_statement(),
+        };
+        if let Some(text) = text {
             run.push((statement, text));
             continue;
         }
@@ -1131,6 +1242,7 @@ fn plan_text_run(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
     use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1142,13 +1254,16 @@ mod tests {
     use spider_core::types::io::TaskOutput;
     use sqlx::Execute;
     use sqlx::MySql;
+    use sqlx::MySqlPool;
     use sqlx::QueryBuilder;
+    use sqlx::Row;
     use sqlx::mysql::MySqlPoolOptions;
 
     use super::BoundWrite;
     use super::ChildJobRow;
     use super::IN_LIST_MAX_IDS;
     use super::MAX_STATEMENT_OVERHEAD;
+    use super::OutputsRow;
     use super::TransactionStatement;
     use super::UpdateRows;
     use super::UpdateStatement;
@@ -1156,6 +1271,7 @@ mod tests {
     use super::chunk_by_rows_and_payload;
     use super::chunk_child_insertions;
     use super::exceeds_max_allowed_packet;
+    use super::write_child_insertion_text;
     use crate::db::ChildJobInsertion;
     use crate::db::DbError;
     use crate::db::ExternalJobOrchestration;
@@ -1165,6 +1281,8 @@ mod tests {
     use crate::db::MariaDbStorageConnector;
     use crate::db::TreeTransition;
     use crate::db::mariadb::batch::Statement;
+    use crate::db::mariadb::batch::StatementKind;
+    use crate::db::mariadb::batch::StatementLength;
     use crate::db::mariadb::batch::batch_budget;
     use crate::db::mariadb::fence::FencePredicate;
     use crate::db::mariadb::resource_group::KnownResourceGroups;
@@ -1177,6 +1295,20 @@ mod tests {
     use crate::mariadb_test_infra::register_job;
     use crate::state::test_utils::create_test_incompressible_prepared_child;
     use crate::state::test_utils::create_test_prepared_child;
+
+    /// The columns of a job's row that its writes set: its state, outputs, whether it has ended,
+    /// parent, root, depth, resource group, task graph and inputs.
+    type JobRow = (
+        JobState,
+        Option<Vec<u8>>,
+        bool,
+        Option<JobId>,
+        Option<JobId>,
+        DepthColumn,
+        ResourceGroupId,
+        Vec<u8>,
+        Vec<u8>,
+    );
 
     /// The inputs of the transitions that the prepare and write split is checked against.
     struct Corpus {
@@ -1714,6 +1846,198 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn payload_statements_render_their_prepared_statements_with_literals() {
+        let small = Arc::clone(create_test_prepared_child(0).await.submission());
+        let large = Arc::clone(
+            create_test_incompressible_prepared_child(20_000)
+                .await
+                .submission(),
+        );
+        let ids = [1, 9, 10, 4_096, u64::MAX - 1, u64::MAX].map(JobId::from);
+        let mut outputs: Vec<Vec<u8>> = vec![Vec::new(), vec![0], (0..=u8::MAX).collect()];
+        outputs.push((0..5_000).map(|_| rand::random()).collect());
+
+        for (index, to) in [
+            JobState::Succeeded,
+            JobState::CommitReady,
+            JobState::BlockingOnChildren,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rows = (0..=index * 2)
+                .map(|row_index| OutputsRow {
+                    job_id: ids[(index + row_index) % ids.len()],
+                    serialized_outputs: outputs[(index + row_index) % outputs.len()].clone(),
+                })
+                .collect();
+            let statement = UpdateStatement {
+                from: JobState::Running,
+                to,
+                error_message: None,
+                rows: UpdateRows::WithOutputs(rows),
+            };
+            let text = statement
+                .to_text_statement()
+                .expect("an update without an error message should have a text");
+            assert_eq!(text.as_str(), substituted_outputs_update_text(&statement));
+            assert_eq!(text.kind(), StatementKind::UpdateOutputs);
+            assert_eq!(statement.text_len(), Some(text.len()));
+        }
+        let plain = UpdateStatement {
+            from: JobState::Running,
+            to: JobState::Cancelled,
+            error_message: None,
+            rows: UpdateRows::WithoutOutputs(ids.to_vec()),
+        };
+        let text = plain
+            .to_text_statement()
+            .expect("an update without an error message should have a text");
+        assert_eq!(
+            Some(text.as_str().to_owned()),
+            substituted_update_text(&plain)
+        );
+        assert_eq!(text.kind(), StatementKind::Update);
+        assert_eq!(plain.text_len(), Some(text.len()));
+        let with_error_message = UpdateStatement {
+            error_message: Some("failed".to_owned()),
+            ..plain
+        };
+        assert_eq!(with_error_message.to_text_statement(), None);
+        assert_eq!(with_error_message.text_len(), None);
+
+        for submissions in [vec![&small], vec![&large], vec![&small, &large, &small]] {
+            let chunk: Vec<ChildJobRow> = submissions
+                .into_iter()
+                .enumerate()
+                .map(|(index, submission)| ChildJobRow {
+                    id: ids[index + 3],
+                    depth: [0, 9, DepthColumn::MAX][index],
+                    insertion: ChildJobInsertion {
+                        parent_id: ids[index],
+                        root_id: ids[index + 1],
+                        depth: 1,
+                        resource_group_id: ResourceGroupId::from(ids[index + 2].get()),
+                        compressed_job_submission: Arc::clone(submission),
+                    },
+                })
+                .collect();
+            let text = write_child_insertion_text::<Statement>(&chunk);
+            assert_eq!(text.as_str(), substituted_child_insertion_text(&chunk));
+            assert_eq!(text.kind(), StatementKind::InsertChildren);
+            assert_eq!(
+                write_child_insertion_text::<StatementLength>(&chunk).get(),
+                text.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn payload_text_statements_write_the_same_rows_as_their_prepared_statements()
+    -> anyhow::Result<()> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let submission = Arc::clone(
+            create_test_incompressible_prepared_child(5_000)
+                .await
+                .submission(),
+        );
+        let mut outputs: Vec<u8> = (0..=u8::MAX).collect();
+        outputs.extend((0..5_000).map(|_| rand::random::<u8>()));
+        let mut job_ids = Vec::new();
+        for _ in 0..4 {
+            job_ids.push(register_job(&storage, resource_group_id, &submission).await?);
+        }
+        sqlx::query("UPDATE `jobs` SET `state` = ?")
+            .bind(JobState::Running)
+            .execute(&raw_pool)
+            .await?;
+
+        let outputs_update = |job_id: JobId, serialized_outputs: Vec<u8>| UpdateStatement {
+            from: JobState::Running,
+            to: JobState::Succeeded,
+            error_message: None,
+            rows: UpdateRows::WithOutputs(vec![OutputsRow {
+                job_id,
+                serialized_outputs,
+            }]),
+        };
+        outputs_update(job_ids[0], outputs.clone())
+            .build_query(None)
+            .build()
+            .execute(&raw_pool)
+            .await?;
+        for (job_id, serialized_outputs) in
+            [(job_ids[1], outputs.clone()), (job_ids[2], Vec::new())]
+        {
+            let text = outputs_update(job_id, serialized_outputs)
+                .to_text_statement()
+                .expect("an update without an error message should have a text");
+            sqlx::raw_sql(text.as_str()).execute(&raw_pool).await?;
+        }
+        let first_child_id = storage
+            .reserve_job_id_range(
+                NonZeroU64::new(2).expect("2 is not zero"),
+                TEST_LOCK_WAIT_TIMEOUT,
+            )
+            .await?
+            .first()
+            .get();
+        let child_ids = [first_child_id, first_child_id + 1].map(JobId::from);
+        let chunk = |id: JobId| {
+            vec![ChildJobRow {
+                id,
+                depth: 7,
+                insertion: ChildJobInsertion {
+                    parent_id: job_ids[3],
+                    root_id: job_ids[0],
+                    depth: 7,
+                    resource_group_id,
+                    compressed_job_submission: Arc::clone(&submission),
+                },
+            }]
+        };
+        TransactionStatement::Insert(&chunk(child_ids[0]))
+            .build_query()
+            .build()
+            .execute(&raw_pool)
+            .await?;
+        let text = write_child_insertion_text::<Statement>(&chunk(child_ids[1]));
+        sqlx::raw_sql(text.as_str()).execute(&raw_pool).await?;
+
+        let mut rows = Vec::new();
+        for job_id in job_ids.iter().copied().chain(child_ids) {
+            rows.push(read_job_row(&raw_pool, job_id).await?);
+        }
+        assert_eq!(rows[0], rows[1]);
+        assert_eq!(rows[0].1, Some(outputs));
+        assert_eq!(rows[2].1, Some(Vec::new()));
+        assert_eq!(rows[4], rows[5]);
+        assert_eq!(
+            rows[5],
+            (
+                JobState::Running,
+                None,
+                false,
+                Some(job_ids[3]),
+                Some(job_ids[0]),
+                7,
+                resource_group_id,
+                submission.compressed_serialized_task_graph().to_vec(),
+                submission.compressed_serialized_job_inputs().to_vec(),
+            )
+        );
+        raw_pool.close().await;
+        drop(storage);
+        isolated_test_db.drop_database().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn prepared_transitions_send_the_statements_and_binds_of_the_unsplit_write()
     -> anyhow::Result<()> {
         let corpus = Corpus::create().await;
@@ -2122,6 +2446,35 @@ mod tests {
         Ok(rendered)
     }
 
+    /// # Returns
+    ///
+    /// The row of job `job_id`, read in a new session of `pool`, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::Query::fetch_one`]'s errors.
+    async fn read_job_row(pool: &MySqlPool, job_id: JobId) -> Result<JobRow, sqlx::Error> {
+        const QUERY: &str = "SELECT `state`, `serialized_job_outputs`, `ended_at` IS NOT NULL, \
+                             `parent_id`, `root_id`, `depth`, `resource_group_id`, \
+                             `compressed_serialized_task_graph`, \
+                             `compressed_serialized_job_inputs` FROM `jobs` WHERE `id` = ?";
+
+        let row = sqlx::query(QUERY).bind(job_id).fetch_one(pool).await?;
+        Ok((
+            row.get(0),
+            row.get(1),
+            row.get(2),
+            row.get(3),
+            row.get(4),
+            row.get(5),
+            row.get(6),
+            row.get(7),
+            row.get(8),
+        ))
+    }
+
     /// Renders `statement` as the transaction runs it, with each of its binds substituted by the
     /// literal of its value and without its terminating `;`, if it carries neither outputs nor an
     /// error message.
@@ -2129,10 +2482,6 @@ mod tests {
     /// # Returns
     ///
     /// The rendered text, or `None` if `statement` carries outputs or an error message.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the statement's SQL text doesn't have one placeholder per bind.
     fn substituted_update_text(statement: &UpdateStatement) -> Option<String> {
         let UpdateRows::WithoutOutputs(job_ids) = &statement.rows else {
             return None;
@@ -2140,11 +2489,75 @@ mod tests {
         if statement.error_message.is_some() {
             return None;
         }
-        let quoted = |state: JobState| format!("'{}'", state.as_str());
-        let mut literals = std::iter::once(quoted(statement.to))
+        let literals = std::iter::once(quoted(statement.to))
             .chain(job_ids.iter().map(|job_id| job_id.get().to_string()))
             .chain(std::iter::once(quoted(statement.from)));
-        let query_builder = statement.build_query(None);
+        Some(substitute_binds(&statement.build_query(None), literals))
+    }
+
+    /// Renders `statement`, which carries outputs and no error message, as the transaction runs it,
+    /// with each of its binds substituted by the literal of its value and without its terminating
+    /// `;`.
+    ///
+    /// # Returns
+    ///
+    /// The rendered text.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `statement` carries no outputs.
+    fn substituted_outputs_update_text(statement: &UpdateStatement) -> String {
+        let UpdateRows::WithOutputs(rows) = &statement.rows else {
+            panic!("the statement should carry outputs");
+        };
+        let literals = std::iter::once(quoted(statement.to))
+            .chain(rows.iter().flat_map(|row| {
+                [
+                    row.job_id.get().to_string(),
+                    hex_literal(&row.serialized_outputs),
+                ]
+            }))
+            .chain(rows.iter().map(|row| row.job_id.get().to_string()))
+            .chain(std::iter::once(quoted(statement.from)));
+        substitute_binds(&statement.build_query(None), literals)
+    }
+
+    /// Renders the child job insertion of `chunk` with each of its binds substituted by the literal
+    /// of its value and without its terminating `;`.
+    ///
+    /// # Returns
+    ///
+    /// The rendered text.
+    fn substituted_child_insertion_text(chunk: &[ChildJobRow]) -> String {
+        let literals = chunk.iter().flat_map(|row| {
+            let submission = &row.insertion.compressed_job_submission;
+            [
+                row.id.get().to_string(),
+                row.insertion.resource_group_id.get().to_string(),
+                row.insertion.parent_id.get().to_string(),
+                row.insertion.root_id.get().to_string(),
+                row.depth.to_string(),
+                quoted(JobState::Running),
+                hex_literal(submission.compressed_serialized_task_graph()),
+                hex_literal(submission.compressed_serialized_job_inputs()),
+            ]
+        });
+        substitute_binds(&TransactionStatement::Insert(chunk).build_query(), literals)
+    }
+
+    /// # Returns
+    ///
+    /// The SQL text of `query_builder` with its placeholders replaced by `literals`, in order, and
+    /// without its terminating `;`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the statement's SQL text doesn't have one placeholder per literal, or doesn't end
+    /// with `;`.
+    fn substitute_binds(
+        query_builder: &QueryBuilder<'_, MySql>,
+        mut literals: impl Iterator<Item = String>,
+    ) -> String {
         let mut text = String::new();
         for (index, piece) in query_builder.sql().split('?').enumerate() {
             if index != 0 {
@@ -2160,11 +2573,28 @@ mod tests {
             literals.next().is_none(),
             "every bind should have a placeholder"
         );
-        Some(
-            text.strip_suffix(';')
-                .expect("a statement should end with `;`")
-                .to_owned(),
-        )
+        text.strip_suffix(';')
+            .expect("a statement should end with `;`")
+            .to_owned()
+    }
+
+    /// # Returns
+    ///
+    /// `state` as a quoted enum literal.
+    fn quoted(state: JobState) -> String {
+        format!("'{}'", state.as_str())
+    }
+
+    /// # Returns
+    ///
+    /// `bytes` as a hexadecimal literal.
+    fn hex_literal(bytes: &[u8]) -> String {
+        let mut literal = "X'".to_owned();
+        for byte in bytes {
+            write!(literal, "{byte:02X}").expect("writing into a `String` should succeed");
+        }
+        literal.push('\'');
+        literal
     }
 }
 
