@@ -63,6 +63,19 @@ const ROW_COUNT_ASSERTION_MESSAGE: &str =
 /// raises.
 const ER_SIGNAL_EXCEPTION: u16 = 1644;
 
+/// The binary-log event types of a transaction that updates one row, logged in row format with
+/// annotations.
+const ROW_FORMAT_UPDATE_EVENTS: &[&str] = &[
+    "Gtid",
+    "Annotate_rows",
+    "Table_map",
+    "Update_rows_v1",
+    "Xid",
+];
+
+/// The binary-log event types of a transaction of one update, logged in statement format.
+const STATEMENT_FORMAT_UPDATE_EVENTS: &[&str] = &["Gtid", "Query", "Xid"];
+
 /// The ID of a job that no experiment creates.
 const MISSING_JOB_ID: JobId = JobId::from(u64::MAX);
 
@@ -1410,7 +1423,16 @@ async fn a_row_count_assertion_stops_a_missed_round_before_its_commit_and_a_hit_
                         assert!(failure.is_none(), "{what}: {failure:?}");
                         assert_eq!(results.len(), statements.len(), "{what}");
                         assert_eq!(in_transaction(&mut connection).await, 0, "{what}");
-                        assert_eq!(test_db.committed_job(parent).await.1, 1, "{what}");
+                        let parent_state = if matches!(miss, None | Some(Miss::OneOfTwo)) {
+                            Some(JobState::BlockingOnChildren)
+                        } else {
+                            before.0
+                        };
+                        assert_eq!(
+                            test_db.committed_job(parent).await,
+                            (parent_state, 1),
+                            "{what}"
+                        );
                         assert_eq!(
                             test_db.committed_job(other).await.0,
                             Some(JobState::Cancelled),
@@ -1609,28 +1631,41 @@ async fn a_row_count_assertion_writes_no_binary_log_event() -> anyhow::Result<()
             .await?;
         assert_eq!(log_bin, 1, "the server's binary log should be on");
 
-        for binlog_format in ["ROW", "MIXED", "STATEMENT"] {
+        sqlx::raw_sql("SET SESSION binlog_annotate_row_events = ON")
+            .execute(&mut *connection)
+            .await?;
+
+        for (binlog_format, expected_events) in [
+            ("ROW", &[ROW_FORMAT_UPDATE_EVENTS][..]),
+            (
+                "MIXED",
+                &[ROW_FORMAT_UPDATE_EVENTS, STATEMENT_FORMAT_UPDATE_EVENTS][..],
+            ),
+            ("STATEMENT", &[STATEMENT_FORMAT_UPDATE_EVENTS][..]),
+        ] {
             sqlx::raw_sql(&format!("SET SESSION binlog_format = '{binlog_format}'"))
                 .execute(&mut *connection)
                 .await?;
             let job_ids = test_db.running_jobs(2).await;
             test_db.set_job_state(job_ids[1], JobState::Ready).await;
-            let (log_file, log_position): (String, u64) = sqlx::query_as("SHOW MASTER STATUS")
-                .fetch_one(&mut *connection)
-                .await
-                .map(|row: (String, u64, String, String)| (row.0, row.1))?;
+            let (log_file, log_position) = binlog_position(&mut connection).await?;
 
+            let mut hit_text = String::new();
             for (job_id, is_hit) in [(job_ids[0], true), (job_ids[1], false)] {
+                let update = guarded_update_text(
+                    JobState::Running,
+                    JobState::Succeeded,
+                    &[job_id],
+                    Some(&[7]),
+                );
+                if is_hit {
+                    update.as_str().clone_into(&mut hit_text);
+                }
                 let (results, failure) = drain(
                     &mut connection,
                     &[
                         Statement::test("BEGIN"),
-                        guarded_update_text(
-                            JobState::Running,
-                            JobState::Succeeded,
-                            &[job_id],
-                            Some(&[7]),
-                        ),
+                        update,
                         row_count_assertion(1),
                         Statement::test("COMMIT"),
                     ],
@@ -1648,24 +1683,34 @@ async fn a_row_count_assertion_writes_no_binary_log_event() -> anyhow::Result<()
                 }
             }
 
-            let events: Vec<(String, String)> = sqlx::query_as(&format!(
-                "SHOW BINLOG EVENTS IN '{log_file}' FROM {log_position}"
-            ))
-            .fetch_all(&mut *connection)
-            .await
-            .map(|rows: Vec<(String, u64, String, u32, u64, String)>| {
-                rows.into_iter().map(|row| (row.2, row.5)).collect()
-            })?;
-            println!("{binlog_format}: {events:?}");
+            let events = binlog_events_since(&mut connection, &log_file, log_position).await?;
+            let transactions = binlog_transactions_of_database(&events, &test_db.config.name);
+            println!("{binlog_format}: {transactions:?}");
+            assert_eq!(
+                transactions.len(),
+                1,
+                "{binlog_format}: only the hit should be logged: {transactions:?}"
+            );
+            let event_types: Vec<&str> = transactions[0]
+                .iter()
+                .map(|(event_type, _)| event_type.as_str())
+                .collect();
             assert!(
-                events.iter().any(|(event_type, _)| event_type == "Xid"),
-                "{binlog_format}: the hit should be logged: {events:?}"
+                expected_events.contains(&event_types.as_slice()),
+                "{binlog_format}: {transactions:?}"
             );
             assert!(
-                events
+                transactions[0].iter().any(|(event_type, info)| {
+                    matches!(event_type.as_str(), "Annotate_rows" | "Query")
+                        && info.ends_with(&hit_text)
+                }),
+                "{binlog_format}: the hit's update should be logged: {transactions:?}"
+            );
+            assert!(
+                transactions[0]
                     .iter()
                     .all(|(_, info)| !info.contains("ROW_COUNT") && !info.contains("SIGNAL")),
-                "{binlog_format}: {events:?}"
+                "{binlog_format}: {transactions:?}"
             );
         }
 
@@ -1674,6 +1719,81 @@ async fn a_row_count_assertion_writes_no_binary_log_event() -> anyhow::Result<()
         Ok(())
     })
     .await
+}
+
+/// # Returns
+///
+/// A tuple on success, containing:
+///
+/// * The name of the server's current binary log file.
+/// * The position of the file's end.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::QueryAs::fetch_one`]'s errors.
+async fn binlog_position(connection: &mut MySqlConnection) -> Result<(String, u64), sqlx::Error> {
+    sqlx::query_as("SHOW MASTER STATUS")
+        .fetch_one(connection)
+        .await
+        .map(|row: (String, u64, String, String)| (row.0, row.1))
+}
+
+/// # Returns
+///
+/// The `(event type, info)` pairs of the events in binary log file `log_file` from `log_position`
+/// on, with each info's bytes read as lossy UTF-8, on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::QueryAs::fetch_all`]'s errors.
+async fn binlog_events_since(
+    connection: &mut MySqlConnection,
+    log_file: &str,
+    log_position: u64,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SHOW BINLOG EVENTS IN '{log_file}' FROM {log_position}"
+    ))
+    .fetch_all(connection)
+    .await
+    .map(|rows: Vec<(String, u64, String, u32, u64, Vec<u8>)>| {
+        rows.into_iter()
+            .map(|row| (row.2, String::from_utf8_lossy(&row.5).into_owned()))
+            .collect()
+    })
+}
+
+/// # Returns
+///
+/// The binary-log transactions in `events`, each a slice of `(event type, info)` pairs from its
+/// `Gtid` event on, that hold an event of database `database`: a `Table_map` of one of its tables
+/// or a `Query` run in it.
+///
+/// # Type Parameters
+///
+/// * `'events` - The lifetime of `events`.
+fn binlog_transactions_of_database<'events>(
+    events: &'events [(String, String)],
+    database: &str,
+) -> Vec<&'events [(String, String)]> {
+    let table_map_marker = format!("({database}.");
+    let query_marker = format!("use `{database}`;");
+    events
+        .chunk_by(|_, (event_type, _)| event_type != "Gtid")
+        .filter(|transaction| {
+            transaction
+                .first()
+                .is_some_and(|(event_type, _)| event_type == "Gtid")
+                && transaction.iter().any(|(event_type, info)| {
+                    (event_type == "Table_map" && info.contains(&table_map_marker))
+                        || (event_type == "Query" && info.starts_with(&query_marker))
+                })
+        })
+        .collect()
 }
 
 /// # Returns

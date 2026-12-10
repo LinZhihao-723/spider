@@ -225,7 +225,7 @@ mod tests {
             watch.warn_if_slow(
                 SLOW_COMMAND_THRESHOLD
                     .checked_sub(Duration::from_millis(1))
-                    .unwrap(),
+                    .expect("the slow command threshold should exceed 1 ms"),
             );
             watch.warn_if_slow(SLOW_COMMAND_THRESHOLD + Duration::from_millis(1));
         }

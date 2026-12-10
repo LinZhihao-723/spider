@@ -876,13 +876,12 @@ mod tests {
             assert_eq!(test_db.proxy.num_round_trips() - before_second_update, 1);
             assert_eq!(before_second_update - before_update, 2);
 
+            let update_retries =
+                Statement::test("UPDATE `jobs` SET `num_retries` = 2 WHERE `id` = ")
+                    .decimal(u64::from(job_id));
             let before_commit = test_db.proxy.num_round_trips();
             let num_matched_rows = within_step_timeout(transaction.commit(
-                Some(&Batch::new(vec![
-                        Statement::test("UPDATE `jobs` SET `num_retries` = 2 WHERE `id` = ",
-                        )
-                        .decimal(u64::from(job_id)),
-                    ])),
+                Some(&Batch::new(vec![update_retries])),
                 |results: &mut BatchResults| -> Result<u64, BatchError> {
                     Ok(results.next()?.rows_affected())
                 },

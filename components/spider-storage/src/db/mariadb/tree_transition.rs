@@ -2010,96 +2010,91 @@ mod tests {
         let storage = MariaDbStorageConnector::connect(&config).await?;
         let raw_pool = create_raw_pool(&config).await;
         let resource_group_id = create_test_resource_group(&storage).await;
-        let submission = Arc::clone(
-            create_test_incompressible_prepared_child(5_000)
-                .await
-                .submission(),
-        );
-        let mut outputs: Vec<u8> = (0..=u8::MAX).collect();
-        outputs.extend((0..5_000).map(|_| rand::random::<u8>()));
-        let mut job_ids = Vec::new();
-        for _ in 0..4 {
-            job_ids.push(register_job(&storage, resource_group_id, &submission).await?);
+        let mut submissions = Vec::new();
+        for input_size in [5_000, 1, 300] {
+            submissions.push(Arc::clone(
+                create_test_incompressible_prepared_child(input_size)
+                    .await
+                    .submission(),
+            ));
         }
+        let mut large_outputs: Vec<u8> = (0..=u8::MAX).collect();
+        large_outputs.extend((0..5_000).map(|_| rand::random::<u8>()));
+        let payloads = [large_outputs, vec![0xa5], Vec::new()];
+        let mut job_ids = Vec::new();
+        for _ in 0..=2 * payloads.len() {
+            job_ids.push(register_job(&storage, resource_group_id, &submissions[0]).await?);
+        }
+        let parent_id = job_ids[2 * payloads.len()];
         sqlx::query("UPDATE `jobs` SET `state` = ?")
             .bind(JobState::Running)
             .execute(&raw_pool)
             .await?;
 
-        let outputs_update = |job_id: JobId, serialized_outputs: Vec<u8>| UpdateStatement {
-            from: JobState::Running,
-            to: JobState::Succeeded,
-            error_message: None,
-            rows: UpdateRows::WithOutputs(vec![OutputsRow {
-                job_id,
-                serialized_outputs,
-            }]),
-        };
-        outputs_update(job_ids[0], outputs.clone())
-            .build_query(None)
-            .build()
-            .execute(&raw_pool)
-            .await?;
-        for (job_id, serialized_outputs) in
-            [(job_ids[1], outputs.clone()), (job_ids[2], Vec::new())]
-        {
-            let text = outputs_update(job_id, serialized_outputs)
+        for (pair, payload) in job_ids.as_chunks::<2>().0.iter().zip(&payloads) {
+            succeeded_outputs_update(pair[0], payload.clone())
+                .build_query(None)
+                .build()
+                .execute(&raw_pool)
+                .await?;
+            let text = succeeded_outputs_update(pair[1], payload.clone())
                 .to_text_statement()
                 .expect("an update without an error message should have a text");
             sqlx::raw_sql(text.as_str()).execute(&raw_pool).await?;
         }
+        let num_children = 2 * submissions.len();
         let first_child_id = storage
             .reserve_job_id_range(
-                NonZeroU64::new(2).expect("2 is not zero"),
+                NonZeroU64::new(u64::try_from(num_children)?).expect("the count is not zero"),
                 TEST_LOCK_WAIT_TIMEOUT,
             )
             .await?
             .first()
             .get();
-        let child_ids = [first_child_id, first_child_id + 1].map(JobId::from);
-        let chunk = |id: JobId| {
-            vec![ChildJobRow {
-                id,
-                depth: 7,
-                insertion: ChildJobInsertion {
-                    parent_id: job_ids[3],
-                    root_id: job_ids[0],
-                    depth: 7,
-                    resource_group_id,
-                    compressed_job_submission: Arc::clone(&submission),
-                },
-            }]
+        let child_ids: Vec<JobId> = (first_child_id..)
+            .take(num_children)
+            .map(JobId::from)
+            .collect();
+        let chunk = |ids: &[JobId]| {
+            child_chunk(ids, &submissions, parent_id, job_ids[0], resource_group_id)
         };
-        TransactionStatement::Insert(&chunk(child_ids[0]))
+        let (prepared_child_ids, text_child_ids) = child_ids.split_at(submissions.len());
+        TransactionStatement::Insert(&chunk(prepared_child_ids))
             .build_query()
             .build()
             .execute(&raw_pool)
             .await?;
-        let text = write_child_insertion_text::<Statement>(&chunk(child_ids[1]));
+        let text = write_child_insertion_text::<Statement>(&chunk(text_child_ids));
         sqlx::raw_sql(text.as_str()).execute(&raw_pool).await?;
 
-        let mut rows = Vec::new();
-        for job_id in job_ids.iter().copied().chain(child_ids) {
-            rows.push(read_job_row(&raw_pool, job_id).await?);
+        for (pair, payload) in job_ids.as_chunks::<2>().0.iter().zip(&payloads) {
+            let prepared_row = read_job_row(&raw_pool, pair[0]).await?;
+            assert_eq!(prepared_row, read_job_row(&raw_pool, pair[1]).await?);
+            assert_eq!(prepared_row.1.as_ref(), Some(payload));
         }
-        assert_eq!(rows[0], rows[1]);
-        assert_eq!(rows[0].1, Some(outputs));
-        assert_eq!(rows[2].1, Some(Vec::new()));
-        assert_eq!(rows[4], rows[5]);
-        assert_eq!(
-            rows[5],
-            (
-                JobState::Running,
-                None,
-                false,
-                Some(job_ids[3]),
-                Some(job_ids[0]),
-                7,
-                resource_group_id,
-                submission.compressed_serialized_task_graph().to_vec(),
-                submission.compressed_serialized_job_inputs().to_vec(),
-            )
-        );
+        for (((prepared_id, text_id), submission), depth) in prepared_child_ids
+            .iter()
+            .zip(text_child_ids)
+            .zip(&submissions)
+            .zip(7_u16..)
+        {
+            let prepared_row = read_job_row(&raw_pool, *prepared_id).await?;
+            assert_eq!(prepared_row, read_job_row(&raw_pool, *text_id).await?);
+            assert_eq!(
+                prepared_row,
+                (
+                    JobState::Running,
+                    None,
+                    false,
+                    Some(parent_id),
+                    Some(job_ids[0]),
+                    depth,
+                    resource_group_id,
+                    submission.compressed_serialized_task_graph().to_vec(),
+                    submission.compressed_serialized_job_inputs().to_vec(),
+                )
+            );
+        }
         raw_pool.close().await;
         drop(storage);
         isolated_test_db.drop_database().await;
@@ -2513,6 +2508,51 @@ mod tests {
             rendered.push(RenderedStatement::new(query_builder));
         }
         Ok(rendered)
+    }
+
+    /// # Returns
+    ///
+    /// The update of job `job_id` from [`JobState::Running`] to [`JobState::Succeeded`] with
+    /// `serialized_outputs`.
+    fn succeeded_outputs_update(job_id: JobId, serialized_outputs: Vec<u8>) -> UpdateStatement {
+        UpdateStatement {
+            from: JobState::Running,
+            to: JobState::Succeeded,
+            error_message: None,
+            rows: UpdateRows::WithOutputs(vec![OutputsRow {
+                job_id,
+                serialized_outputs,
+            }]),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// A child insertion chunk of a row per ID of `ids` and submission of `submissions`, in order,
+    /// each a child of `parent_id` under root `root_id` in resource group `resource_group_id`, at
+    /// depths 7, 8, and so on.
+    fn child_chunk(
+        ids: &[JobId],
+        submissions: &[Arc<ValidatedCompressedJobSubmission>],
+        parent_id: JobId,
+        root_id: JobId,
+        resource_group_id: ResourceGroupId,
+    ) -> Vec<ChildJobRow> {
+        ids.iter()
+            .zip(submissions)
+            .zip(7_u16..)
+            .map(|((id, submission), depth)| ChildJobRow {
+                id: *id,
+                depth,
+                insertion: ChildJobInsertion {
+                    parent_id,
+                    root_id,
+                    depth: u32::from(depth),
+                    resource_group_id,
+                    compressed_job_submission: Arc::clone(submission),
+                },
+            })
+            .collect()
     }
 
     /// # Returns

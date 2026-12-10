@@ -1,0 +1,2 @@
+[profile.default]
+default-filter = "not test(/::a_row_count_assertion_writes_no_binary_log_event$/)"

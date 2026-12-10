@@ -6,6 +6,7 @@ use dashmap::DashSet;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use sqlx::Connection;
+use sqlx::Executor;
 use sqlx::MySqlPool;
 use subtle::ConstantTimeEq;
 
@@ -66,6 +67,7 @@ impl KnownResourceGroups {
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`sqlx::Pool::acquire`]'s errors.
     /// * [`watch_command`]'s errors.
     pub(super) async fn ensure_exists(
         &self,
@@ -80,11 +82,12 @@ impl KnownResourceGroups {
         }
         let statement =
             Statement::new(StatementKind::ReadResourceGroup, QUERY_PREFIX).id(resource_group_id);
+        let mut connection = pool.acquire().await?;
         let rows = watch_command(
             "resource_group.read",
             statement.kind(),
             Some(statement.len()),
-            sqlx::raw_sql(statement.as_str()).fetch_all(pool),
+            connection.fetch_all(sqlx::raw_sql(statement.as_str())),
             |_| None,
         )
         .await?;
