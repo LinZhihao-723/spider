@@ -17,9 +17,9 @@ use crate::job_submission::ValidatedCompressedJobSubmission;
 /// # Type Parameters
 ///
 /// * `'submission_lifetime` - The lifetime of the submission, which the parameter borrows.
-pub(super) struct MergedPayloadParameter<'submission_lifetime>(
-    pub(super) &'submission_lifetime ValidatedCompressedJobSubmission,
-);
+pub(super) struct MergedPayloadParameter<'submission_lifetime> {
+    pub(super) submission: &'submission_lifetime ValidatedCompressedJobSubmission,
+}
 
 impl Type<MySql> for MergedPayloadParameter<'_> {
     fn type_info() -> MySqlTypeInfo {
@@ -33,15 +33,16 @@ impl Type<MySql> for MergedPayloadParameter<'_> {
 
 impl Encode<'_, MySql> for MergedPayloadParameter<'_> {
     fn encode_by_ref(&self, buf: &mut Vec<u8>) -> Result<IsNull, BoxDynError> {
-        put_length_encoded_integer(buf, self.0.merged_len());
-        for piece in self.0.merged_payload_pieces() {
+        put_length_encoded_integer(buf, self.submission.merged_len());
+        for piece in self.submission.merged_payload_pieces() {
             buf.extend_from_slice(piece);
         }
         Ok(IsNull::No)
     }
 
     fn size_hint(&self) -> usize {
-        usize::try_from(self.0.merged_len()).map_or(usize::MAX, |len| len.saturating_add(9))
+        usize::try_from(self.submission.merged_len())
+            .map_or(usize::MAX, |len| len.saturating_add(9))
     }
 }
 
@@ -83,9 +84,11 @@ mod tests {
             let joined = submission.merged_payload_pieces().concat();
 
             let mut parameter = Vec::new();
-            let _ =
-                Encode::<MySql>::encode_by_ref(&MergedPayloadParameter(submission), &mut parameter)
-                    .expect("a merged payload should encode");
+            let _ = Encode::<MySql>::encode_by_ref(
+                &MergedPayloadParameter { submission },
+                &mut parameter,
+            )
+            .expect("a merged payload should encode");
             let mut bytes = Vec::new();
             let _ = Encode::<MySql>::encode_by_ref(&joined.as_slice(), &mut bytes)
                 .expect("bytes should encode");

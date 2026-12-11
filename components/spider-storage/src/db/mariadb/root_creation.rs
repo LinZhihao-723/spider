@@ -51,8 +51,7 @@ pub struct OpenRootCreation {
     insertion: RootJobInsertion,
 }
 
-/// The start of the insert of a submitted root job in an open creation transaction, up to its
-/// values.
+/// The start of the insert of a submitted root job, up to its values.
 const INSERT_JOB_QUERY_PREFIX: &str = formatcp!(
     "INSERT INTO `{JOBS_TABLE_NAME}` (`id`, `resource_group_id`, `state`, \
      `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, `payload`, \
@@ -211,7 +210,9 @@ impl MariaDbStorageConnector {
                             .bind(insertion.job_id)
                             .bind(insertion.resource_group_id)
                             .bind(JobState::Running)
-                            .bind(MergedPayloadParameter(&insertion.compressed_job_submission))
+                            .bind(MergedPayloadParameter {
+                                submission: &insertion.compressed_job_submission,
+                            })
                             .bind(insertion.submission_token.as_bytes().as_slice()),
                     )
                     .await
@@ -242,11 +243,8 @@ impl MariaDbStorageConnector {
     /// * [`watch_command`]'s errors, as [`DbError::Sql`], for any error other than the ones above.
     async fn insert_first_attempt(&self, insertion: &RootJobInsertion) -> Result<(), DbError> {
         const QUERY: &str = formatcp!(
-            "INSERT INTO `{JOBS_TABLE_NAME}` (`id`, `resource_group_id`, `state`, \
-             `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, `payload`, \
-             `submission_token`) VALUES (?, (SELECT ? FROM `{STORAGE_FENCE_TABLE_NAME}` WHERE \
-             `id` = ? AND `session_id` = ? LOCK IN SHARE MODE), \
-             {running}{EMPTY_LEGACY_PAYLOADS}?, ?);",
+            "{INSERT_JOB_QUERY_PREFIX}?, (SELECT ? FROM `{STORAGE_FENCE_TABLE_NAME}` WHERE `id` = \
+             ? AND `session_id` = ? LOCK IN SHARE MODE), {running}{EMPTY_LEGACY_PAYLOADS}?, ?);",
             running = JobState::Running.as_quoted_str(),
         );
 
@@ -261,7 +259,9 @@ impl MariaDbStorageConnector {
                 .bind(insertion.resource_group_id)
                 .bind(self.fence_id)
                 .bind(self.session_id)
-                .bind(MergedPayloadParameter(&insertion.compressed_job_submission))
+                .bind(MergedPayloadParameter {
+                    submission: &insertion.compressed_job_submission,
+                })
                 .bind(insertion.submission_token.as_bytes().as_slice())
                 .execute(&mut *connection),
             |done: &MySqlQueryResult| Some(done.rows_affected()),

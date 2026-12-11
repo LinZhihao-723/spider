@@ -35,7 +35,7 @@ pub(super) async fn create_tables(pool: &MySqlPool) -> Result<(), DbError> {
         .execute(pool)
         .await?;
     sqlx::query(jobs_creation_query()).execute(pool).await?;
-    upgrade_jobs_table(pool, JOBS_UPGRADE_LOCK_WAIT_SEC).await?;
+    upgrade_jobs_table(pool).await?;
     sqlx::query(sessions_creation_query()).execute(pool).await?;
     sqlx::query(execution_managers_creation_query())
         .execute(pool)
@@ -55,76 +55,28 @@ pub(super) async fn create_tables(pool: &MySqlPool) -> Result<(), DbError> {
 /// How long an upgrade of the jobs table waits for the table's metadata lock at most, in seconds.
 const JOBS_UPGRADE_LOCK_WAIT_SEC: u64 = 30;
 
-/// The query that counts the merged payload and submission token columns of the jobs table, and the
-/// indexes named as the submission token's index.
-const SELECT_JOBS_UPGRADE_STATE_QUERY: &str = formatcp!(
-    "SELECT (SELECT COUNT(*) FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = \
-     DATABASE() AND `TABLE_NAME` = '{JOBS_TABLE_NAME}' AND `COLUMN_NAME` IN ('payload', \
-     'submission_token')), (SELECT COUNT(DISTINCT `INDEX_NAME`) FROM \
-     `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = \
-     '{JOBS_TABLE_NAME}' AND `INDEX_NAME` = 'job_submission_token');"
+/// The statement that adds the merged payload and submission token columns to the jobs table
+/// without rebuilding it, after waiting for the table's metadata lock for
+/// [`JOBS_UPGRADE_LOCK_WAIT_SEC`] seconds at most.
+const ADD_JOBS_COLUMNS_QUERY: &str = formatcp!(
+    "ALTER TABLE `{JOBS_TABLE_NAME}` WAIT {JOBS_UPGRADE_LOCK_WAIT_SEC} ADD COLUMN IF NOT EXISTS \
+     `payload` LONGBLOB NULL DEFAULT NULL, ADD COLUMN IF NOT EXISTS `submission_token` \
+     BINARY({token_len}) NULL DEFAULT NULL, ALGORITHM=INSTANT;",
+    token_len = SubmissionToken::LEN,
+);
+
+/// The statement that adds the submission token's index to the jobs table in place and without
+/// blocking its writers, after waiting for the table's metadata lock for
+/// [`JOBS_UPGRADE_LOCK_WAIT_SEC`] seconds at most.
+const ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY: &str = formatcp!(
+    "ALTER TABLE `{JOBS_TABLE_NAME}` WAIT {JOBS_UPGRADE_LOCK_WAIT_SEC} ADD INDEX IF NOT EXISTS \
+     `job_submission_token` (`submission_token`), ALGORITHM=NOCOPY, LOCK=NONE;"
 );
 
 const _: () = assert!(
     MAX_DEPTH >> DepthColumn::BITS == 0,
     "`MAX_DEPTH` must fit in the `depth` column"
 );
-
-/// Adds the merged payload and submission token columns and the submission token's index to the
-/// jobs table if it lacks them, as it does when an earlier version created it: the columns in one
-/// statement that changes the table's metadata only, and then the index in one statement that
-/// builds it in place. Either statement fails rather than rebuild the table, and waits for the
-/// table's metadata lock for `lock_wait_sec` seconds at most. A table that has the columns and the
-/// index is not altered.
-///
-/// # Errors
-///
-/// ## Forwarded from calls
-///
-/// * [`sqlx::query::QueryAs::fetch_one`]'s errors.
-/// * [`sqlx::RawSql::execute`]'s errors.
-async fn upgrade_jobs_table(pool: &MySqlPool, lock_wait_sec: u64) -> Result<(), DbError> {
-    let (num_columns, num_indexes): (i64, i64) = sqlx::query_as(SELECT_JOBS_UPGRADE_STATE_QUERY)
-        .fetch_one(pool)
-        .await?;
-    if num_columns < 2 {
-        sqlx::raw_sql(&add_jobs_columns_query(lock_wait_sec))
-            .execute(pool)
-            .await?;
-    }
-    if num_indexes == 0 {
-        sqlx::raw_sql(&add_jobs_submission_token_index_query(lock_wait_sec))
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
-}
-
-/// # Returns
-///
-/// The statement that adds the merged payload and submission token columns to the jobs table
-/// without rebuilding it, after waiting for the table's metadata lock for `lock_wait_sec` seconds
-/// at most.
-fn add_jobs_columns_query(lock_wait_sec: u64) -> String {
-    format!(
-        "ALTER TABLE `{JOBS_TABLE_NAME}` WAIT {lock_wait_sec} ADD COLUMN IF NOT EXISTS `payload` \
-         LONGBLOB NULL DEFAULT NULL, ADD COLUMN IF NOT EXISTS `submission_token` \
-         BINARY({token_len}) NULL DEFAULT NULL, ALGORITHM=INSTANT;",
-        token_len = SubmissionToken::LEN,
-    )
-}
-
-/// # Returns
-///
-/// The statement that adds the submission token's index to the jobs table in place and without
-/// blocking its writers, after waiting for the table's metadata lock for `lock_wait_sec` seconds at
-/// most.
-fn add_jobs_submission_token_index_query(lock_wait_sec: u64) -> String {
-    format!(
-        "ALTER TABLE `{JOBS_TABLE_NAME}` WAIT {lock_wait_sec} ADD INDEX IF NOT EXISTS \
-         `job_submission_token` (`submission_token`), ALGORITHM=NOCOPY, LOCK=NONE;"
-    )
-}
 
 #[must_use]
 const fn resource_groups_creation_query() -> &'static str {
@@ -249,6 +201,42 @@ CREATE TABLE IF NOT EXISTS `{JOB_ID_ALLOCATOR_TABLE_NAME}` (
     )
 }
 
+/// Adds the merged payload and submission token columns and the submission token's index to the
+/// jobs table if it lacks them, as it does when an earlier version created it: the columns in one
+/// statement that changes the table's metadata only, and then the index in one statement that
+/// builds it in place. Either statement fails rather than rebuild the table, and waits for the
+/// table's metadata lock for [`JOBS_UPGRADE_LOCK_WAIT_SEC`] seconds at most. A table that has the
+/// columns and the index is not altered.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::QueryAs::fetch_one`]'s errors.
+/// * [`sqlx::RawSql::execute`]'s errors.
+async fn upgrade_jobs_table(pool: &MySqlPool) -> Result<(), DbError> {
+    const SELECT_UPGRADE_STATE_QUERY: &str = formatcp!(
+        "SELECT (SELECT COUNT(*) FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = \
+         DATABASE() AND `TABLE_NAME` = '{JOBS_TABLE_NAME}' AND `COLUMN_NAME` IN ('payload', \
+         'submission_token')), (SELECT COUNT(DISTINCT `INDEX_NAME`) FROM \
+         `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = \
+         '{JOBS_TABLE_NAME}' AND `INDEX_NAME` = 'job_submission_token');"
+    );
+
+    let (num_columns, num_indexes): (i64, i64) = sqlx::query_as(SELECT_UPGRADE_STATE_QUERY)
+        .fetch_one(pool)
+        .await?;
+    if num_columns < 2 {
+        sqlx::raw_sql(ADD_JOBS_COLUMNS_QUERY).execute(pool).await?;
+    }
+    if num_indexes == 0 {
+        sqlx::raw_sql(ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -259,8 +247,8 @@ mod tests {
     use spider_core::job::JobState;
     use sqlx::MySqlPool;
 
-    use super::add_jobs_columns_query;
-    use super::add_jobs_submission_token_index_query;
+    use super::ADD_JOBS_COLUMNS_QUERY;
+    use super::ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY;
     use super::upgrade_jobs_table;
     use crate::DatabaseConfig;
     use crate::db::InternalJobOrchestration;
@@ -296,13 +284,13 @@ CREATE TABLE `resource_groups` (
     #[test]
     fn each_upgrade_statement_names_its_algorithm_and_waits_for_the_metadata_lock() {
         assert_eq!(
-            add_jobs_columns_query(30),
+            ADD_JOBS_COLUMNS_QUERY,
             "ALTER TABLE `jobs` WAIT 30 ADD COLUMN IF NOT EXISTS `payload` LONGBLOB NULL DEFAULT \
              NULL, ADD COLUMN IF NOT EXISTS `submission_token` BINARY(16) NULL DEFAULT NULL, \
              ALGORITHM=INSTANT;"
         );
         assert_eq!(
-            add_jobs_submission_token_index_query(30),
+            ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY,
             "ALTER TABLE `jobs` WAIT 30 ADD INDEX IF NOT EXISTS `job_submission_token` \
              (`submission_token`), ALGORITHM=NOCOPY, LOCK=NONE;"
         );
@@ -354,8 +342,8 @@ CREATE TABLE `resource_groups` (
         assert_eq!(
             alters_since(&proxy, start),
             [
-                add_jobs_columns_query(30),
-                add_jobs_submission_token_index_query(30)
+                ADD_JOBS_COLUMNS_QUERY,
+                ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY
             ]
         );
         assert_upgraded(&raw_pool).await?;
@@ -418,7 +406,7 @@ CREATE TABLE `resource_groups` (
         let proxy = DbProxy::start(&config).await;
         let raw_pool = create_raw_pool(&config).await;
         create_earlier_tables(&raw_pool).await?;
-        sqlx::raw_sql(&add_jobs_columns_query(30))
+        sqlx::raw_sql(ADD_JOBS_COLUMNS_QUERY)
             .execute(&raw_pool)
             .await?;
 
@@ -426,7 +414,7 @@ CREATE TABLE `resource_groups` (
         let storage = MariaDbStorageConnector::connect(&proxy.config(&config)).await?;
         assert_eq!(
             alters_since(&proxy, start),
-            [add_jobs_submission_token_index_query(30)]
+            [ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY]
         );
         assert_upgraded(&raw_pool).await?;
 
@@ -450,7 +438,7 @@ CREATE TABLE `resource_groups` (
             .fetch_one(&mut *reader)
             .await?;
 
-        let result = upgrade_jobs_table(&raw_pool, 1).await;
+        let result = upgrade_jobs_table(&raw_pool).await;
         assert!(
             matches!(
                 &result,
@@ -462,7 +450,7 @@ CREATE TABLE `resource_groups` (
         assert_eq!(num_upgraded_columns(&raw_pool).await?, 0);
 
         reader.rollback().await?;
-        upgrade_jobs_table(&raw_pool, 1).await?;
+        upgrade_jobs_table(&raw_pool).await?;
         assert_upgraded(&raw_pool).await?;
 
         raw_pool.close().await;

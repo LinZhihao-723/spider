@@ -35,7 +35,7 @@ pub enum JobSubmissionError {
         "the compressed task graph of {size} bytes exceeds the limit of {} bytes",
         u32::MAX
     )]
-    CompressedTaskGraphTooLarge { size: usize },
+    CompressedTaskGraphTooLarge { size: u64 },
 }
 
 /// Errors produced while splitting a merged payload into its compressed task graph and job inputs.
@@ -147,7 +147,7 @@ impl ValidatedJobSubmission {
         } = compressed_job_submission;
         let compressed_task_graph_len = u32::try_from(compressed_serialized_task_graph.len())
             .map_err(|_| JobSubmissionError::CompressedTaskGraphTooLarge {
-                size: compressed_serialized_task_graph.len(),
+                size: compressed_serialized_task_graph.len() as u64,
             })?;
         let too_large = || JobSubmissionError::DecompressedTooLarge {
             max_size: max_decompressed_size,

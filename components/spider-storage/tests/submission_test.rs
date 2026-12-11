@@ -51,7 +51,7 @@ async fn a_submitted_job_is_absent_to_client_rpcs_until_its_creation_round_commi
     for (early_publication, first_attempt) in ATTEMPTS {
         let env = start(early_publication).await;
         let is_single_statement = early_publication && first_attempt;
-        let before_insert = env.pause(
+        let creation_pause = env.pause(
             if is_single_statement {
                 HookPoint::CommitterCreateRootAfterEarlyPublication
             } else {
@@ -69,11 +69,11 @@ async fn a_submitted_job_is_absent_to_client_rpcs_until_its_creation_round_commi
             SubmissionToken::generate(),
             first_attempt,
         ));
-        reached(&before_insert, 1).await;
-        let job_id = hooked_job(&before_insert);
+        reached(&creation_pause, 1).await;
+        let job_id = hooked_job(&creation_pause);
         let what = format!(
             "early publication {early_publication}, first attempt {first_attempt}, before the \
-             insert's answer"
+             creation's commit"
         );
         if !is_single_statement {
             assert!(
@@ -97,7 +97,7 @@ async fn a_submitted_job_is_absent_to_client_rpcs_until_its_creation_round_commi
             env.assert_lanes_empty().await;
             None
         };
-        before_insert.release();
+        creation_pause.release();
 
         reached(&after_insert, 1).await;
         let what = format!(
