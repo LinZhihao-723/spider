@@ -8,6 +8,7 @@ mod job_id;
 #[cfg(any(test, feature = "test-hooks"))]
 mod leak_check;
 mod manual_transaction;
+mod merged_payload;
 mod mysql_error;
 mod resource_group;
 mod root_creation;

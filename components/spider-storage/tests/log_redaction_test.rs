@@ -18,6 +18,7 @@ use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::JobStateUpdate;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::RootJobInsertion;
+use spider_storage::db::StartedRootCreation;
 use spider_storage::db::SubmissionLookup;
 use spider_storage::db::TreeTransition;
 use spider_storage::job_submission::ValidatedCompressedJobSubmission;
@@ -163,8 +164,8 @@ async fn create_and_end_a_tree_and_check_its_logs(
     Ok(())
 }
 
-/// Creates the root job of `insertion`: opens its creation transaction, or defers it for a first
-/// attempt, and then finishes it.
+/// Creates the root job of `insertion`: opens its creation transaction and finishes it, or, for a
+/// first attempt, defers its creation and starts it.
 ///
 /// # Errors
 ///
@@ -175,7 +176,7 @@ async fn create_and_end_a_tree_and_check_its_logs(
 /// ## Forwarded from calls
 ///
 /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
-/// * [`InternalJobOrchestration::ensure_root_creation_open`]'s errors.
+/// * [`InternalJobOrchestration::start_root_creation`]'s errors.
 /// * [`InternalJobOrchestration::finish_root_creation`]'s errors.
 async fn create_root(
     storage: &MariaDbStorageConnector,
@@ -190,8 +191,9 @@ async fn create_root(
         };
         pending
     };
-    let open = storage.ensure_root_creation_open(pending).await?;
-    storage.finish_root_creation(open).await?;
+    if let StartedRootCreation::Open(open) = storage.start_root_creation(pending).await? {
+        storage.finish_root_creation(open).await?;
+    }
     Ok(())
 }
 
@@ -234,12 +236,7 @@ fn assert_logged_transport(
 ///
 /// Panics if an event holds SQL text.
 fn assert_no_sql_text(logs: &CapturedLogs) {
-    const TABLE_NAMES: [&str; 4] = [
-        "`jobs`",
-        "`storage_fence`",
-        "`job_submission_tokens`",
-        "`resource_groups`",
-    ];
+    const TABLE_NAMES: [&str; 3] = ["`jobs`", "`storage_fence`", "`resource_groups`"];
 
     for event in logs.events() {
         let text = event.text();

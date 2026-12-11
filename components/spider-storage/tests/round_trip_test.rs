@@ -83,9 +83,6 @@ const RIDING_COMMIT: &str = "; COMMIT";
 /// The start of the SQL text of a submitted root job's insertion.
 const ROOT_JOB_INSERTION_PREFIX: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
 
-/// The start of the SQL text of a submission token's insertion.
-const TOKEN_INSERTION_PREFIX: &str = "INSERT INTO `job_submission_tokens` ";
-
 /// The payload transports that a test runs in, each in a runtime of its own.
 const PAYLOAD_TRANSPORTS: [PayloadTransport; 2] =
     [PayloadTransport::Binary, PayloadTransport::Text];
@@ -569,6 +566,10 @@ async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -
             HookPoint::CommitterCreateRootBeforeInsert,
             HookFilter::default(),
         );
+        let after_insert = env.observe(
+            HookPoint::CommitterCreateRootAfterInsert,
+            HookFilter::default(),
+        );
         wait_until_quiet(proxy).await;
         let start = proxy.next_command_sequence();
         proxy.hold_responses();
@@ -591,37 +592,47 @@ async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -
             num_answered_round_trips,
             "the first attempt should publish its job before any round trip is answered"
         );
-        wait_until_sent(proxy, start).await;
-        let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+        tokio::time::timeout(HOOK_TIMEOUT, async {
+            while creation_commands(proxy, start).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the first attempt's insert should reach the proxy")?;
+        let sent = creation_commands(proxy, start);
         assert!(
-            matches!(open.as_slice(), [command] if !command.is_answered()),
-            "the first attempt should publish with its open sent and unanswered, and nothing else \
-             sent, got {open:?}"
+            matches!(
+                sent.as_slice(),
+                [command] if !command.is_answered()
+                    && matches!(command.kind, CommandKind::StmtPrepare | CommandKind::StmtExecute)
+            ),
+            "the first attempt should publish with its insert, or the insert's prepare, sent and \
+             unanswered, and nothing else sent, got {sent:?}"
         );
-        assert_eq!(
-            open.first().and_then(|command| command.query.as_deref()),
-            Some(fence_only_open(&env).as_str()),
-            "a first attempt's open should carry its `BEGIN` and its fence read only"
-        );
-        assert_eq!(before_insert.hits(), 0);
 
         proxy.release_responses();
-        wait_until_answered(proxy, start).await;
-        assert_eq!(
-            proxy.commands_since_query(ROUND_OPEN_PREFIX).len(),
-            1,
-            "the creation should send nothing after its open while its publication is paused"
-        );
+        tokio::time::timeout(HOOK_TIMEOUT, async {
+            while !creation_commands(proxy, start)
+                .iter()
+                .any(|command| command.kind == CommandKind::StmtExecute && command.is_answered())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the first attempt's insert should be answered while its publication is paused")?;
         assert_eq!(before_insert.hits(), 0);
+        assert_eq!(after_insert.hits(), 0);
         publication_pause.release();
 
         let created = join(submission).await?;
         assert_eq!(created.job_id, job_id);
-        assert_eq!(before_insert.hits(), 1);
-        assert_creation_close(
-            &proxy.commands_since_query(ROUND_OPEN_PREFIX),
-            payload_transport,
-            &format!("{payload_transport}: a first attempt"),
+        assert_eq!(before_insert.hits(), 0);
+        assert_eq!(after_insert.hits(), 1);
+        assert_eq!(
+            callers_round_trips(proxy, start, false),
+            ["<StmtExecute>"],
+            "{payload_transport}: a first attempt's creation should be its one prepared insert"
         );
         env.audit().await;
         env.finish().await;
@@ -649,7 +660,7 @@ async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_an
             .await
             .expect_round_trips(
                 Some(0),
-                1 + num_close_round_trips,
+                1,
                 &what("a first attempt in a known resource group"),
             )?;
         measure_submission(&env, resource_group_id, token, false)
@@ -670,10 +681,10 @@ async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_an
             .context("the repeat should have opened its creation")?;
         assert!(
             repeat_open.starts_with(&format!(
-                "{}; SELECT `token`.`job_id`",
+                "{}; SELECT `id`, `resource_group_id` FROM `jobs` WHERE `submission_token` = X'",
                 fence_only_open(&env)
-            )),
-            "a repeat's open should look its token up, got {repeat_open}"
+            )) && repeat_open.ends_with("' ORDER BY `id` LIMIT 2"),
+            "a repeat's open should look its token up in the jobs, got {repeat_open}"
         );
 
         let other = MariaDbStorageConnector::connect(&env.isolated_test_db.config()).await?;
@@ -699,7 +710,7 @@ async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_an
             .await
             .expect_round_trips(
                 Some(expected_before_publication),
-                expected_before_publication + 1 + num_close_round_trips,
+                expected_before_publication + 1,
                 &what(description),
             )?;
         }
@@ -766,7 +777,7 @@ async fn a_submission_without_early_publication_takes_the_same_round_trips_in_al
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_first_attempt_over_its_text_close_budget_prepares_its_jobs_insert_in_its_place()
+async fn a_first_attempt_is_one_prepared_insert_at_every_size_and_a_repeat_closes_by_its_budget()
 -> anyhow::Result<()> {
     for payload_transport in PAYLOAD_TRANSPORTS {
         let env = start(true, payload_transport).await;
@@ -781,28 +792,58 @@ async fn a_first_attempt_over_its_text_close_budget_prepares_its_jobs_insert_in_
             OVER_BATCH_BUDGET_INPUT_SIZE,
             OVER_CLOSE_BUDGET_INPUT_SIZE,
         ] {
-            let what = format!(
-                "{payload_transport}: a first attempt with {input_size} bytes of incompressible \
-                 input"
-            );
-            let is_batched = payload_transport == PayloadTransport::Text
-                && input_size != OVER_CLOSE_BUDGET_INPUT_SIZE;
-            measure_submission_of(
-                &env,
-                env.submit_compressed_attempt(
-                    env.resource_group_id,
-                    one_task_job_with_input(&incompressible(input_size)),
-                    SubmissionToken::generate(),
-                    true,
-                ),
-            )
-            .await
-            .expect_round_trips(Some(0), if is_batched { 2 } else { 3 }, &what)?;
-            let commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
-            if is_batched {
-                assert_close_batch(&commands, &what);
-            } else {
-                assert_prepared_creation_close(&commands, &what);
+            for first_attempt in [true, false] {
+                let what = format!(
+                    "{payload_transport}: a submission with {input_size} bytes of incompressible \
+                     input, first attempt {first_attempt}"
+                );
+                let start = proxy.next_command_sequence();
+                let is_batched = payload_transport == PayloadTransport::Text
+                    && input_size != OVER_CLOSE_BUDGET_INPUT_SIZE;
+                let (expected_before_publication, expected_total) =
+                    match (first_attempt, is_batched) {
+                        (true, _) => (0, 1),
+                        (false, true) => (1, 2),
+                        (false, false) => (1, 3),
+                    };
+                measure_submission_of(
+                    &env,
+                    env.submit_compressed_attempt(
+                        env.resource_group_id,
+                        one_task_job_with_input(&incompressible(input_size)),
+                        SubmissionToken::generate(),
+                        first_attempt,
+                    ),
+                )
+                .await
+                .expect_round_trips(
+                    Some(expected_before_publication),
+                    expected_total,
+                    &what,
+                )?;
+                let commands = creation_commands(proxy, start);
+                assert!(
+                    commands
+                        .iter()
+                        .filter(|command| command.kind == CommandKind::StmtPrepare)
+                        .count()
+                        <= 1,
+                    "{what} should prepare at most its job's insert"
+                );
+                if first_attempt {
+                    assert_eq!(
+                        callers_round_trips(proxy, start, false),
+                        ["<StmtExecute>"],
+                        "{what}"
+                    );
+                } else if is_batched {
+                    assert_close_batch(&proxy.commands_since_query(ROUND_OPEN_PREFIX), &what);
+                } else {
+                    assert_prepared_creation_close(
+                        &proxy.commands_since_query(ROUND_OPEN_PREFIX),
+                        &what,
+                    );
+                }
             }
         }
         env.finish().await;
@@ -981,8 +1022,8 @@ fn assert_creation_close(commands: &[Command], payload_transport: PayloadTranspo
 }
 
 /// Asserts that `commands`, the commands of the creation transaction of `what` from its open on,
-/// are its open, its job's prepared insert, and one text batch of its submission token's statements
-/// and its `COMMIT`, with at most the job's insert prepared.
+/// are its open, its job's prepared insert and its `COMMIT` alone, with at most the job's insert
+/// prepared.
 ///
 /// # Panics
 ///
@@ -996,13 +1037,12 @@ fn assert_prepared_creation_close(commands: &[Command], what: &str) {
     assert!(
         matches!(
             round_trips.as_slice(),
-            [open, execute, close] if open.starts_with(ROUND_OPEN_PREFIX)
+            [open, execute, commit] if open.starts_with(ROUND_OPEN_PREFIX)
                 && execute == "<StmtExecute>"
-                && close.starts_with(TOKEN_INSERTION_PREFIX)
-                && close.ends_with(RIDING_COMMIT)
+                && commit == "COMMIT"
         ),
-        "{what} should take its open, its job's prepared insert and one text batch of its token's \
-         statements and its `COMMIT`, got {round_trips:?}"
+        "{what} should take its open, its job's prepared insert and its `COMMIT`, got \
+         {round_trips:?}"
     );
     assert!(
         commands
@@ -1018,12 +1058,31 @@ fn assert_prepared_creation_close(commands: &[Command], what: &str) {
 ///
 /// The round trips after its open that a creation within the close budget takes on a warm
 /// connection in `payload_transport`: its close batch in text transport, and its job's prepared
-/// insert and its token's batch in binary transport.
+/// insert and its `COMMIT` in binary transport.
 const fn creation_close_round_trips(payload_transport: PayloadTransport) -> usize {
     match payload_transport {
         PayloadTransport::Binary => 2,
         PayloadTransport::Text => 1,
     }
+}
+
+/// # Returns
+///
+/// The commands that [`num_callers_round_trips`] counts, and the statements' prepares, from the
+/// command of sequence `start` on, on every connection of `proxy`, in the order the proxy read
+/// them.
+fn creation_commands(proxy: &DbProxy, start: u64) -> Vec<Command> {
+    let mut commands: Vec<Command> = proxy
+        .connections()
+        .iter()
+        .flat_map(|connection| connection.commands.clone())
+        .filter(|command| {
+            is_callers_round_trip(command, start, false)
+                || (command.sequence >= start && command.kind == CommandKind::StmtPrepare)
+        })
+        .collect();
+    commands.sort_by_key(|command| command.sequence);
+    commands
 }
 
 /// # Returns
@@ -1037,8 +1096,8 @@ fn describe_command(command: &Command) -> String {
 }
 
 /// Asserts that `commands`, the commands of the creation transaction of `what` from its open on,
-/// are its open and one text batch of its job's insert, its submission token's statements and its
-/// `COMMIT`, without a prepared statement.
+/// are its open and one text batch of its job's insert and its `COMMIT`, without a prepared
+/// statement.
 ///
 /// # Panics
 ///
@@ -1054,10 +1113,10 @@ fn assert_close_batch(commands: &[Command], what: &str) {
             queries.as_slice(),
             [open, close] if open.starts_with(ROUND_OPEN_PREFIX)
                 && close.starts_with(ROOT_JOB_INSERTION_PREFIX)
-                && close.contains("; INSERT INTO `job_submission_tokens` ")
+                && close.matches("; ").count() == 1
                 && close.ends_with(RIDING_COMMIT)
         ),
-        "{what} should take its open and one text batch of its inserts and its `COMMIT`, got \
+        "{what} should take its open and one text batch of its insert and its `COMMIT`, got \
          {queries:?}"
     );
     assert!(

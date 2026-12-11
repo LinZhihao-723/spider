@@ -24,9 +24,10 @@ use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
 use spider_storage::test_hooks::TestHooks;
 
+use crate::db_proxy::CommandKind;
+use crate::db_proxy::CutPoint;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
-use crate::runtime_infra::ROUND_OPEN_PREFIX;
 use crate::runtime_infra::TestEnv;
 use crate::runtime_infra::TestRuntimeConfig;
 use crate::runtime_infra::join;
@@ -39,14 +40,23 @@ const UNANSWERED_WAIT: Duration = Duration::from_millis(200);
 /// Each combination of early publication and a first attempt, in that order.
 const ATTEMPTS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
 
+/// Each combination of early publication and a first attempt whose creation opens a transaction, in
+/// that order: all but a first attempt with early publication.
+const OPENED_ATTEMPTS: [(bool, bool); 3] = [(false, false), (false, true), (true, false)];
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
 async fn a_submitted_job_is_absent_to_client_rpcs_until_its_creation_round_commits_it()
 -> anyhow::Result<()> {
     for (early_publication, first_attempt) in ATTEMPTS {
         let env = start(early_publication).await;
+        let is_single_statement = early_publication && first_attempt;
         let before_insert = env.pause(
-            HookPoint::CommitterCreateRootBeforeInsert,
+            if is_single_statement {
+                HookPoint::CommitterCreateRootAfterEarlyPublication
+            } else {
+                HookPoint::CommitterCreateRootBeforeInsert
+            },
             HookFilter::default(),
         );
         let after_insert = env.pause(
@@ -63,12 +73,14 @@ async fn a_submitted_job_is_absent_to_client_rpcs_until_its_creation_round_commi
         let job_id = hooked_job(&before_insert);
         let what = format!(
             "early publication {early_publication}, first attempt {first_attempt}, before the \
-             insert"
+             insert's answer"
         );
-        assert!(
-            !env.has_row(job_id).await,
-            "{what}: the job should have no row"
-        );
+        if !is_single_statement {
+            assert!(
+                !env.has_row(job_id).await,
+                "{what}: the job should have no row"
+            );
+        }
         env.assert_absent_to_client_rpcs(&[job_id], &what).await;
         let task_success = if early_publication {
             env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
@@ -254,29 +266,20 @@ async fn a_crash_after_a_creation_commits_recovers_the_job_for_a_repeat_of_its_t
 #[ignore = "requires MariaDB"]
 async fn a_crash_before_a_creation_commits_leaves_no_row_and_a_repeat_creates_the_job_once()
 -> anyhow::Result<()> {
-    for (first_attempt, crash_point, holds_responses) in [
-        (false, HookPoint::CommitterCreateRootBeforeInsert, false),
-        (true, HookPoint::CommitterCreateRootBeforeInsert, false),
-        (
-            true,
-            HookPoint::CommitterCreateRootAfterEarlyPublication,
-            false,
-        ),
-        (
-            true,
-            HookPoint::CommitterCreateRootAfterEarlyPublication,
-            true,
-        ),
+    for (first_attempt, crash_point) in [
+        (false, HookPoint::CommitterCreateRootBeforeInsert),
+        (true, HookPoint::CommitterCreateRootAfterEarlyPublication),
     ] {
-        crash_before_a_creation_commits(first_attempt, crash_point, holds_responses).await?;
+        crash_before_a_creation_commits(first_attempt, crash_point).await?;
     }
     Ok(())
 }
 
 /// Crashes a submission at `crash_point`, a point of its creation round before its commit, then
 /// checks that its job has no row after a restart and that a repeat creates the job once. The
-/// submission is a first attempt if `first_attempt`, and the database's responses are held while
-/// the creation round runs if `holds_responses`.
+/// submission is a first attempt if `first_attempt`, whose insert the database never receives: the
+/// crash may come before the insert is sent, and the connection that sends it is cut before the
+/// insert reaches the database.
 ///
 /// # Errors
 ///
@@ -286,13 +289,12 @@ async fn a_crash_before_a_creation_commits_leaves_no_row_and_a_repeat_creates_th
 async fn crash_before_a_creation_commits(
     first_attempt: bool,
     crash_point: HookPoint,
-    holds_responses: bool,
 ) -> anyhow::Result<()> {
     let env = TestEnv::start_with_config(TestRuntimeConfig {
         job_creation: JobCreationConfig {
             early_publication: true,
         },
-        routes_db_through_proxy: holds_responses,
+        routes_db_through_proxy: first_attempt,
         ..TestRuntimeConfig::default()
     })
     .await;
@@ -304,7 +306,7 @@ async fn crash_before_a_creation_commits(
     );
     let start = env.db_proxy.as_ref().map(|proxy| {
         let start = proxy.next_command_sequence();
-        proxy.hold_responses();
+        proxy.cut_connection_at_command(CommandKind::StmtExecute, CutPoint::BeforeForwarding);
         start
     });
 
@@ -312,14 +314,20 @@ async fn crash_before_a_creation_commits(
         .submit_attempt(env.resource_group_id, token, first_attempt)
         .await;
     if let (Some(proxy), Some(start)) = (env.db_proxy.as_ref(), start) {
-        let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+        let executions: Vec<_> = proxy
+            .connections()
+            .into_iter()
+            .flat_map(|connection| connection.commands)
+            .filter(|command| command.sequence >= start && command.kind == CommandKind::StmtExecute)
+            .collect();
         assert!(
-            open.iter()
-                .all(|command| command.sequence < start || !command.is_answered()),
-            "the creation should crash before its open is answered, got {open:?}"
+            matches!(executions.as_slice(), [] | [_])
+                && executions.iter().all(|insert| !insert.is_answered()),
+            "the first attempt's insert should be cut before the database receives it, or never \
+             sent, got {executions:?}"
         );
         assert_eq!(before_insert.hits(), 0);
-        proxy.release_responses();
+        proxy.disarm_cuts();
     }
     assert_poisoned(&result);
     assert!(env.is_fatal());
@@ -459,7 +467,7 @@ async fn a_submission_to_a_fenced_off_process_fails_fenced_and_creates_nothing()
 #[ignore = "requires MariaDB"]
 async fn a_newer_process_kills_the_creation_of_a_submission_paused_before_its_insert()
 -> anyhow::Result<()> {
-    for (early_publication, first_attempt) in ATTEMPTS {
+    for (early_publication, first_attempt) in OPENED_ATTEMPTS {
         let env = start(early_publication).await;
         let token = SubmissionToken::generate();
         let before_insert = env.pause(

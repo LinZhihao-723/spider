@@ -19,6 +19,7 @@ use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::JobStateUpdate;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::RootJobInsertion;
+use spider_storage::db::StartedRootCreation;
 use spider_storage::db::SubmissionLookup;
 use spider_storage::db::TreeTransition;
 use sqlx::MySqlPool;
@@ -178,9 +179,8 @@ impl Fixture {
             .await
     }
 
-    /// Creates the root job `job_id` with `token` in the fixture's resource group, as a first
-    /// attempt if `first_attempt`: opens its creation transaction, unless the creation is a
-    /// deferred first attempt, and finishes it.
+    /// Creates the root job `job_id` with `token` in the fixture's resource group, a repeated
+    /// submission: opens its creation transaction and finishes it.
     ///
     /// # Returns
     ///
@@ -190,17 +190,17 @@ impl Fixture {
     ///
     /// ## Returned directly
     ///
-    /// * [`anyhow::Error`] if the creation of a repeat finds a job for `token`.
+    /// * [`anyhow::Error`] if the creation finds a job for `token`, or does not leave its
+    ///   transaction open.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
-    /// * [`InternalJobOrchestration::ensure_root_creation_open`]'s errors.
+    /// * [`InternalJobOrchestration::start_root_creation`]'s errors.
     async fn create_root_job(
         &self,
         job_id: JobId,
         token: SubmissionToken,
-        first_attempt: bool,
     ) -> anyhow::Result<Result<(), DbError>> {
         let (_, _, submission) = submission_with_input(b"root").into_parts();
         let insertion = RootJobInsertion {
@@ -208,63 +208,33 @@ impl Fixture {
             resource_group_id: self.resource_group_id,
             compressed_job_submission: submission,
             submission_token: token,
-            first_attempt,
+            first_attempt: false,
         };
-        let pending = if first_attempt {
-            self.storage.defer_root_creation(insertion)
-        } else {
-            let SubmissionLookup::Unsubmitted(pending) =
-                self.storage.open_root_creation(insertion).await?
-            else {
-                anyhow::bail!("a new token should find no job");
-            };
-            pending
+        let SubmissionLookup::Unsubmitted(pending) =
+            self.storage.open_root_creation(insertion).await?
+        else {
+            anyhow::bail!("a new token should find no job");
         };
-        let open = self.storage.ensure_root_creation_open(pending).await?;
+        let StartedRootCreation::Open(open) = self.storage.start_root_creation(pending).await?
+        else {
+            anyhow::bail!("an opened creation should stay open");
+        };
         Ok(self.storage.finish_root_creation(open).await)
-    }
-
-    /// Inserts a row of `token` for `job_id`, which has no job row, directly, so that a lookup of
-    /// `token` joined with its job finds nothing.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`sqlx::Pool::acquire`]'s errors.
-    /// * [`sqlx::query::Query::execute`]'s errors.
-    /// * [`sqlx::pool::PoolConnection::close`]'s errors.
-    async fn insert_dangling_token_row(
-        &self,
-        token: SubmissionToken,
-        job_id: JobId,
-    ) -> anyhow::Result<()> {
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("SET SESSION foreign_key_checks = 0;")
-            .execute(&mut *connection)
-            .await?;
-        sqlx::query("INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (?, ?);")
-            .bind(token.as_bytes().as_slice())
-            .bind(job_id)
-            .execute(&mut *connection)
-            .await?;
-        connection.close().await?;
-        Ok(())
     }
 
     /// # Returns
     ///
-    /// The job of `token`'s row, or `None` if it has none, on success.
+    /// The jobs whose rows carry `token`, in ID order, on success.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::query::QueryScalar::fetch_optional`]'s errors.
-    async fn token_job(&self, token: SubmissionToken) -> Result<Option<JobId>, sqlx::Error> {
-        sqlx::query_scalar("SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ?;")
+    /// * [`sqlx::query::QueryScalar::fetch_all`]'s errors.
+    async fn token_jobs(&self, token: SubmissionToken) -> Result<Vec<JobId>, sqlx::Error> {
+        sqlx::query_scalar("SELECT `id` FROM `jobs` WHERE `submission_token` = ? ORDER BY `id`;")
             .bind(token.as_bytes().as_slice())
-            .fetch_optional(&self.pool)
+            .fetch_all(&self.pool)
             .await
     }
 
@@ -572,68 +542,36 @@ async fn a_round_with_an_error_message_batches_the_updates_around_its_prepared_u
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_creations_colliding_job_row_or_token_fails_at_its_own_insert_and_commits_nothing()
+async fn a_creations_colliding_job_row_fails_at_its_insert_in_the_close_batch_and_commits_nothing()
 -> anyhow::Result<()> {
     let fixture = Fixture::create(4).await?;
     let existing_id = fixture.running_job().await?;
+    let token = SubmissionToken::generate();
 
-    for (job_collides, token_collides, first_attempt, expected) in [
-        (true, false, false, "the submitted job's row"),
-        (true, false, true, "the submitted job's row"),
-        (false, true, false, "the submitted job's submission token"),
-        (true, true, false, "the submitted job's row"),
-    ] {
-        let what = format!(
-            "job collides {job_collides}, token collides {token_collides}, first attempt \
-             {first_attempt}"
-        );
-        let job_id = if job_collides {
-            existing_id
-        } else {
-            fixture.reserve_job_id().await?
-        };
-        let token = SubmissionToken::generate();
-        let dangling_id = fixture.reserve_job_id().await?;
-        if token_collides {
-            fixture
-                .insert_dangling_token_row(token, dangling_id)
-                .await?;
-        }
-        let result = fixture
-            .create_root_job(job_id, token, first_attempt)
-            .await?;
+    let result = fixture.create_root_job(existing_id, token).await?;
 
-        assert!(
-            matches!(
-                &result,
-                Err(DbError::CorruptedDbState(message))
-                    if message.starts_with(&format!("inserting {expected} broke a key"))
-            ),
-            "{what}: the creation should fail at {expected}, got {result:?}"
-        );
-        let round_trips = fixture.last_transaction_round_trips();
-        assert!(
-            matches!(
-                round_trips.as_slice(),
-                [_, close] if close.starts_with(ROOT_JOB_INSERTION_PREFIX)
-                    && close.ends_with("; COMMIT")
-            ),
-            "{what}: the creation should send its inserts and its commit in one batch, got \
-             {round_trips:?}"
-        );
-        let expected_state = if job_collides {
-            Some(JobState::Running)
-        } else {
-            None
-        };
-        assert_eq!(fixture.row_state(job_id).await?, expected_state, "{what}");
-        let expected_token_job = token_collides.then_some(dangling_id);
-        assert_eq!(
-            fixture.token_job(token).await?,
-            expected_token_job,
-            "{what}"
-        );
-    }
+    assert!(
+        matches!(
+            &result,
+            Err(DbError::CorruptedDbState(message))
+                if message.starts_with("inserting the submitted job's row broke a key")
+        ),
+        "the creation should fail at the submitted job's row, got {result:?}"
+    );
+    let round_trips = fixture.last_transaction_round_trips();
+    assert!(
+        matches!(
+            round_trips.as_slice(),
+            [_, close] if close.starts_with(ROOT_JOB_INSERTION_PREFIX)
+                && close.ends_with("; COMMIT")
+        ),
+        "the creation should send its insert and its commit in one batch, got {round_trips:?}"
+    );
+    assert_eq!(
+        fixture.row_state(existing_id).await?,
+        Some(JobState::Running)
+    );
+    assert_eq!(fixture.token_jobs(token).await?, Vec::new());
     fixture.finish().await;
     Ok(())
 }
@@ -643,30 +581,23 @@ async fn a_creations_colliding_job_row_or_token_fails_at_its_own_insert_and_comm
 async fn a_connection_cut_at_a_creations_close_batch_is_an_sql_error_and_commits_nothing()
 -> anyhow::Result<()> {
     let fixture = Fixture::create(4).await?;
-    for first_attempt in [false, true] {
-        let job_id = fixture.reserve_job_id().await?;
-        let token = SubmissionToken::generate();
-        fixture
-            .proxy
-            .cut_connection_at_query(ROOT_JOB_INSERTION_PREFIX);
+    let job_id = fixture.reserve_job_id().await?;
+    let token = SubmissionToken::generate();
+    fixture
+        .proxy
+        .cut_connection_at_query(ROOT_JOB_INSERTION_PREFIX);
 
-        let result = fixture
-            .create_root_job(job_id, token, first_attempt)
-            .await?;
+    let result = fixture.create_root_job(job_id, token).await?;
 
-        assert!(
-            matches!(&result, Err(DbError::Sql(_))),
-            "first attempt {first_attempt}: a connection cut at the close batch should be an SQL \
-             error, got {result:?}"
-        );
-        assert_eq!(fixture.row_state(job_id).await?, None);
-        assert_eq!(fixture.token_job(token).await?, None);
-        fixture
-            .create_root_job(job_id, token, first_attempt)
-            .await??;
-        assert_eq!(fixture.row_state(job_id).await?, Some(JobState::Running));
-        assert_eq!(fixture.token_job(token).await?, Some(job_id));
-    }
+    assert!(
+        matches!(&result, Err(DbError::Sql(_))),
+        "a connection cut at the close batch should be an SQL error, got {result:?}"
+    );
+    assert_eq!(fixture.row_state(job_id).await?, None);
+    assert_eq!(fixture.token_jobs(token).await?, Vec::new());
+    fixture.create_root_job(job_id, token).await??;
+    assert_eq!(fixture.row_state(job_id).await?, Some(JobState::Running));
+    assert_eq!(fixture.token_jobs(token).await?, [job_id]);
     fixture.finish().await;
     Ok(())
 }

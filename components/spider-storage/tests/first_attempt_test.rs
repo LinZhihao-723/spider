@@ -1,5 +1,6 @@
-//! How a first attempt of a job submission, which doesn't look its token up and whose creation
-//! transaction opens while its job is published, creates its job on `MariaDB`.
+//! How a first attempt of a job submission, which doesn't look its token up and whose job is
+//! inserted in one fenced autocommit statement while the job is published, creates its job on
+//! `MariaDB`.
 
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
 
 use crate::db_proxy::CommandKind;
+use crate::db_proxy::CutPoint;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
 use crate::runtime_infra::ROUND_OPEN_PREFIX;
@@ -26,6 +28,7 @@ use crate::runtime_infra::TestEnv;
 use crate::runtime_infra::TestRuntimeConfig;
 use crate::runtime_infra::join;
 use crate::runtime_infra::reached;
+use crate::runtime_infra::value;
 
 /// How long a test lets a submission run that it expects to stay unanswered.
 const UNANSWERED_WAIT: Duration = Duration::from_millis(200);
@@ -36,13 +39,13 @@ async fn concurrent_submissions_of_a_token_create_one_job_with_its_first_attempt
 -> anyhow::Result<()> {
     let env = start(false).await;
     let token = SubmissionToken::generate();
-    let before_insert = env.pause(
-        HookPoint::CommitterCreateRootBeforeInsert,
+    let after_insert = env.pause(
+        HookPoint::CommitterCreateRootAfterInsert,
         HookFilter::default(),
     );
 
     let first = tokio::spawn(env.submit_attempt(env.resource_group_id, token, true));
-    reached(&before_insert, 1).await;
+    reached(&after_insert, 1).await;
     let another_first_attempt =
         tokio::spawn(env.submit_attempt(env.resource_group_id, token, true));
     let repeat = tokio::spawn(env.submit(env.resource_group_id, token));
@@ -51,7 +54,7 @@ async fn concurrent_submissions_of_a_token_create_one_job_with_its_first_attempt
         !another_first_attempt.is_finished() && !repeat.is_finished(),
         "a concurrent submission of the token should wait for the first attempt's creation"
     );
-    before_insert.release();
+    after_insert.release();
 
     let created = join(first).await?;
     assert_eq!(created.state, JobState::Running);
@@ -67,7 +70,7 @@ async fn concurrent_submissions_of_a_token_create_one_job_with_its_first_attempt
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
-async fn a_first_attempt_of_a_committed_token_creates_another_job_without_a_token_row()
+async fn a_first_attempt_of_a_committed_token_creates_another_job_that_no_repeat_is_answered_with()
 -> anyhow::Result<()> {
     let env = start(false).await;
     let token = SubmissionToken::generate();
@@ -82,7 +85,10 @@ async fn a_first_attempt_of_a_committed_token_creates_another_job_without_a_toke
     assert_ne!(second.job_id, first.job_id);
     assert!(env.has_row(second.job_id).await);
     assert!(!env.is_fatal(), "a duplicate token should not be fatal");
-    assert_eq!(env.submission_token_rows(token).await, [first.job_id]);
+    assert_eq!(
+        env.submission_token_rows(token).await,
+        [first.job_id, second.job_id]
+    );
     assert_eq!(env.submit(env.resource_group_id, token).await?, first);
 
     let env = env.restart().await;
@@ -92,7 +98,10 @@ async fn a_first_attempt_of_a_committed_token_creates_another_job_without_a_toke
     assert_eq!(third.state, JobState::Running);
     assert!(![first.job_id, second.job_id].contains(&third.job_id));
     assert_eq!(env.num_job_rows().await, 3);
-    assert_eq!(env.submission_token_rows(token).await, [first.job_id]);
+    assert_eq!(
+        env.submission_token_rows(token).await,
+        [first.job_id, second.job_id, third.job_id]
+    );
     assert_eq!(
         env.submit(env.resource_group_id, token).await?.job_id,
         first.job_id,
@@ -157,6 +166,7 @@ async fn a_fenced_off_first_attempt_publishes_its_job_writes_nothing_and_shuts_d
     let newer = env.start_newer_process().await;
     let token = SubmissionToken::generate();
     let publication = observe_publication(&env);
+    let start = proxy.next_command_sequence();
 
     let result = env.submit_attempt(env.resource_group_id, token, true).await;
     assert_poisoned(&result);
@@ -164,19 +174,26 @@ async fn a_fenced_off_first_attempt_publishes_its_job_writes_nothing_and_shuts_d
     let job_id = hooked_job(&publication);
     env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
         .await;
-    let creation_commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+    let creation_commands: Vec<_> = proxy
+        .connections()
+        .into_iter()
+        .flat_map(|connection| connection.commands)
+        .filter(|command| {
+            command.sequence >= start
+                && command.is_round_trip()
+                && command.kind != CommandKind::StmtPrepare
+        })
+        .collect();
     assert!(
-        creation_commands
-            .first()
-            .is_some_and(super::db_proxy::Command::is_answered),
-        "the fenced-off creation should have opened its transaction, got {creation_commands:?}"
-    );
-    assert!(
-        creation_commands[1..]
-            .iter()
-            .all(|command| command.kind == CommandKind::Quit),
-        "the fenced-off creation should send nothing after its open but its connection's close, \
-         got {creation_commands:?}"
+        matches!(
+            creation_commands.as_slice(),
+            [insert, probe]
+                if insert.kind == CommandKind::StmtExecute
+                    && probe.kind == CommandKind::StmtExecute
+                    && probe.is_answered()
+        ),
+        "the fenced-off creation should send its insert and the fence's probe only, got \
+         {creation_commands:?}"
     );
     assert_eq!(env.num_job_rows().await, 0);
     assert_eq!(env.submission_token_rows(token).await, Vec::new());
@@ -208,7 +225,7 @@ async fn a_fenced_off_first_attempt_publishes_its_job_writes_nothing_and_shuts_d
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_broken_connection_at_the_creation_open_is_fatal_only_after_the_jobs_publication()
+async fn a_broken_connection_at_a_creations_first_command_is_fatal_only_after_its_publication()
 -> anyhow::Result<()> {
     for first_attempt in [true, false] {
         let env = start(true).await;
@@ -222,7 +239,11 @@ async fn a_broken_connection_at_the_creation_open_is_fatal_only_after_the_jobs_p
             HookPoint::JobIdAllocatorBeforeReserve,
             HookFilter::default(),
         );
-        proxy.cut_connection_at_query(ROUND_OPEN_PREFIX);
+        if first_attempt {
+            proxy.cut_connection_at_command(CommandKind::StmtExecute, CutPoint::BeforeForwarding);
+        } else {
+            proxy.cut_connection_at_query(ROUND_OPEN_PREFIX);
+        }
 
         let result = env
             .submit_attempt(env.resource_group_id, token, first_attempt)
@@ -231,7 +252,7 @@ async fn a_broken_connection_at_the_creation_open_is_fatal_only_after_the_jobs_p
         assert_eq!(
             reservation_hook.hits(),
             0,
-            "{what}: no reservation should share the cut open's text"
+            "{what}: no reservation should share the cut command"
         );
         let env = if first_attempt {
             assert_poisoned(&result);
@@ -263,6 +284,50 @@ async fn a_broken_connection_at_the_creation_open_is_fatal_only_after_the_jobs_p
         env.audit().await;
         env.finish().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_whose_insert_answer_is_lost_is_recovered_once_and_answers_its_repeat()
+-> anyhow::Result<()> {
+    let env = start(true).await;
+    let proxy = env
+        .db_proxy
+        .as_ref()
+        .context("the env should have a proxy")?;
+    let token = SubmissionToken::generate();
+    let publication = observe_publication(&env);
+    proxy.cut_connection_at_command(CommandKind::StmtExecute, CutPoint::AfterTheServersAnswer);
+
+    let result = env.submit_attempt(env.resource_group_id, token, true).await;
+    assert_poisoned(&result);
+    assert!(env.is_fatal());
+    let job_id = hooked_job(&publication);
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+        .await;
+    assert_eq!(env.row_state(job_id).await, JobState::Running);
+    assert_eq!(env.submission_token_rows(token).await, [job_id]);
+
+    let env = env.restart().await;
+    env.assert_job_state(job_id, JobState::Running).await;
+    assert_eq!(
+        env.submit(env.resource_group_id, token).await?,
+        SubmittedJob {
+            job_id,
+            state: JobState::Running
+        }
+    );
+    assert_eq!(env.num_job_rows().await, 1);
+    assert_eq!(env.submission_token_rows(token).await, [job_id]);
+    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+        .await;
+    assert_eq!(
+        env.run_task(job_id, 0, &value(0x10, 0)).await,
+        JobState::Succeeded
+    );
+    env.audit().await;
+    env.finish().await;
     Ok(())
 }
 

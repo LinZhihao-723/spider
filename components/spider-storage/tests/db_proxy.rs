@@ -1,13 +1,14 @@
 //! A TCP proxy between a test's database pool and `MariaDB` that records each client's commands.
 //!
 //! The proxy also records when each command was sent and answered, and can delay the packets of
-//! either direction, hold the server's responses and cut a connection at a chosen query. Spider's
-//! database connections are plaintext, so the proxy reads the protocol's packets: a command is a
-//! client packet of sequence ID 0, and the server's answer to a command starts with a packet of
-//! sequence ID 1.
+//! either direction, hold the server's responses and cut a connection at a chosen query or command.
+//! Spider's database connections are plaintext, so the proxy reads the protocol's packets: a
+//! command is a client packet of sequence ID 0, and the server's answer to a command starts with a
+//! packet of sequence ID 1.
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,8 +19,8 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
@@ -60,6 +61,7 @@ impl DbProxy {
             next_command_sequence: AtomicU64::new(0),
             responses_held: watch::Sender::new(false),
             cut_query_prefix: Mutex::default(),
+            cut_command: Mutex::default(),
             delays: Mutex::default(),
         });
         let accept_task = tokio::spawn(accept_connections(listener, Arc::clone(&shared)));
@@ -229,6 +231,39 @@ impl DbProxy {
             Some(prefix.to_owned());
     }
 
+    /// Makes the proxy cut the next connection on which a client sends a command of `kind`, as a
+    /// network failure would, at `point`. Later connections and commands are proxied as before.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the cut's command is poisoned.
+    pub fn cut_connection_at_command(&self, kind: CommandKind, point: CutPoint) {
+        *self
+            .shared
+            .cut_command
+            .lock()
+            .expect("the proxy's cut command should not be poisoned") = Some((kind, point));
+    }
+
+    /// Disarms the query cut and the command cut that the test armed and that no connection has met
+    /// yet.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of a cut is poisoned.
+    pub fn disarm_cuts(&self) {
+        *self
+            .shared
+            .cut_query_prefix
+            .lock()
+            .expect("the proxy's cut query prefix should not be poisoned") = None;
+        *self
+            .shared
+            .cut_command
+            .lock()
+            .expect("the proxy's cut command should not be poisoned") = None;
+    }
+
     /// Delays every packet that the proxy reads from now on, by `request` from a client and by
     /// `response` from the server.
     ///
@@ -363,6 +398,18 @@ impl Command {
     }
 }
 
+/// Where the proxy cuts a connection at a command (see [`DbProxy::cut_connection_at_command`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutPoint {
+    /// The proxy records the command, doesn't pass it on, and closes both sides of the connection.
+    BeforeForwarding,
+
+    /// The proxy passes the command on, and once the server's answer arrives, drops it and closes
+    /// both sides of the connection: the server has executed the command, and the client never
+    /// learns its outcome.
+    AfterTheServersAnswer,
+}
+
 /// The kind of a client command, by its first byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandKind {
@@ -411,6 +458,7 @@ struct Shared {
     next_command_sequence: AtomicU64,
     responses_held: watch::Sender<bool>,
     cut_query_prefix: Mutex<Option<String>>,
+    cut_command: Mutex<Option<(CommandKind, CutPoint)>>,
     delays: Mutex<Delays>,
 }
 
@@ -454,6 +502,30 @@ impl Shared {
         true
     }
 
+    /// Takes the command cut that the test armed, if it is armed for `kind`.
+    ///
+    /// # Returns
+    ///
+    /// Where the proxy cuts the connection at a command of `kind`, or `None` if it doesn't.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the cut's command is poisoned.
+    fn take_command_cut(&self, kind: CommandKind) -> Option<CutPoint> {
+        let mut cut_command = self
+            .cut_command
+            .lock()
+            .expect("the proxy's cut command should not be poisoned");
+        let point = cut_command
+            .filter(|(cut_kind, _)| *cut_kind == kind)
+            .map(|(_, point)| point);
+        if point.is_some() {
+            *cut_command = None;
+        }
+        drop(cut_command);
+        point
+    }
+
     /// # Returns
     ///
     /// When a packet read now leaves the proxy: now plus the delay of its direction.
@@ -492,6 +564,16 @@ enum Direction {
 struct DelayedPacket {
     deadline: Instant,
     packet: Vec<u8>,
+}
+
+/// How a connection's pumps ask for the connection's cut.
+struct RequestCut {
+    /// Cuts the connection when notified.
+    cut: Arc<Notify>,
+
+    /// Whether the connection is cut when the server's next packet arrives, which the packet
+    /// doesn't pass.
+    cuts_at_the_next_answer: Arc<AtomicBool>,
 }
 
 /// Accepts client connections and proxies each of them, until the task is aborted, which closes
@@ -534,12 +616,16 @@ async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
     let (server_reader, server_writer) = server.into_split();
     let (request_sender, request_receiver) = mpsc::unbounded_channel();
     let (response_sender, response_receiver) = mpsc::unbounded_channel();
-    let (cut_sender, cut_receiver) = oneshot::channel();
+    let cut = Arc::new(Notify::new());
+    let cuts_at_the_next_answer = Arc::new(AtomicBool::new(false));
     let mut pumps = JoinSet::new();
     pumps.spawn(read_requests(
         client_reader,
         request_sender,
-        cut_sender,
+        RequestCut {
+            cut: Arc::clone(&cut),
+            cuts_at_the_next_answer: Arc::clone(&cuts_at_the_next_answer),
+        },
         Arc::clone(&shared),
         index,
     ));
@@ -547,6 +633,10 @@ async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
     pumps.spawn(read_responses(
         server_reader,
         response_sender,
+        RequestCut {
+            cut: Arc::clone(&cut),
+            cuts_at_the_next_answer,
+        },
         Arc::clone(&shared),
     ));
     pumps.spawn(write_packets(
@@ -556,17 +646,18 @@ async fn proxy_connection(client: TcpStream, shared: Arc<Shared>) {
     ));
     tokio::select! {
         () = async { while pumps.join_next().await.is_some() {} } => {}
-        Ok(()) = cut_receiver => {}
+        () = cut.notified() => {}
     }
 }
 
 /// Reads the client's packets, records its commands, and passes the packets on. Stops at the query
-/// that the test cuts the connection at, without passing it on, and asks `cut` to cut the
-/// connection.
+/// or the command that the test cuts the connection at before forwarding, without passing it on,
+/// and asks `cut` to cut the connection; passes a command that the test cuts the connection after
+/// on, and arms `cut` to cut the connection at the server's answer.
 async fn read_requests(
     mut client_reader: OwnedReadHalf,
     sender: mpsc::UnboundedSender<DelayedPacket>,
-    cut: oneshot::Sender<()>,
+    cut: RequestCut,
     shared: Arc<Shared>,
     index: usize,
 ) {
@@ -587,7 +678,11 @@ async fn read_requests(
             let kind = CommandKind::from_byte(command_byte);
             let query = (kind == CommandKind::Query)
                 .then(|| String::from_utf8_lossy(packet.get(5..).unwrap_or_default()).into_owned());
-            let is_cut = query.as_deref().is_some_and(|query| shared.take_cut(query));
+            let cut_point = if query.as_deref().is_some_and(|query| shared.take_cut(query)) {
+                Some(CutPoint::BeforeForwarding)
+            } else {
+                shared.take_command_cut(kind)
+            };
             let sequence = shared.next_command_sequence.fetch_add(1, Ordering::Relaxed);
             shared.update_record(index, |record| {
                 record.commands.push(Command {
@@ -598,9 +693,15 @@ async fn read_requests(
                     answered_at: None,
                 });
             });
-            if is_cut {
-                let _ = cut.send(());
-                return;
+            match cut_point {
+                Some(CutPoint::BeforeForwarding) => {
+                    cut.cut.notify_one();
+                    return;
+                }
+                Some(CutPoint::AfterTheServersAnswer) => {
+                    cut.cuts_at_the_next_answer.store(true, Ordering::SeqCst);
+                }
+                None => {}
             }
         }
         let deadline = shared.deadline(Direction::Request);
@@ -611,13 +712,19 @@ async fn read_requests(
     shared.update_record(index, |record| record.is_closed_by_client = true);
 }
 
-/// Reads the server's packets and passes them on.
+/// Reads the server's packets and passes them on, until `cut` is armed to cut the connection at the
+/// server's next packet: then drops that packet and asks `cut` to cut the connection.
 async fn read_responses(
     mut server_reader: OwnedReadHalf,
     sender: mpsc::UnboundedSender<DelayedPacket>,
+    cut: RequestCut,
     shared: Arc<Shared>,
 ) {
     while let Some(packet) = read_packet(&mut server_reader).await {
+        if cut.cuts_at_the_next_answer.load(Ordering::SeqCst) {
+            cut.cut.notify_one();
+            return;
+        }
         let deadline = shared.deadline(Direction::Response);
         if sender.send(DelayedPacket { deadline, packet }).is_err() {
             break;

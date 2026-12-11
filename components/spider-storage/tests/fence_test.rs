@@ -305,6 +305,184 @@ async fn a_register_that_passed_the_fence_holds_it_until_it_commits() -> anyhow:
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
+async fn a_fenced_off_first_attempt_is_fenced_after_its_probe_and_writes_nothing()
+-> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let raw_pool = create_raw_pool(&config).await;
+    let older = connect(&config).await;
+    let rg_id = create_test_resource_group(&older).await;
+    let job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+    let newer = connect(&config).await;
+
+    let result = start_first_attempt(&older, job_id, rg_id).await;
+
+    assert_fenced(&result, &older, &newer, &format!("{config:?}"));
+    assert_eq!(job_states(&raw_pool).await, Vec::new(), "{config:?}");
+    raw_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_issued_while_the_fence_bump_is_queued_is_fenced() -> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let unprivileged_config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_without_global_privileges()
+            .await,
+        ..config.clone()
+    };
+    let older = connect(&config).await;
+    let rg_id = create_test_resource_group(&older).await;
+    let job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+    let root_pool = create_root_pool(&config).await;
+    let mut holder_connection = root_pool.acquire().await?;
+    let mut holder_tx = holder_connection.begin().await?;
+    sqlx::query(SELECT_FENCE_FOR_SHARE_QUERY)
+        .bind(test_fence_id(&config))
+        .execute(&mut *holder_tx)
+        .await?;
+    let newer_connect_join_handle =
+        tokio::spawn(async move { connect(&unprivileged_config).await });
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for_queued_fence_bump(&root_pool, test_fence_id(&config)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("connect should queue its fence bump with {config:?}"));
+    let creating_older = older.clone();
+    let first_attempt_join_handle =
+        tokio::spawn(async move { start_first_attempt(&creating_older, job_id, rg_id).await });
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for_blocked_statements(&root_pool, "INSERT INTO `jobs`%`storage_fence`%", 1),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the first attempt should queue behind the bump with {config:?}"));
+
+    holder_tx.commit().await?;
+    let newer = tokio::time::timeout(Duration::from_secs(5), newer_connect_join_handle).await??;
+    let result = tokio::time::timeout(Duration::from_secs(5), first_attempt_join_handle).await??;
+    assert_fenced(&result, &older, &newer, &format!("{config:?}"));
+    assert_eq!(job_states(&root_pool).await, Vec::new(), "{config:?}");
+    drop(holder_connection);
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_that_passed_the_fence_holds_it_until_it_commits() -> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let unprivileged_config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_without_global_privileges()
+            .await,
+        ..config.clone()
+    };
+    let root_pool = create_root_pool(&config).await;
+    let storage = connect(&config).await;
+    let rg_id = create_test_resource_group(&storage).await;
+    let job_id = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+
+    commit_behind_a_queued_fence_bump(
+        &root_pool,
+        &unprivileged_config,
+        "resource_groups",
+        rg_id.get(),
+        "INSERT INTO `jobs`%`storage_fence`%",
+        async move { start_first_attempt(&storage, job_id, rg_id).await },
+    )
+    .await?;
+
+    assert_eq!(
+        job_states(&root_pool).await,
+        vec![(job_id, JobState::Running)],
+        "{config:?}"
+    );
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_privileged_fence_bump_kills_a_first_attempt_that_holds_the_fence_behind_a_lock()
+-> anyhow::Result<()> {
+    const SELECT_RESOURCE_GROUP_FOR_UPDATE_QUERY: &str =
+        "SELECT `id` FROM `resource_groups` WHERE `id` = ? FOR UPDATE;";
+
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_with_the_process_privilege()
+            .await,
+        ..isolated_test_db.config()
+    };
+    let root_pool = create_root_pool(&config).await;
+    let older = connect(&config).await;
+    let rg_id = create_test_resource_group(&older).await;
+    let job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+    let mut holder_connection = root_pool.acquire().await?;
+    let mut holder_tx = holder_connection.begin().await?;
+    sqlx::query(SELECT_RESOURCE_GROUP_FOR_UPDATE_QUERY)
+        .bind(rg_id)
+        .execute(&mut *holder_tx)
+        .await?;
+    let creating_older = older.clone();
+    let first_attempt_join_handle =
+        tokio::spawn(async move { start_first_attempt(&creating_older, job_id, rg_id).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_blocked_statements(&root_pool, "INSERT INTO `jobs`%`storage_fence`%", 1),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the first attempt should block with {config:?}"));
+
+    let newer = tokio::time::timeout(Duration::from_secs(4), connect(&config))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("connect should kill the first attempt that holds the fence with {config:?}")
+        });
+
+    let result = tokio::time::timeout(Duration::from_secs(5), first_attempt_join_handle).await??;
+    assert!(
+        matches!(result, Err(DbError::Sql(_))),
+        "a killed first attempt should fail with an SQL error with {config:?}, got {result:?}"
+    );
+    holder_tx.commit().await?;
+    assert_eq!(job_states(&root_pool).await, Vec::new(), "{config:?}");
+    start_first_attempt(&newer, job_id, rg_id).await?;
+    assert_eq!(
+        job_states(&root_pool).await,
+        vec![(job_id, JobState::Running)],
+        "{config:?}"
+    );
+    drop(holder_connection);
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
 async fn connect_never_lowers_the_fence() -> anyhow::Result<()> {
     const SELECT_FENCE_QUERY: &str = "SELECT `session_id` FROM `storage_fence` WHERE `id` = ?;";
 
@@ -507,6 +685,10 @@ async fn a_missing_fence_row_is_corruption_not_fenced() -> anyhow::Result<()> {
             storage
                 .register(unregistered_job_id, rg_id, job_submission.compressed())
                 .await,
+        ),
+        (
+            "start_root_creation of a first attempt",
+            start_first_attempt(&storage, unregistered_job_id, rg_id).await,
         ),
         (
             "single-row transition",
@@ -1024,6 +1206,31 @@ async fn wait_for_reissued_statement(pool: &MySqlPool, statement_pattern: &str) 
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Creates the root job `job_id` of a small flat submission in `rg_id` through `storage`, as a
+/// first attempt with a new submission token: defers its creation and starts it.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`InternalJobOrchestration::start_root_creation`]'s errors.
+async fn start_first_attempt(
+    storage: &MariaDbStorageConnector,
+    job_id: JobId,
+    rg_id: ResourceGroupId,
+) -> Result<(), DbError> {
+    storage
+        .start_root_creation(storage.defer_root_creation(RootJobInsertion {
+            job_id,
+            resource_group_id: rg_id,
+            compressed_job_submission: flat_submission().into_parts().2,
+            submission_token: SubmissionToken::generate(),
+            first_attempt: true,
+        }))
+        .await
+        .map(|_| ())
 }
 
 /// Starts every job of `job_ids` through `storage` in one tree transition.

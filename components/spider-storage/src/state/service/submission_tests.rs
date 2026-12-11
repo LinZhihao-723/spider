@@ -496,7 +496,7 @@ async fn a_failed_creation_round_shuts_the_service_down_and_never_shows_its_job(
 }
 
 #[tokio::test]
-async fn only_a_first_attempt_with_early_publication_publishes_its_job_while_its_creation_opens()
+async fn only_a_first_attempt_with_early_publication_publishes_its_job_before_its_creation_returns()
 -> anyhow::Result<()> {
     for (early_publication, first_attempt) in
         [(false, false), (false, true), (true, false), (true, true)]
@@ -504,7 +504,13 @@ async fn only_a_first_attempt_with_early_publication_publishes_its_job_while_its
         let what = format!("early publication {early_publication}, first attempt {first_attempt}");
         let submitter = TestSubmitter::new(early_publication).await;
         let token = SubmissionToken::generate();
-        let mut pause = submitter.db.pause_next(MockDbCall::OpenRootCreation);
+        let mut pause = submitter
+            .db
+            .pause_next(if early_publication && first_attempt {
+                MockDbCall::InsertFirstAttempt
+            } else {
+                MockDbCall::OpenRootCreation
+            });
 
         let submission = submitter.submit_in(submitter.resource_group_id, token, first_attempt);
         pause.reached().await;
@@ -525,7 +531,7 @@ async fn only_a_first_attempt_with_early_publication_publishes_its_job_while_its
         assert_eq!(
             submitter.poll_task_lane().await,
             published_while_open,
-            "{what}: the tasks published while the creation opens"
+            "{what}: the tasks published while the creation's first call is paused"
         );
         assert!(submitter.db.states.is_empty(), "{what}");
         assert!(!submission.is_finished(), "{what}");
@@ -548,8 +554,7 @@ async fn only_a_first_attempt_with_early_publication_publishes_its_job_while_its
 }
 
 #[tokio::test]
-async fn a_failed_open_of_a_first_attempts_creation_after_its_publication_is_fatal()
--> anyhow::Result<()> {
+async fn a_failed_insert_of_a_first_attempt_after_its_publication_is_fatal() -> anyhow::Result<()> {
     for error in [
         DbError::Sql(sqlx::Error::PoolTimedOut),
         DbError::Fenced {
@@ -560,7 +565,7 @@ async fn a_failed_open_of_a_first_attempts_creation_after_its_publication_is_fat
     ] {
         let what = format!("{error:?}");
         let submitter = TestSubmitter::new(true).await;
-        submitter.db.inject_root_creation_open_error(error);
+        submitter.db.inject_first_attempt_insert_error(error);
         let token = SubmissionToken::generate();
 
         let result = answer(submitter.submit_first_attempt(token)).await;
@@ -571,7 +576,7 @@ async fn a_failed_open_of_a_first_attempts_creation_after_its_publication_is_fat
                     InternalError::TreePoisoned
                 )))
             ),
-            "{what}: a first attempt whose creation fails to open gave {result:?}"
+            "{what}: a first attempt whose insert fails gave {result:?}"
         );
         assert!(submitter.service.inner.shutdown_handle.is_fatal(), "{what}");
         let cached_jobs = submitter.service.cached_jobs().await;
@@ -586,6 +591,51 @@ async fn a_failed_open_of_a_first_attempts_creation_after_its_publication_is_fat
         assert!(submitter.db.states.is_empty(), "{what}");
         assert!(submitter.db.submissions.is_empty(), "{what}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeat_queued_behind_a_failed_first_attempt_is_stopped_before_it_reads_its_token()
+-> anyhow::Result<()> {
+    let submitter = TestSubmitter::new(true).await;
+    let token = SubmissionToken::generate();
+    let mut insert_pause = submitter.db.pause_next(MockDbCall::InsertFirstAttempt);
+    submitter
+        .db
+        .inject_first_attempt_insert_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+    let first_attempt = submitter.submit_first_attempt(token);
+    insert_pause.reached().await;
+    let mut open_pause = submitter.db.pause_next(MockDbCall::OpenRootCreation);
+
+    let repeat = submitter.submit(token);
+    tokio::time::sleep(EMPTY_POLL_WAIT).await;
+    assert!(
+        !repeat.is_finished(),
+        "the repeat should wait for the first attempt's claim"
+    );
+    insert_pause.release();
+
+    let failed = answer(first_attempt).await;
+    assert!(
+        matches!(
+            failed,
+            Err(StorageServerError::Cache(CacheError::Internal(
+                InternalError::TreePoisoned
+            )))
+        ),
+        "the failed first attempt gave {failed:?}"
+    );
+    let repeated = answer(repeat).await;
+    assert!(
+        matches!(repeated, Err(StorageServerError::Stopping(_))),
+        "the repeat queued behind the failed first attempt gave {repeated:?}"
+    );
+    assert!(
+        !open_pause.is_reached(),
+        "the repeat should not read its token after the failed first attempt"
+    );
+    assert!(submitter.service.inner.shutdown_handle.is_fatal());
+    assert!(submitter.db.submissions.is_empty());
     Ok(())
 }
 

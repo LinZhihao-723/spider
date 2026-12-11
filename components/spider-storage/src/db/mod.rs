@@ -26,5 +26,6 @@ pub use protocol::ResourceGroupManagement;
 pub use protocol::RootJobInsertion;
 pub use protocol::SchedulerRegistrationManagement;
 pub use protocol::SessionManagement;
+pub use protocol::StartedRootCreation;
 pub use protocol::SubmissionLookup;
 pub use protocol::TreeTransition;

@@ -22,6 +22,11 @@ impl SubmissionClaims {
     /// claim, waits for its outcome: a success is the outcome of this submission too, and any other
     /// outcome releases the claim, which this submission then takes.
     ///
+    /// A claim taken after a failed submission may follow a creation whose outcome is unknown,
+    /// which can still commit a job of `token`: the caller must check that the service is not
+    /// shutting down before it reads `token`, as a failed creation shuts the service down before
+    /// its claim is released.
+    ///
     /// # Returns
     ///
     /// What the claim found.

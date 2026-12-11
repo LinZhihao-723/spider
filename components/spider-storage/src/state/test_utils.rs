@@ -60,6 +60,7 @@ use crate::db::ResourceGroupManagement;
 use crate::db::RootJobInsertion;
 use crate::db::SchedulerRegistrationManagement;
 use crate::db::SessionManagement;
+use crate::db::StartedRootCreation;
 use crate::db::SubmissionLookup;
 use crate::db::TreeTransition;
 use crate::inbound_queue::InboundQueueSender;
@@ -144,7 +145,7 @@ pub enum MockPendingRootCreation {
     /// The creation transaction is open and has found no job for the submission token.
     Open(MockOpenRootCreation),
 
-    /// The creation transaction of a first attempt, which opens once the root's committer runs the
+    /// The creation of a first attempt, which is inserted once the root's committer runs the
     /// creation round.
     Deferred(RootJobInsertion),
 }
@@ -167,6 +168,7 @@ pub enum MockDbCall {
     Register,
     OpenTreeTransition,
     OpenRootCreation,
+    InsertFirstAttempt,
     FinishRootCreation,
     GetState,
     GetStateAndParent,
@@ -191,6 +193,13 @@ impl MockDbPause {
             .await
             .expect("the paused call should start in time")
             .expect("the paused call should report that it started");
+    }
+
+    /// # Returns
+    ///
+    /// Whether the paused call has started, without waiting for it.
+    pub fn is_reached(&mut self) -> bool {
+        self.reached.try_recv().is_ok()
     }
 
     /// Lets the paused call go on.
@@ -259,6 +268,10 @@ pub struct MockDbConnector {
     /// The errors that the next opens of a submitted root job's creation transaction return, in
     /// order, before they check anything.
     pub injected_root_creation_open_errors: Arc<Mutex<VecDeque<DbError>>>,
+
+    /// The errors that the next inserts of a deferred first attempt return, in order, before they
+    /// insert anything.
+    pub injected_first_attempt_insert_errors: Arc<Mutex<VecDeque<DbError>>>,
 
     /// The errors that the next finishes of a submitted root job's creation transaction return, in
     /// order, before they insert anything.
@@ -343,6 +356,18 @@ impl MockDbConnector {
         self.injected_root_creation_open_errors
             .lock()
             .expect("the injected root creation open errors' mutex should not be poisoned")
+            .push_back(error);
+    }
+
+    /// Makes the next insert of a deferred first attempt return `error` before it inserts anything.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mutex of the injected errors is poisoned.
+    pub fn inject_first_attempt_insert_error(&self, error: DbError) {
+        self.injected_first_attempt_insert_errors
+            .lock()
+            .expect("the injected first attempt insert errors' mutex should not be poisoned")
             .push_back(error);
     }
 
@@ -432,6 +457,31 @@ impl MockDbConnector {
             // yscope-linter: allow(errors-doc-opaque): the injected error, which `# Errors` lists
             return Err(error);
         }
+        Ok(())
+    }
+
+    /// Inserts the root job of `insertion` in [`JobState::Running`] with its submission token. A
+    /// token of an earlier job keeps naming that job.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::insert_job`]'s errors.
+    fn insert_root_job(&self, insertion: &RootJobInsertion) -> Result<(), DbError> {
+        let &RootJobInsertion {
+            job_id,
+            resource_group_id,
+            submission_token,
+            ..
+        } = insertion;
+        self.insert_job(job_id, JobState::Running)?;
+        self.submissions
+            .entry(submission_token)
+            .or_insert(MockSubmission {
+                job_id,
+                resource_group_id,
+            });
         Ok(())
     }
 
@@ -705,17 +755,25 @@ impl InternalJobOrchestration for MockDbConnector {
         MockPendingRootCreation::Deferred(insertion)
     }
 
-    async fn ensure_root_creation_open(
+    async fn start_root_creation(
         &self,
         pending: MockPendingRootCreation,
-    ) -> Result<MockOpenRootCreation, DbError> {
-        match pending {
-            MockPendingRootCreation::Open(open) => Ok(open),
-            MockPendingRootCreation::Deferred(insertion) => {
-                self.open_root_creation_transaction().await?;
-                Ok(MockOpenRootCreation { insertion })
-            }
+    ) -> Result<StartedRootCreation<MockOpenRootCreation>, DbError> {
+        let insertion = match pending {
+            MockPendingRootCreation::Open(open) => return Ok(StartedRootCreation::Open(open)),
+            MockPendingRootCreation::Deferred(insertion) => insertion,
+        };
+        self.wait_if_paused(MockDbCall::InsertFirstAttempt).await;
+        let injected_error = self
+            .injected_first_attempt_insert_errors
+            .lock()
+            .expect("the injected first attempt insert errors' mutex should not be poisoned")
+            .pop_front();
+        if let Some(error) = injected_error {
+            return Err(error);
         }
+        self.insert_root_job(&insertion)?;
+        Ok(StartedRootCreation::Committed)
     }
 
     async fn finish_root_creation(&self, open: MockOpenRootCreation) -> Result<(), DbError> {
@@ -728,26 +786,7 @@ impl InternalJobOrchestration for MockDbConnector {
         if let Some(error) = injected_error {
             return Err(error);
         }
-        let RootJobInsertion {
-            job_id,
-            resource_group_id,
-            submission_token,
-            first_attempt,
-            ..
-        } = open.insertion;
-        if !first_attempt && self.submissions.contains_key(&submission_token) {
-            return Err(DbError::CorruptedDbState(format!(
-                "the submission token of job `{job_id}` names a job already"
-            )));
-        }
-        self.insert_job(job_id, JobState::Running)?;
-        self.submissions
-            .entry(submission_token)
-            .or_insert(MockSubmission {
-                job_id,
-                resource_group_id,
-            });
-        Ok(())
+        self.insert_root_job(&open.insertion)
     }
 
     fn max_statement_payload(&self) -> u64 {
@@ -987,6 +1026,7 @@ impl Default for MockDbConnector {
             injected_state_and_parent_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_register_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_root_creation_open_errors: Arc::new(Mutex::new(VecDeque::new())),
+            injected_first_attempt_insert_errors: Arc::new(Mutex::new(VecDeque::new())),
             injected_root_creation_finish_errors: Arc::new(Mutex::new(VecDeque::new())),
             paused_calls: Arc::new(Mutex::new(HashMap::new())),
             num_job_reads: Arc::new(AtomicUsize::new(0)),

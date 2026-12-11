@@ -130,8 +130,6 @@ pub(super) enum StatementKind {
     ReadFence,
     ProbeFence,
     ReadSubmittedJob,
-    InsertToken,
-    ReadToken,
     ReadCounter,
     AdvanceCounter,
     ReadResourceGroup,
@@ -481,6 +479,27 @@ impl StatementResult {
         self,
     ) -> Result<Option<RowType>, sqlx::Error> {
         self.rows.first().map(RowType::from_row).transpose()
+    }
+
+    /// Decodes every row of the statement.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `RowType` - The type each row is decoded into.
+    ///
+    /// # Returns
+    ///
+    /// The rows, in order, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`FromRow::from_row`]'s errors.
+    pub(super) fn into_all<RowType: for<'row> FromRow<'row, MySqlRow>>(
+        self,
+    ) -> Result<Vec<RowType>, sqlx::Error> {
+        self.rows.iter().map(RowType::from_row).collect()
     }
 
     /// Decodes the first column of the statement's first row, if any.

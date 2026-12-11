@@ -21,6 +21,7 @@ use crate::cache::tree::TreeStructure;
 use crate::db::ChildJobInsertion;
 use crate::db::InternalJobOrchestration;
 use crate::db::JobStateUpdate;
+use crate::db::StartedRootCreation;
 use crate::db::TreeTransition;
 use crate::inbound_queue::InboundQueueSender;
 use crate::state::recovery::RecoveredJobTree;
@@ -110,10 +111,10 @@ impl<
     }
 
     /// Runs the creation round of the tree's root, a provisional submitted root job: caches the
-    /// root and, with early publication, publishes its ready tasks, while it opens the root's
-    /// creation transaction if the transaction is not open yet (see
-    /// [`Self::open_and_publish_created_root`]); then, once the transaction is open, inserts the
-    /// root and commits it, then marks the root committed.
+    /// root and, with early publication, publishes its ready tasks, while it starts the root's
+    /// creation, which writes and commits a deferred first attempt (see
+    /// [`Self::start_and_publish_created_root`]); then, if the creation's transaction is open,
+    /// inserts the root and commits it; then marks the root committed.
     ///
     /// # Returns
     ///
@@ -125,18 +126,20 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::open_and_publish_created_root`]'s errors.
+    /// * [`Self::start_and_publish_created_root`]'s errors.
     /// * [`InternalJobOrchestration::finish_root_creation`]'s errors.
     pub(super) async fn create_root(
         &self,
         creation: RootCreation<DbConnectorType::PendingRootCreation>,
     ) -> Result<Option<Vec<TaskIndex>>, CacheError> {
         let root = self.jcb(self.structure.root_id()).clone();
-        let (open, unpublished_ready_task_indices) =
-            self.open_and_publish_created_root(&root, creation).await?;
-        self.hit_root_hook(HookPoint::CommitterCreateRootBeforeInsert)
-            .await;
-        self.env.db.finish_root_creation(open).await?;
+        let (started, unpublished_ready_task_indices) =
+            self.start_and_publish_created_root(&root, creation).await?;
+        if let StartedRootCreation::Open(open) = started {
+            self.hit_root_hook(HookPoint::CommitterCreateRootBeforeInsert)
+                .await;
+            self.env.db.finish_root_creation(open).await?;
+        }
         self.hit_root_hook(HookPoint::CommitterCreateRootAfterInsert)
             .await;
         root.mark_committed();
@@ -295,16 +298,15 @@ impl<
         self.structure.is_quiescent()
     }
 
-    /// Ensures that `creation`'s transaction is open while it caches `root`, the tree's root, and,
-    /// with early publication, publishes the root's ready tasks. The opening is polled first, so
-    /// that a deferred opening is sent before the root is cached, and the publication never waits
-    /// for it.
+    /// Starts `creation` while it caches `root`, the tree's root, and, with early publication,
+    /// publishes the root's ready tasks. The start is polled first, so that a deferred first
+    /// attempt's insert is sent before the root is cached, and the publication never waits for it.
     ///
     /// # Returns
     ///
     /// A tuple on success, containing:
     ///
-    /// * The root's open creation transaction.
+    /// * Where the start left the root's creation: committed, or its transaction open.
     /// * The indices of the root's ready tasks if they are not published yet (without early
     ///   publication).
     ///
@@ -312,15 +314,21 @@ impl<
     ///
     /// ## Forwarded from values
     ///
-    /// * The opening's errors: [`InternalJobOrchestration::ensure_root_creation_open`]'s errors.
-    /// * If the opening succeeds, the caching's and the publication's errors:
+    /// * The start's errors: [`InternalJobOrchestration::start_root_creation`]'s errors.
+    /// * If the start succeeds, the caching's and the publication's errors:
     ///   [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s and
     ///   [`Self::publish_created_root`]'s errors.
-    async fn open_and_publish_created_root(
+    async fn start_and_publish_created_root(
         &self,
         root: &SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
         creation: RootCreation<DbConnectorType::PendingRootCreation>,
-    ) -> Result<(DbConnectorType::OpenRootCreation, Option<Vec<TaskIndex>>), CacheError> {
+    ) -> Result<
+        (
+            StartedRootCreation<DbConnectorType::OpenRootCreation>,
+            Option<Vec<TaskIndex>>,
+        ),
+        CacheError,
+    > {
         let RootCreation {
             ready_task_indices,
             pending,
@@ -335,14 +343,14 @@ impl<
                 .await;
             Ok(None)
         };
-        let (open, unpublished_ready_task_indices) = tokio::join!(
+        let (started, unpublished_ready_task_indices) = tokio::join!(
             biased;
-            self.env.db.ensure_root_creation_open(pending),
+            self.env.db.start_root_creation(pending),
             publication
         );
-        // yscope-linter: allow(errors-doc-opaque): the opening's and the publication's errors,
-        // which `# Errors` lists
-        Ok((open?, unpublished_ready_task_indices?))
+        // yscope-linter: allow(errors-doc-opaque): the start's and the publication's errors, which
+        // `# Errors` lists
+        Ok((started?, unpublished_ready_task_indices?))
     }
 
     /// Opens `bound`, the round's bound tree transition. With early publication, if `round`

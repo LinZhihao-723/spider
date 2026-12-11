@@ -1,16 +1,18 @@
-//! The creation transaction of a submitted root job: its fenced opening with the submission token's
-//! lookup, or its deferred opening, and the inserts that finish it, which ride on its commit in text
-//! payload transport when their SQL text fits the close budget.
+//! The creation of a submitted root job: a first attempt's single fenced autocommit insert, or a
+//! creation transaction, fenced and opened with the submission token's lookup, and the insert that
+//! finishes it, which rides on its commit in text payload transport when its SQL text fits the
+//! close budget.
 
 use const_format::formatcp;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
-use spider_core::types::id::SubmissionToken;
+use sqlx::mysql::MySqlQueryResult;
 
 use crate::config::PayloadTransport;
 use crate::db::DbError;
 use crate::db::RootJobInsertion;
+use crate::db::StartedRootCreation;
 use crate::db::SubmissionLookup;
 use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Batch;
@@ -20,22 +22,25 @@ use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementLength;
 use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::batch::rendered_len;
+use crate::db::mariadb::job::FENCED_INSERT_MISS_WHILE_HOLDING;
 use crate::db::mariadb::manual_transaction::COMMIT_STATEMENT;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
+use crate::db::mariadb::merged_payload::MergedPayloadParameter;
+use crate::db::mariadb::mysql_error::MYSQL_ER_BAD_NULL_ERROR;
 use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
 use crate::db::mariadb::mysql_error::is_duplicate_entry;
-use crate::db::mariadb::schema::JOB_SUBMISSION_TOKENS_TABLE_NAME;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
-use crate::job_submission::ValidatedCompressedJobSubmission;
+use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
 
 /// A submitted root job's creation that the service hands to the root's committer.
 pub enum PendingRootCreation {
     /// The creation transaction is open and has found no job for the submission token.
     Open(OpenRootCreation),
 
-    /// The creation transaction of a first attempt, which opens once the root's committer runs the
-    /// creation round.
+    /// The creation of a first attempt, which is one fenced autocommit insert once the root's
+    /// committer runs the creation round.
     Deferred(RootJobInsertion),
 }
 
@@ -46,44 +51,37 @@ pub struct OpenRootCreation {
     insertion: RootJobInsertion,
 }
 
-/// The start of the insert of a submitted root job, up to its values.
+/// The start of the insert of a submitted root job in an open creation transaction, up to its
+/// values.
 const INSERT_JOB_QUERY_PREFIX: &str = formatcp!(
     "INSERT INTO `{JOBS_TABLE_NAME}` (`id`, `resource_group_id`, `state`, \
-     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) VALUES ("
+     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, `payload`, \
+     `submission_token`) VALUES ("
 );
 
-/// What a creation transaction's row of the submitted job is called in the errors of its insert.
-const JOB_ROW: &str = "the submitted job's row";
+/// The SQL between the state and the merged payload of a submitted root job's insert: the empty
+/// legacy payload columns.
+const EMPTY_LEGACY_PAYLOADS: &str = ", '', '', ";
 
 /// The commands that finish a creation transaction, whose last command commits it.
 enum CreationClose {
-    /// One batch that inserts the submitted job as a text statement and then its submission token,
-    /// and on which the commit rides.
+    /// One batch that inserts the submitted job as a text statement, and on which the commit rides.
     Batched(Batch),
 
-    /// The prepared insert of the submitted job, and then the batch that inserts its submission
-    /// token, on which the commit rides.
-    PreparedJobInsertion(Batch),
-}
-
-/// What the insert of a first attempt's submission token found.
-enum TokenInsertion {
-    /// The token's row is the created job's.
-    Inserted,
-
-    /// A row of the token names another job, so the created job has no token row.
-    Duplicate { token_job_id: JobId },
+    /// The prepared insert of the submitted job, and then the commit alone.
+    PreparedJobInsertion,
 }
 
 impl MariaDbStorageConnector {
     /// Begins the creation transaction of `insertion` and checks this connector's session fence in
     /// it, in one round trip; unless `insertion` is a first attempt, looks `insertion`'s submission
     /// token up in the same round trip. A transaction that finds the token rolls back in the
-    /// background.
+    /// background, and a token of more than one job is logged as a warning.
     ///
     /// # Returns
     ///
-    /// What the transaction finds for the submission token on success.
+    /// What the transaction finds for the submission token, the job of the lowest ID whose row
+    /// carries it, on success.
     ///
     /// # Errors
     ///
@@ -92,17 +90,13 @@ impl MariaDbStorageConnector {
     /// * [`ManualTransaction::begin`]'s errors.
     /// * [`BatchResults::next`]'s errors.
     /// * [`Self::check_fence_read`]'s errors.
-    /// * [`crate::db::mariadb::batch::StatementResult::into_optional`]'s errors.
+    /// * [`crate::db::mariadb::batch::StatementResult::into_all`]'s errors.
     pub(super) async fn open_root_creation_transaction(
         &self,
         insertion: RootJobInsertion,
     ) -> Result<SubmissionLookup<PendingRootCreation>, DbError> {
-        const SELECT_SUBMITTED_JOB_QUERY_PREFIX: &str = formatcp!(
-            "SELECT `token`.`job_id`, `job`.`resource_group_id` FROM `{tokens_table}` AS `token` \
-             JOIN `{jobs_table}` AS `job` ON `job`.`id` = `token`.`job_id` WHERE `token`.`token` \
-             = ",
-            tokens_table = JOB_SUBMISSION_TOKENS_TABLE_NAME,
-            jobs_table = JOBS_TABLE_NAME,
+        const SELECT_SUBMITTED_JOBS_QUERY_PREFIX: &str = formatcp!(
+            "SELECT `id`, `resource_group_id` FROM `{JOBS_TABLE_NAME}` WHERE `submission_token` = "
         );
 
         let mut statements = vec![self.fence_read_statement()];
@@ -110,23 +104,22 @@ impl MariaDbStorageConnector {
             statements.push(
                 Statement::new(
                     StatementKind::ReadSubmittedJob,
-                    SELECT_SUBMITTED_JOB_QUERY_PREFIX,
+                    SELECT_SUBMITTED_JOBS_QUERY_PREFIX,
                 )
-                .hex(insertion.submission_token.as_bytes()),
+                .hex(insertion.submission_token.as_bytes())
+                .sql(" ORDER BY `id` LIMIT 2"),
             );
         }
-        let (transaction, submitted_job) =
+        let (transaction, submitted_jobs) =
             ManualTransaction::begin(&self.pool, &Batch::new(statements), |results| {
                 self.check_fence_read(results.next()?)?;
                 if insertion.first_attempt {
-                    return Ok::<_, DbError>(None);
+                    return Ok::<_, DbError>(Vec::new());
                 }
-                Ok(results
-                    .next()?
-                    .into_optional::<(JobId, ResourceGroupId)>()?)
+                Ok(results.next()?.into_all::<(JobId, ResourceGroupId)>()?)
             })
             .await?;
-        let Some((job_id, resource_group_id)) = submitted_job else {
+        let Some(&(job_id, resource_group_id)) = submitted_jobs.first() else {
             return Ok(SubmissionLookup::Unsubmitted(PendingRootCreation::Open(
                 OpenRootCreation {
                     transaction,
@@ -135,115 +128,167 @@ impl MariaDbStorageConnector {
             )));
         };
         transaction.roll_back_in_background();
+        if let Some(&(other_job_id, _)) = submitted_jobs.get(1) {
+            tracing::warn!(
+                job_id = ? job_id,
+                other_job_id = ? other_job_id,
+                "The submission token of a repeated submission names more than one job; the job \
+                 of the lowest ID answers it."
+            );
+        }
         Ok(SubmissionLookup::Submitted {
             job_id,
             resource_group_id,
         })
     }
 
-    /// Opens `pending`'s creation transaction if its opening is deferred: begins it and checks this
-    /// connector's session fence in it, in one round trip.
+    /// Starts `pending`: creates a deferred first attempt with [`Self::insert_first_attempt`], and
+    /// leaves an open creation transaction open, without any I/O.
     ///
     /// # Returns
     ///
-    /// The open creation transaction on success.
+    /// Whether the creation is committed or still open on success.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::begin_fenced_transaction`]'s errors.
-    pub(super) async fn open_pending_root_creation(
+    /// * [`Self::insert_first_attempt`]'s errors.
+    pub(super) async fn start_pending_root_creation(
         &self,
         pending: PendingRootCreation,
-    ) -> Result<OpenRootCreation, DbError> {
+    ) -> Result<StartedRootCreation<OpenRootCreation>, DbError> {
         let insertion = match pending {
-            PendingRootCreation::Open(open) => return Ok(open),
+            PendingRootCreation::Open(open) => return Ok(StartedRootCreation::Open(open)),
             PendingRootCreation::Deferred(insertion) => insertion,
         };
-        let transaction = self.begin_fenced_transaction().await?;
-        Ok(OpenRootCreation {
-            transaction,
-            insertion,
-        })
+        self.insert_first_attempt(&insertion).await?;
+        Ok(StartedRootCreation::Committed)
     }
 
-    /// Inserts the root job of `open` in [`JobState::Running`] and then its submission token, and
-    /// commits `open`'s transaction. With [`PayloadTransport::Text`], this takes one round trip if
-    /// the SQL text of the inserts and the commit fits the close budget of this connector's
-    /// statement payload limit (see [`creation_close_budget`] and [`plan_creation_close`]).
-    /// Otherwise, and always with [`PayloadTransport::Binary`], the job's insert is a prepared
-    /// statement before the round trip that inserts the token and commits. The token of a first
-    /// attempt is inserted only if no row of it exists; if one does, the job is committed without a
-    /// token row and a warning is logged.
+    /// Inserts the root job of `open` in [`JobState::Running`] with its merged payload and its
+    /// submission token, and commits `open`'s transaction. With [`PayloadTransport::Text`], this
+    /// takes one round trip if the SQL text of the insert and the commit fits the close budget of
+    /// this connector's statement payload limit (see [`creation_close_budget`] and
+    /// [`plan_creation_close`]). Otherwise, and always with [`PayloadTransport::Binary`], the
+    /// insert is a prepared statement before the commit.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`ManualTransaction::commit`]'s errors.
-    /// * [`read_batched_creation_close`]'s errors.
-    /// * [`read_token_insertion`]'s errors.
     /// * [`ManualTransaction::execute_prepared`]'s errors, which [`classify_insert_failure`] maps.
     pub(super) async fn finish_open_root_creation(
         &self,
         open: OpenRootCreation,
     ) -> Result<(), DbError> {
-        const INSERT_JOB_QUERY: &str = formatcp!("{INSERT_JOB_QUERY_PREFIX}?, ?, ?, ?, ?);");
+        const INSERT_JOB_QUERY: &str =
+            formatcp!("{INSERT_JOB_QUERY_PREFIX}?, ?, ?{EMPTY_LEGACY_PAYLOADS}?, ?);");
 
         let OpenRootCreation {
             mut transaction,
             insertion,
         } = open;
-        let job_id = insertion.job_id;
-        let first_attempt = insertion.first_attempt;
         let close = match self.payload_transport {
-            PayloadTransport::Binary => CreationClose::PreparedJobInsertion(Batch::new(
-                token_insertion_statements(insertion.submission_token, job_id, first_attempt),
-            )),
+            PayloadTransport::Binary => CreationClose::PreparedJobInsertion,
             PayloadTransport::Text => plan_creation_close(
                 &insertion,
                 creation_close_budget(self.max_statement_payload),
             ),
         };
-        let token_insertion = match close {
+        match close {
             CreationClose::Batched(close) => {
                 transaction
-                    .commit(Some(&close), |results| {
-                        read_batched_creation_close(results, job_id, first_attempt)
-                    })
-                    .await?
+                    .commit(Some(&close), read_batched_creation_close)
+                    .await
             }
-            CreationClose::PreparedJobInsertion(close) => {
-                let submission = &insertion.compressed_job_submission;
+            CreationClose::PreparedJobInsertion => {
                 transaction
                     .execute_prepared(
                         StatementKind::InsertJob,
                         sqlx::query(INSERT_JOB_QUERY)
-                            .bind(job_id)
+                            .bind(insertion.job_id)
                             .bind(insertion.resource_group_id)
                             .bind(JobState::Running)
-                            .bind(submission.compressed_serialized_task_graph())
-                            .bind(submission.compressed_serialized_job_inputs()),
+                            .bind(MergedPayloadParameter(&insertion.compressed_job_submission))
+                            .bind(insertion.submission_token.as_bytes().as_slice()),
                     )
                     .await
-                    .map_err(|e| classify_insert_failure(e.into(), JOB_ROW))?;
-                transaction
-                    .commit(Some(&close), |results| {
-                        read_token_insertion(results, job_id, first_attempt)
-                    })
-                    .await?
+                    .map_err(|e| classify_insert_failure(e.into()))?;
+                transaction.commit(None, |_| Ok::<(), DbError>(())).await
             }
-        };
-        if let TokenInsertion::Duplicate { token_job_id } = token_insertion {
-            tracing::warn!(
-                job_id = ? job_id,
-                token_job_id = ? token_job_id,
-                "The submission token of a first attempt names another job; the job is created \
-                 without a token row."
-            );
         }
-        Ok(())
+    }
+
+    /// Inserts the root job of `insertion`, a first attempt, in [`JobState::Running`] with its
+    /// merged payload and its submission token, in one prepared autocommit statement that writes
+    /// only while the fence row holds this connector's session.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The insert reports another number of rows than one.
+    ///   * The insert is fenced off while the fence still holds this connector's session.
+    ///   * The job's resource group does not exist.
+    ///   * A job with the job's ID exists already.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::Pool::acquire`]'s errors.
+    /// * [`Self::probe_fence`]'s errors.
+    /// * [`watch_command`]'s errors, as [`DbError::Sql`], for any error other than the ones above.
+    async fn insert_first_attempt(&self, insertion: &RootJobInsertion) -> Result<(), DbError> {
+        const QUERY: &str = formatcp!(
+            "INSERT INTO `{JOBS_TABLE_NAME}` (`id`, `resource_group_id`, `state`, \
+             `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, `payload`, \
+             `submission_token`) VALUES (?, (SELECT ? FROM `{STORAGE_FENCE_TABLE_NAME}` WHERE \
+             `id` = ? AND `session_id` = ? LOCK IN SHARE MODE), \
+             {running}{EMPTY_LEGACY_PAYLOADS}?, ?);",
+            running = JobState::Running.as_quoted_str(),
+        );
+
+        let job_id = insertion.job_id;
+        let mut connection = self.pool.acquire().await?;
+        let result = watch_command(
+            "submit_job.insert",
+            StatementKind::InsertJob,
+            None,
+            sqlx::query(QUERY)
+                .bind(job_id)
+                .bind(insertion.resource_group_id)
+                .bind(self.fence_id)
+                .bind(self.session_id)
+                .bind(MergedPayloadParameter(&insertion.compressed_job_submission))
+                .bind(insertion.submission_token.as_bytes().as_slice())
+                .execute(&mut *connection),
+            |done: &MySqlQueryResult| Some(done.rows_affected()),
+        )
+        .await;
+        match result {
+            Ok(done) if done.rows_affected() == 1 => Ok(()),
+            Ok(done) => Err(DbError::CorruptedDbState(format!(
+                "the insert of submitted job `{job_id}` reported {} rows",
+                done.rows_affected()
+            ))),
+            Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_BAD_NULL_ERROR]) => {
+                self.probe_fence(&mut connection).await?;
+                Err(DbError::CorruptedDbState(
+                    FENCED_INSERT_MISS_WHILE_HOLDING.to_owned(),
+                ))
+            }
+            Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_FK_CONSTRAINT]) => {
+                Err(DbError::CorruptedDbState(format!(
+                    "the resource group of submitted job `{job_id}` does not exist: {e}"
+                )))
+            }
+            Err(e) if is_duplicate_entry(&e) => Err(DbError::CorruptedDbState(format!(
+                "job `{job_id}` was handed out twice: {e}"
+            ))),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
@@ -264,45 +309,24 @@ fn creation_close_budget(max_statement_payload: u64) -> usize {
 
 /// Plans the commands that finish the creation transaction of `insertion`, from the length of the
 /// SQL text of the submitted job's insert, without rendering it: one batch of the job's insert as a
-/// text statement and the statements of [`token_insertion_statements`] if their SQL text, with the
-/// commit that rides on it, fits `budget`; otherwise the job's prepared insert and a batch of the
-/// token's statements.
+/// text statement if its SQL text, with the commit that rides on it, fits `budget`; otherwise the
+/// job's prepared insert.
 ///
 /// # Returns
 ///
 /// The planned commands, with their batch rendered.
 fn plan_creation_close(insertion: &RootJobInsertion, budget: usize) -> CreationClose {
-    let token_statements = token_insertion_statements(
-        insertion.submission_token,
-        insertion.job_id,
-        insertion.first_attempt,
-    );
-    let job_insertion_len = write_root_job_insertion_text::<StatementLength>(
-        insertion.job_id,
-        insertion.resource_group_id,
-        &insertion.compressed_job_submission,
-    )
-    .get();
     let command_len = rendered_len(
         [
-            job_insertion_len,
-            rendered_len(token_statements.iter().map(Statement::len)),
+            write_root_job_insertion_text::<StatementLength>(insertion).get(),
             COMMIT_STATEMENT.len(),
         ]
         .into_iter(),
     );
     if command_len > budget {
-        return CreationClose::PreparedJobInsertion(Batch::new(token_statements));
+        return CreationClose::PreparedJobInsertion;
     }
-    let close = Batch::new(
-        std::iter::once(write_root_job_insertion_text::<Statement>(
-            insertion.job_id,
-            insertion.resource_group_id,
-            &insertion.compressed_job_submission,
-        ))
-        .chain(token_statements)
-        .collect(),
-    );
+    let close = Batch::new(vec![write_root_job_insertion_text::<Statement>(insertion)]);
     debug_assert!(
         rendered_len([close.len(), COMMIT_STATEMENT.len()].into_iter()) == command_len,
         "a creation's close batch should have its planned length"
@@ -310,10 +334,9 @@ fn plan_creation_close(insertion: &RootJobInsertion, budget: usize) -> CreationC
     CreationClose::Batched(close)
 }
 
-/// Writes the insert of the submitted root job `job_id` of `compressed_job_submission` in
-/// `resource_group_id` for a text batch: the prepared insert of
-/// [`MariaDbStorageConnector::finish_open_root_creation`] with its IDs and state as literals and
-/// its payloads as hexadecimal literals.
+/// Writes the insert of the submitted root job of `insertion` for a text batch: the prepared insert
+/// of [`MariaDbStorageConnector::finish_open_root_creation`] with its IDs and state as literals and
+/// its merged payload and submission token as hexadecimal literals.
 ///
 /// # Type Parameters
 ///
@@ -323,129 +346,52 @@ fn plan_creation_close(insertion: &RootJobInsertion, budget: usize) -> CreationC
 ///
 /// The written statement.
 fn write_root_job_insertion_text<TextType: StatementText>(
-    job_id: JobId,
-    resource_group_id: ResourceGroupId,
-    compressed_job_submission: &ValidatedCompressedJobSubmission,
+    insertion: &RootJobInsertion,
 ) -> TextType {
     TextType::new(StatementKind::InsertJob, INSERT_JOB_QUERY_PREFIX)
-        .id(job_id)
+        .id(insertion.job_id)
         .sql(", ")
-        .id(resource_group_id)
+        .id(insertion.resource_group_id)
         .sql(", ")
         .job_state(JobState::Running)
+        .sql(EMPTY_LEGACY_PAYLOADS)
+        .hex_concat(&insertion.compressed_job_submission.merged_payload_pieces())
         .sql(", ")
-        .hex(compressed_job_submission.compressed_serialized_task_graph())
-        .sql(", ")
-        .hex(compressed_job_submission.compressed_serialized_job_inputs())
+        .hex(insertion.submission_token.as_bytes())
         .sql(")")
 }
 
-/// # Returns
-///
-/// The statements that insert `submission_token` for `job_id` before the creation transaction's
-/// commit: an insert of its row and, for a first attempt, whose insert is a no-op on an existing
-/// row of the token, a read of the token's row.
-fn token_insertion_statements(
-    submission_token: SubmissionToken,
-    job_id: JobId,
-    first_attempt: bool,
-) -> Vec<Statement> {
-    const INSERT_TOKEN_QUERY_PREFIX: &str =
-        formatcp!("INSERT INTO `{JOB_SUBMISSION_TOKENS_TABLE_NAME}` (`token`, `job_id`) VALUES (");
-    const SELECT_TOKEN_JOB_QUERY_PREFIX: &str =
-        formatcp!("SELECT `job_id` FROM `{JOB_SUBMISSION_TOKENS_TABLE_NAME}` WHERE `token` = ");
-
-    let insert = Statement::new(StatementKind::InsertToken, INSERT_TOKEN_QUERY_PREFIX)
-        .hex(submission_token.as_bytes())
-        .sql(", ")
-        .id(job_id)
-        .sql(")");
-    if !first_attempt {
-        return vec![insert];
-    }
-    vec![
-        insert.sql(" ON DUPLICATE KEY UPDATE `token` = `token`"),
-        Statement::new(StatementKind::ReadToken, SELECT_TOKEN_JOB_QUERY_PREFIX)
-            .hex(submission_token.as_bytes()),
-    ]
-}
-
-/// Reads `results`, the results of [`CreationClose::Batched`]'s batch for `job_id`: the submitted
-/// job's insert, and then the statements of [`token_insertion_statements`].
-///
-/// # Returns
-///
-/// What the token's insert found on success.
+/// Reads `results`, the results of [`CreationClose::Batched`]'s batch: the submitted job's insert.
 ///
 /// # Errors
 ///
 /// ## Forwarded from calls
 ///
-/// * [`read_token_insertion`]'s errors.
-/// * [`BatchResults::next`]'s errors, which [`classify_insert_failure`] maps for the job's insert.
-fn read_batched_creation_close(
-    results: &mut BatchResults,
-    job_id: JobId,
-    first_attempt: bool,
-) -> Result<TokenInsertion, DbError> {
+/// * [`BatchResults::next`]'s errors, which [`classify_insert_failure`] maps.
+fn read_batched_creation_close(results: &mut BatchResults) -> Result<(), DbError> {
     results
         .next()
-        .map_err(|e| classify_insert_failure(e.into(), JOB_ROW))?;
-    read_token_insertion(results, job_id, first_attempt)
+        .map_err(|e| classify_insert_failure(e.into()))?;
+    Ok(())
 }
 
-/// Reads `results`, the results of the statements of [`token_insertion_statements`] for `job_id`.
-///
-/// # Returns
-///
-/// What the token's insert found on success.
-///
-/// # Errors
-///
-/// ## Returned directly
-///
-/// * [`DbError::CorruptedDbState`] if a first attempt's token has no row visible after its insert.
-///
-/// ## Forwarded from calls
-///
-/// * [`BatchResults::next`]'s errors, which [`classify_insert_failure`] maps for the token's
-///   insert.
-/// * [`crate::db::mariadb::batch::StatementResult::into_optional_scalar`]'s errors.
-fn read_token_insertion(
-    results: &mut BatchResults,
-    job_id: JobId,
-    first_attempt: bool,
-) -> Result<TokenInsertion, DbError> {
-    results
-        .next()
-        .map_err(|e| classify_insert_failure(e.into(), "the submitted job's submission token"))?;
-    if !first_attempt {
-        return Ok(TokenInsertion::Inserted);
-    }
-    match results.next()?.into_optional_scalar::<JobId>()? {
-        None => Err(DbError::CorruptedDbState(format!(
-            "the submission token of job `{job_id}` has no row after its insert"
-        ))),
-        Some(token_job_id) if token_job_id == job_id => Ok(TokenInsertion::Inserted),
-        Some(token_job_id) => Ok(TokenInsertion::Duplicate { token_job_id }),
-    }
-}
-
-/// Classifies `error`, the failure of an insert of `what` in a creation transaction, whose keys the
-/// creation checked or allocated and whose resource group the service found before.
+/// Classifies `error`, the failure of the insert of a submitted job's row in its creation
+/// transaction, whose ID the creation allocated and whose resource group the service found before.
 ///
 /// # Returns
 ///
 /// * [`DbError::CorruptedDbState`] if the insert found a row of the same key or no row that a
 ///   foreign key requires.
 /// * `error` unchanged otherwise.
-fn classify_insert_failure(error: DbError, what: &str) -> DbError {
+fn classify_insert_failure(error: DbError) -> DbError {
     match error {
         DbError::Sql(error)
             if is_duplicate_entry(&error)
                 || has_mysql_error_number(&error, &[MYSQL_ER_FK_CONSTRAINT]) =>
         {
-            DbError::CorruptedDbState(format!("inserting {what} broke a key: {error}"))
+            DbError::CorruptedDbState(format!(
+                "inserting the submitted job's row broke a key: {error}"
+            ))
         }
         error => error,
     }
@@ -465,13 +411,10 @@ mod tests {
     use spider_core::types::id::SubmissionToken;
     use spider_core::types::io::TaskGraphInputBuilder;
     use sqlx::Row;
+    use tracing::Level;
 
     use super::CreationClose;
-    use super::TokenInsertion;
     use super::plan_creation_close;
-    use super::read_batched_creation_close;
-    use super::read_token_insertion;
-    use super::token_insertion_statements;
     use super::write_root_job_insertion_text;
     use crate::PayloadTransport;
     use crate::db::DbError;
@@ -479,28 +422,31 @@ mod tests {
     use crate::db::JobIdRangeReservation;
     use crate::db::MariaDbStorageConnector;
     use crate::db::RootJobInsertion;
+    use crate::db::StartedRootCreation;
     use crate::db::SubmissionLookup;
     use crate::db::mariadb::batch::Statement;
     use crate::db::mariadb::batch::StatementKind;
     use crate::db::mariadb::batch::StatementLength;
-    use crate::db::mariadb::batch::StatementResult;
-    use crate::db::mariadb::batch::StreamOutcome;
+    use crate::db::mariadb::job::FENCED_INSERT_MISS_WHILE_HOLDING;
     use crate::db_proxy_test_infra::CommandKind;
+    use crate::db_proxy_test_infra::CutPoint;
     use crate::db_proxy_test_infra::DbProxy;
     use crate::job_submission::ValidatedCompressedJobSubmission;
     use crate::job_submission::create_validated_submission;
+    use crate::log_capture_test_infra::CapturedLogs;
     use crate::mariadb_test_infra::IsolatedTestDb;
     use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
-    use crate::state::test_utils::create_test_incompressible_prepared_child;
-    use crate::state::test_utils::create_test_prepared_child;
+    use crate::mariadb_test_infra::has_mysql_error_number;
     use crate::state::test_utils::create_test_task_graph;
 
     const JOB_ID: JobId = JobId::from(7);
 
-    /// A committed root job's row and the job of its submission token's row, as
-    /// [`committed_root_job`] reads them.
+    /// `MySQL` error number of a syntax error.
+    const MYSQL_ER_PARSE_ERROR: u16 = 1064;
+
+    /// A committed root job's row, as [`committed_root_job`] reads it.
     type CommittedRootJob = (
         JobState,
         ResourceGroupId,
@@ -509,78 +455,75 @@ mod tests {
         u16,
         Vec<u8>,
         Vec<u8>,
-        JobId,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
     );
 
-    #[test]
-    fn only_a_first_attempts_token_insert_ignores_an_existing_row_and_reads_the_row_back() {
-        let token = SubmissionToken::from_bytes(std::array::from_fn(|index| {
-            u8::try_from(index).expect("a token's byte index should fit in a byte")
-        }));
-        let token_literal = "X'000102030405060708090A0B0C0D0E0F'";
-        let insert = format!(
-            "INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES ({token_literal}, 7)"
-        );
+    /// How a test creates a submitted root job.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Creation {
+        /// A repeated submission: its transaction is opened with the token's lookup.
+        Repeat,
 
-        assert_eq!(
-            statement_texts(&token_insertion_statements(token, JOB_ID, false)),
-            std::slice::from_ref(&insert)
-        );
-        assert_eq!(
-            statement_texts(&token_insertion_statements(token, JOB_ID, true)),
-            [
-                format!("{insert} ON DUPLICATE KEY UPDATE `token` = `token`"),
-                format!(
-                    "SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = {token_literal}"
-                ),
-            ]
-        );
+        /// A first attempt without early publication: its transaction is opened without a lookup.
+        OpenedFirstAttempt,
+
+        /// A first attempt with early publication: one fenced autocommit insert.
+        DeferredFirstAttempt,
+    }
+
+    impl Creation {
+        /// # Returns
+        ///
+        /// Whether the creation is of a first attempt.
+        const fn first_attempt(self) -> bool {
+            !matches!(self, Self::Repeat)
+        }
     }
 
     #[tokio::test]
-    async fn a_root_jobs_text_insert_holds_its_ids_state_and_hex_payloads_and_knows_its_length() {
-        for (submission, job_id, resource_group_id) in [
-            (create_test_prepared_child(0).await, 1, u64::MAX),
-            (
-                create_test_incompressible_prepared_child(20_000).await,
-                u64::MAX,
-                9,
-            ),
-        ] {
-            let submission = submission.submission();
-            let text = write_root_job_insertion_text::<Statement>(
-                JobId::from(job_id),
-                ResourceGroupId::from(resource_group_id),
-                submission,
-            );
+    async fn a_root_jobs_text_insert_holds_its_ids_state_merged_payload_and_token_and_its_length() {
+        let token = SubmissionToken::from_bytes(std::array::from_fn(|index| {
+            u8::try_from(index).expect("a token's byte index should fit in a byte")
+        }));
+        for (num_input_bytes, job_id, resource_group_id) in
+            [(0, 1, u64::MAX), (20_000, u64::MAX, 9)]
+        {
+            let insertion = RootJobInsertion {
+                job_id: JobId::from(job_id),
+                resource_group_id: ResourceGroupId::from(resource_group_id),
+                compressed_job_submission: incompressible_submission(num_input_bytes),
+                submission_token: token,
+                first_attempt: false,
+            };
+            let text = write_root_job_insertion_text::<Statement>(&insertion);
 
             assert_eq!(
                 text.as_str(),
                 format!(
                     "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
-                     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) \
-                     VALUES ({job_id}, {resource_group_id}, 'Running', {}, {})",
-                    hex_literal(submission.compressed_serialized_task_graph()),
-                    hex_literal(submission.compressed_serialized_job_inputs()),
+                     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, \
+                     `payload`, `submission_token`) VALUES ({job_id}, {resource_group_id}, \
+                     'Running', '', '', {}, X'000102030405060708090A0B0C0D0E0F')",
+                    hex_literal(
+                        &insertion
+                            .compressed_job_submission
+                            .merged_payload_pieces()
+                            .concat()
+                    ),
                 )
             );
             assert_eq!(text.kind(), StatementKind::InsertJob);
             assert_eq!(
-                write_root_job_insertion_text::<StatementLength>(
-                    JobId::from(job_id),
-                    ResourceGroupId::from(resource_group_id),
-                    submission,
-                )
-                .get(),
+                write_root_job_insertion_text::<StatementLength>(&insertion).get(),
                 text.len()
             );
         }
     }
 
     #[test]
-    fn a_creation_closes_in_one_batch_exactly_when_its_inserts_and_its_commit_fit_the_budget()
+    fn a_creation_closes_in_one_batch_exactly_when_its_insert_and_its_commit_fit_the_budget()
     -> anyhow::Result<()> {
-        let token = SubmissionToken::generate();
         for (num_input_bytes, first_attempt) in
             [(1, false), (1, true), (20_000, false), (20_000, true)]
         {
@@ -589,90 +532,40 @@ mod tests {
                 job_id: JOB_ID,
                 resource_group_id: ResourceGroupId::from(u64::MAX),
                 compressed_job_submission: incompressible_submission(num_input_bytes),
-                submission_token: token,
+                submission_token: SubmissionToken::generate(),
                 first_attempt,
             };
-            let token_texts =
-                statement_texts(&token_insertion_statements(token, JOB_ID, first_attempt));
-            let batched_texts: Vec<String> = std::iter::once(
-                write_root_job_insertion_text::<Statement>(
-                    insertion.job_id,
-                    insertion.resource_group_id,
-                    &insertion.compressed_job_submission,
-                )
+            let insertion_text = write_root_job_insertion_text::<Statement>(&insertion)
                 .as_str()
-                .to_owned(),
-            )
-            .chain(token_texts.iter().cloned())
-            .collect();
-            let command_len = format!("{}; COMMIT", batched_texts.join("; ")).len();
+                .to_owned();
+            let command_len = format!("{insertion_text}; COMMIT").len();
 
             let CreationClose::Batched(close) = plan_creation_close(&insertion, command_len) else {
                 anyhow::bail!("{what}: a close of exactly the budget should be one batch");
             };
-            assert_eq!(statement_texts(close.statements()), batched_texts, "{what}");
-            let CreationClose::PreparedJobInsertion(close) =
-                plan_creation_close(&insertion, command_len - 1)
-            else {
-                anyhow::bail!(
-                    "{what}: a close 1 byte over the budget should prepare the job's insert"
-                );
-            };
-            assert_eq!(statement_texts(close.statements()), token_texts, "{what}");
+            assert_eq!(
+                close
+                    .statements()
+                    .iter()
+                    .map(|statement| statement.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                [insertion_text],
+                "{what}"
+            );
+            assert!(
+                matches!(
+                    plan_creation_close(&insertion, command_len - 1),
+                    CreationClose::PreparedJobInsertion
+                ),
+                "{what}: a close 1 byte over the budget should prepare the job's insert"
+            );
         }
         Ok(())
     }
 
-    #[test]
-    fn a_batched_close_reads_the_jobs_insert_before_the_tokens_statements() {
-        let result = read_batched(
-            vec![
-                StatementResult::new(Vec::new(), 1),
-                StatementResult::new(Vec::new(), 1),
-                StatementResult::new(Vec::new(), 0),
-            ],
-            None,
-            false,
-        );
-        assert!(
-            matches!(result, Ok(TokenInsertion::Inserted)),
-            "a repeat's batched close gave {:?}",
-            result.map(|_| ())
-        );
-        let result = read_batched(
-            vec![
-                StatementResult::new(Vec::new(), 1),
-                StatementResult::new(Vec::new(), 1),
-                StatementResult::new(Vec::new(), 0),
-                StatementResult::new(Vec::new(), 0),
-            ],
-            None,
-            true,
-        );
-        assert!(
-            matches!(result, Err(DbError::CorruptedDbState(_))),
-            "a first attempt's batched close without a token row gave {:?}",
-            result.map(|_| ())
-        );
-        for (num_results, first_attempt) in [(0, false), (1, false), (0, true), (2, true)] {
-            let result = read_batched(
-                (0..num_results)
-                    .map(|_| StatementResult::new(Vec::new(), 1))
-                    .collect(),
-                Some(sqlx::Error::PoolTimedOut),
-                first_attempt,
-            );
-            assert!(
-                matches!(result, Err(DbError::Sql(sqlx::Error::PoolTimedOut))),
-                "first attempt {first_attempt}: a failure after {num_results} results gave {:?}",
-                result.map(|_| ())
-            );
-        }
-    }
-
     #[tokio::test]
     #[ignore = "requires MariaDB"]
-    async fn a_creation_batches_its_job_with_its_commit_only_within_its_text_close_budget()
+    async fn each_creation_writes_its_job_merged_payload_and_token_in_its_round_trips()
     -> anyhow::Result<()> {
         const SMALL_STATEMENT_PAYLOAD: u64 = 16 * 1024;
 
@@ -687,28 +580,29 @@ mod tests {
         let default_limit = storage.max_statement_payload;
         let over_default_close_budget = usize::try_from(default_limit / 2)? + 100_000;
         for (payload_transport, max_statement_payload, num_input_bytes, is_batched) in [
-            (text, default_limit, 5_000, true),
+            (text, default_limit, 0, true),
             (text, default_limit, 40_000, true),
             (text, default_limit, over_default_close_budget, false),
             (text, SMALL_STATEMENT_PAYLOAD, 5_000, true),
             (text, SMALL_STATEMENT_PAYLOAD, 10_000, false),
-            (binary, default_limit, 5_000, false),
+            (binary, default_limit, 0, false),
             (binary, default_limit, 40_000, false),
         ] {
-            for first_attempt in [false, true] {
+            for creation in [
+                Creation::Repeat,
+                Creation::OpenedFirstAttempt,
+                Creation::DeferredFirstAttempt,
+            ] {
                 let what = format!(
                     "{payload_transport}, statement payload limit {max_statement_payload}, \
-                     {num_input_bytes} input bytes, first attempt {first_attempt}"
+                     {num_input_bytes} input bytes, {creation:?}"
                 );
                 let limited = MariaDbStorageConnector {
                     max_statement_payload,
                     payload_transport,
                     ..storage.clone()
                 };
-                let job_id = limited
-                    .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
-                    .await?
-                    .first();
+                let job_id = reserve_job_id(&limited).await?;
                 let token = SubmissionToken::generate();
                 let submission = incompressible_submission(num_input_bytes);
                 let insertion = RootJobInsertion {
@@ -716,21 +610,30 @@ mod tests {
                     resource_group_id,
                     compressed_job_submission: incompressible_submission(num_input_bytes),
                     submission_token: token,
-                    first_attempt,
+                    first_attempt: creation.first_attempt(),
                 };
-                let round_trips = create_root_job(&limited, &proxy, insertion).await?;
-                assert_creation_round_trips(&round_trips, is_batched, &what);
+
+                let start = proxy.next_command_sequence();
+                create_root_job(&limited, insertion, creation).await??;
+
+                assert_creation_round_trips(
+                    &callers_round_trips(&proxy, start),
+                    creation,
+                    is_batched,
+                    &what,
+                );
                 assert_eq!(
-                    committed_root_job(&raw_pool, job_id, token).await?,
+                    committed_root_job(&raw_pool, job_id).await?,
                     (
                         JobState::Running,
                         resource_group_id,
                         None,
                         None,
                         0,
-                        submission.compressed_serialized_task_graph().to_vec(),
-                        submission.compressed_serialized_job_inputs().to_vec(),
-                        job_id,
+                        Vec::new(),
+                        Vec::new(),
+                        Some(submission.merged_payload_pieces().concat()),
+                        Some(token.as_bytes().to_vec()),
                     ),
                     "{what}"
                 );
@@ -743,122 +646,255 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_first_attempts_token_without_a_row_after_its_insert_is_corruption_not_a_duplicate() {
-        let result = read_close(
-            vec![
-                StatementResult::new(Vec::new(), 1),
-                StatementResult::new(Vec::new(), 0),
-                StatementResult::new(Vec::new(), 0),
-            ],
-            None,
-            true,
-        );
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn adjacent_hex_literals_are_not_one_value() -> anyhow::Result<()> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let raw_pool = create_raw_pool(&isolated_test_db.config()).await;
+
+        let result = sqlx::raw_sql("SELECT X'01' X'0203'")
+            .execute(&raw_pool)
+            .await;
+
         assert!(
-            matches!(result, Err(DbError::CorruptedDbState(_))),
-            "a token without a row after its insert gave {:?}",
-            result.map(|_| ())
+            matches!(&result, Err(error) if has_mysql_error_number(error, MYSQL_ER_PARSE_ERROR)),
+            "adjacent hex literals gave {result:?}"
         );
+        raw_pool.close().await;
+        isolated_test_db.drop_database().await;
+        Ok(())
     }
 
-    #[test]
-    fn a_failed_token_insert_keeps_its_error_and_a_repeats_insert_is_read_alone() {
-        for first_attempt in [false, true] {
-            let result = read_close(Vec::new(), Some(sqlx::Error::PoolTimedOut), first_attempt);
-            assert!(
-                matches!(result, Err(DbError::Sql(sqlx::Error::PoolTimedOut))),
-                "first attempt {first_attempt}: a failed token insert gave {:?}",
-                result.map(|_| ())
-            );
-        }
-        let result = read_close(
-            vec![
-                StatementResult::new(Vec::new(), 1),
-                StatementResult::new(Vec::new(), 0),
-            ],
-            None,
-            false,
-        );
-        assert!(matches!(result, Ok(TokenInsertion::Inserted)));
-    }
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn a_first_attempt_under_a_handed_out_job_id_is_corruption_and_writes_nothing()
+    -> anyhow::Result<()> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let job_id = reserve_job_id(&storage).await?;
+        let first_token = SubmissionToken::generate();
+        create_root_job(
+            &storage,
+            insertion(job_id, resource_group_id, first_token, true),
+            Creation::DeferredFirstAttempt,
+        )
+        .await??;
 
-    /// Reads `results`, the results of the token's insert batch of a first attempt if
-    /// `first_attempt` and its commit, and then `failure`, as the guard's commit reads them.
-    ///
-    /// # Returns
-    ///
-    /// What [`read_token_insertion`] returns.
-    fn read_close(
-        results: Vec<StatementResult>,
-        failure: Option<sqlx::Error>,
-        first_attempt: bool,
-    ) -> Result<TokenInsertion, DbError> {
-        let num_statements = if first_attempt { 2 } else { 1 };
-        StreamOutcome::new(results, failure).read(0, num_statements, 1, |results| {
-            read_token_insertion(results, JOB_ID, first_attempt)
-        })
-    }
+        let second_token = SubmissionToken::generate();
+        let result = create_root_job(
+            &storage,
+            insertion(job_id, resource_group_id, second_token, true),
+            Creation::DeferredFirstAttempt,
+        )
+        .await?;
 
-    /// Asserts that `round_trips`, the round trips of a creation described by `what`, are its open
-    /// and one text batch of its inserts and its commit if `is_batched`, or else its open, its
-    /// job's prepared insert and a text batch of its token's insert and its commit.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the assertion fails.
-    fn assert_creation_round_trips(
-        round_trips: &[(CommandKind, Option<String>)],
-        is_batched: bool,
-        what: &str,
-    ) {
-        const JOB_INSERTION_PREFIX: &str =
-            "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
-        const TOKEN_INSERTION_PREFIX: &str = "INSERT INTO `job_submission_tokens`";
-
-        let is_open = |query: &Option<String>| {
-            query
-                .as_deref()
-                .is_some_and(|query| query.starts_with("BEGIN; "))
-        };
-        let closes_with = |query: &Option<String>, prefix: &str| {
-            query.as_deref().is_some_and(|query| {
-                query.starts_with(prefix)
-                    && query.contains(TOKEN_INSERTION_PREFIX)
-                    && query.ends_with("; COMMIT")
-            })
-        };
-        if is_batched {
-            assert!(
-                matches!(
-                    round_trips,
-                    [(CommandKind::Query, open), (CommandKind::Query, close)]
-                        if is_open(open) && closes_with(close, JOB_INSERTION_PREFIX)
-                ),
-                "{what}: the creation should take its open and one text batch of its inserts and \
-                 its commit, got {round_trips:?}"
-            );
-            return;
-        }
         assert!(
             matches!(
-                round_trips,
-                [
-                    (CommandKind::Query, open),
-                    (CommandKind::StmtExecute, None),
-                    (CommandKind::Query, close),
-                ] if is_open(open) && closes_with(close, TOKEN_INSERTION_PREFIX)
+                &result,
+                Err(DbError::CorruptedDbState(message))
+                    if message.starts_with(&format!("job `{job_id}` was handed out twice"))
             ),
-            "{what}: the creation should take its open, its job's prepared insert and a text \
-             batch of its token's insert and its commit, got {round_trips:?}"
+            "a first attempt under a handed-out job ID gave {result:?}"
         );
+        assert_eq!(token_jobs(&raw_pool, first_token).await?, [job_id]);
+        assert_eq!(token_jobs(&raw_pool, second_token).await?, Vec::new());
+        raw_pool.close().await;
+        drop(storage);
+        isolated_test_db.drop_database().await;
+        Ok(())
     }
 
-    /// Opens the creation of `insertion` with `storage`, which reaches its database through
-    /// `proxy`, unless the creation is a deferred first attempt, and finishes it.
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn a_first_attempt_that_writes_no_row_while_the_fence_holds_is_corruption()
+    -> anyhow::Result<()> {
+        const NULL_GROUP_TRIGGER: &str = "CREATE TRIGGER `null_group` BEFORE INSERT ON `jobs` FOR \
+                                          EACH ROW SET NEW.`resource_group_id` = NULL";
+
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let job_id = reserve_job_id(&storage).await?;
+        let token = SubmissionToken::generate();
+        sqlx::raw_sql(NULL_GROUP_TRIGGER).execute(&raw_pool).await?;
+
+        let result = create_root_job(
+            &storage,
+            insertion(job_id, resource_group_id, token, true),
+            Creation::DeferredFirstAttempt,
+        )
+        .await?;
+
+        assert!(
+            matches!(
+                &result,
+                Err(DbError::CorruptedDbState(message))
+                    if message == FENCED_INSERT_MISS_WHILE_HOLDING
+            ),
+            "a fenced insert's miss while the fence holds gave {result:?}"
+        );
+        assert_eq!(token_jobs(&raw_pool, token).await?, Vec::new());
+        raw_pool.close().await;
+        drop(storage);
+        isolated_test_db.drop_database().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn a_lying_first_attempt_adds_a_job_of_its_token_that_no_repeat_is_answered_with()
+    -> anyhow::Result<()> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let token = SubmissionToken::generate();
+        let first_job_id = reserve_job_id(&storage).await?;
+        create_root_job(
+            &storage,
+            insertion(first_job_id, resource_group_id, token, true),
+            Creation::DeferredFirstAttempt,
+        )
+        .await??;
+        let second_job_id = reserve_job_id(&storage).await?;
+
+        create_root_job(
+            &storage,
+            insertion(second_job_id, resource_group_id, token, true),
+            Creation::DeferredFirstAttempt,
+        )
+        .await??;
+
+        assert_eq!(
+            token_jobs(&raw_pool, token).await?,
+            [first_job_id, second_job_id]
+        );
+        let logs = CapturedLogs::default();
+        let capture = logs.capture();
+        let repeat_job_id = reserve_job_id(&storage).await?;
+        let lookup = storage
+            .open_root_creation(insertion(repeat_job_id, resource_group_id, token, false))
+            .await?;
+        drop(capture);
+        assert!(
+            matches!(
+                lookup,
+                SubmissionLookup::Submitted {
+                    job_id,
+                    resource_group_id: found_resource_group_id,
+                } if job_id == first_job_id && found_resource_group_id == resource_group_id
+            ),
+            "a repeat of a token of two jobs should be answered with the first"
+        );
+        let warnings: Vec<_> = logs
+            .events()
+            .into_iter()
+            .filter(|event| event.level == Level::WARN)
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            (
+                warnings[0].field("job_id"),
+                warnings[0].field("other_job_id")
+            ),
+            (
+                Some(format!("{first_job_id:?}").as_str()),
+                Some(format!("{second_job_id:?}").as_str())
+            )
+        );
+        assert_eq!(
+            token_jobs(&raw_pool, token).await?,
+            [first_job_id, second_job_id]
+        );
+        raw_pool.close().await;
+        drop(storage);
+        isolated_test_db.drop_database().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn a_first_attempt_whose_answer_is_lost_is_committed_once_and_answers_its_repeat()
+    -> anyhow::Result<()> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let proxy = DbProxy::start(&config).await;
+        let storage = MariaDbStorageConnector::connect(&proxy.config(&config)).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+
+        for (cut_point, is_committed) in [
+            (CutPoint::AfterTheServersAnswer, true),
+            (CutPoint::BeforeForwarding, false),
+        ] {
+            let what = format!("a connection cut {cut_point:?}");
+            let token = SubmissionToken::generate();
+            let job_id = reserve_job_id(&storage).await?;
+            proxy.cut_connection_at_command(CommandKind::StmtExecute, cut_point);
+
+            let result = create_root_job(
+                &storage,
+                insertion(job_id, resource_group_id, token, true),
+                Creation::DeferredFirstAttempt,
+            )
+            .await?;
+
+            assert!(
+                matches!(&result, Err(DbError::Sql(_))),
+                "{what}: the first attempt gave {result:?}"
+            );
+            let expected_jobs = if is_committed {
+                vec![job_id]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(token_jobs(&raw_pool, token).await?, expected_jobs, "{what}");
+            let repeat_job_id = reserve_job_id(&storage).await?;
+            let repeat = insertion(repeat_job_id, resource_group_id, token, false);
+            match storage.open_root_creation(repeat).await? {
+                SubmissionLookup::Submitted {
+                    job_id: found_job_id,
+                    ..
+                } => assert!(
+                    is_committed && found_job_id == job_id,
+                    "{what}: the repeat found {found_job_id}"
+                ),
+                SubmissionLookup::Unsubmitted(pending) => {
+                    assert!(!is_committed, "{what}: the repeat found no job");
+                    let StartedRootCreation::Open(open) =
+                        storage.start_root_creation(pending).await?
+                    else {
+                        anyhow::bail!("{what}: an opened creation should stay open");
+                    };
+                    storage.finish_root_creation(open).await?;
+                    assert_eq!(
+                        token_jobs(&raw_pool, token).await?,
+                        [repeat_job_id],
+                        "{what}"
+                    );
+                }
+            }
+        }
+        raw_pool.close().await;
+        drop(storage);
+        drop(proxy);
+        isolated_test_db.drop_database().await;
+        Ok(())
+    }
+
+    /// Creates the root job of `insertion` with `storage` as `creation` says: opens its creation
+    /// transaction, unless the creation is a deferred first attempt, and starts and, if it is open,
+    /// finishes it.
     ///
     /// # Returns
     ///
-    /// The round trips of the creation, as [`callers_round_trips`] lists them, on success.
+    /// The result of the creation's start and finish on success.
     ///
     /// # Errors
     ///
@@ -869,15 +905,13 @@ mod tests {
     /// ## Forwarded from calls
     ///
     /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
-    /// * [`InternalJobOrchestration::ensure_root_creation_open`]'s errors.
-    /// * [`InternalJobOrchestration::finish_root_creation`]'s errors.
+    /// * [`InternalJobOrchestration::start_root_creation`]'s errors, inside the returned result.
     async fn create_root_job(
         storage: &MariaDbStorageConnector,
-        proxy: &DbProxy,
         insertion: RootJobInsertion,
-    ) -> anyhow::Result<Vec<(CommandKind, Option<String>)>> {
-        let start = proxy.next_command_sequence();
-        let pending = if insertion.first_attempt {
+        creation: Creation,
+    ) -> anyhow::Result<Result<(), DbError>> {
+        let pending = if creation == Creation::DeferredFirstAttempt {
             storage.defer_root_creation(insertion)
         } else {
             let SubmissionLookup::Unsubmitted(pending) =
@@ -887,9 +921,74 @@ mod tests {
             };
             pending
         };
-        let open = storage.ensure_root_creation_open(pending).await?;
-        storage.finish_root_creation(open).await?;
-        Ok(callers_round_trips(proxy, start))
+        Ok(match storage.start_root_creation(pending).await {
+            Ok(StartedRootCreation::Committed) => Ok(()),
+            Ok(StartedRootCreation::Open(open)) => storage.finish_root_creation(open).await,
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Asserts that `round_trips`, the round trips of a creation described by `what`, are:
+    ///
+    /// * For a deferred first attempt: its one prepared insert.
+    /// * If `is_batched`: its open and one text batch of its insert and its commit.
+    /// * Otherwise: its open, its job's prepared insert and its commit.
+    ///
+    /// The open of a repeat looks the token up in the jobs table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the assertion fails.
+    fn assert_creation_round_trips(
+        round_trips: &[(CommandKind, Option<String>)],
+        creation: Creation,
+        is_batched: bool,
+        what: &str,
+    ) {
+        const JOB_INSERTION_PREFIX: &str =
+            "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
+        const TOKEN_LOOKUP: &str =
+            "; SELECT `id`, `resource_group_id` FROM `jobs` WHERE `submission_token` = X'";
+
+        if creation == Creation::DeferredFirstAttempt {
+            assert!(
+                matches!(round_trips, [(CommandKind::StmtExecute, None)]),
+                "{what}: the creation should take its one prepared insert, got {round_trips:?}"
+            );
+            return;
+        }
+        let is_open = |query: &Option<String>| {
+            query.as_deref().is_some_and(|query| {
+                query.starts_with("BEGIN; ")
+                    && query.contains(TOKEN_LOOKUP) == (creation == Creation::Repeat)
+            })
+        };
+        if is_batched {
+            assert!(
+                matches!(
+                    round_trips,
+                    [(CommandKind::Query, open), (CommandKind::Query, Some(close))]
+                        if is_open(open)
+                            && close.starts_with(JOB_INSERTION_PREFIX)
+                            && close.ends_with("; COMMIT")
+                ),
+                "{what}: the creation should take its open and one text batch of its insert and \
+                 its commit, got {round_trips:?}"
+            );
+            return;
+        }
+        assert!(
+            matches!(
+                round_trips,
+                [
+                    (CommandKind::Query, open),
+                    (CommandKind::StmtExecute, None),
+                    (CommandKind::Query, Some(commit)),
+                ] if is_open(open) && commit == "COMMIT"
+            ),
+            "{what}: the creation should take its open, its job's prepared insert and its commit, \
+             got {round_trips:?}"
+        );
     }
 
     /// # Returns
@@ -902,32 +1001,26 @@ mod tests {
     /// * Its parent.
     /// * Its root.
     /// * Its depth.
-    /// * Its task graph.
-    /// * Its inputs.
-    /// * The job of `token`'s row.
+    /// * Its legacy task graph column.
+    /// * Its legacy inputs column.
+    /// * Its merged payload.
+    /// * Its submission token.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`sqlx::query::Query::fetch_one`]'s errors.
-    /// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
     async fn committed_root_job(
         pool: &sqlx::MySqlPool,
         job_id: JobId,
-        token: SubmissionToken,
     ) -> anyhow::Result<CommittedRootJob> {
         const READ_JOB: &str = "SELECT `state`, `resource_group_id`, `parent_id`, `root_id`, \
                                 `depth`, `compressed_serialized_task_graph`, \
-                                `compressed_serialized_job_inputs` FROM `jobs` WHERE `id` = ?";
-        const READ_TOKEN_JOB: &str =
-            "SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ?";
+                                `compressed_serialized_job_inputs`, `payload`, `submission_token` \
+                                FROM `jobs` WHERE `id` = ?";
 
         let row = sqlx::query(READ_JOB).bind(job_id).fetch_one(pool).await?;
-        let token_job_id: JobId = sqlx::query_scalar(READ_TOKEN_JOB)
-            .bind(token.as_bytes().as_slice())
-            .fetch_one(pool)
-            .await?;
         Ok((
             row.get(0),
             row.get(1),
@@ -936,31 +1029,74 @@ mod tests {
             row.get(4),
             row.get(5),
             row.get(6),
-            token_job_id,
+            row.get(7),
+            row.get(8),
         ))
     }
 
-    /// Reads `results`, the results of a batched close of a first attempt if `first_attempt` and of
-    /// a repeat otherwise, and its commit, and then `failure`, as the guard's commit reads them.
-    ///
     /// # Returns
     ///
-    /// What [`read_batched_creation_close`] returns.
-    fn read_batched(
-        results: Vec<StatementResult>,
-        failure: Option<sqlx::Error>,
+    /// The jobs whose rows carry `token`, in ID order, read through `pool`, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::QueryScalar::fetch_all`]'s errors.
+    async fn token_jobs(
+        pool: &sqlx::MySqlPool,
+        token: SubmissionToken,
+    ) -> anyhow::Result<Vec<JobId>> {
+        Ok(
+            sqlx::query_scalar(
+                "SELECT `id` FROM `jobs` WHERE `submission_token` = ? ORDER BY `id`",
+            )
+            .bind(token.as_bytes().as_slice())
+            .fetch_all(pool)
+            .await?,
+        )
+    }
+
+    /// # Returns
+    ///
+    /// A job ID that `storage` reserves for one job, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobIdRangeReservation::reserve_job_id_range`]'s errors.
+    async fn reserve_job_id(storage: &MariaDbStorageConnector) -> anyhow::Result<JobId> {
+        Ok(storage
+            .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+            .await?
+            .first())
+    }
+
+    /// # Returns
+    ///
+    /// The insertion of the root job `job_id` in `resource_group_id` with `token`, a first attempt
+    /// if `first_attempt`, of a one-task job with 100 input bytes.
+    fn insertion(
+        job_id: JobId,
+        resource_group_id: ResourceGroupId,
+        token: SubmissionToken,
         first_attempt: bool,
-    ) -> Result<TokenInsertion, DbError> {
-        let num_statements = if first_attempt { 3 } else { 2 };
-        StreamOutcome::new(results, failure).read(0, num_statements, 1, |results| {
-            read_batched_creation_close(results, JOB_ID, first_attempt)
-        })
+    ) -> RootJobInsertion {
+        RootJobInsertion {
+            job_id,
+            resource_group_id,
+            compressed_job_submission: incompressible_submission(100),
+            submission_token: token,
+            first_attempt,
+        }
     }
 
     /// # Returns
     ///
     /// The kind and the SQL text, for a text query, of every round trip that `proxy` has seen from
-    /// the command of sequence `start` on, in order, but the session setup of a new connection.
+    /// the command of sequence `start` on, in order, but the session setup of a new connection and
+    /// a statement's prepare.
     fn callers_round_trips(proxy: &DbProxy, start: u64) -> Vec<(CommandKind, Option<String>)> {
         let mut commands: Vec<_> = proxy
             .connections()
@@ -980,16 +1116,6 @@ mod tests {
         commands
             .into_iter()
             .map(|command| (command.kind, command.query))
-            .collect()
-    }
-
-    /// # Returns
-    ///
-    /// The text of each of `statements`, in order.
-    fn statement_texts(statements: &[Statement]) -> Vec<String> {
-        statements
-            .iter()
-            .map(|statement| statement.as_str().to_owned())
             .collect()
     }
 

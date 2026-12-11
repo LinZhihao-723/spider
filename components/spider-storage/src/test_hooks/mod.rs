@@ -110,16 +110,17 @@ pub enum HookPoint {
     CommitterRoundBeforeDbWrite,
 
     /// In the creation round of a submitted root job with early publication, after the root's ready
-    /// tasks are published, while the root's creation transaction may still be opening: nothing is
+    /// tasks are published, while a first attempt's insert may still be unanswered: nothing is
     /// guaranteed about the database.
     CommitterCreateRootAfterEarlyPublication,
 
-    /// In the creation round of a submitted root job, after the root's creation transaction is open
-    /// and its fence check has passed, before the root's row is inserted into the database.
+    /// In the creation round of a submitted root job whose creation transaction was opened before
+    /// the round (not a first attempt with early publication), after the transaction is open and
+    /// its fence check has passed, before the root's row is inserted into the database.
     CommitterCreateRootBeforeInsert,
 
-    /// In the creation round of a submitted root job, after the transaction that inserts the root's
-    /// row has committed, before the root becomes visible.
+    /// In the creation round of a submitted root job, after the statement or the transaction that
+    /// inserts the root's row has committed, before the root becomes visible.
     CommitterCreateRootAfterInsert,
 
     /// In the job ID allocator, before a reservation of a job ID range in the database.

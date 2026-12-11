@@ -109,6 +109,7 @@ use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::RecoverableJobContext;
 use spider_storage::db::RootJobInsertion;
+use spider_storage::db::StartedRootCreation;
 use spider_storage::db::SubmissionLookup;
 use spider_storage::db::TreeTransition;
 use spider_storage::inbound_queue::InboundQueueSender;
@@ -220,8 +221,8 @@ impl InternalJobOrchestration for NoopDbConnector {
 
     fn defer_root_creation(&self, _insertion: RootJobInsertion) {}
 
-    async fn ensure_root_creation_open(&self, _pending: ()) -> Result<(), DbError> {
-        Ok(())
+    async fn start_root_creation(&self, _pending: ()) -> Result<StartedRootCreation<()>, DbError> {
+        Ok(StartedRootCreation::Open(()))
     }
 
     async fn finish_root_creation(&self, _open: ()) -> Result<(), DbError> {

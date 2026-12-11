@@ -307,8 +307,8 @@ pub struct TreeTransition {
     pub child_insertions: Vec<ChildJobInsertion>,
 }
 
-/// The root job row in [`JobState::Running`] and the submission token row that the creation
-/// transaction of a submitted job inserts. Its compressed job submission is stored verbatim.
+/// The root job row in [`JobState::Running`], which carries its submission token, that the creation
+/// of a submitted job inserts. Its compressed job submission is stored verbatim.
 pub struct RootJobInsertion {
     pub job_id: JobId,
     pub resource_group_id: ResourceGroupId,
@@ -316,8 +316,8 @@ pub struct RootJobInsertion {
     pub submission_token: SubmissionToken,
 
     /// Whether the submission is the first attempt of a submission token that its caller has just
-    /// generated: its creation doesn't look the token up, and creates the job without a token row
-    /// if a row of the token exists.
+    /// generated: its creation doesn't look the token up, and creates the job even if a job of the
+    /// token exists.
     pub first_attempt: bool,
 }
 
@@ -329,14 +329,28 @@ pub struct RootJobInsertion {
 pub enum SubmissionLookup<PendingRootCreationType> {
     /// No job has been created for the token, or the submission is a first attempt, whose token is
     /// not looked up: the pending creation, whose transaction is open or, for a deferred first
-    /// attempt, not opened yet.
+    /// attempt, not started yet.
     Unsubmitted(PendingRootCreationType),
 
-    /// A committed job has been created for the token, in `resource_group_id`. Nothing is open.
+    /// A committed job has been created for the token, in `resource_group_id`: the job of the
+    /// lowest ID if more than one has. Nothing is open.
     Submitted {
         job_id: JobId,
         resource_group_id: ResourceGroupId,
     },
+}
+
+/// Where the start of a submitted job's pending creation leaves it.
+///
+/// # Type Parameters
+///
+/// * `OpenRootCreationType` - The type of an open creation transaction.
+pub enum StartedRootCreation<OpenRootCreationType> {
+    /// The creation, a deferred first attempt's, is written and committed.
+    Committed,
+
+    /// The creation's transaction is open, and nothing is written yet.
+    Open(OpenRootCreationType),
 }
 
 /// A range of consecutive job IDs that the database has reserved for one storage service, which
@@ -598,13 +612,13 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     /// autocommit statement, bound to an open, fenced database transaction, ready to be written.
     type OpenTreeTransition: Send;
 
-    /// A submitted root job's creation that the service hands to the root's committer: its
-    /// transaction either opened by [`Self::open_root_creation`] or, by
-    /// [`Self::defer_root_creation`], not opened yet.
+    /// A submitted root job's creation that the service hands to the root's committer: either its
+    /// transaction, opened by [`Self::open_root_creation`], or, by [`Self::defer_root_creation`], a
+    /// first attempt that is not started yet.
     type PendingRootCreation: Send;
 
-    /// A submitted root job's creation transaction that [`Self::ensure_root_creation_open`] has
-    /// opened, ready to be finished.
+    /// A submitted root job's creation transaction that [`Self::start_root_creation`] has left
+    /// open, ready to be finished.
     type OpenRootCreation: Send;
 
     /// Checks a tree transition against the database's payload limits and cuts it into the
@@ -748,8 +762,8 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ///
     /// * The pending creation, whose transaction is open, if the submission is a first attempt or
     ///   no job has been created for the submission token.
-    /// * The job created for the submission token and its resource group, after the transaction has
-    ///   rolled back.
+    /// * The job created for the submission token, the one of the lowest ID if more than one has
+    ///   been, and its resource group, after the transaction has rolled back.
     ///
     /// # Errors
     ///
@@ -763,21 +777,22 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
         insertion: RootJobInsertion,
     ) -> Result<SubmissionLookup<Self::PendingRootCreation>, DbError>;
 
-    /// Defers the opening of the creation transaction of a submitted root job, a first attempt, to
-    /// [`Self::ensure_root_creation_open`], without any I/O.
+    /// Defers the creation of a submitted root job, a first attempt, to
+    /// [`Self::start_root_creation`], without any I/O.
     ///
     /// # Parameters
     ///
-    /// * `insertion` - The root job and its submission token, which the transaction inserts once it
-    ///   is finished.
+    /// * `insertion` - The root job and its submission token, which the creation inserts.
     ///
     /// # Returns
     ///
-    /// The pending creation, whose transaction is not open.
+    /// The pending creation, which is not started.
     fn defer_root_creation(&self, insertion: RootJobInsertion) -> Self::PendingRootCreation;
 
-    /// Ensures that the transaction of a pending creation is open: opens a deferred one as
-    /// [`Self::open_root_creation`] opens the transaction of a first attempt. Nothing is written.
+    /// Starts a pending creation. A deferred first attempt is written and committed at once: its
+    /// root job is inserted in [`JobState::Running`], with its submission token, in one autocommit
+    /// statement that writes only while this storage session holds the fence. A creation whose
+    /// transaction is open stays open, without any I/O.
     ///
     /// # Parameters
     ///
@@ -785,23 +800,27 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ///
     /// # Returns
     ///
-    /// The open creation transaction on success.
+    /// Whether the creation is committed or its transaction is open, on success.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
-    /// * [`DbError::CorruptedDbState`] if the storage fence row does not exist.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The storage fence row does not exist, or the statement writes no row while this session
+    ///     holds the fence.
+    ///   * The root job's ID is the ID of an existing job.
+    ///   * The root job's resource group does not exist.
+    ///   * The statement reports another number of rows than one.
     /// * [`DbError::Sql`] if a DB operation fails.
-    async fn ensure_root_creation_open(
+    async fn start_root_creation(
         &self,
         pending: Self::PendingRootCreation,
-    ) -> Result<Self::OpenRootCreation, DbError>;
+    ) -> Result<StartedRootCreation<Self::OpenRootCreation>, DbError>;
 
-    /// Inserts the root job of an open creation transaction in [`JobState::Running`], and its
-    /// submission token, then commits the transaction. The token of a first attempt is inserted
-    /// only if no row of it exists; otherwise the job is committed without a token row.
+    /// Inserts the root job of an open creation transaction in [`JobState::Running`], with its
+    /// submission token, then commits the transaction.
     ///
     /// # Parameters
     ///
@@ -813,9 +832,6 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ///
     /// * [`DbError::CorruptedDbState`] if:
     ///   * The root job's ID is the ID of an existing job.
-    ///   * A job has been created for the submission token of a submission that is not a first
-    ///     attempt.
-    ///   * The submission token of a first attempt has no row after its insert.
     ///   * The root job's resource group does not exist.
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn finish_root_creation(&self, open: Self::OpenRootCreation) -> Result<(), DbError>;
@@ -828,9 +844,9 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
 
     /// # Returns
     ///
-    /// The maximum payload of one row that a tree transition or a submitted job's creation
-    /// transaction writes: of one child job's or one submitted root job's compressed serialized
-    /// submission, and of one job's serialized outputs and error message together.
+    /// The maximum payload of one row that a tree transition or a submitted job's creation writes:
+    /// of one child job's compressed serialized submission, of one submitted root job's merged
+    /// payload, and of one job's serialized outputs and error message together.
     fn max_row_payload(&self) -> u64;
 
     /// Checks that a resource group exists, without any I/O for a resource group that this

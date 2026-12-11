@@ -20,6 +20,7 @@ use crate::db::InternalJobOrchestration;
 use crate::db::JobLineage;
 use crate::db::RecoverableJobContext;
 use crate::db::RootJobInsertion;
+use crate::db::StartedRootCreation;
 use crate::db::SubmissionLookup;
 use crate::db::TreeTransition;
 use crate::db::error::ExpectedStates;
@@ -42,6 +43,11 @@ use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
 use crate::job_submission::split_merged_payload;
+
+/// The error message of an insert with the fence in its statement that wrote no row although the
+/// fence holds this connector's session.
+pub(super) const FENCED_INSERT_MISS_WHILE_HOLDING: &str =
+    "fenced insert wrote no row while the fence holds this session";
 
 impl MariaDbStorageConnector {
     /// Builds the `jobs` insert of a registration with the fence in the statement. A fenced insert
@@ -117,7 +123,7 @@ impl MariaDbStorageConnector {
             Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_BAD_NULL_ERROR]) => {
                 self.probe_fence(connection).await?;
                 Err(DbError::CorruptedDbState(
-                    "fenced insert wrote no row while the fence holds this session".to_owned(),
+                    FENCED_INSERT_MISS_WHILE_HOLDING.to_owned(),
                 ))
             }
             Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_FK_CONSTRAINT]) => {
@@ -290,11 +296,11 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         PendingRootCreation::Deferred(insertion)
     }
 
-    async fn ensure_root_creation_open(
+    async fn start_root_creation(
         &self,
         pending: PendingRootCreation,
-    ) -> Result<OpenRootCreation, DbError> {
-        self.open_pending_root_creation(pending).await
+    ) -> Result<StartedRootCreation<OpenRootCreation>, DbError> {
+        self.start_pending_root_creation(pending).await
     }
 
     async fn finish_root_creation(&self, open: OpenRootCreation) -> Result<(), DbError> {

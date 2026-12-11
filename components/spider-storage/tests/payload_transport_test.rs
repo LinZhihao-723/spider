@@ -18,6 +18,7 @@ use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::JobStateUpdate;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::RootJobInsertion;
+use spider_storage::db::StartedRootCreation;
 use spider_storage::db::SubmissionLookup;
 use spider_storage::db::TreeTransition;
 use sqlx::MySqlPool;
@@ -41,6 +42,7 @@ type CommittedJob = (
     JobState,
     Vec<u8>,
     Vec<u8>,
+    Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<String>,
 );
@@ -100,13 +102,14 @@ async fn both_payload_transports_write_the_same_rows_and_send_payloads_by_their_
                         .iter()
                         .filter(|command| is_text_payload_statement(command))
                         .count(),
-                    5,
-                    "text transport should batch two root inserts, a registration's update and \
-                     insert, and a tree end's update with outputs as text"
+                    4,
+                    "text transport should batch the repeat's root insert, a registration's \
+                     update and insert, and a tree end's update with outputs as text"
                 );
                 assert_eq!(
-                    num_executions, 1,
-                    "text transport should prepare only the update with an error message"
+                    num_executions, 2,
+                    "text transport should prepare only the first attempt's root insert and the \
+                     update with an error message"
                 );
             }
         }
@@ -220,8 +223,8 @@ async fn create_and_end_a_tree(
     Ok(first_id)
 }
 
-/// Creates the root job of `insertion`: opens its creation transaction, or defers it for a first
-/// attempt, and then finishes it.
+/// Creates the root job of `insertion`: opens its creation transaction and finishes it, or, for a
+/// first attempt, defers its creation and starts it.
 ///
 /// # Errors
 ///
@@ -232,7 +235,7 @@ async fn create_and_end_a_tree(
 /// ## Forwarded from calls
 ///
 /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
-/// * [`InternalJobOrchestration::ensure_root_creation_open`]'s errors.
+/// * [`InternalJobOrchestration::start_root_creation`]'s errors.
 /// * [`InternalJobOrchestration::finish_root_creation`]'s errors.
 async fn create_root(
     storage: &MariaDbStorageConnector,
@@ -247,8 +250,9 @@ async fn create_root(
         };
         pending
     };
-    let open = storage.ensure_root_creation_open(pending).await?;
-    storage.finish_root_creation(open).await?;
+    if let StartedRootCreation::Open(open) = storage.start_root_creation(pending).await? {
+        storage.finish_root_creation(open).await?;
+    }
     Ok(())
 }
 
@@ -271,7 +275,7 @@ async fn committed_rows(
 ) -> anyhow::Result<(Vec<CommittedJob>, Vec<(Vec<u8>, u64)>)> {
     let jobs = sqlx::query_as(
         "SELECT `id` - ?, `parent_id` - ?, `root_id` - ?, `depth`, `state`, \
-         `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, \
+         `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, `payload`, \
          `serialized_job_outputs`, `error_message` FROM `jobs` ORDER BY `id`;",
     )
     .bind(first_id)
@@ -280,7 +284,8 @@ async fn committed_rows(
     .fetch_all(pool)
     .await?;
     let tokens = sqlx::query_as(
-        "SELECT `token`, `job_id` - ? FROM `job_submission_tokens` ORDER BY `job_id`;",
+        "SELECT `submission_token`, `id` - ? FROM `jobs` WHERE `submission_token` IS NOT NULL \
+         ORDER BY `id`;",
     )
     .bind(first_id)
     .fetch_all(pool)

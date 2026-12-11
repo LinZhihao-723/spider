@@ -13,6 +13,7 @@ use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::ResourceGroupManagement;
 use spider_storage::db::RootJobInsertion;
+use spider_storage::db::StartedRootCreation;
 use spider_storage::db::SubmissionLookup;
 
 use crate::db_proxy::DbProxy;
@@ -171,7 +172,15 @@ async fn a_root_creation_in_a_known_resource_group_whose_row_is_gone_is_corrupti
         .ensure_resource_group_exists(resource_group_id)
         .await?;
 
-    for (first_attempt, deferred) in [(false, false), (true, false), (true, true)] {
+    for (first_attempt, deferred, expected_message) in [
+        (
+            false,
+            false,
+            "inserting the submitted job's row broke a key",
+        ),
+        (true, false, "inserting the submitted job's row broke a key"),
+        (true, true, "the resource group of submitted job"),
+    ] {
         let what = format!("first attempt {first_attempt}, deferred {deferred}");
         let (graph, task_graph_input) = build_flat_task_graph(1, 1, false, false);
         let insertion = RootJobInsertion {
@@ -196,13 +205,15 @@ async fn a_root_creation_in_a_known_resource_group_whose_row_is_gone_is_corrupti
                 }
             }
         };
-        let open = storage.ensure_root_creation_open(pending).await?;
-        let result = storage.finish_root_creation(open).await;
+        let result = match storage.start_root_creation(pending).await {
+            Ok(StartedRootCreation::Open(open)) => storage.finish_root_creation(open).await,
+            Ok(StartedRootCreation::Committed) => Ok(()),
+            Err(e) => Err(e),
+        };
         assert!(
             matches!(
                 &result,
-                Err(DbError::CorruptedDbState(message))
-                    if message.starts_with("inserting the submitted job's row broke a key")
+                Err(DbError::CorruptedDbState(message)) if message.starts_with(expected_message)
             ),
             "{what}: a root job inserted into a deleted resource group should break an invariant, \
              got {result:?}"

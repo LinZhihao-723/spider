@@ -1423,14 +1423,14 @@ impl TestEnv {
 
     /// # Returns
     ///
-    /// The IDs of the jobs that the rows of `token` in the `job_submission_tokens` table name.
+    /// The IDs of the jobs whose rows carry `token`, in ascending order.
     ///
     /// # Panics
     ///
     /// Panics if the query fails.
     pub async fn submission_token_rows(&self, token: SubmissionToken) -> Vec<JobId> {
         sqlx::query_scalar::<_, JobId>(
-            "SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ?;",
+            "SELECT `id` FROM `jobs` WHERE `submission_token` = ? ORDER BY `id`;",
         )
         .bind(token.as_bytes().as_slice())
         .fetch_all(&self.pool)

@@ -25,10 +25,7 @@ use crate::db::DbError;
 use crate::db::JobIdRangeReservation;
 use crate::db::MariaDbStorageConnector;
 use crate::db::mariadb::batch::Batch;
-use crate::db::mariadb::batch::BatchError;
-use crate::db::mariadb::batch::BatchResults;
 use crate::db::mariadb::batch::Statement;
-use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementResult;
 use crate::db::mariadb::batch::StatementText;
 use crate::db::mariadb::batch::render;
@@ -78,6 +75,12 @@ const STATEMENT_FORMAT_UPDATE_EVENTS: &[&str] = &["Gtid", "Query", "Xid"];
 
 /// The ID of a job that no experiment creates.
 const MISSING_JOB_ID: JobId = JobId::from(u64::MAX);
+
+/// The insert of a job with literal payloads and a submission token, bound to its ID, its resource
+/// group and its token.
+const INSERT_JOB_WITH_TOKEN_QUERY: &str =
+    "INSERT INTO `jobs` (`id`, `resource_group_id`, `compressed_serialized_task_graph`, \
+     `compressed_serialized_job_inputs`, `submission_token`) VALUES (?, ?, X'01', X'02', ?)";
 
 /// A test database whose storage tables exist, with a resource group, a pool without the storage
 /// connector's setup for the experiments' own sessions, and a pool of `root` sessions.
@@ -168,22 +171,18 @@ impl TestDb {
             .sql(" LOCK IN SHARE MODE")
     }
 
-    /// Commits job `job_id` and, if `token` is given, its token row.
+    /// Commits job `job_id`.
     ///
     /// # Panics
     ///
-    /// Panics if an insert fails.
-    async fn commit_job(&self, job_id: JobId, token: Option<[u8; 16]>) {
-        let mut statements = vec![self.insert_job(job_id)];
-        if let Some(token) = token {
-            statements.push(insert_token(token, job_id));
-        }
+    /// Panics if the insert fails.
+    async fn commit_job(&self, job_id: JobId) {
         let mut connection = self
             .raw_pool
             .acquire()
             .await
             .expect("acquiring a connection should succeed");
-        let (_, failure) = drain(&mut connection, &statements).await;
+        let (_, failure) = drain(&mut connection, &[self.insert_job(job_id)]).await;
         assert!(failure.is_none(), "{failure:?}");
     }
 
@@ -204,21 +203,6 @@ impl TestDb {
             .connect()
             .await
             .expect("the connection should succeed")
-    }
-
-    /// # Returns
-    ///
-    /// The job ID of the token row of `token`, if any, read in a new session.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the read fails.
-    async fn token_job(&self, token: [u8; 16]) -> Option<JobId> {
-        sqlx::query_scalar("SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ?")
-            .bind(token.as_slice())
-            .fetch_optional(&self.raw_pool)
-            .await
-            .expect("the token read should succeed")
     }
 
     /// # Returns
@@ -247,7 +231,7 @@ impl TestDb {
     async fn running_jobs(&self, num_jobs: u64) -> Vec<JobId> {
         let job_ids = self.job_ids(num_jobs).await;
         for &job_id in &job_ids {
-            self.commit_job(job_id, None).await;
+            self.commit_job(job_id).await;
             self.set_job_state(job_id, JobState::Running).await;
         }
         job_ids
@@ -327,52 +311,6 @@ impl TestDb {
             },
         )])
     }
-
-    /// Waits until a transaction on this database is waiting for a lock.
-    ///
-    /// # Panics
-    ///
-    /// Panics if no transaction waits within [`STEP_TIMEOUT`].
-    async fn wait_for_lock_wait(&self) {
-        const QUERY: &str = "SELECT COUNT(*) FROM `information_schema`.`INNODB_TRX` `t` JOIN \
-                             `information_schema`.`PROCESSLIST` `p` ON `p`.`ID` = \
-                             `t`.`trx_mysql_thread_id` WHERE `p`.`DB` = DATABASE() AND \
-                             `t`.`trx_state` = 'LOCK WAIT'";
-
-        within_step_timeout(async {
-            loop {
-                let num_waiting: i64 = sqlx::query_scalar(QUERY)
-                    .fetch_one(&self.root_pool)
-                    .await
-                    .expect("the lock wait probe should succeed");
-                if num_waiting > 0 {
-                    return;
-                }
-                // InnoDB refreshes its `INNODB_TRX` cache only on a read that comes more than 100
-                // ms after the previous read by any connection, so a faster poll could keep the
-                // cache stale for every test that polls it.
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        })
-        .await;
-    }
-}
-
-/// When a concurrent token row is committed relative to a lenient token insert.
-#[derive(Clone, Copy, Debug)]
-enum ConcurrentToken {
-    CommittedBeforeTheInsert,
-    CommittedWhileTheInsertWaits,
-    RolledBackWhileTheInsertWaits,
-}
-
-/// A creation that commits its job and token row beside a concurrent session's token row.
-struct ConcurrentCreation {
-    creating_job: JobId,
-    other_job: JobId,
-    token: [u8; 16],
-    concurrent_token: ConcurrentToken,
-    snapshot_isolation: bool,
 }
 
 /// A round of a row-count experiment: the guarded update of a parent, which may miss, then the
@@ -494,8 +432,7 @@ async fn a_failing_statement_stops_the_batch_before_its_commit() -> anyhow::Resu
     within_test_timeout(async {
         let test_db = TestDb::create().await;
         let job_ids = test_db.job_ids(2).await;
-        let token = rand::random::<[u8; 16]>();
-        test_db.commit_job(job_ids[0], Some(token)).await;
+        test_db.commit_job(job_ids[0]).await;
         let mut connection = test_db.raw_pool.acquire().await?;
 
         let (results, failure) = drain(
@@ -503,7 +440,7 @@ async fn a_failing_statement_stops_the_batch_before_its_commit() -> anyhow::Resu
             &[
                 Statement::test("BEGIN"),
                 test_db.insert_job(job_ids[1]),
-                insert_token(token, job_ids[1]),
+                test_db.insert_job(job_ids[0]),
                 Statement::test("COMMIT"),
             ],
         )
@@ -528,7 +465,7 @@ async fn a_failing_statement_stops_the_batch_before_its_commit() -> anyhow::Resu
                 .sql(", ")
                 .decimal(u64::MAX)
                 .sql(", X'01', X'02')"),
-                insert_token(rand::random(), job_ids[1]),
+                Statement::test("SELECT 1"),
                 Statement::test("COMMIT"),
             ],
         )
@@ -568,9 +505,6 @@ async fn a_locking_read_of_an_absent_token_blocks_inserts_into_its_gap() -> anyh
     within_test_timeout(async {
         let test_db = TestDb::create().await;
         let job_ids = test_db.job_ids(4).await;
-        for &job_id in &job_ids {
-            test_db.commit_job(job_id, None).await;
-        }
         let mut first = test_db.raw_pool.acquire().await?;
         let mut second = test_db.raw_pool.acquire().await?;
 
@@ -586,24 +520,24 @@ async fn a_locking_read_of_an_absent_token_blocks_inserts_into_its_gap() -> anyh
         ] {
             for (connection, token) in [(&mut first, first_token), (&mut second, second_token)] {
                 sqlx::raw_sql(&format!(
-                    "BEGIN; SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = \
-                     {hex}{lock}",
+                    "BEGIN; SELECT `id` FROM `jobs` WHERE `submission_token` = {hex} ORDER BY \
+                     `id` LIMIT 2{lock}",
                     hex = hex(&token)
                 ))
                 .execute(&mut **connection)
                 .await?;
             }
-            let first_insert = sqlx::query(
-                "INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (?, ?)",
-            )
-            .bind(first_token.as_slice())
-            .bind(first_job)
-            .execute(&mut *first);
+            let first_insert = sqlx::query(INSERT_JOB_WITH_TOKEN_QUERY)
+                .bind(first_job)
+                .bind(test_db.rg_id)
+                .bind(first_token.as_slice())
+                .execute(&mut *first);
             let second_insert = async {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                sqlx::query("INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (?, ?)")
-                    .bind(second_token.as_slice())
+                sqlx::query(INSERT_JOB_WITH_TOKEN_QUERY)
                     .bind(second_job)
+                    .bind(test_db.rg_id)
+                    .bind(second_token.as_slice())
                     .execute(&mut *second)
                     .await
             };
@@ -732,23 +666,19 @@ async fn hex_literals_store_the_same_bytes_as_binds() -> anyhow::Result<()> {
 
         sqlx::query(
             "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
-             `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) VALUES (?, \
-             ?, ?, ?, ?)",
+             `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, \
+             `submission_token`) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(job_ids[0])
         .bind(test_db.rg_id)
         .bind(JobState::Running)
         .bind(graph.as_slice())
         .bind(inputs.as_slice())
+        .bind(tokens[0].as_slice())
         .execute(&test_db.raw_pool)
         .await?;
         sqlx::query("UPDATE `jobs` SET `serialized_job_outputs` = ? WHERE `id` = ?")
             .bind(outputs.as_slice())
-            .bind(job_ids[0])
-            .execute(&test_db.raw_pool)
-            .await?;
-        sqlx::query("INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (?, ?)")
-            .bind(tokens[0].as_slice())
             .bind(job_ids[0])
             .execute(&test_db.raw_pool)
             .await?;
@@ -758,8 +688,8 @@ async fn hex_literals_store_the_same_bytes_as_binds() -> anyhow::Result<()> {
             &[
                 Statement::test(
                     "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
-                     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) \
-                     VALUES (",
+                     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`, \
+                     `submission_token`) VALUES (",
                 )
                 .id(job_ids[1])
                 .sql(", ")
@@ -770,12 +700,13 @@ async fn hex_literals_store_the_same_bytes_as_binds() -> anyhow::Result<()> {
                 .hex(&graph)
                 .sql(", ")
                 .hex(&inputs)
+                .sql(", ")
+                .hex(&tokens[1])
                 .sql(")"),
                 Statement::test("UPDATE `jobs` SET `serialized_job_outputs` = ")
                     .hex(&outputs)
                     .sql(" WHERE `id` = ")
                     .id(job_ids[1]),
-                insert_token(tokens[1], job_ids[1]),
             ],
         )
         .await;
@@ -783,10 +714,9 @@ async fn hex_literals_store_the_same_bytes_as_binds() -> anyhow::Result<()> {
 
         for (job_id, token) in job_ids.iter().zip(tokens) {
             let row: (JobState, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = sqlx::query_as(
-                "SELECT `job`.`state`, `job`.`compressed_serialized_task_graph`, \
-                 `job`.`compressed_serialized_job_inputs`, `job`.`serialized_job_outputs`, \
-                 `token`.`token` FROM `jobs` AS `job` JOIN `job_submission_tokens` AS `token` ON \
-                 `token`.`job_id` = `job`.`id` WHERE `job`.`id` = ?",
+                "SELECT `state`, `compressed_serialized_task_graph`, \
+                 `compressed_serialized_job_inputs`, `serialized_job_outputs`, `submission_token` \
+                 FROM `jobs` WHERE `id` = ?",
             )
             .bind(job_id)
             .fetch_one(&test_db.raw_pool)
@@ -941,366 +871,6 @@ async fn an_advance_that_would_overflow_the_counter_matches_no_row() -> anyhow::
         Ok(())
     })
     .await
-}
-
-#[tokio::test]
-#[ignore = "requires MariaDB"]
-async fn a_lenient_token_insert_absorbs_a_duplicate_and_its_read_back_names_the_tokens_job()
--> anyhow::Result<()> {
-    within_test_timeout(async {
-        let test_db = TestDb::create().await;
-        let job_ids = test_db.job_ids(2).await;
-        for &job_id in &job_ids {
-            test_db.commit_job(job_id, None).await;
-        }
-        let token = rand::random::<[u8; 16]>();
-        let mut connection = test_db.raw_pool.acquire().await?;
-
-        let mut rows_affected = Vec::new();
-        for job_id in [job_ids[0], job_ids[1]] {
-            let (results, failure) = drain(
-                &mut connection,
-                &[
-                    Statement::test("BEGIN"),
-                    lenient_insert_token(token, job_id),
-                    read_back_token(token),
-                    Statement::test("COMMIT"),
-                ],
-            )
-            .await;
-
-            assert!(failure.is_none(), "{failure:?}");
-            let mut results = results.into_iter().skip(1);
-            rows_affected.push(results.next().map(|result| result.rows_affected()));
-            let read_back = results
-                .next()
-                .map(StatementResult::into_optional_scalar::<JobId>)
-                .transpose()?
-                .flatten();
-            assert_eq!(read_back, Some(job_ids[0]));
-            assert_eq!(test_db.token_job(token).await, Some(job_ids[0]));
-        }
-        assert_eq!(rows_affected[0], Some(1));
-        println!(
-            "A lenient insert of a duplicate token affected {:?} rows.",
-            rows_affected[1]
-        );
-
-        let mut root_connection = test_db.root_pool.acquire().await?;
-        let log_bin: i64 = sqlx::query_scalar("SELECT @@log_bin")
-            .fetch_one(&mut *root_connection)
-            .await?;
-        if log_bin == 0 {
-            println!("The binary log is off, so the statement-format warning was not observed.");
-        } else {
-            sqlx::raw_sql("SET SESSION binlog_format = 'STATEMENT'")
-                .execute(&mut *root_connection)
-                .await?;
-            sqlx::raw_sql(lenient_insert_token(token, job_ids[1]).as_str())
-                .execute(&mut *root_connection)
-                .await?;
-            let warnings: Vec<(String, u32, String)> = sqlx::query_as("SHOW WARNINGS")
-                .fetch_all(&mut *root_connection)
-                .await?;
-            println!(
-                "Warnings of a lenient insert under the statement binary log format: {warnings:?}"
-            );
-        }
-
-        drop((connection, root_connection));
-        test_db.database.drop_database().await;
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires MariaDB"]
-async fn a_lenient_insert_reads_back_a_concurrently_committed_token_under_either_snapshot_setting()
--> anyhow::Result<()> {
-    within_test_timeout(async {
-        let test_db = TestDb::create().await;
-        let guard_pool = MariaDbStorageConnector::connect_pool(&DatabaseConfig {
-            max_connections: 1,
-            ..test_db.config.clone()
-        })
-        .await?;
-
-        for snapshot_isolation in [false, true] {
-            let mut connection = guard_pool.acquire().await?;
-            sqlx::raw_sql(&format!(
-                "SET SESSION innodb_snapshot_isolation = {}",
-                u8::from(snapshot_isolation)
-            ))
-            .execute(&mut *connection)
-            .await?;
-            drop(connection);
-
-            for concurrent_token in [
-                ConcurrentToken::CommittedBeforeTheInsert,
-                ConcurrentToken::CommittedWhileTheInsertWaits,
-                ConcurrentToken::RolledBackWhileTheInsertWaits,
-            ] {
-                let context =
-                    format!("snapshot isolation {snapshot_isolation}, {concurrent_token:?}");
-                let job_ids = test_db.job_ids(2).await;
-                let (creating_job, other_job) = (job_ids[0], job_ids[1]);
-                test_db.commit_job(other_job, None).await;
-                let token = rand::random::<[u8; 16]>();
-
-                let read_back = create_job_beside_a_concurrent_token(
-                    &test_db,
-                    &guard_pool,
-                    ConcurrentCreation {
-                        creating_job,
-                        other_job,
-                        token,
-                        concurrent_token,
-                        snapshot_isolation,
-                    },
-                )
-                .await;
-
-                let expected_job = match concurrent_token {
-                    ConcurrentToken::CommittedBeforeTheInsert
-                    | ConcurrentToken::CommittedWhileTheInsertWaits => other_job,
-                    ConcurrentToken::RolledBackWhileTheInsertWaits => creating_job,
-                };
-                assert_eq!(read_back, Ok(Some(expected_job)), "{context}");
-                assert_eq!(
-                    test_db.token_job(token).await,
-                    Some(expected_job),
-                    "{context}"
-                );
-                assert!(test_db.job_exists(creating_job).await, "{context}");
-            }
-        }
-
-        test_db.database.drop_database().await;
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires MariaDB"]
-async fn a_lenient_insert_of_a_duplicate_locks_only_the_existing_token_row() -> anyhow::Result<()> {
-    within_test_timeout(async {
-        let test_db = TestDb::create().await;
-        let guard_pool = MariaDbStorageConnector::connect_pool(&DatabaseConfig {
-            max_connections: 1,
-            ..test_db.config.clone()
-        })
-        .await?;
-        let job_ids = test_db.job_ids(4).await;
-        let (old_job, creating_job, lower_job, upper_job) =
-            (job_ids[0], job_ids[1], job_ids[2], job_ids[3]);
-        let mut token = rand::random::<[u8; 16]>();
-        token[15] = 0x80;
-        test_db.commit_job(old_job, Some(token)).await;
-        for job_id in [lower_job, upper_job] {
-            test_db.commit_job(job_id, None).await;
-        }
-
-        let (mut transaction, _) = open_creation(&test_db, &guard_pool, creating_job).await;
-        transaction
-            .run(
-                &Batch::new(vec![lenient_insert_token(token, creating_job)]),
-                |results: &mut BatchResults| -> Result<(), BatchError> {
-                    results.next()?;
-                    Ok(())
-                },
-            )
-            .await?;
-
-        let mut prober = test_db.raw_pool.begin().await?;
-        let probe = sqlx::raw_sql(&format!(
-            "SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = {} FOR UPDATE NOWAIT",
-            hex(&token)
-        ))
-        .execute(&mut *prober)
-        .await;
-        assert!(probe.is_err_and(|e| has_mysql_error_number(&e, 1205)));
-        prober.rollback().await?;
-        for (last_byte, job_id) in [(0x7f, lower_job), (0x81, upper_job)] {
-            let mut neighbour = token;
-            neighbour[15] = last_byte;
-            let mut inserter = test_db.raw_pool.begin().await?;
-            sqlx::raw_sql(&format!(
-                "SET STATEMENT innodb_lock_wait_timeout = 1 FOR {}",
-                insert_token(neighbour, job_id).as_str()
-            ))
-            .execute(&mut *inserter)
-            .await?;
-            inserter.commit().await?;
-        }
-        let delete = sqlx::query("DELETE FROM `jobs` WHERE `id` = ?")
-            .bind(old_job)
-            .execute(&test_db.raw_pool);
-        let read_back_batch = Batch::new(vec![read_back_token(token)]);
-        let commit = async {
-            test_db.wait_for_lock_wait().await;
-            transaction
-                .commit(
-                    Some(&read_back_batch),
-                    |results: &mut BatchResults| -> Result<Option<JobId>, BatchError> {
-                        Ok(results.next()?.into_optional_scalar()?)
-                    },
-                )
-                .await
-        };
-        let (delete_result, read_back) =
-            within_step_timeout(async { tokio::join!(delete, commit) }).await;
-
-        assert_eq!(delete_result?.rows_affected(), 1);
-        assert_eq!(read_back.map_err(|e| e.to_string()), Ok(Some(old_job)));
-        assert_eq!(test_db.token_job(token).await, None);
-        assert!(test_db.job_exists(creating_job).await);
-        test_db.database.drop_database().await;
-        Ok(())
-    })
-    .await
-}
-
-/// Opens a creation transaction on the guard: begins it with the fence read and a read of the
-/// session's `innodb_snapshot_isolation`, and inserts job `creating_job`.
-///
-/// # Returns
-///
-/// A tuple containing:
-///
-/// * The guard of the open creation.
-/// * Whether the creation's session has `innodb_snapshot_isolation` on.
-///
-/// # Panics
-///
-/// Panics if a step fails.
-async fn open_creation(
-    test_db: &TestDb,
-    guard_pool: &MySqlPool,
-    creating_job: JobId,
-) -> (ManualTransaction, bool) {
-    let (mut transaction, snapshot_isolation) = within_step_timeout(ManualTransaction::begin(
-        guard_pool,
-        &Batch::new(vec![
-            test_db.fence_read(),
-            Statement::test("SELECT CAST(@@innodb_snapshot_isolation AS UNSIGNED)"),
-        ]),
-        |results: &mut BatchResults| -> Result<bool, BatchError> {
-            results.next()?;
-            let snapshot_isolation = results
-                .next()?
-                .into_optional_scalar::<u64>()?
-                .ok_or(BatchError::Sql(sqlx::Error::RowNotFound))?;
-            Ok(snapshot_isolation != 0)
-        },
-    ))
-    .await
-    .expect("beginning the creation should succeed");
-    transaction
-        .execute_prepared(
-            StatementKind::Test,
-            sqlx::query(test_db.insert_job(creating_job).as_str()),
-        )
-        .await
-        .expect("inserting the job should succeed");
-    (transaction, snapshot_isolation)
-}
-
-/// Runs `creation`: a guarded creation of its job whose lenient token insert and read-back meet the
-/// other session's row of the same token, committed or rolled back as `creation` says.
-///
-/// # Returns
-///
-/// The creation's read-back of the token's job ID, or the creation's error as a string.
-///
-/// # Panics
-///
-/// Panics if a step of the other session fails, a step times out, or the creation's session has
-/// another `innodb_snapshot_isolation` setting than `creation`.
-async fn create_job_beside_a_concurrent_token(
-    test_db: &TestDb,
-    guard_pool: &MySqlPool,
-    creation: ConcurrentCreation,
-) -> Result<Option<JobId>, String> {
-    let ConcurrentCreation {
-        creating_job,
-        other_job,
-        token,
-        concurrent_token,
-        snapshot_isolation,
-    } = creation;
-    let mut other = test_db
-        .raw_pool
-        .begin()
-        .await
-        .expect("the other session should begin");
-    let other_insert = insert_token(token, other_job);
-    if !matches!(concurrent_token, ConcurrentToken::CommittedBeforeTheInsert) {
-        sqlx::raw_sql(other_insert.as_str())
-            .execute(&mut *other)
-            .await
-            .expect("the other session's insert should succeed");
-    }
-    let (transaction, creation_snapshot_isolation) =
-        open_creation(test_db, guard_pool, creating_job).await;
-    assert_eq!(creation_snapshot_isolation, snapshot_isolation);
-    if matches!(concurrent_token, ConcurrentToken::CommittedBeforeTheInsert) {
-        sqlx::raw_sql(other_insert.as_str())
-            .execute(&mut *other)
-            .await
-            .expect("the other session's insert should succeed");
-    }
-    let finish_other = async {
-        if !matches!(concurrent_token, ConcurrentToken::CommittedBeforeTheInsert) {
-            test_db.wait_for_lock_wait().await;
-        }
-        let result = match concurrent_token {
-            ConcurrentToken::CommittedBeforeTheInsert
-            | ConcurrentToken::CommittedWhileTheInsertWaits => other.commit().await,
-            ConcurrentToken::RolledBackWhileTheInsertWaits => other.rollback().await,
-        };
-        result.expect("the other session should end");
-    };
-    if matches!(concurrent_token, ConcurrentToken::CommittedBeforeTheInsert) {
-        finish_other.await;
-        return commit_creation(transaction, creating_job, token).await;
-    }
-    let (read_back, ()) = within_step_timeout(async {
-        tokio::join!(
-            commit_creation(transaction, creating_job, token),
-            finish_other
-        )
-    })
-    .await;
-    read_back
-}
-
-/// Commits a creation with its lenient token insert and the read-back of the token's job ID in the
-/// same round trip.
-///
-/// # Returns
-///
-/// The read-back of the token's job ID, or the creation's error as a string.
-async fn commit_creation(
-    transaction: ManualTransaction,
-    creating_job: JobId,
-    token: [u8; 16],
-) -> Result<Option<JobId>, String> {
-    let close = Batch::new(vec![
-        lenient_insert_token(token, creating_job),
-        read_back_token(token),
-    ]);
-    transaction
-        .commit(
-            Some(&close),
-            |results: &mut BatchResults| -> Result<Option<JobId>, BatchError> {
-                results.next()?;
-                Ok(results.next()?.into_optional_scalar()?)
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tokio::test]
@@ -1830,32 +1400,6 @@ fn is_row_count_assertion(error: &sqlx::Error) -> bool {
         && error
             .as_database_error()
             .is_some_and(|error| error.message() == ROW_COUNT_ASSERTION_MESSAGE)
-}
-
-/// # Returns
-///
-/// A statement that inserts the token row of `token` for job `job_id`.
-fn insert_token(token: [u8; 16], job_id: JobId) -> Statement {
-    Statement::test("INSERT INTO `job_submission_tokens` (`token`, `job_id`) VALUES (")
-        .hex(&token)
-        .sql(", ")
-        .id(job_id)
-        .sql(")")
-}
-
-/// # Returns
-///
-/// A statement that inserts the token row of `token` for job `job_id` unless a row of `token`
-/// exists.
-fn lenient_insert_token(token: [u8; 16], job_id: JobId) -> Statement {
-    insert_token(token, job_id).sql(" ON DUPLICATE KEY UPDATE `token` = `token`")
-}
-
-/// # Returns
-///
-/// A statement that reads the job ID of the token row of `token`.
-fn read_back_token(token: [u8; 16]) -> Statement {
-    Statement::test("SELECT `job_id` FROM `job_submission_tokens` WHERE `token` = ").hex(&token)
 }
 
 /// # Returns

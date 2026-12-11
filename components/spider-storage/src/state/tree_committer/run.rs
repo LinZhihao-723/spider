@@ -227,7 +227,10 @@ struct CommitterContextGuard {
 
     /// The reply to a submitted root job's creation round, which the round sends once the root is
     /// committed. The guard owns it, rather than the round, so that a round that errors or panics
-    /// drops it only after [`Drop::drop`] has shut the service down.
+    /// drops it only after [`Drop::drop`] has shut the service down: the submission's handler
+    /// releases its token's claim only once the reply is sent or dropped, so a submission of the
+    /// same token that takes the claim next sees the shutdown before it reads the token, while the
+    /// failed creation's insert may still commit.
     creation_reply: Option<oneshot::Sender<JobState>>,
 
     shutdown_handle: ShutdownHandle,
