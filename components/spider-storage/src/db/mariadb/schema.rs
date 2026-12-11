@@ -460,7 +460,7 @@ CREATE TABLE `resource_groups` (
 
     #[tokio::test]
     #[ignore = "requires MariaDB"]
-    async fn two_connectors_starting_together_upgrade_an_earlier_jobs_table_once()
+    async fn two_connectors_starting_together_on_an_earlier_jobs_table_start_and_upgrade_it()
     -> anyhow::Result<()> {
         let isolated_test_db = IsolatedTestDb::create().await;
         let config = isolated_test_db.config();

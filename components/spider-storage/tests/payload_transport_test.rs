@@ -262,7 +262,8 @@ async fn create_root(
 ///
 /// * Every committed job row in `pool`'s database by ascending ID, with its IDs as offsets from
 ///   `first_id`.
-/// * Every submission token row, with its job's ID as an offset from `first_id`.
+/// * The submission token of every job that carries one, with the job's ID as an offset from
+///   `first_id`.
 ///
 /// # Errors
 ///

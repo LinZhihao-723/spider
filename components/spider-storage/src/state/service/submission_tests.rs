@@ -935,9 +935,15 @@ async fn a_submission_is_accepted_exactly_while_its_merged_payload_fits_one_row(
         (submission_of(over_len)?, false),
     ] {
         let what = format!("a merged payload of {merged_len} bytes");
+        assert_eq!(
+            merged_len <= MOCK_MAX_ROW_PAYLOAD,
+            is_accepted,
+            "{what}: the payload should fit the limit exactly if it is accepted"
+        );
+        let parts_len = u64::try_from(compressed_graph.len() + compressed_inputs.len())?;
         assert!(
-            merged_len.abs_diff(MOCK_MAX_ROW_PAYLOAD) <= 2,
-            "{what}: the payload should be within 2 bytes of the limit"
+            parts_len <= MOCK_MAX_ROW_PAYLOAD,
+            "{what}: the parts alone should fit the limit, but they have {parts_len} bytes"
         );
         let submitter = TestSubmitter::new(true).await;
 

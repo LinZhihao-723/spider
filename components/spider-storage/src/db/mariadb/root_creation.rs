@@ -401,6 +401,7 @@ fn classify_insert_failure(error: DbError) -> DbError {
 mod tests {
     use std::fmt::Write;
     use std::num::NonZeroU64;
+    use std::time::Duration;
 
     use rand::Rng;
     use rand::SeedableRng;
@@ -416,6 +417,7 @@ mod tests {
     use super::CreationClose;
     use super::plan_creation_close;
     use super::write_root_job_insertion_text;
+    use crate::DatabaseConfig;
     use crate::PayloadTransport;
     use crate::db::DbError;
     use crate::db::InternalJobOrchestration;
@@ -439,6 +441,7 @@ mod tests {
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
     use crate::mariadb_test_infra::has_mysql_error_number;
+    use crate::mariadb_test_infra::root_credentials;
     use crate::state::test_utils::create_test_task_graph;
 
     const JOB_ID: JobId = JobId::from(7);
@@ -740,6 +743,82 @@ mod tests {
         );
         assert_eq!(token_jobs(&raw_pool, token).await?, Vec::new());
         raw_pool.close().await;
+        drop(storage);
+        isolated_test_db.drop_database().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn a_first_attempt_at_read_committed_holds_the_fence_row_until_it_commits()
+    -> anyhow::Result<()> {
+        const SET_READ_COMMITTED: &str = "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;";
+        const SELECT_ISOLATION_LEVEL: &str = "SELECT @@SESSION.tx_isolation;";
+        const LOCK_RESOURCE_GROUP: &str =
+            "SELECT `id` FROM `resource_groups` WHERE `id` = ? FOR UPDATE;";
+        const LOCK_FENCE_WITHOUT_WAITING: &str =
+            "SELECT `session_id` FROM `storage_fence` WHERE `id` = ? FOR UPDATE NOWAIT;";
+        const MYSQL_ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
+
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&DatabaseConfig {
+            max_connections: 1,
+            ..config.clone()
+        })
+        .await?;
+        let root_pool = create_raw_pool(&DatabaseConfig {
+            credentials: root_credentials(),
+            ..config.clone()
+        })
+        .await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let job_id = reserve_job_id(&storage).await?;
+        let token = SubmissionToken::generate();
+        sqlx::query(SET_READ_COMMITTED)
+            .execute(&storage.pool)
+            .await?;
+        let isolation_level: String = sqlx::query_scalar(SELECT_ISOLATION_LEVEL)
+            .fetch_one(&storage.pool)
+            .await?;
+        assert_eq!(isolation_level, "READ-COMMITTED");
+        let mut holder_tx = root_pool.begin().await?;
+        sqlx::query(LOCK_RESOURCE_GROUP)
+            .bind(resource_group_id)
+            .execute(&mut *holder_tx)
+            .await?;
+        let creating_storage = storage.clone();
+        let creation_join_handle = tokio::spawn(async move {
+            create_root_job(
+                &creating_storage,
+                insertion(job_id, resource_group_id, token, true),
+                Creation::DeferredFirstAttempt,
+            )
+            .await
+        });
+        tokio::time::timeout(
+            TEST_LOCK_WAIT_TIMEOUT,
+            wait_for_blocked_job_insert(&root_pool),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("the first attempt should block on its resource group"))?;
+
+        let mut prober_tx = root_pool.begin().await?;
+        let probe_result = sqlx::query(LOCK_FENCE_WITHOUT_WAITING)
+            .bind(storage.fence_id)
+            .execute(&mut *prober_tx)
+            .await;
+        prober_tx.rollback().await?;
+        assert!(
+            probe_result
+                .as_ref()
+                .is_err_and(|e| has_mysql_error_number(e, MYSQL_ER_LOCK_WAIT_TIMEOUT)),
+            "a blocked first attempt should hold the fence row, got {probe_result:?}"
+        );
+        holder_tx.commit().await?;
+        tokio::time::timeout(TEST_LOCK_WAIT_TIMEOUT, creation_join_handle).await????;
+        assert_eq!(token_jobs(&root_pool, token).await?, [job_id]);
+        root_pool.close().await;
         drop(storage);
         isolated_test_db.drop_database().await;
         Ok(())
@@ -1055,6 +1134,32 @@ mod tests {
             .fetch_all(pool)
             .await?,
         )
+    }
+
+    /// Waits until a transaction on a connection to `pool`'s database waits for a lock in an insert
+    /// into the jobs table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lock wait query fails, for example because `pool`'s user lacks the `PROCESS`
+    /// privilege.
+    async fn wait_for_blocked_job_insert(pool: &sqlx::MySqlPool) {
+        const QUERY: &str = "SELECT COUNT(*) FROM `information_schema`.`INNODB_TRX` `t` JOIN \
+                             `information_schema`.`PROCESSLIST` `p` ON `p`.`ID` = \
+                             `t`.`trx_mysql_thread_id` WHERE `p`.`DB` = DATABASE() AND \
+                             `t`.`trx_state` = 'LOCK WAIT' AND `p`.`INFO` LIKE 'INSERT INTO \
+                             `jobs`%';";
+
+        loop {
+            let num_blocked_inserts: i64 = sqlx::query_scalar(QUERY)
+                .fetch_one(pool)
+                .await
+                .expect("the lock wait query should succeed");
+            if num_blocked_inserts > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// # Returns

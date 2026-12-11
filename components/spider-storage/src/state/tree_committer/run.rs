@@ -72,8 +72,8 @@ pub(in crate::state) struct RootCreation<PendingRootCreationType> {
     /// The indices of the root's ready tasks, which the round publishes.
     pub(in crate::state) ready_task_indices: Vec<TaskIndex>,
 
-    /// The root's pending creation, whose transaction the round opens if it is not open yet, then
-    /// finishes.
+    /// The root's pending creation, which the round starts (a deferred first attempt is inserted
+    /// and committed) and, if its transaction is open, finishes.
     pub(in crate::state) pending: PendingRootCreationType,
 }
 

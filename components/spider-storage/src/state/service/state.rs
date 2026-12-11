@@ -305,12 +305,13 @@ impl<
     /// enabled, inserts it with `submission_token` and marks it committed. The submission is
     /// answered once the job is committed; without early publication, the job's ready tasks are
     /// published once the submission is answered. A submission whose token names a job of a
-    /// concurrent submission of the token creates nothing and is answered with that job, and so
-    /// does a submission that is not a `first_attempt` whose token names a job created by this
-    /// process or an earlier one. A `first_attempt` doesn't look its token up in the database: with
-    /// early publication, its creation transaction opens only in the creation round, while the
-    /// job's ready tasks are published; if a job of its token exists, the new job is created
-    /// without a token row.
+    /// concurrent submission of the token creates nothing and is answered with that job. A
+    /// submission that is not a `first_attempt` whose token names a job created by this process or
+    /// an earlier one creates nothing and is answered with the job of the lowest ID. A
+    /// `first_attempt` doesn't look its token up: with early publication, its job is inserted, with
+    /// its token, in one fenced statement in the creation round while the job's ready tasks are
+    /// published. If a job of its token exists, another job carrying the same token is created, and
+    /// repeats are answered with the job of the lowest ID.
     ///
     /// # Returns
     ///
@@ -1683,12 +1684,13 @@ impl<
     }
 
     /// Opens the creation transaction of `insertion`, a submitted root job, unless `insertion` is a
-    /// first attempt and early publication is enabled, in which case the opening is deferred to the
-    /// job's creation round.
+    /// first attempt and early publication is enabled, in which case the creation, one fenced
+    /// insert, is deferred to the job's creation round.
     ///
     /// # Returns
     ///
-    /// What the opening finds for the submission's token on success.
+    /// The pending creation, or the job that the opened transaction finds for the submission's
+    /// token, on success.
     ///
     /// # Errors
     ///
