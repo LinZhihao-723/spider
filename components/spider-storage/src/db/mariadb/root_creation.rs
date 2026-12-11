@@ -1,6 +1,6 @@
 //! The creation transaction of a submitted root job: its fenced opening with the submission token's
-//! lookup, or its deferred opening, and the inserts that finish it, which ride on its commit when
-//! their SQL text fits a batch.
+//! lookup, or its deferred opening, and the inserts that finish it, which ride on its commit in text
+//! payload transport when their SQL text fits the close budget.
 
 use const_format::formatcp;
 use spider_core::job::JobState;
@@ -8,6 +8,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SubmissionToken;
 
+use crate::config::PayloadTransport;
 use crate::db::DbError;
 use crate::db::RootJobInsertion;
 use crate::db::SubmissionLookup;
@@ -18,7 +19,6 @@ use crate::db::mariadb::batch::Statement;
 use crate::db::mariadb::batch::StatementKind;
 use crate::db::mariadb::batch::StatementLength;
 use crate::db::mariadb::batch::StatementText;
-use crate::db::mariadb::batch::batch_budget;
 use crate::db::mariadb::batch::rendered_len;
 use crate::db::mariadb::manual_transaction::COMMIT_STATEMENT;
 use crate::db::mariadb::manual_transaction::ManualTransaction;
@@ -169,12 +169,13 @@ impl MariaDbStorageConnector {
     }
 
     /// Inserts the root job of `open` in [`JobState::Running`] and then its submission token, and
-    /// commits `open`'s transaction: in one round trip if the SQL text of the inserts and the
-    /// commit fits the batch budget of this connector's statement payload limit (see
-    /// [`plan_creation_close`]), and otherwise with the job's insert as a prepared statement before
-    /// the round trip that inserts the token and commits. The token of a first attempt is inserted
-    /// only if no row of it exists; if one does, the job is committed without a token row and a
-    /// warning is logged.
+    /// commits `open`'s transaction. With [`PayloadTransport::Text`], this takes one round trip if
+    /// the SQL text of the inserts and the commit fits the close budget of this connector's
+    /// statement payload limit (see [`creation_close_budget`] and [`plan_creation_close`]).
+    /// Otherwise, and always with [`PayloadTransport::Binary`], the job's insert is a prepared
+    /// statement before the round trip that inserts the token and commits. The token of a first
+    /// attempt is inserted only if no row of it exists; if one does, the job is committed without a
+    /// token row and a warning is logged.
     ///
     /// # Errors
     ///
@@ -196,36 +197,44 @@ impl MariaDbStorageConnector {
         } = open;
         let job_id = insertion.job_id;
         let first_attempt = insertion.first_attempt;
-        let token_insertion =
-            match plan_creation_close(&insertion, batch_budget(self.max_statement_payload)) {
-                CreationClose::Batched(close) => {
-                    transaction
-                        .commit(Some(&close), |results| {
-                            read_batched_creation_close(results, job_id, first_attempt)
-                        })
-                        .await?
-                }
-                CreationClose::PreparedJobInsertion(close) => {
-                    let submission = &insertion.compressed_job_submission;
-                    transaction
-                        .execute_prepared(
-                            StatementKind::InsertJob,
-                            sqlx::query(INSERT_JOB_QUERY)
-                                .bind(job_id)
-                                .bind(insertion.resource_group_id)
-                                .bind(JobState::Running)
-                                .bind(submission.compressed_serialized_task_graph())
-                                .bind(submission.compressed_serialized_job_inputs()),
-                        )
-                        .await
-                        .map_err(|e| classify_insert_failure(e.into(), JOB_ROW))?;
-                    transaction
-                        .commit(Some(&close), |results| {
-                            read_token_insertion(results, job_id, first_attempt)
-                        })
-                        .await?
-                }
-            };
+        let close = match self.payload_transport {
+            PayloadTransport::Binary => CreationClose::PreparedJobInsertion(Batch::new(
+                token_insertion_statements(insertion.submission_token, job_id, first_attempt),
+            )),
+            PayloadTransport::Text => plan_creation_close(
+                &insertion,
+                creation_close_budget(self.max_statement_payload),
+            ),
+        };
+        let token_insertion = match close {
+            CreationClose::Batched(close) => {
+                transaction
+                    .commit(Some(&close), |results| {
+                        read_batched_creation_close(results, job_id, first_attempt)
+                    })
+                    .await?
+            }
+            CreationClose::PreparedJobInsertion(close) => {
+                let submission = &insertion.compressed_job_submission;
+                transaction
+                    .execute_prepared(
+                        StatementKind::InsertJob,
+                        sqlx::query(INSERT_JOB_QUERY)
+                            .bind(job_id)
+                            .bind(insertion.resource_group_id)
+                            .bind(JobState::Running)
+                            .bind(submission.compressed_serialized_task_graph())
+                            .bind(submission.compressed_serialized_job_inputs()),
+                    )
+                    .await
+                    .map_err(|e| classify_insert_failure(e.into(), JOB_ROW))?;
+                transaction
+                    .commit(Some(&close), |results| {
+                        read_token_insertion(results, job_id, first_attempt)
+                    })
+                    .await?
+            }
+        };
         if let TokenInsertion::Duplicate { token_job_id } = token_insertion {
             tracing::warn!(
                 job_id = ? job_id,
@@ -236,6 +245,21 @@ impl MariaDbStorageConnector {
         }
         Ok(())
     }
+}
+
+/// The budget of the SQL text of a creation transaction's close batch: `max_statement_payload`
+/// whole, which is above the batch budget of a tree transition's batches (see
+/// [`crate::db::mariadb::batch::batch_budget`]), so that the close of a large submission takes one
+/// round trip.
+///
+/// This is a temporary solution, until payloads move to a separate value store: hexadecimal text
+/// doubles a payload on the wire and makes the database parse it.
+///
+/// # Returns
+///
+/// The budget.
+fn creation_close_budget(max_statement_payload: u64) -> usize {
+    usize::try_from(max_statement_payload).unwrap_or(usize::MAX)
 }
 
 /// Plans the commands that finish the creation transaction of `insertion`, from the length of the
@@ -449,6 +473,7 @@ mod tests {
     use super::read_token_insertion;
     use super::token_insertion_statements;
     use super::write_root_job_insertion_text;
+    use crate::PayloadTransport;
     use crate::db::DbError;
     use crate::db::InternalJobOrchestration;
     use crate::db::JobIdRangeReservation;
@@ -647,11 +672,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires MariaDB"]
-    async fn a_creation_commits_its_job_in_one_text_batch_in_its_budget_and_prepares_it_over_it()
+    async fn a_creation_batches_its_job_with_its_commit_only_within_its_text_close_budget()
     -> anyhow::Result<()> {
-        const JOB_INSERTION_PREFIX: &str =
-            "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
-        const TOKEN_INSERTION_PREFIX: &str = "INSERT INTO `job_submission_tokens`";
         const SMALL_STATEMENT_PAYLOAD: u64 = 16 * 1024;
 
         let isolated_test_db = IsolatedTestDb::create().await;
@@ -661,19 +683,26 @@ mod tests {
         let raw_pool = create_raw_pool(&config).await;
         let resource_group_id = create_test_resource_group(&storage).await;
 
-        for (max_statement_payload, num_input_bytes, is_batched) in [
-            (storage.max_statement_payload, 5_000, true),
-            (storage.max_statement_payload, 40_000, false),
-            (SMALL_STATEMENT_PAYLOAD, 5_000, true),
-            (SMALL_STATEMENT_PAYLOAD, 10_000, false),
+        let (text, binary) = (PayloadTransport::Text, PayloadTransport::Binary);
+        let default_limit = storage.max_statement_payload;
+        let over_default_close_budget = usize::try_from(default_limit / 2)? + 100_000;
+        for (payload_transport, max_statement_payload, num_input_bytes, is_batched) in [
+            (text, default_limit, 5_000, true),
+            (text, default_limit, 40_000, true),
+            (text, default_limit, over_default_close_budget, false),
+            (text, SMALL_STATEMENT_PAYLOAD, 5_000, true),
+            (text, SMALL_STATEMENT_PAYLOAD, 10_000, false),
+            (binary, default_limit, 5_000, false),
+            (binary, default_limit, 40_000, false),
         ] {
             for first_attempt in [false, true] {
                 let what = format!(
-                    "statement payload limit {max_statement_payload}, {num_input_bytes} input \
-                     bytes, first attempt {first_attempt}"
+                    "{payload_transport}, statement payload limit {max_statement_payload}, \
+                     {num_input_bytes} input bytes, first attempt {first_attempt}"
                 );
                 let limited = MariaDbStorageConnector {
                     max_statement_payload,
+                    payload_transport,
                     ..storage.clone()
                 };
                 let job_id = limited
@@ -690,42 +719,7 @@ mod tests {
                     first_attempt,
                 };
                 let round_trips = create_root_job(&limited, &proxy, insertion).await?;
-                let is_open = |query: &Option<String>| {
-                    query
-                        .as_deref()
-                        .is_some_and(|query| query.starts_with("BEGIN; "))
-                };
-                let closes_with = |query: &Option<String>, prefix: &str| {
-                    query.as_deref().is_some_and(|query| {
-                        query.starts_with(prefix)
-                            && query.contains(TOKEN_INSERTION_PREFIX)
-                            && query.ends_with("; COMMIT")
-                    })
-                };
-                if is_batched {
-                    assert!(
-                        matches!(
-                            round_trips.as_slice(),
-                            [(CommandKind::Query, open), (CommandKind::Query, close)]
-                                if is_open(open) && closes_with(close, JOB_INSERTION_PREFIX)
-                        ),
-                        "{what}: the creation should take its open and one text batch of its \
-                         inserts and its commit, got {round_trips:?}"
-                    );
-                } else {
-                    assert!(
-                        matches!(
-                            round_trips.as_slice(),
-                            [
-                                (CommandKind::Query, open),
-                                (CommandKind::StmtExecute, None),
-                                (CommandKind::Query, close),
-                            ] if is_open(open) && closes_with(close, TOKEN_INSERTION_PREFIX)
-                        ),
-                        "{what}: the creation should take its open, its job's prepared insert and \
-                         a text batch of its token's insert and its commit, got {round_trips:?}"
-                    );
-                }
+                assert_creation_round_trips(&round_trips, is_batched, &what);
                 assert_eq!(
                     committed_root_job(&raw_pool, job_id, token).await?,
                     (
@@ -803,6 +797,60 @@ mod tests {
         StreamOutcome::new(results, failure).read(0, num_statements, 1, |results| {
             read_token_insertion(results, JOB_ID, first_attempt)
         })
+    }
+
+    /// Asserts that `round_trips`, the round trips of a creation described by `what`, are its open
+    /// and one text batch of its inserts and its commit if `is_batched`, or else its open, its
+    /// job's prepared insert and a text batch of its token's insert and its commit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the assertion fails.
+    fn assert_creation_round_trips(
+        round_trips: &[(CommandKind, Option<String>)],
+        is_batched: bool,
+        what: &str,
+    ) {
+        const JOB_INSERTION_PREFIX: &str =
+            "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, ";
+        const TOKEN_INSERTION_PREFIX: &str = "INSERT INTO `job_submission_tokens`";
+
+        let is_open = |query: &Option<String>| {
+            query
+                .as_deref()
+                .is_some_and(|query| query.starts_with("BEGIN; "))
+        };
+        let closes_with = |query: &Option<String>, prefix: &str| {
+            query.as_deref().is_some_and(|query| {
+                query.starts_with(prefix)
+                    && query.contains(TOKEN_INSERTION_PREFIX)
+                    && query.ends_with("; COMMIT")
+            })
+        };
+        if is_batched {
+            assert!(
+                matches!(
+                    round_trips,
+                    [(CommandKind::Query, open), (CommandKind::Query, close)]
+                        if is_open(open) && closes_with(close, JOB_INSERTION_PREFIX)
+                ),
+                "{what}: the creation should take its open and one text batch of its inserts and \
+                 its commit, got {round_trips:?}"
+            );
+            return;
+        }
+        assert!(
+            matches!(
+                round_trips,
+                [
+                    (CommandKind::Query, open),
+                    (CommandKind::StmtExecute, None),
+                    (CommandKind::Query, close),
+                ] if is_open(open) && closes_with(close, TOKEN_INSERTION_PREFIX)
+            ),
+            "{what}: the creation should take its open, its job's prepared insert and a text \
+             batch of its token's insert and its commit, got {round_trips:?}"
+        );
     }
 
     /// Opens the creation of `insertion` with `storage`, which reaches its database through

@@ -251,7 +251,12 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         &self,
         transition: TreeTransition,
     ) -> Result<PreparedTreeTransition, DbError> {
-        PreparedTreeTransition::new(transition, self.max_statement_payload, self.max_row_payload)
+        PreparedTreeTransition::new(
+            transition,
+            self.max_statement_payload,
+            self.max_row_payload,
+            self.payload_transport,
+        )
     }
 
     fn bind_tree_transition(

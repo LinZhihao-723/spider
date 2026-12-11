@@ -76,6 +76,29 @@ pub struct DatabaseConfig {
     /// The connection pool options.
     #[serde(default)]
     pub pool: DatabasePoolConfig,
+
+    /// How the statements that carry payloads (task graphs, job inputs and task outputs) are sent
+    /// to the database.
+    #[serde(default)]
+    pub payload_transport: PayloadTransport,
+}
+
+/// How the storage service sends the statements that carry payloads to the database.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, strum::Display)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum PayloadTransport {
+    /// Each statement that carries a payload is a prepared statement with its payload as a binary
+    /// parameter, sent in a round trip of its own.
+    #[default]
+    Binary,
+
+    /// The statements that carry payloads are text statements with their payloads as hexadecimal
+    /// literals, batched with the other statements of their transaction within a batch budget.
+    ///
+    /// It saves round trips at the cost of twice the payload's size on the wire and its parsing on
+    /// the server, so it suits a database whose round trips are expensive.
+    Text,
 }
 
 /// Configuration of the database connection pool.
@@ -240,6 +263,7 @@ mod tests {
                 check_connection_before_use: false,
             }
         );
+        assert_eq!(config.payload_transport, PayloadTransport::Binary);
         Ok(())
     }
 
@@ -247,6 +271,7 @@ mod tests {
     fn deserialize_parses_every_lever_key() -> anyhow::Result<()> {
         let config = deserialize_with(serde_json::json!({
             "pool": {"check_connection_before_use": true},
+            "payload_transport": "text",
         }))?;
 
         assert_eq!(
@@ -255,6 +280,7 @@ mod tests {
                 check_connection_before_use: true,
             }
         );
+        assert_eq!(config.payload_transport, PayloadTransport::Text);
         Ok(())
     }
 

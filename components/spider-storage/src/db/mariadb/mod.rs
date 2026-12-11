@@ -28,6 +28,7 @@ use sqlx::MySqlPool;
 use sqlx::mysql::MySqlPoolOptions;
 
 use crate::config::DatabaseConfig;
+use crate::config::PayloadTransport;
 use crate::db::DbError;
 use crate::db::DbStorage;
 use crate::db::SessionManagement;
@@ -53,13 +54,15 @@ pub struct MariaDbStorageConnector {
     fence_id: u64,
     max_statement_payload: u64,
     max_row_payload: u64,
+    payload_transport: PayloadTransport,
     known_resource_groups: KnownResourceGroups,
 }
 
 impl MariaDbStorageConnector {
     /// Connects to database, initializes tables, fences off every storage session that connected
     /// earlier with the same fence ID, raises the job ID counter above every job ID handed out
-    /// before, and loads the IDs of the existing resource groups.
+    /// before, and loads the IDs of the existing resource groups. The connector sends its payload
+    /// statements by `config`'s payload transport, which it logs.
     ///
     /// # Returns
     ///
@@ -107,6 +110,10 @@ impl MariaDbStorageConnector {
         let max_allowed_packet: u64 = sqlx::query_scalar(SELECT_MAX_ALLOWED_PACKET_QUERY)
             .fetch_one(&pool)
             .await?;
+        tracing::info!(
+            payload_transport = % config.payload_transport,
+            "Database payload transport configured."
+        );
 
         Ok(Self {
             pool,
@@ -114,6 +121,7 @@ impl MariaDbStorageConnector {
             fence_id,
             max_statement_payload: MAX_STATEMENT_PAYLOAD.min(max_allowed_packet / 2),
             max_row_payload: max_allowed_packet.saturating_sub(MAX_STATEMENT_OVERHEAD),
+            payload_transport: config.payload_transport,
             known_resource_groups,
         })
     }
@@ -262,6 +270,7 @@ mod tests {
     use crate::config::DatabaseConfig;
     use crate::config::DatabaseCredentials;
     use crate::config::DatabasePoolConfig;
+    use crate::config::PayloadTransport;
 
     /// # Returns
     ///
@@ -303,6 +312,7 @@ mod tests {
                 password: SecretString::from("pass"),
             },
             pool: DatabasePoolConfig::default(),
+            payload_transport: PayloadTransport::default(),
         }
     }
 

@@ -8,6 +8,7 @@ configs:
           host: "spider-database"
           max_connections: ${SPIDER_STORAGE_DB_MAX_CONNECTIONS:-64}
           name: "${SPIDER_DATABASE_NAME:-spider-db}"
+          payload_transport: "${SPIDER_STORAGE_DB_PAYLOAD_TRANSPORT:-binary}"
           port: ${SPIDER_DATABASE_PORT:-3306}
         job_cache_gc:
           gc_interval_sec: ${SPIDER_STORAGE_JOB_CACHE_GC_INTERVAL_SEC:-30}

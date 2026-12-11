@@ -27,6 +27,7 @@ use spider_core::types::io::TaskOutput;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_storage::DatabaseConfig;
+use spider_storage::PayloadTransport;
 use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::StaleStateError;
 use spider_storage::cache::job::Visibility;
@@ -165,6 +166,7 @@ impl TestEnv {
             job_id_allocator,
             job_creation,
             max_db_connections,
+            payload_transport,
             disables_leaked_transaction_check,
             routes_db_through_proxy,
         } = config;
@@ -172,6 +174,7 @@ impl TestEnv {
         let db = isolated_test_db.config();
         let db = DatabaseConfig {
             max_connections: max_db_connections.unwrap_or(db.max_connections),
+            payload_transport: payload_transport.unwrap_or(db.payload_transport),
             detects_leaked_transactions: db.detects_leaked_transactions
                 && !disables_leaked_transaction_check,
             ..db
@@ -1519,6 +1522,9 @@ pub struct TestRuntimeConfig {
 
     /// The size of the runtime's database connection pool, if not the default.
     pub max_db_connections: Option<u32>,
+
+    /// The payload transport of the runtime's database connector, if not the test database's.
+    pub payload_transport: Option<PayloadTransport>,
 
     /// Whether the runtime's pool skips the leaked-transaction check of each connection that it
     /// takes back. Latency measurements set it: the check costs a round trip per release.

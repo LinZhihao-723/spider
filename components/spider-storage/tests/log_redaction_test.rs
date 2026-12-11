@@ -1,5 +1,5 @@
-//! What a `MariaDB` connector logs while it writes payloads: no SQL text and no payload, in any
-//! encoding.
+//! What a `MariaDB` connector logs while it writes payloads, in each payload transport: its payload
+//! transport once at its connection, and no SQL text and no payload, in any encoding.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -10,6 +10,8 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
+use spider_storage::DatabaseConfig;
+use spider_storage::PayloadTransport;
 use spider_storage::db::ChildJobInsertion;
 use spider_storage::db::InternalJobOrchestration;
 use spider_storage::db::JobIdRangeReservation;
@@ -28,13 +30,45 @@ use crate::task_graph_builder::submission_with_input;
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_connector_that_creates_registers_and_ends_a_tree_logs_no_sql_text_and_no_payload()
+async fn a_connector_creating_and_ending_a_tree_logs_its_transport_and_no_sql_text_or_payload()
 -> anyhow::Result<()> {
+    for payload_transport in [PayloadTransport::Binary, PayloadTransport::Text] {
+        create_and_end_a_tree_and_check_its_logs(payload_transport).await?;
+    }
+    Ok(())
+}
+
+/// Creates two root jobs, registers a child of one and ends the tree with two connectors in
+/// `payload_transport` on a new isolated database, capturing every log event of the current thread,
+/// and checks that the events hold each connector's payload transport once and no SQL text or
+/// payload.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`MariaDbStorageConnector::connect`]'s errors.
+/// * [`InternalJobOrchestration::ensure_resource_group_exists`]'s errors.
+/// * [`SerializedTaskOutputs::serialize_with_size_hint`]'s errors.
+/// * [`reserve_job_ids`]'s errors.
+/// * [`create_root`]'s errors.
+/// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
+///
+/// # Panics
+///
+/// Panics if the check fails.
+async fn create_and_end_a_tree_and_check_its_logs(
+    payload_transport: PayloadTransport,
+) -> anyhow::Result<()> {
     let isolated_test_db = IsolatedTestDb::create().await;
     let logs = CapturedLogs::default();
     let capture = logs.capture();
-    let other = MariaDbStorageConnector::connect(&isolated_test_db.config()).await?;
-    let storage = MariaDbStorageConnector::connect(&isolated_test_db.config()).await?;
+    let config = DatabaseConfig {
+        payload_transport,
+        ..isolated_test_db.config()
+    };
+    let other = MariaDbStorageConnector::connect(&config).await?;
+    let storage = MariaDbStorageConnector::connect(&config).await?;
     let resource_group_id = create_test_resource_group(&other).await;
     storage
         .ensure_resource_group_exists(resource_group_id)
@@ -119,6 +153,7 @@ async fn a_connector_that_creates_registers_and_ends_a_tree_logs_no_sql_text_and
         .await?;
     drop(capture);
 
+    assert_logged_transport(&logs, payload_transport, 2);
     assert_no_sql_text(&logs);
     for payload in &payloads {
         logs.assert_no_payload(payload);
@@ -158,6 +193,38 @@ async fn create_root(
     let open = storage.ensure_root_creation_open(pending).await?;
     storage.finish_root_creation(open).await?;
     Ok(())
+}
+
+/// Checks that `logs` hold `num_connectors` events of a connector's payload transport, one per
+/// connector, each an `INFO` event naming `payload_transport`.
+///
+/// # Panics
+///
+/// Panics if the check fails.
+fn assert_logged_transport(
+    logs: &CapturedLogs,
+    payload_transport: PayloadTransport,
+    num_connectors: usize,
+) {
+    let transport_events: Vec<_> = logs
+        .events()
+        .into_iter()
+        .filter(|event| event.field("payload_transport").is_some())
+        .collect();
+    assert_eq!(
+        transport_events.len(),
+        num_connectors,
+        "each connector should log its payload transport once, got {transport_events:?}"
+    );
+    let expected_transport = payload_transport.to_string();
+    assert!(
+        transport_events
+            .iter()
+            .all(|event| event.level == tracing::Level::INFO
+                && event.field("payload_transport") == Some(expected_transport.as_str())
+                && event.field("message") == Some("Database payload transport configured.")),
+        "each connector should log its payload transport, got {transport_events:?}"
+    );
 }
 
 /// Checks that no event of `logs` holds SQL text: no event of sqlx's statement log, no hex literal

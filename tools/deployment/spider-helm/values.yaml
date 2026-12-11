@@ -43,6 +43,10 @@ spiderConfig:
     max_connections: 64
     name: "spider-db"
     password: "spider-password"
+    # How storage sends the statements that carry payloads to the database: "binary" (prepared
+    # statements) or "text" (hexadecimal literals in batched text statements, fewer round trips to a
+    # remote database).
+    payload_transport: "binary"
     port: 3306
     root_password: "spider-root-password"
     username: "spider-user"

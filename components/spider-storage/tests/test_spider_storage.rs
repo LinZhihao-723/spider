@@ -28,6 +28,7 @@ mod job_tree_ordering_test;
 mod job_tree_recovery_test;
 mod log_redaction_test;
 mod mariadb_test;
+mod payload_transport_test;
 mod point_of_no_return_test;
 mod pool_config_test;
 mod registration_test;

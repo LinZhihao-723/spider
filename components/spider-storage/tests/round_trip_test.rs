@@ -1,7 +1,7 @@
 //! How many database round trips a child-set round, a tree end and a job submission take before
-//! they publish and in all, also when a round's job ID allocation waits for a reservation, and how
-//! long a child-set round takes to publish and to reply, on `MariaDB`, counted and delayed by a
-//! proxy between the runtime and the database.
+//! they publish and in all, in each payload transport, also when a round's job ID allocation waits
+//! for a reservation, and how long a child-set round takes to publish and to reply, on `MariaDB`,
+//! counted and delayed by a proxy between the runtime and the database.
 
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_storage::PayloadTransport;
 use spider_storage::db::DbError;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::ResourceGroupManagement;
@@ -85,13 +86,22 @@ const ROOT_JOB_INSERTION_PREFIX: &str = "INSERT INTO `jobs` (`id`, `resource_gro
 /// The start of the SQL text of a submission token's insertion.
 const TOKEN_INSERTION_PREFIX: &str = "INSERT INTO `job_submission_tokens` ";
 
+/// The payload transports that a test runs in, each in a runtime of its own.
+const PAYLOAD_TRANSPORTS: [PayloadTransport; 2] =
+    [PayloadTransport::Binary, PayloadTransport::Text];
+
 /// The bytes of incompressible input of a submitted one-task job whose creation fits one text
 /// batch.
 const WITHIN_BUDGET_INPUT_SIZE: u64 = 5_000;
 
 /// The bytes of incompressible input of a submitted one-task job whose insertion's text exceeds one
-/// text batch.
-const OVER_BUDGET_INPUT_SIZE: u64 = 40_000;
+/// text batch, but not the close budget of its creation in text transport.
+const OVER_BATCH_BUDGET_INPUT_SIZE: u64 = 40_000;
+
+/// The bytes of incompressible input of a submitted one-task job whose insertion's text exceeds the
+/// close budget of its creation in text transport: the statement payload limit, 4 MiB under the
+/// test database's `max_allowed_packet` of 16 MiB.
+const OVER_CLOSE_BUDGET_INPUT_SIZE: u64 = 2_200_000;
 
 /// The start of the SQL text of a job state update.
 const UPDATE_PREFIX: &str = "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ";
@@ -149,8 +159,11 @@ impl SubmissionRoundTrips {
 #[tokio::test]
 #[ignore = "requires MariaDB"]
 async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyhow::Result<()> {
-    for num_children in [1, 607] {
-        let env = start(true).await;
+    for (payload_transport, num_children) in PAYLOAD_TRANSPORTS
+        .into_iter()
+        .flat_map(|transport| [(transport, 1), (transport, 607)])
+    {
+        let env = start(true, payload_transport).await;
         let proxy = env
             .db_proxy
             .as_ref()
@@ -194,8 +207,8 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
         let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
         assert!(
             matches!(open.as_slice(), [command] if !command.is_answered()),
-            "with {num_children} children, the round should publish with its open sent and \
-             unanswered, and nothing else sent, got {open:?}"
+            "{payload_transport}, with {num_children} children, the round should publish with its \
+             open sent and unanswered, and nothing else sent, got {open:?}"
         );
         assert_eq!(
             open.first().and_then(|command| command.query.as_deref()),
@@ -231,7 +244,8 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
             &env,
             root_id,
             &proxy.commands_since_query(ROUND_OPEN_PREFIX),
-            &format!("with {num_children} children"),
+            payload_transport,
+            &format!("{payload_transport}, with {num_children} children"),
         )
         .await;
         env.audit().await;
@@ -244,8 +258,11 @@ async fn a_child_set_round_publishes_before_any_round_trip_is_answered() -> anyh
 #[ignore = "requires MariaDB"]
 async fn a_child_set_round_publishes_without_waiting_for_a_round_trip_and_replies_after_its_own()
 -> anyhow::Result<()> {
-    for num_children in [1, 607] {
-        let env = start(true).await;
+    for (payload_transport, num_children) in PAYLOAD_TRANSPORTS
+        .into_iter()
+        .flat_map(|transport| [(transport, 1), (transport, 607)])
+    {
+        let env = start(true, payload_transport).await;
         let proxy = env
             .db_proxy
             .as_ref()
@@ -275,19 +292,15 @@ async fn a_child_set_round_publishes_without_waiting_for_a_round_trip_and_replie
         let reply_latency = reported_at.elapsed();
         proxy.set_delays(Duration::ZERO, Duration::ZERO);
 
+        let what = format!("{payload_transport}, with {num_children} children");
         assert!(
             publication_latency < ROUND_TRIP,
-            "with {num_children} children, the round should publish within a round trip of the \
-             report, took {publication_latency:?}"
+            "{what}, the round should publish within a round trip of the report, took \
+             {publication_latency:?}"
         );
         let round_commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
-        assert_child_set_round_trips(
-            &env,
-            root_id,
-            &round_commands,
-            &format!("with {num_children} children"),
-        )
-        .await;
+        assert_child_set_round_trips(&env, root_id, &round_commands, payload_transport, &what)
+            .await;
         let round_trip_time = round_trips_until_commit(&round_commands)
             .map(|command| {
                 command
@@ -298,9 +311,9 @@ async fn a_child_set_round_publishes_without_waiting_for_a_round_trip_and_replie
             .sum::<anyhow::Result<Duration>>()?;
         assert!(
             round_trip_time <= reply_latency && reply_latency < round_trip_time + ROUND_TRIP,
-            "with {num_children} children, the round should reply after its round trips, which \
-             took {round_trip_time:?} with its statements' preparations, and within one more \
-             round trip, took {reply_latency:?}"
+            "{what}, the round should reply after its round trips, which took {round_trip_time:?} \
+             with its statements' preparations, and within one more round trip, took \
+             {reply_latency:?}"
         );
         env.audit().await;
         env.finish().await;
@@ -315,95 +328,100 @@ async fn a_child_set_round_that_needs_a_reservation_publishes_after_its_two_roun
     const RANGE_SIZE: u64 = 1024;
     const NUM_CHILDREN: usize = 2;
 
-    let env = TestEnv::start_with_config(TestRuntimeConfig {
-        job_id_allocator: JobIdAllocatorConfig::new(RANGE_SIZE, 1, HOOK_TIMEOUT)?,
-        ..quiet_config(true)
-    })
-    .await;
-    let proxy = env
-        .db_proxy
-        .as_ref()
-        .context("the env should have a proxy")?;
-    let filler_id = env.start_root(&JobShape::ONE_TASK).await;
-    let root_id = env.start_root(&JobShape::ONE_TASK).await;
-    let num_filler_children = usize::try_from(RANGE_SIZE)? - 3;
-    let filler_children = env
-        .register_children(
-            filler_id,
-            b"filler",
-            &vec![JobShape::ONE_TASK; num_filler_children],
-        )
+    for payload_transport in PAYLOAD_TRANSPORTS {
+        let env = TestEnv::start_with_config(TestRuntimeConfig {
+            job_id_allocator: JobIdAllocatorConfig::new(RANGE_SIZE, 1, HOOK_TIMEOUT)?,
+            ..quiet_config(true, payload_transport)
+        })
         .await;
-    assert_eq!(filler_children.len(), num_filler_children);
-    let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
-    let receive_pause = env.pause(HookPoint::CommitterBeforeReceive, HookFilter::job(root_id));
-    warm_up_pool(&env, proxy).await;
-    let publication_pause = env.pause(
-        HookPoint::CommitterRoundAfterEarlyPublication,
-        HookFilter::job(root_id),
-    );
+        let proxy = env
+            .db_proxy
+            .as_ref()
+            .context("the env should have a proxy")?;
+        let filler_id = env.start_root(&JobShape::ONE_TASK).await;
+        let root_id = env.start_root(&JobShape::ONE_TASK).await;
+        let num_filler_children = usize::try_from(RANGE_SIZE)? - 3;
+        let filler_children = env
+            .register_children(
+                filler_id,
+                b"filler",
+                &vec![JobShape::ONE_TASK; num_filler_children],
+            )
+            .await;
+        assert_eq!(filler_children.len(), num_filler_children);
+        let task_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
+        let receive_pause = env.pause(HookPoint::CommitterBeforeReceive, HookFilter::job(root_id));
+        warm_up_pool(&env, proxy).await;
+        let publication_pause = env.pause(
+            HookPoint::CommitterRoundAfterEarlyPublication,
+            HookFilter::job(root_id),
+        );
 
-    let registration = tokio::spawn(env.task_success(
-        root_id,
-        0,
-        task_instance_id,
-        &value(0x10, 0),
-        vec![JobShape::ONE_TASK.child(); NUM_CHILDREN],
-    ));
-    reached(&receive_pause, 1).await;
-    wait_until_quiet(proxy).await;
-    let start = proxy.next_command_sequence();
-    proxy.hold_responses();
-    receive_pause.release();
-    wait_for_round_trip_since(proxy, start).await;
-    tokio::time::sleep(COUNTED_RESPONSE_DELAY).await;
-    assert_eq!(
-        callers_round_trips(proxy, start, false),
-        [fence_only_open(&env)],
-        "while its reservation's open is unanswered, the round should send nothing else"
-    );
-    assert_eq!(
-        publication_pause.hits(),
-        0,
-        "the round should not publish before its reservation"
-    );
+        let registration = tokio::spawn(env.task_success(
+            root_id,
+            0,
+            task_instance_id,
+            &value(0x10, 0),
+            vec![JobShape::ONE_TASK.child(); NUM_CHILDREN],
+        ));
+        reached(&receive_pause, 1).await;
+        wait_until_quiet(proxy).await;
+        let start = proxy.next_command_sequence();
+        proxy.hold_responses();
+        receive_pause.release();
+        wait_for_round_trip_since(proxy, start).await;
+        tokio::time::sleep(COUNTED_RESPONSE_DELAY).await;
+        assert_eq!(
+            callers_round_trips(proxy, start, false),
+            [fence_only_open(&env)],
+            "while its reservation's open is unanswered, the round should send nothing else"
+        );
+        assert_eq!(
+            publication_pause.hits(),
+            0,
+            "the round should not publish before its reservation"
+        );
 
-    proxy.set_delays(Duration::ZERO, COUNTED_RESPONSE_DELAY);
-    proxy.release_responses();
-    reached(&publication_pause, 1).await;
-    let answered_before_publication = callers_round_trips(proxy, start, true);
-    publication_pause.release();
-    assert_eq!(join(registration).await?, JobState::BlockingOnChildren);
-    proxy.set_delays(Duration::ZERO, Duration::ZERO);
-    wait_until_quiet(proxy).await;
+        proxy.set_delays(Duration::ZERO, COUNTED_RESPONSE_DELAY);
+        proxy.release_responses();
+        reached(&publication_pause, 1).await;
+        let answered_before_publication = callers_round_trips(proxy, start, true);
+        publication_pause.release();
+        assert_eq!(join(registration).await?, JobState::BlockingOnChildren);
+        proxy.set_delays(Duration::ZERO, Duration::ZERO);
+        wait_until_quiet(proxy).await;
 
-    assert!(
-        matches!(
-            answered_before_publication.as_slice(),
-            [open, advance] if *open == fence_only_open(&env)
-                && advance.starts_with(COUNTER_ADVANCE_PREFIX)
-        ),
-        "the round should publish after its reservation's two round trips, its open and its \
-         counter advance, got {answered_before_publication:?}"
-    );
-    let all_round_trips = callers_round_trips(proxy, start, false);
-    assert_eq!(
-        all_round_trips.len(),
-        2 + expected_round_trips(&child_insertion_lengths(&env, root_id).await),
-        "the round should take its reservation's two round trips and its own, got \
-         {all_round_trips:?}"
-    );
-    let child_ids = env.children_of(root_id).await;
-    assert_eq!(child_ids.len(), NUM_CHILDREN);
-    assert!(
-        child_ids.iter().all(|child_id| filler_children
-            .iter()
-            .chain([&filler_id, &root_id])
-            .all(|job_id| child_id.get() > job_id.get())),
-        "the round's children {child_ids:?} should come after every earlier job"
-    );
-    env.audit().await;
-    env.finish().await;
+        assert!(
+            matches!(
+                answered_before_publication.as_slice(),
+                [open, advance] if *open == fence_only_open(&env)
+                    && advance.starts_with(COUNTER_ADVANCE_PREFIX)
+            ),
+            "the round should publish after its reservation's two round trips, its open and its \
+             counter advance, got {answered_before_publication:?}"
+        );
+        let all_round_trips = callers_round_trips(proxy, start, false);
+        assert_eq!(
+            all_round_trips.len(),
+            2 + expected_round_trips(
+                &child_insertion_lengths(&env, root_id).await,
+                payload_transport
+            ),
+            "the round should take its reservation's two round trips and its own, got \
+             {all_round_trips:?}"
+        );
+        let child_ids = env.children_of(root_id).await;
+        assert_eq!(child_ids.len(), NUM_CHILDREN);
+        assert!(
+            child_ids.iter().all(|child_id| filler_children
+                .iter()
+                .chain([&filler_id, &root_id])
+                .all(|job_id| child_id.get() > job_id.get())),
+            "the round's children {child_ids:?} should come after every earlier job"
+        );
+        env.audit().await;
+        env.finish().await;
+    }
     Ok(())
 }
 
@@ -411,8 +429,11 @@ async fn a_child_set_round_that_needs_a_reservation_publishes_after_its_two_roun
 #[ignore = "requires MariaDB"]
 async fn a_child_set_round_without_early_publication_takes_the_same_round_trips()
 -> anyhow::Result<()> {
-    for num_children in [1, 607] {
-        let env = start(false).await;
+    for (payload_transport, num_children) in PAYLOAD_TRANSPORTS
+        .into_iter()
+        .flat_map(|transport| [(transport, 1), (transport, 607)])
+    {
+        let env = start(false, payload_transport).await;
         let proxy = env
             .db_proxy
             .as_ref()
@@ -436,7 +457,8 @@ async fn a_child_set_round_without_early_publication_takes_the_same_round_trips(
             &env,
             root_id,
             &proxy.commands_since_query(ROUND_OPEN_PREFIX),
-            &format!("with {num_children} children"),
+            payload_transport,
+            &format!("{payload_transport}, with {num_children} children"),
         )
         .await;
         env.audit().await;
@@ -447,59 +469,84 @@ async fn a_child_set_round_without_early_publication_takes_the_same_round_trips(
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_tree_end_writes_its_child_and_its_root_in_one_text_batch_before_its_commit()
+async fn a_tree_end_batches_its_childs_outputs_with_its_roots_update_only_in_text_transport()
 -> anyhow::Result<()> {
-    let env = start(true).await;
-    let proxy = env
-        .db_proxy
-        .as_ref()
-        .context("the env should have a proxy")?;
-    let root_id = env.start_root(&JobShape::ONE_TASK).await;
-    let child_ids = env
-        .register_children(root_id, &value(0x10, 0), &[JobShape::ONE_TASK])
-        .await;
-    let [child_id] = child_ids.as_slice() else {
-        anyhow::bail!("the root should have one child, got {child_ids:?}");
-    };
-    warm_up_pool(&env, proxy).await;
-    wait_until_quiet(proxy).await;
-    let start = proxy.next_command_sequence();
+    for payload_transport in PAYLOAD_TRANSPORTS {
+        let env = start(true, payload_transport).await;
+        let proxy = env
+            .db_proxy
+            .as_ref()
+            .context("the env should have a proxy")?;
+        let root_id = env.start_root(&JobShape::ONE_TASK).await;
+        let child_ids = env
+            .register_children(root_id, &value(0x10, 0), &[JobShape::ONE_TASK])
+            .await;
+        let [child_id] = child_ids.as_slice() else {
+            anyhow::bail!("the root should have one child, got {child_ids:?}");
+        };
+        warm_up_pool(&env, proxy).await;
+        wait_until_quiet(proxy).await;
+        let start = proxy.next_command_sequence();
 
-    assert_eq!(
-        env.run_task(*child_id, 0, &value(0x20, 0)).await,
-        JobState::Succeeded
-    );
-    env.assert_job_state(root_id, JobState::Succeeded).await;
+        assert_eq!(
+            env.run_task(*child_id, 0, &value(0x20, 0)).await,
+            JobState::Succeeded
+        );
+        env.assert_job_state(root_id, JobState::Succeeded).await;
 
-    let commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
-    assert!(
-        commands.first().is_some_and(|open| open.sequence >= start),
-        "the tree end should open a transaction"
-    );
-    let queries: Vec<&str> = round_trips_until_commit(&commands)
-        .map(|command| command.query.as_deref().unwrap_or("<not a text query>"))
-        .collect();
-    assert!(
-        matches!(
-            queries.as_slice(),
-            [open, write, "COMMIT"] if open.starts_with(ROUND_OPEN_PREFIX)
-                && write.starts_with(UPDATE_PREFIX)
-                && write.matches(UPDATE_PREFIX).count() == 2
-                && write.contains(", `serialized_job_outputs` = CASE `id` WHEN ")
-        ),
-        "the tree end should take its open, one text batch of the child's update with outputs and \
-         the root's update, and its `COMMIT`, got {queries:?}"
-    );
-    assert!(
-        commands.iter().all(|command| !matches!(
-            command.kind,
-            CommandKind::StmtPrepare | CommandKind::StmtExecute
-        )),
-        "the tree end should prepare nothing"
-    );
-    assert!(env.has_outputs(*child_id).await);
-    env.audit().await;
-    env.finish().await;
+        let commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+        assert!(
+            commands.first().is_some_and(|open| open.sequence >= start),
+            "{payload_transport}: the tree end should open a transaction"
+        );
+        let round_trips: Vec<String> = round_trips_until_commit(&commands)
+            .filter(|command| command.kind != CommandKind::StmtPrepare)
+            .map(describe_command)
+            .collect();
+        let num_prepared = commands
+            .iter()
+            .filter(|command| command.kind == CommandKind::StmtPrepare)
+            .count();
+        match payload_transport {
+            PayloadTransport::Binary => {
+                assert!(
+                    matches!(
+                        round_trips.as_slice(),
+                        [open, execute, write, commit] if open.starts_with(ROUND_OPEN_PREFIX)
+                            && execute == "<StmtExecute>"
+                            && write.starts_with(UPDATE_PREFIX)
+                            && write.matches(UPDATE_PREFIX).count() == 1
+                            && !write.contains("`serialized_job_outputs`")
+                            && commit == "COMMIT"
+                    ),
+                    "the tree end should take its open, the child's prepared update with outputs, \
+                     a text batch of the root's update, and its `COMMIT`, got {round_trips:?}"
+                );
+                assert!(
+                    num_prepared <= 1,
+                    "the tree end should prepare at most the child's update"
+                );
+            }
+            PayloadTransport::Text => {
+                assert!(
+                    matches!(
+                        round_trips.as_slice(),
+                        [open, write, commit] if open.starts_with(ROUND_OPEN_PREFIX)
+                            && write.starts_with(UPDATE_PREFIX)
+                            && write.matches(UPDATE_PREFIX).count() == 2
+                            && write.contains(", `serialized_job_outputs` = CASE `id` WHEN ")
+                            && commit == "COMMIT"
+                    ),
+                    "the tree end should take its open, one text batch of the child's update with \
+                     outputs and the root's update, and its `COMMIT`, got {round_trips:?}"
+                );
+                assert_eq!(num_prepared, 0, "the tree end should prepare nothing");
+            }
+        }
+        assert!(env.has_outputs(*child_id).await);
+        env.audit().await;
+        env.finish().await;
+    }
     Ok(())
 }
 
@@ -507,72 +554,78 @@ async fn a_tree_end_writes_its_child_and_its_root_in_one_text_batch_before_its_c
 #[ignore = "requires MariaDB"]
 async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -> anyhow::Result<()>
 {
-    let env = start(true).await;
-    let proxy = env
-        .db_proxy
-        .as_ref()
-        .context("the env should have a proxy")?;
-    warm_up_pool(&env, proxy).await;
-    let publication_pause = env.pause(
-        HookPoint::CommitterCreateRootAfterEarlyPublication,
-        HookFilter::default(),
-    );
-    let before_insert = env.observe(
-        HookPoint::CommitterCreateRootBeforeInsert,
-        HookFilter::default(),
-    );
-    wait_until_quiet(proxy).await;
-    let start = proxy.next_command_sequence();
-    proxy.hold_responses();
-    let num_answered_round_trips = proxy.num_answered_round_trips();
+    for payload_transport in PAYLOAD_TRANSPORTS {
+        let env = start(true, payload_transport).await;
+        let proxy = env
+            .db_proxy
+            .as_ref()
+            .context("the env should have a proxy")?;
+        warm_up_pool(&env, proxy).await;
+        let publication_pause = env.pause(
+            HookPoint::CommitterCreateRootAfterEarlyPublication,
+            HookFilter::default(),
+        );
+        let before_insert = env.observe(
+            HookPoint::CommitterCreateRootBeforeInsert,
+            HookFilter::default(),
+        );
+        wait_until_quiet(proxy).await;
+        let start = proxy.next_command_sequence();
+        proxy.hold_responses();
+        let num_answered_round_trips = proxy.num_answered_round_trips();
 
-    let submission =
-        tokio::spawn(env.submit_attempt(env.resource_group_id, SubmissionToken::generate(), true));
-    reached(&publication_pause, 1).await;
-    let job_id = publication_pause
-        .last_context()
-        .and_then(|context| context.job_ids.first().copied())
-        .context("the publication should be about the submitted job")?;
-    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
-        .await;
-    assert_eq!(
-        proxy.num_answered_round_trips(),
-        num_answered_round_trips,
-        "the first attempt should publish its job before any round trip is answered"
-    );
-    wait_until_sent(proxy, start).await;
-    let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
-    assert!(
-        matches!(open.as_slice(), [command] if !command.is_answered()),
-        "the first attempt should publish with its open sent and unanswered, and nothing else \
-         sent, got {open:?}"
-    );
-    assert_eq!(
-        open.first().and_then(|command| command.query.as_deref()),
-        Some(fence_only_open(&env).as_str()),
-        "a first attempt's open should carry its `BEGIN` and its fence read only"
-    );
-    assert_eq!(before_insert.hits(), 0);
+        let submission = tokio::spawn(env.submit_attempt(
+            env.resource_group_id,
+            SubmissionToken::generate(),
+            true,
+        ));
+        reached(&publication_pause, 1).await;
+        let job_id = publication_pause
+            .last_context()
+            .and_then(|context| context.job_ids.first().copied())
+            .context("the publication should be about the submitted job")?;
+        env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(job_id))
+            .await;
+        assert_eq!(
+            proxy.num_answered_round_trips(),
+            num_answered_round_trips,
+            "the first attempt should publish its job before any round trip is answered"
+        );
+        wait_until_sent(proxy, start).await;
+        let open = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+        assert!(
+            matches!(open.as_slice(), [command] if !command.is_answered()),
+            "the first attempt should publish with its open sent and unanswered, and nothing else \
+             sent, got {open:?}"
+        );
+        assert_eq!(
+            open.first().and_then(|command| command.query.as_deref()),
+            Some(fence_only_open(&env).as_str()),
+            "a first attempt's open should carry its `BEGIN` and its fence read only"
+        );
+        assert_eq!(before_insert.hits(), 0);
 
-    proxy.release_responses();
-    wait_until_answered(proxy, start).await;
-    assert_eq!(
-        proxy.commands_since_query(ROUND_OPEN_PREFIX).len(),
-        1,
-        "the creation should send nothing after its open while its publication is paused"
-    );
-    assert_eq!(before_insert.hits(), 0);
-    publication_pause.release();
+        proxy.release_responses();
+        wait_until_answered(proxy, start).await;
+        assert_eq!(
+            proxy.commands_since_query(ROUND_OPEN_PREFIX).len(),
+            1,
+            "the creation should send nothing after its open while its publication is paused"
+        );
+        assert_eq!(before_insert.hits(), 0);
+        publication_pause.release();
 
-    let created = join(submission).await?;
-    assert_eq!(created.job_id, job_id);
-    assert_eq!(before_insert.hits(), 1);
-    assert_close_batch(
-        &proxy.commands_since_query(ROUND_OPEN_PREFIX),
-        "a first attempt",
-    );
-    env.audit().await;
-    env.finish().await;
+        let created = join(submission).await?;
+        assert_eq!(created.job_id, job_id);
+        assert_eq!(before_insert.hits(), 1);
+        assert_creation_close(
+            &proxy.commands_since_query(ROUND_OPEN_PREFIX),
+            payload_transport,
+            &format!("{payload_transport}: a first attempt"),
+        );
+        env.audit().await;
+        env.finish().await;
+    }
     Ok(())
 }
 
@@ -580,65 +633,196 @@ async fn a_first_attempt_publishes_its_job_before_any_round_trip_is_answered() -
 #[ignore = "requires MariaDB"]
 async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_and_in_all()
 -> anyhow::Result<()> {
-    let env = start(true).await;
-    let proxy = env
-        .db_proxy
-        .as_ref()
-        .context("the env should have a proxy")?;
-    warm_up_pool(&env, proxy).await;
-    let resource_group_id = env.resource_group_id;
-    let token = SubmissionToken::generate();
+    for payload_transport in PAYLOAD_TRANSPORTS {
+        let env = start(true, payload_transport).await;
+        let proxy = env
+            .db_proxy
+            .as_ref()
+            .context("the env should have a proxy")?;
+        warm_up_pool(&env, proxy).await;
+        let resource_group_id = env.resource_group_id;
+        let token = SubmissionToken::generate();
+        let num_close_round_trips = creation_close_round_trips(payload_transport);
+        let what = |what: &str| format!("{payload_transport}: {what}");
 
-    let created = measure_submission(&env, resource_group_id, token, true)
-        .await
-        .expect_round_trips(Some(0), 2, "a first attempt in a known resource group")?;
-    measure_submission(&env, resource_group_id, token, false)
-        .await
-        .expect_round_trips(None, 1, "a repeat of a token whose job is cached")?;
-    measure_submission(&env, resource_group_id, SubmissionToken::generate(), false)
-        .await
-        .expect_round_trips(Some(1), 2, "a repeat of a new token")?;
-    let repeat = proxy.commands_since_query(ROUND_OPEN_PREFIX);
-    assert_close_batch(&repeat, "a repeat of a new token");
-    let repeat_open = repeat
-        .first()
-        .and_then(|command| command.query.clone())
-        .context("the repeat should have opened its creation")?;
-    assert!(
-        repeat_open.starts_with(&format!(
-            "{}; SELECT `token`.`job_id`",
-            fence_only_open(&env)
-        )),
-        "a repeat's open should look its token up, got {repeat_open}"
-    );
+        let created = measure_submission(&env, resource_group_id, token, true)
+            .await
+            .expect_round_trips(
+                Some(0),
+                1 + num_close_round_trips,
+                &what("a first attempt in a known resource group"),
+            )?;
+        measure_submission(&env, resource_group_id, token, false)
+            .await
+            .expect_round_trips(None, 1, &what("a repeat of a token whose job is cached"))?;
+        measure_submission(&env, resource_group_id, SubmissionToken::generate(), false)
+            .await
+            .expect_round_trips(
+                Some(1),
+                1 + num_close_round_trips,
+                &what("a repeat of a new token"),
+            )?;
+        let repeat = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+        assert_creation_close(&repeat, payload_transport, &what("a repeat of a new token"));
+        let repeat_open = repeat
+            .first()
+            .and_then(|command| command.query.clone())
+            .context("the repeat should have opened its creation")?;
+        assert!(
+            repeat_open.starts_with(&format!(
+                "{}; SELECT `token`.`job_id`",
+                fence_only_open(&env)
+            )),
+            "a repeat's open should look its token up, got {repeat_open}"
+        );
 
-    let other = MariaDbStorageConnector::connect(&env.isolated_test_db.config()).await?;
-    let other_resource_group_id = other
-        .add(ExternalResourceGroupCredentials::new(
-            format!("round-trip-test-{}", rand::random::<u64>()),
-            b"test-password".to_vec(),
-        ))
-        .await?;
-    for (expected_before_publication, expected_total, what) in [
-        (
-            1,
-            3,
-            "a first attempt in a resource group that another connector created",
-        ),
-        (0, 2, "a first attempt in a resource group found before"),
-    ] {
-        measure_submission(
+        let other = MariaDbStorageConnector::connect(&env.isolated_test_db.config()).await?;
+        let other_resource_group_id = other
+            .add(ExternalResourceGroupCredentials::new(
+                format!("round-trip-test-{}", rand::random::<u64>()),
+                b"test-password".to_vec(),
+            ))
+            .await?;
+        for (expected_before_publication, description) in [
+            (
+                1,
+                "a first attempt in a resource group that another connector created",
+            ),
+            (0, "a first attempt in a resource group found before"),
+        ] {
+            measure_submission(
+                &env,
+                other_resource_group_id,
+                SubmissionToken::generate(),
+                true,
+            )
+            .await
+            .expect_round_trips(
+                Some(expected_before_publication),
+                expected_before_publication + 1 + num_close_round_trips,
+                &what(description),
+            )?;
+        }
+        assert_submissions_in_an_absent_resource_group_fail_after_one_round_trip(
             &env,
-            other_resource_group_id,
-            SubmissionToken::generate(),
-            true,
+            payload_transport,
         )
-        .await
-        .expect_round_trips(Some(expected_before_publication), expected_total, what)?;
+        .await;
+
+        env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(created.job_id))
+            .await;
+        assert_eq!(
+            env.run_task(created.job_id, 0, &value(0x10, 0)).await,
+            JobState::Succeeded
+        );
+        let env = env.restart().await;
+        let proxy = env
+            .db_proxy
+            .as_ref()
+            .context("the env should have a proxy")?;
+        warm_up_pool(&env, proxy).await;
+        measure_submission(&env, resource_group_id, token, false)
+            .await
+            .expect_round_trips(
+                None,
+                2,
+                &what("a repeat of a token whose job is no longer cached"),
+            )?;
+        env.finish().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_submission_without_early_publication_takes_the_same_round_trips_in_all()
+-> anyhow::Result<()> {
+    for payload_transport in PAYLOAD_TRANSPORTS {
+        let env = start(false, payload_transport).await;
+        let proxy = env
+            .db_proxy
+            .as_ref()
+            .context("the env should have a proxy")?;
+        warm_up_pool(&env, proxy).await;
+
+        for first_attempt in [true, false] {
+            measure_submission(
+                &env,
+                env.resource_group_id,
+                SubmissionToken::generate(),
+                first_attempt,
+            )
+            .await
+            .expect_round_trips(
+                None,
+                1 + creation_close_round_trips(payload_transport),
+                &format!("{payload_transport}: first attempt {first_attempt}"),
+            )?;
+        }
+        env.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_over_its_text_close_budget_prepares_its_jobs_insert_in_its_place()
+-> anyhow::Result<()> {
+    for payload_transport in PAYLOAD_TRANSPORTS {
+        let env = start(true, payload_transport).await;
+        let proxy = env
+            .db_proxy
+            .as_ref()
+            .context("the env should have a proxy")?;
+        warm_up_pool(&env, proxy).await;
+
+        for input_size in [
+            WITHIN_BUDGET_INPUT_SIZE,
+            OVER_BATCH_BUDGET_INPUT_SIZE,
+            OVER_CLOSE_BUDGET_INPUT_SIZE,
+        ] {
+            let what = format!(
+                "{payload_transport}: a first attempt with {input_size} bytes of incompressible \
+                 input"
+            );
+            let is_batched = payload_transport == PayloadTransport::Text
+                && input_size != OVER_CLOSE_BUDGET_INPUT_SIZE;
+            measure_submission_of(
+                &env,
+                env.submit_compressed_attempt(
+                    env.resource_group_id,
+                    one_task_job_with_input(&incompressible(input_size)),
+                    SubmissionToken::generate(),
+                    true,
+                ),
+            )
+            .await
+            .expect_round_trips(Some(0), if is_batched { 2 } else { 3 }, &what)?;
+            let commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
+            if is_batched {
+                assert_close_batch(&commands, &what);
+            } else {
+                assert_prepared_creation_close(&commands, &what);
+            }
+        }
+        env.finish().await;
+    }
+    Ok(())
+}
+
+/// Asserts that submissions to `env` in an absent resource group, first attempts and repeats, fail
+/// with [`DbError::ResourceGroupNotFound`] after one round trip, and publish nothing.
+///
+/// # Panics
+///
+/// Panics if the assertion fails.
+async fn assert_submissions_in_an_absent_resource_group_fail_after_one_round_trip(
+    env: &TestEnv,
+    payload_transport: PayloadTransport,
+) {
     for first_attempt in [true, false, true] {
         let absent = measure_submission(
-            &env,
+            env,
             ResourceGroupId::from(u64::MAX),
             SubmissionToken::generate(),
             first_attempt,
@@ -647,7 +831,8 @@ async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_an
         assert_eq!(
             (absent.before_publication, absent.total),
             (None, 1),
-            "a submission in an absent resource group, first attempt {first_attempt}"
+            "{payload_transport}: a submission in an absent resource group, first attempt \
+             {first_attempt}"
         );
         assert!(
             matches!(
@@ -658,113 +843,6 @@ async fn each_kind_of_submission_takes_its_round_trips_before_its_publication_an
             absent.result
         );
     }
-
-    env.drain_lane(Lane::Task, &JobShape::ONE_TASK.ready_tasks(created.job_id))
-        .await;
-    assert_eq!(
-        env.run_task(created.job_id, 0, &value(0x10, 0)).await,
-        JobState::Succeeded
-    );
-    let env = env.restart().await;
-    let proxy = env
-        .db_proxy
-        .as_ref()
-        .context("the env should have a proxy")?;
-    warm_up_pool(&env, proxy).await;
-    measure_submission(&env, resource_group_id, token, false)
-        .await
-        .expect_round_trips(None, 2, "a repeat of a token whose job is no longer cached")?;
-    env.finish().await;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires MariaDB"]
-async fn a_submission_without_early_publication_takes_the_same_round_trips_in_all()
--> anyhow::Result<()> {
-    let env = start(false).await;
-    let proxy = env
-        .db_proxy
-        .as_ref()
-        .context("the env should have a proxy")?;
-    warm_up_pool(&env, proxy).await;
-
-    for first_attempt in [true, false] {
-        measure_submission(
-            &env,
-            env.resource_group_id,
-            SubmissionToken::generate(),
-            first_attempt,
-        )
-        .await
-        .expect_round_trips(None, 2, &format!("first attempt {first_attempt}"))?;
-    }
-    env.finish().await;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires MariaDB"]
-async fn a_first_attempt_over_the_batch_budget_prepares_its_jobs_insert_in_its_place()
--> anyhow::Result<()> {
-    let env = start(true).await;
-    let proxy = env
-        .db_proxy
-        .as_ref()
-        .context("the env should have a proxy")?;
-    warm_up_pool(&env, proxy).await;
-
-    for (input_size, expected_total) in [(WITHIN_BUDGET_INPUT_SIZE, 2), (OVER_BUDGET_INPUT_SIZE, 3)]
-    {
-        let what = format!("a first attempt with {input_size} bytes of incompressible input");
-        measure_submission_of(
-            &env,
-            env.submit_compressed_attempt(
-                env.resource_group_id,
-                one_task_job_with_input(&incompressible(input_size)),
-                SubmissionToken::generate(),
-                true,
-            ),
-        )
-        .await
-        .expect_round_trips(Some(0), expected_total, &what)?;
-        let commands = proxy.commands_since_query(ROUND_OPEN_PREFIX);
-        if input_size == WITHIN_BUDGET_INPUT_SIZE {
-            assert_close_batch(&commands, &what);
-            continue;
-        }
-        let round_trips: Vec<String> = commands
-            .iter()
-            .filter(|command| command.is_round_trip() && command.kind != CommandKind::StmtPrepare)
-            .map(|command| {
-                command
-                    .query
-                    .clone()
-                    .unwrap_or_else(|| format!("<{:?}>", command.kind))
-            })
-            .collect();
-        assert!(
-            matches!(
-                round_trips.as_slice(),
-                [open, execute, close] if open.starts_with(ROUND_OPEN_PREFIX)
-                    && execute == "<StmtExecute>"
-                    && close.starts_with(TOKEN_INSERTION_PREFIX)
-                    && close.ends_with(RIDING_COMMIT)
-            ),
-            "{what} should take its open, its job's prepared insert and one text batch of its \
-             token's statements and its `COMMIT`, got {round_trips:?}"
-        );
-        assert!(
-            commands
-                .iter()
-                .filter(|command| command.kind == CommandKind::StmtPrepare)
-                .count()
-                <= 1,
-            "{what} should prepare at most its job's insert"
-        );
-    }
-    env.finish().await;
-    Ok(())
 }
 
 /// Submits a job of [`JobShape::ONE_TASK`] to `env` in `resource_group_id` with `token`, as a first
@@ -884,14 +962,78 @@ fn callers_round_trips(proxy: &DbProxy, start: u64, answered_only: bool) -> Vec<
         .filter(|command| is_callers_round_trip(command, start, answered_only))
         .collect();
     commands.sort_by_key(|command| command.sequence);
-    commands
-        .into_iter()
-        .map(|command| {
-            command
-                .query
-                .unwrap_or_else(|| format!("<{:?}>", command.kind))
-        })
-        .collect()
+    commands.iter().map(describe_command).collect()
+}
+
+/// Asserts that `commands`, the commands of the creation transaction of `what` from its open on,
+/// close the transaction as `payload_transport` closes a creation within the close budget: with
+/// [`assert_close_batch`] in text transport, and with [`assert_prepared_creation_close`] in binary
+/// transport.
+///
+/// # Panics
+///
+/// Panics if the assertion fails.
+fn assert_creation_close(commands: &[Command], payload_transport: PayloadTransport, what: &str) {
+    match payload_transport {
+        PayloadTransport::Binary => assert_prepared_creation_close(commands, what),
+        PayloadTransport::Text => assert_close_batch(commands, what),
+    }
+}
+
+/// Asserts that `commands`, the commands of the creation transaction of `what` from its open on,
+/// are its open, its job's prepared insert, and one text batch of its submission token's statements
+/// and its `COMMIT`, with at most the job's insert prepared.
+///
+/// # Panics
+///
+/// Panics if the assertion fails.
+fn assert_prepared_creation_close(commands: &[Command], what: &str) {
+    let round_trips: Vec<String> = commands
+        .iter()
+        .filter(|command| command.is_round_trip() && command.kind != CommandKind::StmtPrepare)
+        .map(describe_command)
+        .collect();
+    assert!(
+        matches!(
+            round_trips.as_slice(),
+            [open, execute, close] if open.starts_with(ROUND_OPEN_PREFIX)
+                && execute == "<StmtExecute>"
+                && close.starts_with(TOKEN_INSERTION_PREFIX)
+                && close.ends_with(RIDING_COMMIT)
+        ),
+        "{what} should take its open, its job's prepared insert and one text batch of its token's \
+         statements and its `COMMIT`, got {round_trips:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .filter(|command| command.kind == CommandKind::StmtPrepare)
+            .count()
+            <= 1,
+        "{what} should prepare at most its job's insert"
+    );
+}
+
+/// # Returns
+///
+/// The round trips after its open that a creation within the close budget takes on a warm
+/// connection in `payload_transport`: its close batch in text transport, and its job's prepared
+/// insert and its token's batch in binary transport.
+const fn creation_close_round_trips(payload_transport: PayloadTransport) -> usize {
+    match payload_transport {
+        PayloadTransport::Binary => 2,
+        PayloadTransport::Text => 1,
+    }
+}
+
+/// # Returns
+///
+/// `command` as the SQL text of its query, or `"<kind>"` if it isn't a text query.
+fn describe_command(command: &Command) -> String {
+    command
+        .query
+        .clone()
+        .unwrap_or_else(|| format!("<{:?}>", command.kind))
 }
 
 /// Asserts that `commands`, the commands of the creation transaction of `what` from its open on,
@@ -943,23 +1085,24 @@ fn fence_only_open(env: &TestEnv) -> String {
 /// # Returns
 ///
 /// The started environment.
-async fn start(early_publication: bool) -> TestEnv {
-    TestEnv::start_with_config(quiet_config(early_publication)).await
+async fn start(early_publication: bool, payload_transport: PayloadTransport) -> TestEnv {
+    TestEnv::start_with_config(quiet_config(early_publication, payload_transport)).await
 }
 
 /// # Returns
 ///
-/// The configuration of a [`TestEnv`] whose runtime reaches the database through a proxy and
-/// publishes new jobs early if `early_publication`. The runtime's pool doesn't check released
-/// connections for leaked transactions, and its task instance pool runs no GC after the first one
-/// at its start.
-fn quiet_config(early_publication: bool) -> TestRuntimeConfig {
+/// The configuration of a [`TestEnv`] whose runtime reaches the database through a proxy, sends
+/// payloads by `payload_transport` and publishes new jobs early if `early_publication`. The
+/// runtime's pool doesn't check released connections for leaked transactions, and its task instance
+/// pool runs no GC after the first one at its start.
+fn quiet_config(early_publication: bool, payload_transport: PayloadTransport) -> TestRuntimeConfig {
     TestRuntimeConfig {
         task_instance_pool: TaskInstancePoolConfig {
             gc_interval_sec: QUIET_GC_INTERVAL_SEC,
             ..TaskInstancePoolConfig::default()
         },
         job_creation: JobCreationConfig { early_publication },
+        payload_transport: Some(payload_transport),
         disables_leaked_transaction_check: true,
         routes_db_through_proxy: true,
         ..TestRuntimeConfig::default()
@@ -1015,11 +1158,15 @@ async fn wait_until_quiet(proxy: &DbProxy) {
     });
 }
 
-/// Checks the round trips of a child-set round of `parent_id`, described by `what`, whose
-/// transaction sent `commands`: on a warm connection, its open, one text batch of its parent's
-/// update, and its child job insertions with its `COMMIT` as [`expected_round_trips`] counts them
-/// from the insertions' lengths. Every update and insertion is one text query of its own kind, and
-/// a round whose insertions fit one text batch with the `COMMIT` sends no prepared statement.
+/// Checks the round trips of a child-set round of `parent_id` in `payload_transport`, described by
+/// `what`, whose transaction sent `commands`, on a warm connection, as [`expected_round_trips`]
+/// counts them from the lengths of its child job insertions:
+///
+/// * In binary transport: its open, its parent's update with outputs and each child job insertion
+///   as prepared statements, and its `COMMIT` alone.
+/// * In text transport: its open, one text batch of its parent's update, and its child job
+///   insertions with its `COMMIT`. Every update and insertion is one text query of its own kind,
+///   and a round whose insertions fit one text batch with the `COMMIT` sends no prepared statement.
 ///
 /// # Panics
 ///
@@ -1028,15 +1175,37 @@ async fn assert_child_set_round_trips(
     env: &TestEnv,
     parent_id: JobId,
     commands: &[Command],
+    payload_transport: PayloadTransport,
     what: &str,
 ) {
     let insertion_lengths = child_insertion_lengths(env, parent_id).await;
     println!("{what}: the child job insertions take {insertion_lengths:?} bytes of SQL text");
     assert_eq!(
         num_warm_round_trips(commands),
-        expected_round_trips(&insertion_lengths),
+        expected_round_trips(&insertion_lengths, payload_transport),
         "{what}"
     );
+    if payload_transport == PayloadTransport::Binary {
+        let round_trips: Vec<String> = round_trips_until_commit(commands)
+            .filter(|command| command.kind != CommandKind::StmtPrepare)
+            .map(describe_command)
+            .collect();
+        let (open, writes) = round_trips
+            .split_first()
+            .expect("the round should send its open");
+        assert!(
+            open.starts_with(ROUND_OPEN_PREFIX)
+                && writes.split_last().is_some_and(|(commit, executions)| {
+                    commit == "COMMIT"
+                        && executions
+                            .iter()
+                            .all(|execution| execution == "<StmtExecute>")
+                }),
+            "{what}: the round should send its open, its prepared statements and its `COMMIT` \
+             alone, got {round_trips:?}"
+        );
+        return;
+    }
     let queries: Vec<&str> = round_trips_until_commit(commands)
         .filter_map(|command| command.query.as_deref())
         .collect();
@@ -1078,14 +1247,23 @@ async fn assert_child_set_round_trips(
 /// # Returns
 ///
 /// The round trips that a child-set round whose child job insertions take `insertion_lengths` bytes
-/// of SQL text takes on a warm connection: its open, its parent's update, one per child job
-/// insertion but the last, and the last insertion with the `COMMIT` riding on it if both fit one
-/// text batch, or else the two apart.
+/// of SQL text takes on a warm connection in `payload_transport`: its open, its parent's update,
+/// one per child job insertion but the last, and, in binary transport, the last insertion and the
+/// `COMMIT` apart, or, in text transport, the last insertion with the `COMMIT` riding on it if both
+/// fit one text batch, or else the two apart.
 ///
 /// # Panics
 ///
-/// Panics if `insertion_lengths` is empty, or an insertion but the last fits one text batch.
-fn expected_round_trips(insertion_lengths: &[usize]) -> usize {
+/// Panics if `insertion_lengths` is empty, or, in text transport, an insertion but the last fits
+/// one text batch.
+fn expected_round_trips(insertion_lengths: &[usize], payload_transport: PayloadTransport) -> usize {
+    if payload_transport == PayloadTransport::Binary {
+        assert!(
+            !insertion_lengths.is_empty(),
+            "the round should insert a child"
+        );
+        return 1 + 1 + insertion_lengths.len() + 1;
+    }
     let (last_len, other_lengths) = insertion_lengths
         .split_last()
         .expect("the round should insert a child");

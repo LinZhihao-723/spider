@@ -18,6 +18,7 @@ use sqlx::mysql::MySqlPoolOptions;
 use super::storage::DatabaseConfig;
 use super::storage::DatabaseCredentials;
 use super::storage::DatabasePoolConfig;
+use super::storage::PayloadTransport;
 use super::storage::db::DbError;
 use super::storage::db::ExternalJobOrchestration;
 use super::storage::db::JobIdRangeReservation;
@@ -289,6 +290,7 @@ pub fn create_mariadb_config() -> DatabaseConfig {
         detects_leaked_transactions: true,
         credentials: DatabaseCredentials::from_env().expect("database credentials"),
         pool: DatabasePoolConfig::default(),
+        payload_transport: PayloadTransport::default(),
     };
     apply_test_db_overrides(&mut config);
     config
@@ -299,6 +301,7 @@ pub fn create_mariadb_config() -> DatabaseConfig {
 ///
 /// * `SPIDER_TEST_DB_CHECK_CONNECTION_BEFORE_USE` (`true` or `false`):
 ///   `pool.check_connection_before_use`.
+/// * `SPIDER_TEST_DB_PAYLOAD_TRANSPORT` (`binary` or `text`): `payload_transport`.
 ///
 /// # Panics
 ///
@@ -308,6 +311,11 @@ pub fn apply_test_db_overrides(config: &mut DatabaseConfig) {
         read_test_db_override("SPIDER_TEST_DB_CHECK_CONNECTION_BEFORE_USE", str::parse)
     {
         config.pool.check_connection_before_use = value;
+    }
+    if let Some(value) = read_test_db_override("SPIDER_TEST_DB_PAYLOAD_TRANSPORT", |value| {
+        serde_json::from_value::<PayloadTransport>(serde_json::Value::String(value.to_owned()))
+    }) {
+        config.payload_transport = value;
     }
 }
 

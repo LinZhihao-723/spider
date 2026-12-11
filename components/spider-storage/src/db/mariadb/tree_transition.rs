@@ -7,6 +7,7 @@ use sqlx::MySqlConnection;
 use sqlx::QueryBuilder;
 use sqlx::mysql::MySqlQueryResult;
 
+use crate::config::PayloadTransport;
 use crate::db::ChildJobInsertion;
 use crate::db::DbError;
 use crate::db::JobStateUpdate;
@@ -46,7 +47,7 @@ impl PreparedTreeTransition {
     ///
     /// Groups the updates of `transition` into guarded statements (see [`UpdateStatement::group`])
     /// and cuts its child insertions into insertion chunks (see [`chunk_child_insertions`]), both
-    /// within `max_payload` and `max_row_payload`.
+    /// within `max_payload` and `max_row_payload`, to be written by `payload_transport`.
     ///
     /// # Returns
     ///
@@ -62,6 +63,7 @@ impl PreparedTreeTransition {
         transition: TreeTransition,
         max_payload: u64,
         max_row_payload: u64,
+        payload_transport: PayloadTransport,
     ) -> Result<Self, DbError> {
         let mut updates = UpdateStatement::group(transition.updates, max_payload, max_row_payload)?;
         let insert_chunks =
@@ -76,15 +78,17 @@ impl PreparedTreeTransition {
                 updates,
                 insert_chunks,
                 budget: batch_budget(max_payload),
+                payload_transport,
             }
         };
         Ok(Self { write })
     }
 
     /// Binds the child job rows of the transition to `child_ids`, in order. Unless the transition
-    /// writes one row in one autocommit statement, plans the round trips of its write (see
-    /// [`plan_transaction_write`]) within the batch budget of the payload limit that prepared it
-    /// (see [`batch_budget`]), from the lengths of its statements, without rendering them.
+    /// writes one row in one autocommit statement, plans the round trips of its write by the
+    /// payload transport that prepared it (see [`plan_transaction_write`]) within the batch budget
+    /// of the payload limit that prepared it (see [`batch_budget`]), from the lengths of its
+    /// statements, without rendering them.
     ///
     /// # Returns
     ///
@@ -109,10 +113,12 @@ impl PreparedTreeTransition {
                 updates,
                 insert_chunks,
                 budget,
+                payload_transport,
             } => BoundWrite::Transaction(plan_transaction_write(
                 updates,
                 bind_child_ids(insert_chunks, child_ids)?,
                 budget,
+                payload_transport,
             )),
         };
         Ok(BoundTreeTransition { write })
@@ -814,13 +820,14 @@ impl<RowType> UpdateGroup<RowType> {
 }
 
 /// How a prepared tree transition writes: one guarded row update in one autocommit statement, or
-/// any statements in one transaction, whose text batches fit `budget`.
+/// any statements in one transaction, sent by `payload_transport`, whose text batches fit `budget`.
 enum PreparedWrite {
     SingleRowUpdate(UpdateStatement),
     Transaction {
         updates: Vec<UpdateStatement>,
         insert_chunks: Vec<Vec<PreparedChildRow>>,
         budget: usize,
+        payload_transport: PayloadTransport,
     },
 }
 
@@ -1446,17 +1453,20 @@ fn ensure_every_child_inserted(
 }
 
 /// Plans the round trips of a transaction's write, `updates` and then `insert_chunks`, in order,
-/// from the lengths of their text statements, without rendering them:
+/// from the lengths of their text statements, without rendering them, for `payload_transport`:
 ///
-/// * Each maximal run of consecutive updates without an error message, and the run of child job
-///   insertions, is split greedily into text batches within `budget` (see [`plan_batches`]). An
-///   update run and an insertion run never share a batch.
-/// * The `COMMIT` rides on the last batch of the insertion run if it fits there, and is sent alone
-///   otherwise, including always if the transaction inserts no child.
+/// * Each maximal run of consecutive updates that are text statements, and, for
+///   [`PayloadTransport::Text`], the run of child job insertions, is split greedily into text
+///   batches within `budget` (see [`plan_batches`]). An update run and an insertion run never share
+///   a batch.
+/// * For [`PayloadTransport::Text`], the `COMMIT` rides on the last batch of the insertion run if
+///   it fits there, and is sent alone otherwise, including always if the transaction inserts no
+///   child. For [`PayloadTransport::Binary`], it is always sent alone.
 /// * A batch of one update with outputs or of one child job insertion, longer than
 ///   [`SOLO_TEXT_LIMIT`] and without the `COMMIT`, is sent as a prepared statement in its place.
-/// * Every update with an error message, and every statement whose text alone exceeds `budget`, is
-///   sent as a prepared statement in its place.
+/// * Every update with an error message, for [`PayloadTransport::Binary`] every update with outputs
+///   and every child job insertion, and every statement whose text alone exceeds `budget`, is sent
+///   as a prepared statement in its place.
 ///
 /// # Returns
 ///
@@ -1465,11 +1475,16 @@ fn plan_transaction_write(
     updates: Vec<UpdateStatement>,
     insert_chunks: Vec<Vec<ChildJobRow>>,
     budget: usize,
+    payload_transport: PayloadTransport,
 ) -> TransactionWrite {
     let mut steps = Vec::new();
     let mut run = Vec::new();
     for statement in updates {
-        if let Some(len) = statement.text_len() {
+        let text_len = match (payload_transport, statement.kind()) {
+            (PayloadTransport::Binary, StatementKind::UpdateOutputs) => None,
+            _ => statement.text_len(),
+        };
+        if let Some(len) = text_len {
             run.push((statement, len));
             continue;
         }
@@ -1477,7 +1492,13 @@ fn plan_transaction_write(
         steps.push(WriteStep::PreparedUpdate(statement));
     }
     plan_update_run(run, budget, &mut steps);
-    let commit_batch = plan_insert_run(insert_chunks, budget, &mut steps);
+    let commit_batch = match payload_transport {
+        PayloadTransport::Binary => {
+            steps.extend(insert_chunks.into_iter().map(WriteStep::PreparedInsert));
+            None
+        }
+        PayloadTransport::Text => plan_insert_run(insert_chunks, budget, &mut steps),
+    };
     TransactionWrite {
         steps,
         commit_batch,
@@ -1633,6 +1654,7 @@ mod tests {
     use super::plan_update_run;
     use super::write_child_insertion_text;
     use crate::DatabaseConfig;
+    use crate::PayloadTransport;
     use crate::db::ChildJobInsertion;
     use crate::db::DbError;
     use crate::db::ExternalJobOrchestration;
@@ -2777,6 +2799,86 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_binary_write_plan_prepares_every_payload_statement_and_commits_alone()
+    -> anyhow::Result<()> {
+        let child = create_test_prepared_child(0).await;
+        let storage = MariaDbStorageConnector {
+            payload_transport: PayloadTransport::Binary,
+            ..unconnected_connector(u64::MAX, u64::MAX)
+        };
+        let with_outputs = |job_id, to| JobStateUpdate {
+            outputs: Some(vec![vec![7_u8; 10]]),
+            ..update(job_id, JobState::Running, to)
+        };
+        let child_insertion = |parent_id| ChildJobInsertion {
+            parent_id: JobId::from(parent_id),
+            root_id: JobId::from(1),
+            depth: 1,
+            resource_group_id: ResourceGroupId::from(5),
+            compressed_job_submission: Arc::clone(child.submission()),
+        };
+
+        let cases = [
+            (
+                "a tree end",
+                vec![
+                    with_outputs(2, JobState::Succeeded),
+                    update(1, JobState::BlockingOnChildren, JobState::Succeeded),
+                ],
+                vec![],
+                vec!["prepared update_outputs", "update", "commit"],
+            ),
+            (
+                "a registration round of two parents",
+                vec![
+                    with_outputs(1, JobState::BlockingOnChildren),
+                    with_outputs(2, JobState::BlockingOnChildren),
+                ],
+                vec![child_insertion(1), child_insertion(2)],
+                vec![
+                    "prepared update_outputs",
+                    "prepared insert_children",
+                    "commit",
+                ],
+            ),
+            (
+                "plain updates around an error message",
+                vec![
+                    update(3, JobState::Ready, JobState::Running),
+                    update(4, JobState::Ready, JobState::Cancelled),
+                    failure(5, "a"),
+                    update(6, JobState::Running, JobState::Cancelled),
+                ],
+                vec![child_insertion(3)],
+                vec![
+                    "update,update",
+                    "prepared update_error_message",
+                    "update",
+                    "prepared insert_children",
+                    "commit",
+                ],
+            ),
+        ];
+        for (name, updates, child_insertions, expected) in cases {
+            let child_ids: Vec<JobId> = (1_000..)
+                .take(child_insertions.len())
+                .map(JobId::from)
+                .collect();
+            let write = bound_transaction_write(
+                &storage,
+                TreeTransition {
+                    updates,
+                    child_insertions,
+                },
+                &child_ids,
+            )?;
+            assert_eq!(write_shape(&write), expected, "{name}");
+            assert_planned_lengths(&write);
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_update_batchs_reader_returns_the_first_guard_miss_before_any_later_error() {
         let batch = UpdateBatch {
@@ -3179,6 +3281,7 @@ mod tests {
             fence_id: 3,
             max_statement_payload,
             max_row_payload,
+            payload_transport: PayloadTransport::Text,
             known_resource_groups: KnownResourceGroups::default(),
         }
     }

@@ -1,7 +1,7 @@
 //! Which error a tree transition's write or a submitted root job's creation returns, and what it
 //! sends and commits, when a statement of one of its text batches fails or misses its rows, and how
 //! a write with a prepared statement among its text batches is sent, on `MariaDB` through a proxy
-//! that records and cuts the connector's commands.
+//! that records and cuts the commands of a connector in text transport.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SubmissionToken;
+use spider_storage::PayloadTransport;
 use spider_storage::db::ChildJobInsertion;
 use spider_storage::db::DbError;
 use spider_storage::db::InternalJobOrchestration;
@@ -48,8 +49,8 @@ enum ParentChange {
     Deleted,
 }
 
-/// A connector that reaches its isolated database through a proxy, a pool that reaches it directly,
-/// and a resource group of it.
+/// A connector in text transport that reaches its isolated database through a proxy, a pool that
+/// reaches it directly, and a resource group of it.
 struct Fixture {
     isolated_test_db: IsolatedTestDb,
     proxy: DbProxy,
@@ -78,6 +79,7 @@ impl Fixture {
         let storage = MariaDbStorageConnector::connect(&{
             let mut proxied = proxy.config(&config);
             proxied.max_connections = max_connections;
+            proxied.payload_transport = PayloadTransport::Text;
             proxied
         })
         .await?;
