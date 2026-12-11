@@ -851,6 +851,86 @@ async fn a_submission_that_fails_before_its_hand_off_creates_nothing_and_release
 }
 
 #[tokio::test]
+async fn a_submission_is_accepted_exactly_while_its_merged_payload_fits_one_row()
+-> anyhow::Result<()> {
+    let mut input = vec![
+        0u8;
+        usize::try_from(MOCK_MAX_ROW_PAYLOAD)
+            .expect("the mock's row payload limit should fit in `usize`")
+    ];
+    rand::rng().fill(input.as_mut_slice());
+    let submission_of = |input_len: usize| -> anyhow::Result<(u64, Vec<u8>, Vec<u8>)> {
+        let mut builder = TaskGraphInputBuilder::new();
+        builder.append_task_input(&input[..input_len])?;
+        let submission = create_validated_submission(create_test_task_graph(), builder.build());
+        let compressed = submission.compressed();
+        Ok((
+            compressed.merged_len(),
+            compressed.compressed_serialized_task_graph().to_vec(),
+            compressed.compressed_serialized_job_inputs().to_vec(),
+        ))
+    };
+    let (mut fitting_len, mut over_len) = (0, input.len());
+    while over_len - fitting_len > 1 {
+        let middle = fitting_len.midpoint(over_len);
+        if submission_of(middle)?.0 > MOCK_MAX_ROW_PAYLOAD {
+            over_len = middle;
+        } else {
+            fitting_len = middle;
+        }
+    }
+
+    for ((merged_len, compressed_graph, compressed_inputs), is_accepted) in [
+        (submission_of(fitting_len)?, true),
+        (submission_of(over_len)?, false),
+    ] {
+        let what = format!("a merged payload of {merged_len} bytes");
+        assert!(
+            merged_len.abs_diff(MOCK_MAX_ROW_PAYLOAD) <= 2,
+            "{what}: the payload should be within 2 bytes of the limit"
+        );
+        let submitter = TestSubmitter::new(true).await;
+
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            submitter.service.submit_job(
+                submitter.resource_group_id,
+                compressed_graph,
+                compressed_inputs,
+                SubmissionToken::generate(),
+                true,
+            ),
+        )
+        .await?;
+
+        if is_accepted {
+            assert!(
+                matches!(
+                    result,
+                    Ok(SubmittedJob {
+                        state: JobState::Running,
+                        ..
+                    })
+                ),
+                "{what}: the submission gave {result:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(result, Err(StorageServerError::BadRequest(_))),
+            "{what}: the submission gave {result:?}"
+        );
+        submitter.assert_nothing_created(&what).await;
+        assert_eq!(
+            submitter.db.next_job_id.load(Ordering::Relaxed),
+            MOCK_FIRST_JOB_ID,
+            "{what}: no job ID should be reserved"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_submission_stopped_before_its_hand_off_creates_nothing() -> anyhow::Result<()> {
     let submitter = TestSubmitter::new(true).await;
     let mut pause = submitter.db.pause_next(MockDbCall::OpenRootCreation);

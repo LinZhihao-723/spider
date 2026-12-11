@@ -84,13 +84,24 @@ pub(super) trait StatementText: Sized {
 
     /// # Parameters
     ///
+    /// * `pieces` - The pieces of the bytes to append, in order.
+    ///
+    /// # Returns
+    ///
+    /// This text followed by the bytes of `pieces`, joined in order, as one hexadecimal literal:
+    /// `X'`, two uppercase hexadecimal digits per byte and `'`.
+    fn hex_concat(self, pieces: &[&[u8]]) -> Self;
+
+    /// # Parameters
+    ///
     /// * `bytes` - The bytes to append.
     ///
     /// # Returns
     ///
-    /// This text followed by `bytes` as a hexadecimal literal, `X'` and two uppercase hexadecimal
-    /// digits per byte and `'`.
-    fn hex(self, bytes: &[u8]) -> Self;
+    /// This text followed by `bytes` as a hexadecimal literal (see [`Self::hex_concat`]).
+    fn hex(self, bytes: &[u8]) -> Self {
+        self.hex_concat(&[bytes])
+    }
 
     /// # Type Parameters
     ///
@@ -213,12 +224,14 @@ impl StatementText for Statement {
         self
     }
 
-    fn hex(mut self, bytes: &[u8]) -> Self {
+    fn hex_concat(mut self, pieces: &[&[u8]]) -> Self {
         const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
-        self.text.reserve(hex_literal_len(bytes.len()));
+        self.text.reserve(hex_literal_len(
+            pieces.iter().map(|piece| piece.len()).sum(),
+        ));
         self.text.push_str("X'");
-        for byte in bytes {
+        for byte in pieces.iter().copied().flatten() {
             self.text
                 .push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
             self.text
@@ -278,9 +291,9 @@ impl StatementText for StatementLength {
         }
     }
 
-    fn hex(self, bytes: &[u8]) -> Self {
+    fn hex_concat(self, pieces: &[&[u8]]) -> Self {
         Self {
-            len: self.len + hex_literal_len(bytes.len()),
+            len: self.len + hex_literal_len(pieces.iter().map(|piece| piece.len()).sum()),
         }
     }
 }
@@ -725,6 +738,7 @@ mod tests {
     use super::StatementText;
     use super::StreamOutcome;
     use super::batch_budget;
+    use super::hex_literal_len;
     use super::plan_batches;
     use super::render;
 
@@ -947,6 +961,42 @@ mod tests {
                 }
             }
             assert_eq!(length.get(), text.len(), "seed = {seed}");
+        }
+    }
+
+    #[test]
+    fn pieces_render_as_one_hex_literal_of_their_joined_bytes_and_know_its_length() {
+        let seed = rand::random::<u64>();
+        println!("seed = {seed}");
+        let mut rng = StdRng::seed_from_u64(seed);
+
+        for _ in 0..1000 {
+            let pieces: Vec<Vec<u8>> = (0..rng.random_range(0..5))
+                .map(|_| {
+                    (0..rng.random_range(0..100))
+                        .map(|_| rng.random())
+                        .collect()
+                })
+                .collect();
+            let piece_slices: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+            let joined = pieces.concat();
+
+            let text = Statement::test("SELECT ").hex_concat(&piece_slices);
+            let length =
+                StatementLength::new(StatementKind::Test, "SELECT ").hex_concat(&piece_slices);
+
+            assert_eq!(
+                text.as_str(),
+                Statement::test("SELECT ").hex(&joined).as_str(),
+                "seed = {seed}"
+            );
+            assert_eq!(text.as_str().matches("X'").count(), 1, "seed = {seed}");
+            assert_eq!(length.get(), text.len(), "seed = {seed}");
+            assert_eq!(
+                length.get(),
+                "SELECT ".len() + hex_literal_len(joined.len()),
+                "seed = {seed}"
+            );
         }
     }
 

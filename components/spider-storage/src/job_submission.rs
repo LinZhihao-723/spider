@@ -29,6 +29,32 @@ pub enum JobSubmissionError {
     /// The number of positional job inputs does not match the number of graph inputs.
     #[error("task graph input size mismatch: expected {expected}, got {actual}")]
     TaskGraphInputSizeMismatch { expected: usize, actual: usize },
+
+    /// The compressed task graph is too large for the length field of a merged payload.
+    #[error(
+        "the compressed task graph of {size} bytes exceeds the limit of {} bytes",
+        u32::MAX
+    )]
+    CompressedTaskGraphTooLarge { size: usize },
+}
+
+/// Errors produced while splitting a merged payload into its compressed task graph and job inputs.
+#[derive(Debug, thiserror::Error)]
+pub enum MergedPayloadError {
+    /// The payload is shorter than its header.
+    #[error("the merged payload of {len} bytes is shorter than its header")]
+    TooShort { len: usize },
+
+    /// The payload's format version is unknown.
+    #[error("the merged payload has the unknown format version {0}")]
+    UnknownVersion(u8),
+
+    /// The payload's task graph length reaches beyond the payload's end.
+    #[error(
+        "the merged payload of {len} bytes has a task graph of {task_graph_len} bytes after its \
+         header"
+    )]
+    TaskGraphBeyondEnd { task_graph_len: u32, len: usize },
 }
 
 /// A validated wrapper around a task graph, its corresponding job inputs, and the compressed
@@ -103,6 +129,8 @@ impl ValidatedJobSubmission {
     ///   [`JobSubmissionError::InputsDeserialization`] for the job inputs.
     /// * [`TaskGraph::from_json_bytes`]'s errors, which become
     ///   [`JobSubmissionError::TaskGraphDeserialization`] through `#[from]`.
+    /// * [`u32::try_from`]'s errors, as [`JobSubmissionError::CompressedTaskGraphTooLarge`], if the
+    ///   compressed task graph is too large for the length field of a merged payload.
     /// * [`TaskGraphInput::from_wire_bytes`]'s errors, as
     ///   [`JobSubmissionError::InputsDeserialization`].
     ///
@@ -117,6 +145,10 @@ impl ValidatedJobSubmission {
             compressed_serialized_task_graph,
             compressed_serialized_job_inputs,
         } = compressed_job_submission;
+        let compressed_task_graph_len = u32::try_from(compressed_serialized_task_graph.len())
+            .map_err(|_| JobSubmissionError::CompressedTaskGraphTooLarge {
+                size: compressed_serialized_task_graph.len(),
+            })?;
         let too_large = || JobSubmissionError::DecompressedTooLarge {
             max_size: max_decompressed_size,
         };
@@ -164,6 +196,7 @@ impl ValidatedJobSubmission {
                     compressed_serialized_task_graph,
                     compressed_serialized_job_inputs,
                 },
+                merged_payload_header: merged_payload_header(compressed_task_graph_len),
             },
         })
     }
@@ -203,11 +236,16 @@ impl ValidatedJobSubmission {
 /// The compressed serializations of a validated job submission, which the database persists
 /// verbatim.
 ///
+/// The database persists them either as two values or as one merged payload: a format version byte,
+/// the compressed task graph's length as a little-endian `u32`, the compressed task graph, and the
+/// compressed job inputs.
+///
 /// Only a [`ValidatedJobSubmission`] creates this type, so the serializations are guaranteed to
 /// deserialize into a valid task graph and matching job inputs.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValidatedCompressedJobSubmission {
     compressed_job_submission: CompressedJobSubmission,
+    merged_payload_header: [u8; MERGED_PAYLOAD_HEADER_LEN],
 }
 
 impl ValidatedCompressedJobSubmission {
@@ -240,6 +278,74 @@ impl ValidatedCompressedJobSubmission {
     pub const fn size(&self) -> u64 {
         self.compressed_job_submission.size()
     }
+
+    /// # Returns
+    ///
+    /// The size of the merged payload of the compressed serialized task graph and job inputs.
+    #[must_use]
+    pub const fn merged_len(&self) -> u64 {
+        MERGED_PAYLOAD_HEADER_LEN as u64 + self.size()
+    }
+
+    /// # Returns
+    ///
+    /// The pieces of the merged payload, which the payload is when they are joined in order: its
+    /// header, the compressed serialized task graph and the compressed serialized job inputs.
+    #[must_use]
+    pub fn merged_payload_pieces(&self) -> [&[u8]; 3] {
+        [
+            &self.merged_payload_header,
+            self.compressed_serialized_task_graph(),
+            self.compressed_serialized_job_inputs(),
+        ]
+    }
+}
+
+/// Splits `payload`, a merged payload (see [`ValidatedCompressedJobSubmission`]), into the
+/// compressed serializations it holds, without validating them.
+///
+/// # Returns
+///
+/// The compressed serialized task graph and job inputs on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`MergedPayloadError::TooShort`] if `payload` is shorter than its header.
+/// * [`MergedPayloadError::UnknownVersion`] if `payload`'s format version is unknown.
+/// * [`MergedPayloadError::TaskGraphBeyondEnd`] if `payload`'s task graph length reaches beyond its
+///   end.
+pub fn split_merged_payload(
+    mut payload: Vec<u8>,
+) -> Result<CompressedJobSubmission, MergedPayloadError> {
+    let Some((&version, task_graph_len)) = payload
+        .get(..MERGED_PAYLOAD_HEADER_LEN)
+        .and_then(|header| header.split_first())
+    else {
+        return Err(MergedPayloadError::TooShort { len: payload.len() });
+    };
+    if version != MERGED_PAYLOAD_VERSION {
+        return Err(MergedPayloadError::UnknownVersion(version));
+    }
+    let mut task_graph_len_bytes = [0_u8; 4];
+    task_graph_len_bytes.copy_from_slice(task_graph_len);
+    let task_graph_len = u32::from_le_bytes(task_graph_len_bytes);
+    let beyond_end = MergedPayloadError::TaskGraphBeyondEnd {
+        task_graph_len,
+        len: payload.len(),
+    };
+    let task_graph_end = usize::try_from(task_graph_len)
+        .ok()
+        .and_then(|len| len.checked_add(MERGED_PAYLOAD_HEADER_LEN))
+        .filter(|&end| end <= payload.len())
+        .ok_or(beyond_end)?;
+    let compressed_serialized_job_inputs = payload.split_off(task_graph_end);
+    payload.drain(..MERGED_PAYLOAD_HEADER_LEN);
+    Ok(CompressedJobSubmission {
+        compressed_serialized_task_graph: payload,
+        compressed_serialized_job_inputs,
+    })
 }
 
 /// Compresses a task graph into the zstd-compressed JSON format the database persists.
@@ -289,8 +395,28 @@ pub fn create_validated_submission(
     .expect("job submission should be valid")
 }
 
+/// The format version of a merged payload that this version writes and reads.
+const MERGED_PAYLOAD_VERSION: u8 = 1;
+
+/// The number of bytes of a merged payload's header: its format version and its task graph's
+/// length.
+const MERGED_PAYLOAD_HEADER_LEN: usize = 5;
+
+/// # Returns
+///
+/// The header of a merged payload whose compressed task graph has `compressed_task_graph_len`
+/// bytes.
+fn merged_payload_header(compressed_task_graph_len: u32) -> [u8; MERGED_PAYLOAD_HEADER_LEN] {
+    let mut header = [MERGED_PAYLOAD_VERSION; MERGED_PAYLOAD_HEADER_LEN];
+    header[1..].copy_from_slice(&compressed_task_graph_len.to_le_bytes());
+    header
+}
+
 #[cfg(test)]
 mod tests {
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
     use spider_core::compression::decode_zstd_bytes;
     use spider_core::task::DataTypeDescriptor;
     use spider_core::task::ExecutionPolicy;
@@ -507,5 +633,84 @@ mod tests {
         );
         assert_eq!(compressed.size(), compressed_job_submission.size());
         Ok(())
+    }
+
+    #[test]
+    fn a_merged_payload_splits_into_the_parts_it_was_joined_from() -> anyhow::Result<()> {
+        let seed = rand::random::<u64>();
+        println!("seed = {seed}");
+        let mut rng = StdRng::seed_from_u64(seed);
+
+        for _ in 0..1000 {
+            let graph: Vec<u8> = (0..rng.random_range(0..3) * rng.random_range(0..200))
+                .map(|_| rng.random())
+                .collect();
+            let inputs: Vec<u8> = (0..rng.random_range(0..3) * rng.random_range(0..200))
+                .map(|_| rng.random())
+                .collect();
+            let payload = [
+                merged_payload_header(u32::try_from(graph.len())?).as_slice(),
+                &graph,
+                &inputs,
+            ]
+            .concat();
+
+            let split = split_merged_payload(payload)?;
+
+            assert_eq!(
+                split.compressed_serialized_task_graph, graph,
+                "seed = {seed}"
+            );
+            assert_eq!(
+                split.compressed_serialized_job_inputs, inputs,
+                "seed = {seed}"
+            );
+        }
+
+        let mut builder = TaskGraphInputBuilder::new();
+        builder.append_task_input(&[1u8; 4])?;
+        let compressed_job_submission = CompressedJobSubmission {
+            compressed_serialized_task_graph: compress_task_graph(&create_single_task_graph(1)),
+            compressed_serialized_job_inputs: compress_job_inputs(&builder.build()),
+        };
+        let submission = ValidatedJobSubmission::create(compressed_job_submission.clone())?;
+        let payload = submission.compressed().merged_payload_pieces().concat();
+        assert_eq!(
+            u64::try_from(payload.len())?,
+            submission.compressed().merged_len()
+        );
+        assert_eq!(split_merged_payload(payload)?, compressed_job_submission);
+        Ok(())
+    }
+
+    #[test]
+    fn a_payload_that_is_short_of_another_version_or_with_a_task_graph_beyond_its_end_is_rejected()
+    {
+        for len in 0..MERGED_PAYLOAD_HEADER_LEN {
+            assert!(matches!(
+                split_merged_payload(vec![MERGED_PAYLOAD_VERSION; len]),
+                Err(MergedPayloadError::TooShort { len: error_len }) if error_len == len
+            ));
+        }
+        for version in [0, 2, u8::MAX] {
+            let mut payload = merged_payload_header(0).to_vec();
+            payload[0] = version;
+            assert!(matches!(
+                split_merged_payload(payload),
+                Err(MergedPayloadError::UnknownVersion(error_version)) if error_version == version
+            ));
+        }
+        for (task_graph_len, num_bytes_after_header) in [(1, 0), (4, 3), (u32::MAX, 10)] {
+            let mut payload = merged_payload_header(task_graph_len).to_vec();
+            payload.resize(MERGED_PAYLOAD_HEADER_LEN + num_bytes_after_header, 0);
+            let len = payload.len();
+            assert!(matches!(
+                split_merged_payload(payload),
+                Err(MergedPayloadError::TaskGraphBeyondEnd {
+                    task_graph_len: error_task_graph_len,
+                    len: error_len,
+                }) if error_task_graph_len == task_graph_len && error_len == len
+            ));
+        }
     }
 }

@@ -41,6 +41,7 @@ use crate::db::mariadb::tree_transition::PreparedTreeTransition;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
+use crate::job_submission::split_merged_payload;
 
 impl MariaDbStorageConnector {
     /// Builds the `jobs` insert of a registration with the fence in the statement. A fenced insert
@@ -386,8 +387,8 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
     async fn get_recoverable_jobs(&self) -> Result<Vec<RecoverableJobContext>, DbError> {
         const SELECT_QUERY: &str = formatcp!(
             "SELECT `id`, `resource_group_id`, `state`, `compressed_serialized_task_graph`, \
-             `compressed_serialized_job_inputs`, `serialized_job_outputs`, `parent_id`, \
-             `root_id`, `depth` FROM `{table}` WHERE `state` IN \
+             `compressed_serialized_job_inputs`, `payload`, `serialized_job_outputs`, \
+             `parent_id`, `root_id`, `depth` FROM `{table}` WHERE `state` IN \
              ('{ready_state}','{running_state}','{blocking_on_children_state}','\
              {commit_ready_state}','{cleanup_ready_state}');",
             table = JOBS_TABLE_NAME,
@@ -475,7 +476,8 @@ impl TryFrom<ChildStateCountRowProjection> for ChildStateCount {
     }
 }
 
-/// A raw row selected from the job table representing a recoverable job.
+/// A raw row selected from the job table representing a recoverable job, whose task graph and
+/// inputs are in its merged payload if it has one, and in their own columns otherwise.
 #[derive(sqlx::FromRow)]
 struct RecoverableJobRowProjection {
     id: JobId,
@@ -483,6 +485,7 @@ struct RecoverableJobRowProjection {
     state: JobState,
     compressed_serialized_task_graph: Vec<u8>,
     compressed_serialized_job_inputs: Vec<u8>,
+    payload: Option<Vec<u8>>,
     serialized_job_outputs: Option<Vec<u8>>,
     parent_id: Option<JobId>,
     root_id: Option<JobId>,
@@ -507,6 +510,7 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
     /// ## Forwarded from calls
     ///
     /// * [`RecoverableJobContext::create`]'s errors.
+    /// * [`split_merged_payload`]'s errors, as [`DbError::CorruptedDbState`].
     /// * [`ValidatedJobSubmission::create`]'s errors, as [`DbError::CorruptedDbState`].
     /// * [`SerializedTaskOutputs::deserialize_from_raw`]'s errors, as
     ///   [`DbError::ValueDeserializationFailure`].
@@ -527,11 +531,16 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
                 )));
             }
         };
-        let submission = ValidatedJobSubmission::create(CompressedJobSubmission {
-            compressed_serialized_task_graph: row.compressed_serialized_task_graph,
-            compressed_serialized_job_inputs: row.compressed_serialized_job_inputs,
-        })
-        .map_err(|e| DbError::CorruptedDbState(e.to_string()))?;
+        let compressed_job_submission = match row.payload {
+            Some(payload) => split_merged_payload(payload)
+                .map_err(|e| DbError::CorruptedDbState(format!("job `{job_id}`: {e}")))?,
+            None => CompressedJobSubmission {
+                compressed_serialized_task_graph: row.compressed_serialized_task_graph,
+                compressed_serialized_job_inputs: row.compressed_serialized_job_inputs,
+            },
+        };
+        let submission = ValidatedJobSubmission::create(compressed_job_submission)
+            .map_err(|e| DbError::CorruptedDbState(e.to_string()))?;
         let outputs = row
             .serialized_job_outputs
             .map(|outputs| {
@@ -553,26 +562,43 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+
     use spider_core::job::JobState;
     use spider_core::task::TdlContext;
     use spider_core::task::TerminationTaskDescriptor;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
+    use spider_core::types::id::SubmissionToken;
     use spider_core::types::io::SerializedTaskOutputs;
     use spider_core::types::io::TaskOutput;
 
     use super::RecoverableJobRowProjection;
     use crate::db::DbError;
+    use crate::db::InternalJobOrchestration;
+    use crate::db::JobIdRangeReservation;
     use crate::db::JobLineage;
+    use crate::db::MariaDbStorageConnector;
     use crate::db::RecoverableJobContext;
     use crate::db::RecoverableJobParts;
     use crate::db::RecoverableJobState;
+    use crate::job_submission::CompressedJobSubmission;
+    use crate::job_submission::ValidatedJobSubmission;
     use crate::job_submission::compress_job_inputs;
     use crate::job_submission::compress_task_graph;
+    use crate::mariadb_test_infra::IsolatedTestDb;
+    use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
+    use crate::mariadb_test_infra::create_raw_pool;
+    use crate::mariadb_test_infra::create_test_resource_group;
+    use crate::state::test_utils::create_test_incompressible_prepared_child;
     use crate::state::test_utils::create_test_task_graph_input;
     use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
 
     const JOB_ID: JobId = JobId::from(3);
+
+    /// A recovered job's compressed task graph, its compressed inputs and its parent.
+    type RecoveredPayload = (Vec<u8>, Vec<u8>, Option<JobId>);
 
     fn termination_task(task_func: &str) -> TerminationTaskDescriptor {
         TerminationTaskDescriptor {
@@ -608,6 +634,7 @@ mod tests {
                 ),
             ),
             compressed_serialized_job_inputs: compress_job_inputs(&create_test_task_graph_input()),
+            payload: None,
             serialized_job_outputs: Some(
                 SerializedTaskOutputs::serialize_with_size_hint(&outputs())
                     .expect("the outputs should serialize")
@@ -684,6 +711,172 @@ mod tests {
                 "{description}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_with_a_merged_payload_is_read_from_it_and_not_from_the_legacy_columns()
+    -> anyhow::Result<()> {
+        let legacy = row(JobState::Running);
+        let submission = ValidatedJobSubmission::create(CompressedJobSubmission {
+            compressed_serialized_task_graph: legacy.compressed_serialized_task_graph.clone(),
+            compressed_serialized_job_inputs: legacy.compressed_serialized_job_inputs.clone(),
+        })?;
+        let merged = RecoverableJobRowProjection {
+            compressed_serialized_task_graph: Vec::new(),
+            compressed_serialized_job_inputs: Vec::new(),
+            payload: Some(submission.compressed().merged_payload_pieces().concat()),
+            ..row(JobState::Running)
+        };
+
+        let legacy = RecoverableJobContext::try_from(legacy)?.into_parts();
+        let merged = RecoverableJobContext::try_from(merged)?.into_parts();
+
+        assert_eq!(
+            merged.submission.compressed(),
+            legacy.submission.compressed()
+        );
+        assert_eq!(
+            (merged.id, merged.state, merged.lineage, merged.depth),
+            (legacy.id, legacy.state, legacy.lineage, legacy.depth)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_with_an_undecodable_merged_payload_is_corrupted_and_named() {
+        let graph_len_beyond_end = [1, 6, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        for (payload, reason) in [
+            (
+                vec![1, 0, 0, 0],
+                "the merged payload of 4 bytes is shorter than its header",
+            ),
+            (
+                vec![2, 0, 0, 0, 0],
+                "the merged payload has the unknown format version 2",
+            ),
+            (
+                graph_len_beyond_end.to_vec(),
+                "the merged payload of 10 bytes has a task graph of 6 bytes after its header",
+            ),
+        ] {
+            let error = RecoverableJobContext::try_from(RecoverableJobRowProjection {
+                payload: Some(payload),
+                ..row(JobState::Running)
+            })
+            .err();
+            let expected_message = format!("job `{JOB_ID}`: {reason}");
+            assert!(
+                matches!(
+                    &error,
+                    Some(DbError::CorruptedDbState(message)) if *message == expected_message
+                ),
+                "expected `{expected_message}`, got {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn recovery_loads_roots_and_children_with_merged_and_legacy_payloads_as_written()
+    -> anyhow::Result<()> {
+        const INSERT_MERGED: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
+                                     `compressed_serialized_task_graph`, \
+                                     `compressed_serialized_job_inputs`, `payload`, \
+                                     `submission_token`, `parent_id`, `root_id`, `depth`) VALUES \
+                                     (?, ?, 'Running', '', '', ?, ?, ?, ?, ?)";
+        const INSERT_LEGACY: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
+                                     `compressed_serialized_task_graph`, \
+                                     `compressed_serialized_job_inputs`, `parent_id`, `root_id`, \
+                                     `depth`) VALUES (?, ?, 'Running', ?, ?, ?, ?, ?)";
+
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let range = storage
+            .reserve_job_id_range(
+                NonZeroU64::new(4).expect("4 is not 0"),
+                TEST_LOCK_WAIT_TIMEOUT,
+            )
+            .await?;
+        let ids: Vec<JobId> = (range.first().get()..range.end().get())
+            .map(JobId::from)
+            .collect();
+        let [merged_root, merged_child, legacy_root, legacy_child] = ids.as_slice() else {
+            anyhow::bail!("the reservation should hold 4 IDs, got {ids:?}");
+        };
+        let mut expected = HashMap::new();
+        for (index, (job_id, lineage, is_merged)) in [
+            (*merged_root, None, true),
+            (*merged_child, Some(*merged_root), true),
+            (*legacy_root, None, false),
+            (*legacy_child, Some(*legacy_root), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prepared =
+                create_test_incompressible_prepared_child(10 * u64::try_from(index)? + 1).await;
+            let submission = prepared.submission();
+            let depth = u16::from(lineage.is_some());
+            if is_merged {
+                let token = lineage.is_none().then(SubmissionToken::generate);
+                sqlx::query(INSERT_MERGED)
+                    .bind(job_id)
+                    .bind(resource_group_id)
+                    .bind(submission.merged_payload_pieces().concat())
+                    .bind(token.map(|token| token.as_bytes().to_vec()))
+                    .bind(lineage)
+                    .bind(lineage)
+                    .bind(depth)
+                    .execute(&raw_pool)
+                    .await?;
+            } else {
+                sqlx::query(INSERT_LEGACY)
+                    .bind(job_id)
+                    .bind(resource_group_id)
+                    .bind(submission.compressed_serialized_task_graph())
+                    .bind(submission.compressed_serialized_job_inputs())
+                    .bind(lineage)
+                    .bind(lineage)
+                    .bind(depth)
+                    .execute(&raw_pool)
+                    .await?;
+            }
+            expected.insert(
+                job_id,
+                (
+                    submission.compressed_serialized_task_graph().to_vec(),
+                    submission.compressed_serialized_job_inputs().to_vec(),
+                    lineage,
+                ),
+            );
+        }
+
+        let recovered: HashMap<JobId, RecoveredPayload> = storage
+            .get_recoverable_jobs()
+            .await?
+            .into_iter()
+            .map(|job| {
+                let parts = job.into_parts();
+                let compressed = parts.submission.compressed();
+                (
+                    parts.id,
+                    (
+                        compressed.compressed_serialized_task_graph().to_vec(),
+                        compressed.compressed_serialized_job_inputs().to_vec(),
+                        parts.lineage.map(|lineage| lineage.parent_id),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(recovered, expected);
+
+        drop(storage);
+        raw_pool.close().await;
+        isolated_test_db.drop_database().await;
         Ok(())
     }
 

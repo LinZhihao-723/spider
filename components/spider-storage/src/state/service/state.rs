@@ -352,7 +352,7 @@ impl<
             compressed_serialized_job_inputs: compressed_serialized_task_graph_input,
         })
         .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
-        let submission_size = job_submission.compressed().size();
+        let submission_size = job_submission.compressed().merged_len();
         let max_row_payload = self.inner.db.max_row_payload();
         if submission_size > max_row_payload {
             return Err(StorageServerError::BadRequest(format!(
