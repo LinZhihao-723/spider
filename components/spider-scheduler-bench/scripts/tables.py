@@ -67,6 +67,14 @@ def lowest(field, path):
     return read
 
 
+def total(field, path):
+    def read(run):
+        lines = stats_in(run, list(windows(get(path)(run))))
+        return sum(line.get(field, 0) for line in lines) if lines else None
+
+    return read
+
+
 THROUGHPUT_COLUMNS = {
     "tasks/s": get("metrics.tasks_per_sec"),
     "EM idle": get("metrics.em_idle_fraction"),
@@ -99,6 +107,8 @@ LATE_ARRIVAL_COLUMNS = {
 
 MARGIN_COLUMNS = {
     "lowest margin": lowest("min_margin", "metrics"),
+    "samples": total("margin_samples", "metrics"),
+    "skipped": total("margin_skipped", "metrics"),
     "lowest depth": lowest("depth", "metrics"),
     "W6 low, steady": lowest("min_margin", "metrics.low.steady"),
     "W6 high, steady": lowest("min_margin", "metrics.high.steady"),

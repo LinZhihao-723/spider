@@ -1,5 +1,6 @@
 //! The workloads, each of which drives the mock storage and the fleet, then interprets the trace.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -166,6 +167,9 @@ pub enum Workload {
         rounds: usize,
         #[arg(long, default_value_t = 10)]
         depth_per_em: u64,
+        /// Split the backlog into jobs of this many tasks instead of one job per group.
+        #[arg(long)]
+        tasks_per_job: Option<NonZeroU64>,
     },
 
     /// W9: a small known fleet and many unknown execution managers all call at once.
@@ -326,19 +330,19 @@ impl Workload {
                 gap_ms,
                 rounds,
                 depth_per_em,
+                tasks_per_job,
             } => {
-                let depth = depth_per_em * (ems + pinned_ems) as u64;
-                bench
-                    .burst(BurstPlan {
-                        ems,
-                        pinned_ems,
-                        groups,
-                        calls_per_em,
-                        gap: Duration::from_millis(gap_ms),
-                        rounds,
-                        depth,
-                    })
-                    .await
+                let plan = BurstPlan {
+                    ems,
+                    pinned_ems,
+                    groups,
+                    calls_per_em,
+                    gap: Duration::from_millis(gap_ms),
+                    rounds,
+                    depth: depth_per_em * (ems + pinned_ems) as u64,
+                    tasks_per_job,
+                };
+                bench.burst(plan).await
             }
             Self::Growth {
                 initial_ems,
@@ -393,6 +397,13 @@ struct BurstPlan {
     gap: Duration,
     rounds: usize,
     depth: u64,
+    tasks_per_job: Option<NonZeroU64>,
+}
+
+impl BurstPlan {
+    fn num_calls(&self, num_ems: usize) -> usize {
+        ceil_to_usize(self.calls_per_em * num_ems as f64)
+    }
 }
 
 struct Bench<'scheduler_lifetime> {
@@ -770,10 +781,22 @@ impl Bench<'_> {
     }
 
     async fn burst(mut self, plan: BurstPlan) -> anyhow::Result<(Value, Trace)> {
-        let jobs = (1..=plan.groups)
-            .map(|rg| self.storage.create_job(rg, None))
-            .collect();
-        let refill = self.keep_backlogs(jobs, plan.depth);
+        let refill = if let Some(tasks_per_job) = plan.tasks_per_job {
+            let num_calls = plan.num_calls(plan.ems) + plan.num_calls(plan.pinned_ems);
+            let num_tasks = plan.depth + (num_calls * plan.rounds) as u64;
+            for _ in 0..num_tasks.div_ceil(tasks_per_job.get()) {
+                for rg in 1..=plan.groups {
+                    let job = self.storage.create_job(rg, None);
+                    self.storage.push_ready(&job, tasks_per_job.get());
+                }
+            }
+            None
+        } else {
+            let jobs = (1..=plan.groups)
+                .map(|rg| self.storage.create_job(rg, None))
+                .collect();
+            Some(self.keep_backlogs(jobs, plan.depth))
+        };
         let general = self.fleet.enlist_manual(plan.ems, None);
         let pinned = self.fleet.enlist_manual(plan.pinned_ems, Some(1));
         let ems: Vec<_> = general.iter().chain(&pinned).cloned().collect();
@@ -782,7 +805,7 @@ impl Bench<'_> {
 
         let mut callers = Vec::new();
         for (class, delay) in [(&general, Duration::ZERO), (&pinned, PINNED_BURST_DELAY)] {
-            let num_calls = ceil_to_usize(plan.calls_per_em * class.len() as f64);
+            let num_calls = plan.num_calls(class.len());
             callers.extend((0..num_calls).map(|index| (class[index % class.len()].clone(), delay)));
         }
         let barrier = Arc::new(Barrier::new(callers.len() + 1));

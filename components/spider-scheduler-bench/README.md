@@ -49,6 +49,12 @@ Don't run two benchmarks at once: a run at 1024 execution managers uses the whol
 | W11 | `late-arrival --older-jobs N` | How long does a job wait behind many others?                     |
 | W12 | `pinned-only`                 | Do pinned execution managers starve behind groups nobody serves? |
 
+Per-request events of the scheduler moved from the info to the debug level along with the adaptive
+policy, so a comparison at `--log-level info` has to separate the two: run `cap4096-info` with the
+unmodified scheduler, and `cap4096-info-new-binary` with the scheduler that `adaptive-info` uses.
+`cap4096-jobs256` gives the old policy the same number of jobs that take turns as the adaptive one,
+which W11 needs.
+
 The `R-*` cases repeat W3, W4 and W10 with a simulated round trip to storage, and the variant
 `adaptive-stats` records the scheduler's periodic stats. Both run only when asked for by name.
 

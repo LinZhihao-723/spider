@@ -39,6 +39,7 @@ CASES = {
     **{f"W8-idle-em{n:04}": f"idle --ems {n}" for n in (256, 1024)},
     **{f"W9-all-poll-em{n:04}": f"burst --ems {n}" for n in (64, 256, 1024)},
     **{f"W9-floor-em{n:04}": f"burst --ems {n} --calls-per-em 1.5" for n in (64, 256, 1024)},
+    "W9-small-jobs-em1024": "burst --ems 1024 --calls-per-em 1.5 --tasks-per-job 1",
     "W9-back-to-back-em1024": "burst --ems 1024 --gap-ms 0",
     "W9-pinned": "burst --ems 192 --pinned-ems 64 --groups 4 --calls-per-em 1.5",
     "W9-pinned-64groups": "burst --ems 192 --pinned-ems 64 --groups 64 --calls-per-em 1.5",
@@ -63,6 +64,7 @@ EXTRA_CASES = {
 }
 
 SCHEDULER_CONFIG = "runtime.scheduler.config"
+INFO_LOGGING = {"run_args": ["--log-level=info"]}
 STATS_LOG_LEVEL = "--log-level=warn,spider_scheduler::stats=info"
 
 
@@ -78,11 +80,18 @@ def adaptive(ablation=None, **overrides):
 VARIANTS = {
     "cap32": baseline(),
     "tuned": baseline(
-        dispatch_queue_capacity=1024, tick_interval_ms=1, storage_poll_timeout_ms=1
+        dispatch_queue_capacity=1024,
+        tick_interval_ms=1,
+        storage_poll_timeout_ms=1,
+        active_job_list_capacity=256,
     ),
     "cap4096": baseline(dispatch_queue_capacity=4096),
+    "cap4096-jobs256": baseline(dispatch_queue_capacity=4096, active_job_list_capacity=256),
+    "cap4096-info": INFO_LOGGING | baseline(dispatch_queue_capacity=4096),
+    "cap4096-info-new-binary": INFO_LOGGING | baseline(dispatch_queue_capacity=4096),
     "null": baseline(),
     "adaptive": adaptive(),
+    "adaptive-info": INFO_LOGGING | adaptive(),
     "adaptive-stats": {
         **adaptive(stats_interval_ms=100),
         "run_args": [STATS_LOG_LEVEL],
