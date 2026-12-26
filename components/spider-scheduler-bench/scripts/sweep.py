@@ -79,6 +79,8 @@ EXTRA_CASES = {
     },
 }
 
+ALL_CASES = {**CASES, **EXTRA_CASES}
+
 SCHEDULER_CONFIG = "runtime.scheduler.config"
 INFO_LOGGING = {"run_args": ["--log-level=info"]}
 STATS_LOG_LEVEL = "--log-level=warn,spider_scheduler::stats=info"
@@ -192,7 +194,7 @@ def main() -> int:
             done.add((run["case"], run["repeat"]))
 
     prefixes = args.only.split(",")
-    cases = {**CASES, **EXTRA_CASES} if args.only else CASES
+    cases = ALL_CASES if args.only else CASES
     command = harness_command(
         args.harness, args.scheduler, args.label, args.config, overrides, run_args
     )

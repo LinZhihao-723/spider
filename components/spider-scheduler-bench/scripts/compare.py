@@ -15,16 +15,13 @@ import sys
 import time
 from pathlib import Path
 
-from sweep import CASES
+from sweep import ALL_CASES
 from sweep import CLOCKS
 from sweep import CONFIG_DIR
-from sweep import EXTRA_CASES
 from sweep import VARIANTS
 from sweep import harness_command
 from sweep import is_selected
 from sweep import variant_overrides
-
-ALL_CASES = {**CASES, **EXTRA_CASES}
 
 MAIN_VARIANTS = ["cap32", "tuned", "cap4096", "adaptive", "single-lock"]
 REPEATED_MORE = ["W2", "W3", "W9"]
@@ -98,6 +95,9 @@ BLOCKS = {
             repeats=5,
             run_args=["--scheduler-cpus=0-3"],
         ),
+    ],
+    "backlog": [
+        group(["cap4096", "adaptive", "single-lock", "null"], ["X"]),
     ],
     "flood": [
         group(["adaptive", "single-lock", "null"], ["W13"], repeats=5),

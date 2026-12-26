@@ -63,7 +63,9 @@ so does W13, whose backlog the unmodified scheduler does not survive.
 The variant `single-lock` needs a scheduler built from the branch
 `scheduler-single-lock-experiment`.
 
-`scripts/compare.py` runs the whole comparison between these variants, interleaved and in blocks.
+`scripts/compare.py` runs the whole comparison between these variants, interleaved and in blocks, and
+`scripts/e2e.py` times the `nn` end-to-end test with real services. `results/final` holds their
+output and the conclusions, and `scripts/summary.py` prints its summary tables.
 
 ## Extending the mock storage
 
