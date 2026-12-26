@@ -41,6 +41,7 @@ CASES = {
     **{f"W9-floor-em{n:04}": f"burst --ems {n} --calls-per-em 1.5" for n in (64, 256, 1024)},
     "W9-back-to-back-em1024": "burst --ems 1024 --gap-ms 0",
     "W9-pinned": "burst --ems 192 --pinned-ems 64 --groups 4 --calls-per-em 1.5",
+    "W9-pinned-64groups": "burst --ems 192 --pinned-ems 64 --groups 64 --calls-per-em 1.5",
     "W9-growth": "growth",
     "W10-trickle": "trickle",
     **{

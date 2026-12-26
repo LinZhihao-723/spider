@@ -57,7 +57,8 @@ The `R-*` cases repeat W3, W4 and W10 with a simulated round trip to storage, an
 `MockStorage` in `src/storage.rs` owns the ready lanes and the termination lane. Workloads only call
 its `push_*` and `terminate` methods, so a new transport is a new gRPC method that reads the same
 state. `--storage-refuses` makes the mock answer `PollInbound` or `StreamInbound` as an older
-storage service does. The scheduler runs with `RUST_LOG=warn` unless `--log-level` says otherwise.
+storage service does, and `--storage-break-ms` breaks every storage connection at that interval. The
+scheduler runs with `RUST_LOG=warn` unless `--log-level` says otherwise.
 
 Each sweep line records `clock_rate`, the speed of `CLOCK_MONOTONIC` against real time. A virtual
 machine may slew that clock by up to 10%, which scales every duration and rate alike, so compare
