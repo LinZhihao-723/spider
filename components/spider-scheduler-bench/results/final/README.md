@@ -17,12 +17,14 @@ of every case interleaved.
 ## Findings
 
 1. **The problem of the shipped configuration is its queue of 32 with 5 ms ticks.** It dispatches
-   about 2,400 tasks per second of one group whatever the fleet, so 1024 execution managers with 5 ms tasks are
-   98.5% idle, and the `nn` test takes 61.8 s. Raising only the queue to 4096 brings the test to
-   11.7 s; `adaptive` takes 11.6 s, which is no difference, and uses 9% more scheduler CPU.
+   about 2,400 tasks per second of one group whatever the fleet, so 1024 execution managers with
+   5 ms tasks are 98.5% idle, and the `nn` test takes 61.8 s. Raising only the queue to 4096 brings
+   the test to 11.7 s; `adaptive` takes 11.6 s, which is no difference, and uses 9% more scheduler
+   CPU.
 2. **`adaptive` does not raise the peak throughput.** At 1024 execution managers and 0 ms tasks it
    is 2 to 5% above `cap4096`, near the ceiling of the harness. Confined to 4 CPUs, all variants
-   including `null` reach 122,000 to 124,000 tasks per second: the cost is gRPC, not the policy.
+   including `null` reach 122,000 to 124,000 tasks per second, so the limit is not the
+   policy but what they share, mostly gRPC.
 3. **What `adaptive` buys over `cap4096` is latency.** A late job starts after 1 to 7 ms instead of
    48 to 2,746 ms (20 ms tasks), a lone task is dispatched in 0.35 ms instead of 10.8 ms, a chain of
    5 ms tasks takes 1.06x instead of 2.44x its ideal time, and a terminated job stops at once
@@ -34,8 +36,9 @@ of every case interleaved.
 5. **The queue itself does fall below 1.5x at times.** See the margins below. A burst of 1.5 calls
    per execution manager takes the queue below the floor by up to 16% of it, and at 16 and 64
    execution managers with 0 ms tasks, and once during the flood of jobs, it was found empty.
-6. **`single-lock` matches `adaptive` nearly everywhere with far less code**, and the case
-   meant to hurt a lock does not favour the lanes clearly. While 1M tasks and 300,000 one-task jobs
+6. **`single-lock` matches `adaptive` nearly everywhere with far less code** (about 600 lines
+   against 2,100, without tests, comments and blank lines), and the case meant to hurt a lock does
+   not favour the lanes clearly. While 1M tasks and 300,000 one-task jobs
    arrive it is 8% faster than `adaptive`, with lower p99, p99.9 and maximum latencies. With 500,000
    one-task jobs it is 10% slower, but its p99.9 is 13.3 ms against 21.8 ms and its maximum 24.5 ms
    against 42.2 ms. It gives up one guarantee: a task already handed to a waiting request is still
@@ -115,8 +118,8 @@ scheduler CPU per task against 83 us for `cap4096`, because it polls about 4,000
   took 4.6 ms at the median and at most 6.2 ms.
 - **Clock.** `CLOCK_MONOTONIC` ran at 0.90 to 0.99x real time in the first three repeats of the
   matrix (0.90x at the median), at 0.92 to 1.05x in the last two, and at 1.0x in every other block.
-  It was not adjusted by hand. Durations and rates are in that clock, timers included. "Tasks per real s" corrects the
-  rate. Compare numbers within a block rather than between blocks.
+  It was not adjusted by hand. Durations and rates are in that clock, timers included. "Tasks per
+  real s" corrects the rate. Compare numbers within a block rather than between blocks.
 - Every run checks that each task was dispatched exactly once: 1,924 runs with 417 million
   dispatches, and violations only in the 3 runs in which the unmodified scheduler exits on the 1M
   backlog.
