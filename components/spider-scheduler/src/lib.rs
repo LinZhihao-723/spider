@@ -67,6 +67,8 @@ pub use crate::service::SchedulerServiceState;
 pub use crate::storage_client::GrpcSchedulerStorageClient;
 pub use crate::storage_client::SchedulerStorageClient;
 pub use crate::types::InboundBatch;
+pub use crate::types::InboundBatchStream;
+pub use crate::types::InboundControl;
 pub use crate::types::InboundEntry;
 pub use crate::types::InboundUpdate;
 pub use crate::types::ReadyJobBatch;

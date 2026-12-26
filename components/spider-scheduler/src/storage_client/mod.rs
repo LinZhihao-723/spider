@@ -8,9 +8,12 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
 use spider_utils::config::Host;
+use tokio::sync::watch;
 
 use crate::error::StorageClientError;
 use crate::types::InboundBatch;
+use crate::types::InboundBatchStream;
+use crate::types::InboundControl;
 use crate::types::InboundEntry;
 
 pub mod grpc;
@@ -140,6 +143,13 @@ pub trait SchedulerStorageClient: Send + Sync + Clone {
         _max_ready: usize,
         _wait: Duration,
     ) -> Result<InboundBatch, StorageClientError> {
+        Err(StorageClientError::Unsupported)
+    }
+
+    async fn stream_inbound(
+        &self,
+        _controls: watch::Receiver<InboundControl>,
+    ) -> Result<InboundBatchStream, StorageClientError> {
         Err(StorageClientError::Unsupported)
     }
 

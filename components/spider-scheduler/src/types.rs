@@ -1,6 +1,7 @@
 //! The data types the scheduler exchanges with the storage layer and execution managers.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
@@ -8,6 +9,9 @@ use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SessionId;
 use spider_core::types::id::TaskId;
 pub use spider_core::types::scheduler::TaskAssignment;
+use tokio_stream::Stream;
+
+use crate::error::StorageClientError;
 
 /// A ready task drained from the storage-owned inbound queue.
 ///
@@ -32,6 +36,16 @@ pub struct InboundBatch {
     pub seq: u64,
     pub terminated_job_ids: Vec<JobId>,
     pub entries: Vec<InboundEntry>,
+}
+
+pub type InboundBatchStream =
+    Pin<Box<dyn Stream<Item = Result<InboundBatch, StorageClientError>> + Send>>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InboundControl {
+    pub session_id: SessionId,
+    pub acked_seq: u64,
+    pub ready_limit: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -19,6 +19,9 @@ use spider_proto_rust::storage::SchedulerRegistrationServiceClient;
 use spider_proto_rust::storage::{self};
 use spider_utils::config::Host;
 use spider_utils::grpc::client::ConnectionPool;
+use tokio::sync::watch;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::WatchStream;
 use tonic::Code;
 use tonic::Request;
 use tonic::Status;
@@ -28,9 +31,13 @@ use tonic::transport::Endpoint;
 use crate::error::StorageClientError;
 use crate::storage_client::SchedulerStorageClient;
 use crate::types::InboundBatch;
+use crate::types::InboundBatchStream;
+use crate::types::InboundControl;
 use crate::types::InboundEntry;
 
 const POLL_INBOUND_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
+
+const STREAM_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// gRPC-backed [`SchedulerStorageClient`] implementation.
 #[derive(Debug, Clone)]
@@ -39,6 +46,7 @@ pub struct GrpcSchedulerStorageClient {
     job_orchestration: ConnectionPool<JobOrchestrationServiceClient<Channel>>,
     scheduler_registration: ConnectionPool<SchedulerRegistrationServiceClient<Channel>>,
     scheduler_id: Arc<OnceLock<SchedulerId>>,
+    endpoint: Endpoint,
 }
 
 impl GrpcSchedulerStorageClient {
@@ -69,16 +77,35 @@ impl GrpcSchedulerStorageClient {
         )
         .await
         .map_err(to_transport_error)?;
-        let scheduler_registration =
-            ConnectionPool::connect(endpoint, pool_size, SchedulerRegistrationServiceClient::new)
-                .await
-                .map_err(to_transport_error)?;
+        let scheduler_registration = ConnectionPool::connect(
+            endpoint.clone(),
+            pool_size,
+            SchedulerRegistrationServiceClient::new,
+        )
+        .await
+        .map_err(to_transport_error)?;
 
         Ok(Self {
             inbound_queue,
             job_orchestration,
             scheduler_registration,
             scheduler_id: Arc::default(),
+            endpoint,
+        })
+    }
+
+    /// # Returns
+    ///
+    /// The ID assigned by the storage service on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageClientError::InvalidInput`] if this client has not registered a scheduler.
+    fn registered_id(&self) -> Result<SchedulerId, StorageClientError> {
+        self.scheduler_id.get().copied().ok_or_else(|| {
+            StorageClientError::InvalidInput("scheduler is not registered".to_owned())
         })
     }
 }
@@ -167,11 +194,8 @@ impl SchedulerStorageClient for GrpcSchedulerStorageClient {
         max_ready: usize,
         wait: Duration,
     ) -> Result<InboundBatch, StorageClientError> {
-        let scheduler_id = self.scheduler_id.get().ok_or_else(|| {
-            StorageClientError::InvalidInput("scheduler is not registered".to_owned())
-        })?;
         let mut request = Request::new(storage::PollInboundRequest {
-            scheduler_id: scheduler_id.get(),
+            scheduler_id: self.registered_id()?.get(),
             session_id,
             acked_seq,
             max_ready: u64::try_from(max_ready).map_err(to_invalid_input_error)?,
@@ -186,6 +210,40 @@ impl SchedulerStorageClient for GrpcSchedulerStorageClient {
             .map_err(|status| inbound_status_to_error(&status))?
             .into_inner();
         inbound_batch_to_result(response)
+    }
+
+    async fn stream_inbound(
+        &self,
+        controls: watch::Receiver<InboundControl>,
+    ) -> Result<InboundBatchStream, StorageClientError> {
+        let scheduler_id = self.registered_id()?.get();
+        let channel = self
+            .endpoint
+            .clone()
+            .http2_keep_alive_interval(STREAM_KEEP_ALIVE)
+            .keep_alive_timeout(STREAM_KEEP_ALIVE)
+            .keep_alive_while_idle(true)
+            .connect()
+            .await
+            .map_err(to_transport_error)?;
+        let controls = WatchStream::new(controls).map(move |control| -> storage::InboundControl {
+            storage::InboundControl {
+                scheduler_id,
+                session_id: control.session_id,
+                acked_seq: control.acked_seq,
+                ready_limit: control.ready_limit,
+            }
+        });
+        let batches = InboundQueueServiceClient::new(channel)
+            .stream_inbound(controls)
+            .await
+            .map_err(|status| inbound_status_to_error(&status))?
+            .into_inner();
+        Ok(Box::pin(batches.map(
+            |batch| -> Result<InboundBatch, StorageClientError> {
+                inbound_batch_to_result(batch.map_err(|status| inbound_status_to_error(&status))?)
+            },
+        )))
     }
 
     async fn job_state(&self, job_id: JobId) -> Result<JobState, StorageClientError> {
@@ -216,13 +274,14 @@ impl SchedulerStorageClient for GrpcSchedulerStorageClient {
 /// * [`StorageClientError::Transport`] for:
 ///   * `UNAVAILABLE` (a lost or unestablished connection).
 ///   * `DEADLINE_EXCEEDED` or `CANCELLED` (an expired deadline, which tonic reports as the latter).
+///   * `ABORTED` (a call replaced by a newer one of the same scheduler).
 ///   * Any code that the client derived from a local transport failure.
 /// * [`StorageClientError::InvalidInput`] for `INVALID_ARGUMENT`.
 /// * [`StorageClientError::Unsupported`] for `UNIMPLEMENTED`.
 /// * [`StorageClientError::Server`] for any other code.
 fn inbound_status_to_error(status: &Status) -> StorageClientError {
     match status.code() {
-        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled => {
+        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Aborted => {
             to_transport_error(status.message())
         }
         _ if status.source().is_some() => to_transport_error(status.message()),
@@ -493,9 +552,26 @@ mod tests {
 
         async fn stream_inbound(
             &self,
-            _request: Request<Streaming<storage::InboundControl>>,
+            request: Request<Streaming<storage::InboundControl>>,
         ) -> Result<Response<Self::StreamInboundStream>, Status> {
-            Err(Status::internal("unexpected call"))
+            let mut controls = request.into_inner();
+            let expected = storage::InboundControl {
+                scheduler_id: SCHEDULER_ID,
+                session_id: SESSION_ID,
+                acked_seq: 1,
+                ready_limit: 19,
+            };
+            if controls.message().await? != Some(expected) {
+                return Err(Status::internal("unexpected request"));
+            }
+            Ok(Response::new(Box::pin(controls.map(|control| {
+                Ok(storage::InboundBatch {
+                    session_id: SESSION_ID,
+                    seq: control?.acked_seq + 1,
+                    terminated_job_ids: vec![JOB_ID],
+                    tasks: Vec::new(),
+                })
+            }))))
         }
     }
 
@@ -562,6 +638,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_inbound_sends_each_control_and_converts_batches() -> anyhow::Result<()> {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let client = connect_to_mock_storage(true).await?;
+        client
+            .register(
+                Host::new("localhost".to_owned()).expect("host should be valid"),
+                1,
+            )
+            .await?;
+        let mut control = InboundControl {
+            session_id: SESSION_ID,
+            acked_seq: 1,
+            ready_limit: 19,
+        };
+        let (control_sender, control_receiver) = watch::channel(control);
+        let mut batches = client.stream_inbound(control_receiver).await?;
+        for acked_seq in [2, 3] {
+            control.acked_seq = acked_seq;
+            control_sender.send(control)?;
+            let batch = tokio::time::timeout(TIMEOUT, batches.next())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the stream ended"))??;
+            assert_eq!(
+                batch,
+                InboundBatch {
+                    session_id: SESSION_ID,
+                    seq: acked_seq + 1,
+                    terminated_job_ids: vec![JobId::from(JOB_ID)],
+                    entries: Vec::new(),
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn poll_inbound_is_unsupported_if_server_does_not_implement_it() -> anyhow::Result<()> {
         let client = connect_to_mock_storage(false).await?;
         client
@@ -607,10 +720,11 @@ mod tests {
     }
 
     #[test]
-    fn inbound_status_maps_expired_deadline_to_transport() {
+    fn inbound_status_maps_expired_deadline_and_replaced_call_to_transport() {
         for status in [
             Status::cancelled("Timeout expired"),
             Status::deadline_exceeded("deadline exceeded"),
+            Status::aborted("superseded"),
         ] {
             assert!(matches!(
                 inbound_status_to_error(&status),
