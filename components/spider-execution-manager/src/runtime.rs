@@ -108,7 +108,6 @@ pub struct Runtime<
     StorageClientType: StorageClient + Clone + 'static,
 > {
     em_id: ExecutionManagerId,
-    scheduler_client: SchedulerClientType,
     task_runner: Arc<TaskRunner<SchedulerClientType, StorageClientType>>,
     liveness_join: JoinHandle<()>,
     scheduler_heartbeat_join: JoinHandle<()>,
@@ -223,7 +222,6 @@ impl<
         let report_tracker = TaskTracker::new();
         let runtime = Self {
             em_id,
-            scheduler_client: scheduler_client.clone(),
             task_runner: Arc::new(TaskRunner {
                 em_id,
                 resource_group_id: registration.resource_group_id,
@@ -251,6 +249,7 @@ impl<
     /// # Returns
     ///
     /// The ID of the registered execution manager.
+    #[must_use]
     pub const fn get_em_id(&self) -> ExecutionManagerId {
         self.em_id
     }
@@ -281,7 +280,8 @@ impl<
                 }
             }
             let prev_assignments = self.task_runner.drain_prev_assignments().await;
-            self.scheduler_client
+            self.task_runner
+                .scheduler_client
                 .shutdown(self.em_id, prev_assignments)
                 .await;
         };
