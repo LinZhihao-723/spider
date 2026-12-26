@@ -1371,7 +1371,6 @@ async fn crash_and_timeout_do_not_disturb_other_executors() -> anyhow::Result<()
     assert!(runtime.storage.success_reports().is_empty());
 
     signals.raise("release");
-    assert!(runtime.storage.wait_for_any_report(BOUNDED_WAIT).await);
     assert!(
         wait_until(
             || runtime.storage.success_reports().len() == 1,

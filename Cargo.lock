@@ -2018,7 +2018,6 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
- "yaml_serde",
 ]
 
 [[package]]

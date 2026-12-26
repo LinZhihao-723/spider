@@ -373,6 +373,7 @@ async fn concurrent_executions_run_on_distinct_executors() -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn failed_respawn_keeps_other_executions_running() -> anyhow::Result<()> {
@@ -445,32 +446,30 @@ async fn logs_of_every_executor_are_forwarded() -> anyhow::Result<()> {
     let mut lines = BufReader::new(reader).lines();
     let pool = ProcessPool::new(pool_config(NUM_EXECUTORS, script), log_handle)?;
 
+    // The executors may also log through the same stream, depending on `RUST_LOG`.
+    let mut next_started_line = async || {
+        loop {
+            let line = tokio::time::timeout(NORMAL_TIMEOUT, lines.next_line())
+                .await
+                .expect("the executor should log in time")
+                .expect("log stream should be readable")
+                .expect("log stream should stay open");
+            if line.starts_with("started ") {
+                return line;
+            }
+        }
+    };
     let mut started = HashSet::new();
-    while started.len() < NUM_EXECUTORS {
-        let line = tokio::time::timeout(NORMAL_TIMEOUT, lines.next_line())
-            .await??
-            .expect("log stream should stay open");
-        assert!(line.starts_with("started "), "{line}");
-        assert!(started.insert(line));
+    for _ in 0..NUM_EXECUTORS {
+        assert!(started.insert(next_started_line().await));
     }
 
     // The replacement's logs are forwarded like those of the initial executors.
-    let (outcome, ()) = tokio::join!(
+    let (outcome, line) = tokio::join!(
         pool.execute(make_request("always_panic", vec![]), NORMAL_TIMEOUT),
-        async {
-            loop {
-                let line = tokio::time::timeout(NORMAL_TIMEOUT, lines.next_line())
-                    .await
-                    .expect("the replacement should log in time")
-                    .expect("log stream should be readable")
-                    .expect("log stream should stay open");
-                if line.starts_with("started ") {
-                    assert!(started.insert(line));
-                    break;
-                }
-            }
-        }
+        next_started_line()
     );
+    assert!(started.insert(line));
     assert!(
         matches!(outcome, Ok(Outcome::ExecutorCrash { .. })),
         "got {outcome:?}"
