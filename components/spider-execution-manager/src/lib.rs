@@ -1,5 +1,5 @@
-//! Execution manager — the per-node service that drives Spider task execution against a
-//! `spider-task-executor` subprocess.
+//! Execution manager — the per-node service that drives Spider task execution against a pool of
+//! `spider-task-executor` subprocesses.
 
 pub mod client;
 mod config;
