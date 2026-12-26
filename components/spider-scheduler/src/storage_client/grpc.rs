@@ -39,6 +39,8 @@ const POLL_INBOUND_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
 const POLL_INBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
+const POLL_INBOUND_KEEP_ALIVE: Duration = Duration::from_secs(2);
+
 const STREAM_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// gRPC-backed [`SchedulerStorageClient`] implementation.
@@ -93,6 +95,8 @@ impl GrpcSchedulerStorageClient {
             endpoint
                 .clone()
                 .connect_timeout(POLL_INBOUND_CONNECT_TIMEOUT)
+                .http2_keep_alive_interval(POLL_INBOUND_KEEP_ALIVE)
+                .keep_alive_timeout(POLL_INBOUND_KEEP_ALIVE)
                 .connect_lazy(),
         );
 
@@ -771,6 +775,53 @@ mod tests {
             );
         }
         drop(connections);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_inbound_replaces_a_connection_that_went_silent() -> anyhow::Result<()> {
+        const RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let backend_address = backend.local_addr()?;
+        tokio::spawn(
+            Server::builder()
+                .add_service(InboundQueueServiceServer::new(MockStorage))
+                .serve_with_incoming(TcpIncoming::from(backend)),
+        );
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::from_shared(format!("http://{}", proxy.local_addr()?))?;
+        // Every connection accepted before the generation changes stays open but goes silent.
+        let (generation, _) = watch::channel(0);
+        tokio::spawn({
+            let generation = generation.clone();
+            async move {
+                while let Ok((mut client, _)) = proxy.accept().await {
+                    let mut silenced = generation.subscribe();
+                    tokio::spawn(async move {
+                        let mut server = TcpStream::connect(backend_address).await?;
+                        tokio::select! {
+                            result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+                                result.map(|_| ())
+                            }
+                            _ = silenced.changed() => std::future::pending().await,
+                        }
+                    });
+                }
+            }
+        });
+
+        let client = GrpcSchedulerStorageClient::connect(endpoint, NonZeroUsize::MIN).await?;
+        client
+            .scheduler_id
+            .set(SchedulerId::from(SCHEDULER_ID))
+            .expect("the client should not be registered");
+        client.poll_inbound(SESSION_ID, 1, 19, WAIT).await?;
+        generation.send(1)?;
+        tokio::time::timeout(RECOVERY_TIMEOUT, async {
+            while client.poll_inbound(SESSION_ID, 1, 19, WAIT).await.is_err() {}
+        })
+        .await?;
         Ok(())
     }
 
