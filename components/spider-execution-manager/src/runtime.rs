@@ -1,9 +1,12 @@
-//! Runtime — the execution manager's main loop.
+//! Runtime — the execution manager's main loops.
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::time::Duration;
 
 use spider_core::job::submission::TaskSuccessOutcome;
@@ -20,11 +23,13 @@ use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_utils::shutdown::ShutdownGuard;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::client::LivenessClient;
 use crate::client::LivenessResponseError;
 use crate::client::SchedulerClient;
+use crate::client::SchedulerError;
 use crate::client::SchedulerResponse;
 use crate::client::StorageClient;
 use crate::client::StorageResponseError;
@@ -54,6 +59,10 @@ pub struct RuntimeConfig {
     /// scheduler gRPC as `wait_time_ms`.
     pub scheduler_poll_wait_ms: u64,
 
+    /// Number of `spider-task-executor` processes in the process pool, and of tasks the runtime
+    /// runs concurrently.
+    pub num_executors: NonZeroUsize,
+
     /// Absolute path to the `spider-task-executor` binary the process pool spawns.
     pub executor_binary_path: PathBuf,
 
@@ -69,7 +78,7 @@ pub struct RuntimeConfig {
     pub inherited_env: Vec<String>,
 }
 
-/// Errors returned by [`Runtime`] during bootstrap or the main loop.
+/// Errors returned by [`Runtime`] during bootstrap or the main loops.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     /// Boot-time registration with storage failed.
@@ -85,11 +94,11 @@ pub enum RuntimeError {
     StorageResponse(#[from] StorageResponseError),
 }
 
-/// The execution manager runtime: the main loop plus all the state it owns.
+/// The execution manager runtime: the main loops plus all the state they share.
 ///
 /// # Type Parameters
 ///
-/// * `SchedulerClientType` - Concrete [`SchedulerClient`] the main loop pulls task assignments
+/// * `SchedulerClientType` - Concrete [`SchedulerClient`] the main loops pull task assignments
 ///   from.
 /// * `StorageClientType` - Concrete [`StorageClient`] used to register task instances and report
 ///   their outcome.
@@ -98,17 +107,11 @@ pub struct Runtime<
     StorageClientType: StorageClient + Clone + 'static,
 > {
     em_id: ExecutionManagerId,
-    resource_group_id: Option<ResourceGroupId>,
     scheduler_client: SchedulerClientType,
-    storage_client: StorageClientType,
-    process_pool: ProcessPool,
-    session_tracker: SessionTracker,
-    liveness_handle: LivenessHandle,
+    task_runner: Arc<TaskRunner<SchedulerClientType, StorageClientType>>,
     liveness_join: JoinHandle<()>,
     scheduler_heartbeat_join: JoinHandle<()>,
     log_join: JoinHandle<()>,
-    scheduler_poll_wait_ms: u64,
-    prev_assignments: VecDeque<TaskAssignmentRecord>,
     shutdown_handle: ShutdownHandle,
     _shutdown_guard: ShutdownGuard,
 }
@@ -172,6 +175,7 @@ impl<
 
         let process_pool = ProcessPool::new(
             ProcessPoolConfig {
+                num_executors: config.num_executors,
                 executor_binary_path: config.executor_binary_path,
                 package_dir: config.package_dir,
                 max_log_line_bytes: config.max_log_line_bytes,
@@ -216,17 +220,22 @@ impl<
 
         let runtime = Self {
             em_id,
-            resource_group_id: registration.resource_group_id,
-            scheduler_client,
-            storage_client,
-            process_pool,
-            session_tracker,
-            liveness_handle,
+            scheduler_client: scheduler_client.clone(),
+            task_runner: Arc::new(TaskRunner {
+                em_id,
+                resource_group_id: registration.resource_group_id,
+                scheduler_client,
+                storage_client,
+                process_pool,
+                session_tracker,
+                liveness_handle,
+                scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
+                prev_assignments: Mutex::new(VecDeque::new()),
+                shutdown_handle: shutdown_handle.clone(),
+            }),
             liveness_join,
             scheduler_heartbeat_join,
             log_join,
-            scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
-            prev_assignments: VecDeque::new(),
             shutdown_handle: shutdown_handle.clone(),
             _shutdown_guard: shutdown_handle.drop_guard(),
         };
@@ -240,29 +249,29 @@ impl<
         self.em_id
     }
 
-    /// Runs the main loop until the runtime is cancelled, then tears it down.
+    /// Runs one main loop per executor until the runtime is cancelled, then tears it down.
     ///
     /// # Returns
     ///
-    /// `Ok(())` if the main loop stopped without an error. Check [`ShutdownHandle::is_fatal`] after
-    /// shutdown to determine whether a background task failed.
+    /// `Ok(())` if every main loop stopped without an error. Check [`ShutdownHandle::is_fatal`]
+    /// after shutdown to determine whether a main loop panicked or a background task failed.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::main_loop`]'s errors.
-    pub async fn run(mut self) -> Result<(), RuntimeError> {
-        tracing::info!(em_id = ? self.em_id, "Runtime main loop starting.");
-        let result = self.main_loop().await;
+    /// * [`Self::run_main_loops`]'s errors.
+    pub async fn run(self) -> Result<(), RuntimeError> {
+        tracing::info!(em_id = ? self.em_id, "Runtime main loops starting.");
+        let result = self.run_main_loops().await;
 
-        tracing::info!(em_id = ? self.em_id, "Runtime main loop exited. Shutting down.");
-        self.shutdown_handle.shut_down_gracefully();
+        tracing::info!(em_id = ? self.em_id, "Runtime main loops exited. Shutting down.");
+        let prev_assignments = std::mem::take(&mut *self.task_runner.lock_prev_assignments());
 
         // NOTE: The process pool is dropped before the executor log actor is joined: the pool holds
         // an [`executor_log_collection::ExecutorLogHandle`], which must be closed to terminate the
         // log actor.
-        drop(self.process_pool);
+        drop(self.task_runner);
 
         let join_liveness_actor = async {
             match self.liveness_join.await {
@@ -316,12 +325,74 @@ impl<
             join_scheduler_heartbeat,
             join_log_actor,
             self.scheduler_client
-                .shutdown(self.em_id, self.prev_assignments.into())
+                .shutdown(self.em_id, prev_assignments.into())
         );
 
         result
     }
 
+    /// Runs one main loop per executor. As soon as one exits, the runtime is cancelled, and the
+    /// others finish the tasks they are running.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * [`TaskRunner::main_loop`]'s error, from the first main loop that returns one.
+    async fn run_main_loops(&self) -> Result<(), RuntimeError> {
+        let mut main_loops = JoinSet::new();
+        for _ in 0..self.task_runner.process_pool.get_num_executors().get() {
+            main_loops.spawn(Arc::clone(&self.task_runner).main_loop());
+        }
+
+        let mut result = Ok(());
+        while let Some(join_result) = main_loops.join_next().await {
+            match join_result {
+                Ok(main_loop_result) => {
+                    self.shutdown_handle.shut_down_gracefully();
+                    result = result.and(main_loop_result);
+                }
+                Err(e) => {
+                    tracing::error!(error = ? e, "Runtime main loop exited on panic.");
+                    self.shutdown_handle.shut_down_fatally();
+                }
+            }
+        }
+        // yscope-linter: allow(errors-doc-opaque): the first main loop's error, documented under
+        // `Forwarded from values`
+        result
+    }
+}
+
+/// The state shared by the runtime's concurrent main loops, each of which runs one task at a time.
+///
+/// # Type Parameters
+///
+/// * `SchedulerClientType` - Concrete [`SchedulerClient`] the main loops pull task assignments
+///   from.
+/// * `StorageClientType` - Concrete [`StorageClient`] used to register task instances and report
+///   their outcome.
+struct TaskRunner<
+    SchedulerClientType: SchedulerClient + Clone + 'static,
+    StorageClientType: StorageClient + Clone + 'static,
+> {
+    em_id: ExecutionManagerId,
+    resource_group_id: Option<ResourceGroupId>,
+    scheduler_client: SchedulerClientType,
+    storage_client: StorageClientType,
+    process_pool: ProcessPool,
+    session_tracker: SessionTracker,
+    liveness_handle: LivenessHandle,
+    scheduler_poll_wait_ms: u64,
+    prev_assignments: Mutex<VecDeque<TaskAssignmentRecord>>,
+    shutdown_handle: ShutdownHandle,
+}
+
+impl<
+    SchedulerClientType: SchedulerClient + Clone + 'static,
+    StorageClientType: StorageClient + Clone + 'static,
+> TaskRunner<SchedulerClientType, StorageClientType>
+{
     /// Iterates the main loop. Each iteration pulls a task assignment from the scheduler and runs
     /// it through the local pipeline. Returns when the runtime is cancelled or a fatal error
     /// occurs.
@@ -336,17 +407,12 @@ impl<
     ///
     /// * [`Self::register_task_instance`]'s errors.
     /// * [`ProcessPool::execute`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
-    async fn main_loop(&mut self) -> Result<(), RuntimeError> {
+    async fn main_loop(self: Arc<Self>) -> Result<(), RuntimeError> {
         loop {
             let response = tokio::select! {
                 biased;
                 () = self.shutdown_handle.cancelled() => return Ok(()),
-                result = self.scheduler_client.next_task(
-                    self.em_id,
-                    self.resource_group_id,
-                    self.prev_assignments.pop_front(),
-                    self.scheduler_poll_wait_ms,
-                ) => {
+                result = self.poll_scheduler() => {
                     match result {
                         Ok(response) => response,
                         Err(e) => {
@@ -438,6 +504,36 @@ impl<
         }
     }
 
+    /// Polls the scheduler for the next task assignment, acknowledging one consumed assignment
+    /// along with the request.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future before it is first polled doesn't lose an acknowledgement.
+    /// Dropping it later may lose the acknowledgement if the request has not reached the scheduler
+    /// yet.
+    ///
+    /// # Returns
+    ///
+    /// The scheduler's response on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SchedulerClient::next_task`]'s errors.
+    async fn poll_scheduler(&self) -> Result<SchedulerResponse, SchedulerError> {
+        let prev_assignment = self.lock_prev_assignments().pop_front();
+        self.scheduler_client
+            .next_task(
+                self.em_id,
+                self.resource_group_id,
+                prev_assignment,
+                self.scheduler_poll_wait_ms,
+            )
+            .await
+    }
+
     /// Registers a task instance with storage.
     ///
     /// Races the storage call against [`Self::shutdown_handle`]: when it fires, the method returns
@@ -459,7 +555,7 @@ impl<
     /// * [`RuntimeError::StorageResponse`] if storage client returns an error that cannot be
     ///   handled by the runtime.
     async fn register_task_instance(
-        &mut self,
+        &self,
         response: SchedulerResponse,
     ) -> Result<Option<ExecutionContext>, RuntimeError> {
         let register_result = tokio::select! {
@@ -515,12 +611,27 @@ impl<
     }
 
     /// Records `response`'s assignment as consumed, queueing it to be acknowledged to the scheduler
-    /// on the next [`SchedulerClient::next_task`] poll, or at shutdown if the loop exits first.
-    fn mark_consume(&mut self, response: &SchedulerResponse) {
-        self.prev_assignments.push_back(TaskAssignmentRecord::new(
-            response.task_assignment.id,
-            response.scheduler_id,
-        ));
+    /// on the next [`SchedulerClient::next_task`] poll of any main loop, or at shutdown if the
+    /// loops exit first.
+    fn mark_consume(&self, response: &SchedulerResponse) {
+        self.lock_prev_assignments()
+            .push_back(TaskAssignmentRecord::new(
+                response.task_assignment.id,
+                response.scheduler_id,
+            ));
+    }
+
+    /// # Returns
+    ///
+    /// A guard over the consumed assignments that are not yet acknowledged to the scheduler.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lock is poisoned.
+    fn lock_prev_assignments(&self) -> MutexGuard<'_, VecDeque<TaskAssignmentRecord>> {
+        self.prev_assignments
+            .lock()
+            .expect("previous assignments lock should not be poisoned")
     }
 }
 
@@ -674,8 +785,8 @@ impl Report {
 }
 
 /// Reports a single task outcome to storage. Designed to run as a detached background task spawned
-/// by [`Runtime::main_loop`] so reporting overlaps with the next round of task dispatching; errors
-/// are logged rather than propagated.
+/// by [`TaskRunner::main_loop`] so reporting overlaps with the next round of task dispatching;
+/// errors are logged rather than propagated.
 ///
 /// # Type Parameters
 ///

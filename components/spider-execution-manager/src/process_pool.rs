@@ -28,6 +28,7 @@ use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 use tokio_util::codec::FramedRead;
 use tokio_util::codec::FramedWrite;
 use tokio_util::codec::LengthDelimitedCodec;
@@ -39,6 +40,9 @@ use crate::executor_log_collection::ExecutorLogHandle;
 /// Pool configuration. Supplied once at construction time and never mutated.
 #[derive(Debug, Clone)]
 pub struct ProcessPoolConfig {
+    /// Number of executor subprocesses the pool keeps running.
+    pub num_executors: NonZeroUsize,
+
     /// Absolute path to the `spider-task-executor` binary the pool will spawn.
     pub executor_binary_path: PathBuf,
 
@@ -130,7 +134,7 @@ impl Outcome {
 /// entire process pool and restart the execution manager service from the ground.
 #[derive(Debug, thiserror::Error)]
 pub enum InternalError {
-    /// The pool was entered with no running executor.
+    /// An execution was admitted, but a failed respawn left no executor to run it.
     #[error("task executor process is not running")]
     NotRunning,
 
@@ -156,19 +160,20 @@ pub struct ProcessPool {
     config: ProcessPoolConfig,
     next_executor_id: AtomicU64,
     log_handle: ExecutorLogHandle,
-    /// Lock-serializes concurrent [`Self::execute`] callers. The single executor means each caller
-    /// takes the lock for the whole call, so the mutex is the entire concurrency gate.
-    handle: Mutex<Option<ExecutorHandle>>,
+    /// Admits as many concurrent [`Self::execute`] callers as there are executors.
+    execution_permits: Semaphore,
+    idle_executors: Mutex<Vec<ExecutorHandle>>,
 }
 
 impl ProcessPool {
     /// Factory function.
     ///
-    /// Spawns the initial executor process and returns a ready-to-use pool.
+    /// Spawns the initial executor processes and returns a ready-to-use pool.
     ///
     /// # Returns
     ///
-    /// A pool whose handle already holds a freshly spawned executor on success.
+    /// A pool that already holds [`ProcessPoolConfig::num_executors`] freshly spawned executors on
+    /// success.
     ///
     /// # Errors
     ///
@@ -179,25 +184,36 @@ impl ProcessPool {
         config: ProcessPoolConfig,
         log_handle: ExecutorLogHandle,
     ) -> Result<Self, InternalError> {
+        let num_executors = config.num_executors.get();
         let mut this = Self {
             config,
-            handle: Mutex::new(None),
-            log_handle,
             next_executor_id: AtomicU64::new(0),
+            log_handle,
+            execution_permits: Semaphore::new(num_executors),
+            idle_executors: Mutex::new(Vec::new()),
         };
-        let handle = this.spawn_executor().inspect_err(|err| {
-            tracing::error!(err = ? err, "Failed to spawn executor process on construction.");
-        })?;
-        *this.handle.get_mut() = Some(handle);
+        for _ in 0..num_executors {
+            let handle = this.spawn_executor().inspect_err(|err| {
+                tracing::error!(err = ? err, "Failed to spawn executor process on construction.");
+            })?;
+            this.idle_executors.get_mut().push(handle);
+        }
         Ok(this)
     }
 
-    /// Runs one task on the pooled executor.
+    /// # Returns
     ///
-    /// Locks the handle so concurrent callers queue. Once inside, the request is bincode-framed
+    /// The number of tasks the pool can execute concurrently.
+    pub const fn get_num_executors(&self) -> NonZeroUsize {
+        self.config.num_executors
+    }
+
+    /// Runs one task on an idle pooled executor.
+    ///
+    /// Callers queue while every executor is busy. Once admitted, the request is bincode-framed
     /// onto the child's stdin and the parent races a deadline against the response frame. On
     /// timeout, crash, or an invalid response, the process is killed and respawned before the call
-    /// returns; subsequent calls see a fresh executor.
+    /// returns; the other executors are not affected.
     ///
     /// # Returns
     ///
@@ -207,28 +223,45 @@ impl ProcessPool {
     ///
     /// ## Returned directly
     ///
-    /// * [`InternalError::NotRunning`] if the pool's handle was empty at entry — meaning a prior
-    ///   respawn failed and the pool is unrecoverable. The pool should be discarded.
+    /// * [`InternalError::NotRunning`] if the pool has no executor left for the admitted call —
+    ///   meaning a prior respawn failed and the pool is unrecoverable. The pool should be
+    ///   discarded.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`build_request`]'s errors.
     /// * [`Self::spawn_executor`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the semaphore that admits the callers is closed, which never happens.
     pub async fn execute(
         &self,
         request: ExecuteRequest,
         hard_timeout: Duration,
     ) -> Result<Outcome, InternalError> {
-        let mut handle_guard = self.handle.lock().await;
-        let handle = handle_guard.as_mut().ok_or(InternalError::NotRunning)?;
+        let _permit = self
+            .execution_permits
+            .acquire()
+            .await
+            .expect("the execution semaphore should never be closed");
+        let job_id = request.job_id;
+        let task_id = request.task_id;
+        let task_instance_id = request.ctx.task_instance_id;
+        let frame_request = build_request(request)?;
+        let mut handle = self
+            .idle_executors
+            .lock()
+            .await
+            .pop()
+            .ok_or(InternalError::NotRunning)?;
         tracing::info!(
-            job_id = ? request.job_id,
-            task_id = ? request.task_id,
-            task_instance_id = ? request.ctx.task_instance_id,
+            job_id = ? job_id,
+            task_id = ? task_id,
+            task_instance_id = ? task_instance_id,
             executor_id = handle.executor_id,
             "Task executor acquired for execution."
         );
-        let frame_request = build_request(request)?;
         let outcome = handle.run(frame_request, hard_timeout).await;
 
         if matches!(
@@ -238,21 +271,20 @@ impl ProcessPool {
                 | Outcome::InvalidResponse { .. }
         ) {
             // Dropping the handle will automatically kill the child process.
-            drop(handle_guard.take());
-            let new_handle = self.spawn_executor().inspect_err(|err| {
+            drop(handle);
+            handle = self.spawn_executor().inspect_err(|err| {
                 tracing::error!(
                     err = ? err,
                     "Failed to respawn the executor process after an unsuccessful response."
                 );
             })?;
             tracing::info!(
-                executor_id = new_handle.executor_id,
+                executor_id = handle.executor_id,
                 "Executor respawned successfully."
             );
-            *handle_guard = Some(new_handle);
         }
 
-        drop(handle_guard);
+        self.idle_executors.lock().await.push(handle);
         Ok(outcome)
     }
 
@@ -532,6 +564,8 @@ async fn forward_executor_logs<ReaderType: AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use spider_core::task::TdlContext;
     use spider_core::task::TimeoutPolicy;
     use spider_core::types::io::SerializedTaskOutputs;
@@ -776,6 +810,53 @@ mod tests {
         assert_eq!(raw_inputs, vec![10, 20, 30]);
         let ctx: TaskContext = rmp_serde::from_slice(&raw_ctx)?;
         assert!(ctx.serialized_task_graph_outputs().is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_ids_stay_unique_across_respawns() -> anyhow::Result<()> {
+        const NUM_EXECUTORS: usize = 3;
+
+        let (log_handle, _log_join) =
+            executor_log_collection::spawn(tokio::io::sink(), ShutdownHandle::new());
+        // `cat` echoes each request, which is not a valid response, so every execution replaces its
+        // executor.
+        let pool = ProcessPool::new(
+            ProcessPoolConfig {
+                num_executors: NonZeroUsize::new(NUM_EXECUTORS).expect("non-zero executor count"),
+                executor_binary_path: PathBuf::from("/bin/cat"),
+                package_dir: PathBuf::new(),
+                max_log_line_bytes: NonZeroUsize::MIN,
+                inherited_env: Vec::new(),
+            },
+            log_handle,
+        )?;
+        let executor_ids = async || -> HashSet<u64> {
+            let idle_executors = pool.idle_executors.lock().await;
+            idle_executors.iter().map(|e| e.executor_id).collect()
+        };
+
+        let initial_ids = executor_ids().await;
+        assert_eq!(initial_ids.len(), NUM_EXECUTORS);
+        let executions = (0..NUM_EXECUTORS).map(|_| {
+            let request = ExecuteRequest {
+                job_id: JobId::random(),
+                task_id: TaskId::Index(0),
+                resource_group_id: ResourceGroupId::random(),
+                ctx: make_execution_context(Vec::new()),
+            };
+            pool.execute(request, Duration::from_secs(5))
+        });
+        for outcome in futures_util::future::try_join_all(executions).await? {
+            assert!(
+                matches!(outcome, Outcome::InvalidResponse { .. }),
+                "got {outcome:?}"
+            );
+        }
+        let replacement_ids = executor_ids().await;
+        assert_eq!(replacement_ids.len(), NUM_EXECUTORS);
+        assert!(replacement_ids.is_disjoint(&initial_ids));
         Ok(())
     }
 

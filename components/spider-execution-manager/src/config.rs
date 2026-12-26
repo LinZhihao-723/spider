@@ -64,6 +64,7 @@ impl Config {
                 self.liveness.scheduler_heartbeat_interval_sec.get(),
             ),
             scheduler_poll_wait_ms: self.scheduler_poll_wait_ms,
+            num_executors: self.task_executor.num_executors,
             executor_binary_path: self.task_executor.bin_path.clone(),
             package_dir: self.task_executor.package_dir.clone(),
             max_log_line_bytes: self.task_executor.max_log_line_bytes,
@@ -100,6 +101,13 @@ pub struct TaskExecutorConfig {
     #[serde(default = "default_max_log_line_bytes")]
     pub max_log_line_bytes: NonZeroUsize,
 
+    /// The number of `spider-task-executor` processes the process pool keeps running, which is the
+    /// number of tasks the execution manager runs concurrently.
+    ///
+    /// Must be greater than zero.
+    #[serde(default = "default_num_executors")]
+    pub num_executors: NonZeroUsize,
+
     /// Names of environment variables forwarded from the execution manager's process into each
     /// spawned `spider-task-executor`. Their values are read from this process's environment at
     /// spawn time.
@@ -119,4 +127,53 @@ const DEFAULT_MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 /// Panics if [`DEFAULT_MAX_LOG_LINE_BYTES`] is zero.
 const fn default_max_log_line_bytes() -> NonZeroUsize {
     NonZeroUsize::new(DEFAULT_MAX_LOG_LINE_BYTES).expect("default max log line bytes is non-zero")
+}
+
+/// # Returns
+///
+/// The default value of [`TaskExecutorConfig::num_executors`].
+const fn default_num_executors() -> NonZeroUsize {
+    NonZeroUsize::MIN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses a [`TaskExecutorConfig`] with the required fields followed by `extra_fields`.
+    ///
+    /// # Returns
+    ///
+    /// The parsed configuration on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`yaml_serde::from_str`]'s errors.
+    fn parse_task_executor_config(
+        extra_fields: &str,
+    ) -> Result<TaskExecutorConfig, yaml_serde::Error> {
+        yaml_serde::from_str(&format!(
+            "bin_path: \"/bin/executor\"\npackage_dir: \"/packages\"\n{extra_fields}"
+        ))
+    }
+
+    #[test]
+    fn num_executors_defaults_to_one() -> anyhow::Result<()> {
+        assert_eq!(parse_task_executor_config("")?.num_executors.get(), 1);
+        assert_eq!(
+            parse_task_executor_config("num_executors: 4")?
+                .num_executors
+                .get(),
+            4
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_num_executors_is_rejected() {
+        let result = parse_task_executor_config("num_executors: 0");
+        assert!(result.is_err(), "got {result:?}");
+    }
 }

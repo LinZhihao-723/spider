@@ -17,5 +17,6 @@ anyhow = { workspace = true }
 spider-core = { workspace = true }
 spider-execution-manager = { workspace = true }
 spider-tdl = { workspace = true }
+spider-utils = { workspace = true }
 test-utils = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

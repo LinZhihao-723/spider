@@ -13,6 +13,8 @@
 //!   duration then echoes its `Vec<String>` payload back. Used by the overhead bench so the
 //!   non-sleep portion of the executor's reported FFI time isolates the in-executor input/output
 //!   serde cost, while the parent-side delta isolates IPC framing cost.
+//! * [`task_decl::signal_and_wait`] — blocks on files, so a test controls when tasks run and
+//!   overlap.
 //! * [`task_decl::assert_outputs_sum_zero`] — commit task: reads the job's task-graph outputs from
 //!   its [`TaskContext`](spider_tdl::TaskContext) and asserts the `i64` outputs sum to zero.
 //! * [`task_decl::assert_initialized`] — confirms the package's init hook ran on load.
@@ -27,6 +29,7 @@
 pub const INSTRUMENT_SLEEP_US: u64 = 50;
 
 mod task_decl {
+    use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::thread::sleep;
@@ -175,6 +178,30 @@ mod task_decl {
         Ok(items)
     }
 
+    /// Creates the file `signal`, then blocks until every file in `awaited` exists.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the executor process that ran the task on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`std::fs::write`]'s errors, as [`TdlError::ExecutionError`].
+    #[task(name = "signal_and_wait")]
+    pub fn signal_and_wait(
+        _ctx: TaskContext,
+        signal: String,
+        awaited: Vec<String>,
+    ) -> Result<u32, TdlError> {
+        std::fs::write(signal, []).map_err(|e| TdlError::ExecutionError(e.to_string()))?;
+        while !awaited.iter().all(|path| Path::new(path).exists()) {
+            sleep(Duration::from_millis(1));
+        }
+        Ok(std::process::id())
+    }
+
     /// Commit task that reads the job's task-graph outputs and asserts that the `i64` values they
     /// carry sum to zero.
     #[task(name = "assert_outputs_sum_zero")]
@@ -284,6 +311,7 @@ spider_tdl::register_tdl_package! {
         task_decl::create_children_then_fail,
         task_decl::create_children_then_panic,
         task_decl::sleep_and_echo,
+        task_decl::signal_and_wait,
         task_decl::assert_outputs_sum_zero,
         task_decl::assert_initialized,
     ],

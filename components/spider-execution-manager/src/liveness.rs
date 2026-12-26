@@ -26,7 +26,7 @@ pub enum LivenessCommand {
     /// Asks the actor to send an immediate heartbeat to storage instead of waiting for the next
     /// interval tick.
     ///
-    /// Sent by the main loop when it suspects its session view is stale (e.g. after storage replies
+    /// Sent by a main loop when it suspects its session view is stale (e.g. after storage replies
     /// with a stale-session error). Storage's heartbeat response is the authoritative source of
     /// truth for the current session id, so the actor always re-checks rather than blindly trusting
     /// the caller's observation.

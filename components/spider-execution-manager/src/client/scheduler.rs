@@ -38,8 +38,8 @@ pub trait SchedulerClient: Send + Sync {
     /// * `em_id` - The identity of the calling execution manager.
     /// * `resource_group_id` - The resource group ID the execution manager is pinned to, or `None`
     ///   if the execution manager is not dedicated to any resource group.
-    /// * `prev_assignment` - The last task assignment produced by the scheduler that is
-    ///   successfully consumed by the execution manager.
+    /// * `prev_assignment` - A task assignment produced by the scheduler that is successfully
+    ///   consumed by the execution manager but not yet acknowledged to the scheduler.
     /// * `wait_time_ms` - The maximum duration, in milliseconds, the scheduler may block this call
     ///   waiting for a task assignment before returning `NoTask`.
     ///

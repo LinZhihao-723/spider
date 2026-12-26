@@ -45,3 +45,4 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+yaml_serde = { workspace = true }

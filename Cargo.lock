@@ -484,6 +484,7 @@ dependencies = [
  "spider-core",
  "spider-execution-manager",
  "spider-tdl",
+ "spider-utils",
  "test-utils",
  "tokio",
 ]
@@ -2017,6 +2018,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2489,6 +2491,7 @@ name = "task-executor-tests"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "futures-util",
  "integration-test-tasks",
  "rmp-serde",
  "spider-core",
