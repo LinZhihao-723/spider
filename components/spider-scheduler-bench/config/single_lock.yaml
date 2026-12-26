@@ -1,0 +1,17 @@
+# The single-lock policy with its default values. The harness overrides the endpoints.
+host: "127.0.0.1"
+port: 0
+storage_endpoint: {host: "127.0.0.1", port: 0}
+connection_pool_size: 4
+runtime:
+  advertised_endpoint: {host: "127.0.0.1", port: 0}
+  em_registry:
+    dead_em_cutoff_sec: 30
+    liveness_tracking_interval_ms: 1000
+  scheduler:
+    policy: "single_lock_round_robin"
+    config:
+      ready_task_capacity: 1048576
+      storage_poll_timeout_ms: 1000
+      finalizing_job_expiration_timeout_sec: 300
+      inbound_transport: "auto"

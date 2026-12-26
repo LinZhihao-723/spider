@@ -486,7 +486,7 @@ async fn a_registration_during_a_parked_poll_hands_every_ready_task_to_the_new_s
 }
 
 #[tokio::test]
-async fn a_registration_ends_the_parked_poll_or_drops_the_unacknowledged_batch_of_the_old_scheduler()
+async fn a_registration_ends_the_parked_poll_or_drops_the_unacknowledged_batch()
 -> anyhow::Result<()> {
     let (service, sender) = create_service();
     let first_scheduler_id = register_scheduler(&service).await?;
@@ -512,8 +512,7 @@ async fn a_registration_ends_the_parked_poll_or_drops_the_unacknowledged_batch_o
 }
 
 #[tokio::test]
-async fn a_poll_without_room_still_receives_terminations_commits_and_cleanups() -> anyhow::Result<()>
-{
+async fn a_poll_without_room_still_receives_terminations_and_finalizations() -> anyhow::Result<()> {
     let (service, sender) = create_service();
     sender
         .send_task_ready(RESOURCE_GROUP_ID, JOB_ID, vec![0])

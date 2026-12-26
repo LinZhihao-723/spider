@@ -186,8 +186,8 @@ impl AdaptiveRoundRobin {
         }
     }
 
-    /// Applies the given events and refills the dispatch queue. Only yields between two entries of an
-    /// event, right after a refill.
+    /// Applies the given events and refills the dispatch queue. Only yields between two entries of
+    /// an event, right after a refill.
     ///
     /// # Errors
     ///
@@ -527,8 +527,8 @@ impl AdaptiveRoundRobin {
         }
     }
 
-    /// Restores the levels that were reset because nothing was buffered in the group, or in any group
-    /// if `was_dry` is set.
+    /// Restores the levels that were reset because nothing was buffered in the group, or in any
+    /// group if `was_dry` is set.
     fn restore_refill_levels(&mut self, group_index: usize, was_dry: bool) {
         self.queue.signal().set_has_work(true);
         let group = &self.groups[group_index];
@@ -640,8 +640,8 @@ impl AdaptiveRoundRobin {
                 .clamp(MIN_REFILL_INTERVAL, MAX_REFILL_INTERVAL);
     }
 
-    /// Compares how far the queue has been emptied since the last refill with the levels it was filled
-    /// to, except where that refill ran out of tasks.
+    /// Compares how far the queue has been emptied since the last refill with the levels it was
+    /// filled to, except where that refill ran out of tasks.
     fn observe_depth(&mut self) {
         let ablation = &self.config.ablation;
         if !ablation.adaptive_headroom || ablation.fixed_queue_capacity.is_some() {
@@ -747,8 +747,14 @@ impl AdaptiveRoundRobin {
 
     fn update_fleet_levels(&mut self, version: usize) {
         self.fleet = FleetLevels::new(version, &self.fleet_tracker, &self.config);
+        if self.fleet.shared_level.floor == 0 {
+            self.shared_headroom = Headroom::default();
+        }
         for group in &mut self.groups {
             group.level = self.fleet.pinned_level(group.rg_id);
+            if group.level.floor == 0 {
+                group.headroom = Headroom::default();
+            }
         }
     }
 
@@ -896,7 +902,8 @@ impl AdaptiveRoundRobin {
     }
 
     /// Queues buffered tasks of a group: first up to `lane_share` per job, then one per job in turn
-    /// until `min_tasks` are queued, for which pending jobs are promoted if the active ones run dry.
+    /// until `min_tasks` are queued, for which pending jobs are promoted if the active ones run
+    /// dry.
     fn publish(
         &mut self,
         group_index: usize,
@@ -1124,7 +1131,8 @@ impl AdaptiveRoundRobin {
 /// The number of small jobs of all groups that take turns, which bounds the duration of a refill.
 const MAX_SMALL_JOBS: usize = 16_384;
 
-/// The number of buffered tasks up to which a job is small, so that others may wait until it is done.
+/// The number of buffered tasks up to which a job is small, so that others may wait until it is
+/// done.
 const MAX_SMALL_JOB_SIZE: usize = 64;
 
 /// The smallest number of assignments a job with enough buffered tasks keeps queued.
@@ -1208,8 +1216,8 @@ struct PromotionLimits {
     /// The number of jobs with buffered tasks per group.
     capacity: usize,
 
-    /// The number of jobs that one refill promotes per group, and of dry lanes that a group may have
-    /// however many tasks they hold.
+    /// The number of jobs that one refill promotes per group, and of dry lanes that a group may
+    /// have however many tasks they hold.
     num_lanes: usize,
 
     /// The number of small jobs per group after which only a large one is promoted.

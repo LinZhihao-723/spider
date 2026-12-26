@@ -26,6 +26,11 @@ def cpu_micros_per_task(run):
     return metrics["scheduler_cpu_cores"] / metrics["tasks_per_sec"] * 1e6
 
 
+def tasks_per_real_second(run):
+    clock_rate = run.get("clock_rate")
+    return clock_rate and run["metrics"]["tasks_per_sec"] * clock_rate
+
+
 def group_share(run):
     counts = run["metrics"]["dispatched_per_group"]
     return max(counts) / sum(counts) if sum(counts) else None
@@ -70,16 +75,18 @@ def lowest(field, path):
 def total(field, path):
     def read(run):
         lines = stats_in(run, list(windows(get(path)(run))))
-        return sum(line.get(field, 0) for line in lines) if lines else None
+        return sum(line.get(field, 0) for line in lines) if get("process.stats")(run) else None
 
     return read
 
 
 THROUGHPUT_COLUMNS = {
     "tasks/s": get("metrics.tasks_per_sec"),
+    "tasks/real s": tasks_per_real_second,
     "EM idle": get("metrics.em_idle_fraction"),
     "NextTask p50 ms": get("metrics.next_task_ms.p50"),
     "p99 ms": get("metrics.next_task_ms.p99"),
+    "p99.9 ms": get("metrics.next_task_ms.p999"),
     "max ms": get("metrics.next_task_ms.max"),
     "sched CPU us/task": cpu_micros_per_task,
     "sched cores": get("metrics.scheduler_cpu_cores"),
@@ -225,6 +232,20 @@ TABLES = [
         },
     ),
     (
+        "W13 flood of single-task jobs",
+        "W13",
+        {
+            "tasks/s": get("metrics.tasks_per_sec"),
+            "NextTask p50 ms": get("metrics.next_task_ms.p50"),
+            "p99 ms": get("metrics.next_task_ms.p99"),
+            "p99.9 ms": get("metrics.next_task_ms.p999"),
+            "max ms": get("metrics.next_task_ms.max"),
+            "calm tasks/s": get("metrics.calm.tasks_per_sec"),
+            "calm p99.9 ms": get("metrics.calm.next_task_ms.p999"),
+            "calm max ms": get("metrics.calm.next_task_ms.max"),
+        },
+    ),
+    (
         "Injected storage round trip",
         "R",
         {
@@ -235,13 +256,15 @@ TABLES = [
     ),
     ("Queue margin over the floor", "W1", MARGIN_COLUMNS),
     ("Queue margin over the floor", "W6", MARGIN_COLUMNS),
+    ("Queue margin over the floor", "W9", MARGIN_COLUMNS),
+    ("Queue margin over the floor", "W13", MARGIN_COLUMNS),
 ]
 
 
 def number(value):
-    if value >= 1000:
+    if abs(value) >= 1000:
         return f"{value:,.0f}"
-    return f"{value:.3g}" if value < 100 else f"{value:.0f}"
+    return f"{value:.3g}" if abs(value) < 100 else f"{value:.0f}"
 
 
 def cell(values):
@@ -256,6 +279,8 @@ def main():
     runs = defaultdict(list)
     labels = []
     for path in map(Path, sys.argv[1:]):
+        if path.stem in ("discarded", "failed"):
+            continue
         labels.append(path.stem)
         for line in path.read_text().splitlines():
             run = json.loads(line)

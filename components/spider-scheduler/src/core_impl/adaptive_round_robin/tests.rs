@@ -1286,6 +1286,41 @@ async fn late_refills_make_the_queue_deeper() {
 }
 
 #[tokio::test]
+async fn departed_pinned_executors_leave_no_reserve() {
+    const NUM_EXECUTORS: usize = 64;
+
+    let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[(RG_A, NUM_EXECUTORS)]);
+    core.apply(ready(RG_A, JOB_A, 0..10_000));
+    while core.poll(Some(RG_A)).await.is_some() {}
+    core.run_pass();
+    assert!(level(NUM_EXECUTORS).target < core.num_reserved_in(RG_A));
+
+    set_fleet(&core.fleet, NUM_EXECUTORS, &[(RG_A, 0)]);
+    core.run_pass();
+    assert_eq!(core.num_reserved_in(RG_A), 0);
+}
+
+#[tokio::test]
+async fn departed_general_executors_leave_no_deeper_shared_part() {
+    const NUM_EXECUTORS: usize = 64;
+
+    let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[(RG_A, NUM_EXECUTORS)]);
+    core.apply(ready(RG_A, JOB_A, 0..10_000));
+    while core.poll(Some(RG_A)).await.is_some() {}
+    core.run_pass();
+    assert!(level(NUM_EXECUTORS).target < core.queue.num_shared());
+
+    set_fleet(&core.fleet, 0, &[]);
+    core.run_pass();
+    while core.poll(Some(RG_A)).await.is_some() {}
+    core.run_pass();
+
+    let mut new_core = ManualCore::with_fleet(0, &[(RG_A, NUM_EXECUTORS)]);
+    new_core.apply(ready(RG_A, JOB_A, 0..10_000));
+    assert_eq!(core.queue.num_shared(), new_core.queue.num_shared());
+}
+
+#[tokio::test]
 async fn ticking_core_serves_parked_requests() -> anyhow::Result<()> {
     let core = ManualCore::new(AdaptiveRoundRobinConfig {
         ablation: AblationConfig {
