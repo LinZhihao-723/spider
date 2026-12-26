@@ -25,6 +25,7 @@ use spider_utils::shutdown::ShutdownHandle;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+use tokio_util::task::TaskTracker;
 
 use crate::client::LivenessClient;
 use crate::client::LivenessResponseError;
@@ -112,6 +113,7 @@ pub struct Runtime<
     liveness_join: JoinHandle<()>,
     scheduler_heartbeat_join: JoinHandle<()>,
     log_join: JoinHandle<()>,
+    report_tracker: TaskTracker,
     shutdown_handle: ShutdownHandle,
     _shutdown_guard: ShutdownGuard,
 }
@@ -218,6 +220,7 @@ impl<
             }
         });
 
+        let report_tracker = TaskTracker::new();
         let runtime = Self {
             em_id,
             scheduler_client: scheduler_client.clone(),
@@ -231,11 +234,13 @@ impl<
                 liveness_handle,
                 scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
                 prev_assignments: Mutex::new(VecDeque::new()),
+                report_tracker: report_tracker.clone(),
                 shutdown_handle: shutdown_handle.clone(),
             }),
             liveness_join,
             scheduler_heartbeat_join,
             log_join,
+            report_tracker,
             shutdown_handle: shutdown_handle.clone(),
             _shutdown_guard: shutdown_handle.drop_guard(),
         };
@@ -320,10 +325,26 @@ impl<
             }
         };
 
+        self.report_tracker.close();
+        let join_reports = async {
+            const REPORT_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+            if timeout(REPORT_JOIN_TIMEOUT, self.report_tracker.wait())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    num_reports = self.report_tracker.len(),
+                    "Task outcome reports timed out. Dropping the reports."
+                );
+            }
+        };
+
         tokio::join!(
             join_liveness_actor,
             join_scheduler_heartbeat,
             join_log_actor,
+            join_reports,
             self.scheduler_client
                 .shutdown(self.em_id, prev_assignments.into())
         );
@@ -385,6 +406,7 @@ struct TaskRunner<
     liveness_handle: LivenessHandle,
     scheduler_poll_wait_ms: u64,
     prev_assignments: Mutex<VecDeque<TaskAssignmentRecord>>,
+    report_tracker: TaskTracker,
     shutdown_handle: ShutdownHandle,
 }
 
@@ -490,7 +512,7 @@ impl<
 
             // Fire-and-forget the outcome report so the main loop can dispatch the next task
             // without waiting on storage. Errors are logged inside `report_outcome`.
-            tokio::spawn(report_outcome(
+            self.report_tracker.spawn(report_outcome(
                 self.storage_client.clone(),
                 ReportTarget {
                     em: self.em_id,
@@ -784,9 +806,9 @@ impl Report {
     }
 }
 
-/// Reports a single task outcome to storage. Designed to run as a detached background task spawned
-/// by [`TaskRunner::main_loop`] so reporting overlaps with the next round of task dispatching;
-/// errors are logged rather than propagated.
+/// Reports a single task outcome to storage. Designed to run as a background task spawned by
+/// [`TaskRunner::main_loop`] so reporting overlaps with the next round of task dispatching; errors
+/// are logged rather than propagated.
 ///
 /// # Type Parameters
 ///

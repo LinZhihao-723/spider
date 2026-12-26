@@ -1464,6 +1464,7 @@ async fn graceful_shutdown_finishes_and_reports_every_running_task() -> anyhow::
         .run_blocked_tasks(SESSION_ID, &signals, &NAMES, "release")
         .await;
     let num_polls = runtime.scheduler.call_count();
+    runtime.storage.set_success_report_delay(TIGHT_WAIT);
 
     runtime.shutdown_handle.shut_down_gracefully();
     runtime.push_task(SESSION_ID, 4, execution_context("always_fail", vec![]));

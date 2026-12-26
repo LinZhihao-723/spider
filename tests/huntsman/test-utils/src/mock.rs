@@ -262,6 +262,7 @@ impl MockStorage {
                 notify: Notify::new(),
                 block_register: AtomicBool::new(false),
                 register_barrier: Mutex::new(None),
+                success_report_delay: Mutex::new(Duration::ZERO),
             }),
         }
     }
@@ -282,6 +283,11 @@ impl MockStorage {
     /// in flight, so that their callers see the responses at the same time.
     pub fn synchronize_registers(&self, num_calls: usize) {
         *lock(&self.inner.register_barrier) = Some(Arc::new(Barrier::new(num_calls)));
+    }
+
+    /// Makes every subsequent `report_task_success` call take `delay` to reach the storage.
+    pub fn set_success_report_delay(&self, delay: Duration) {
+        *lock(&self.inner.success_report_delay) = delay;
     }
 
     /// Queues `response` for the next `report_task_success` call.
@@ -384,6 +390,8 @@ impl StorageClient for MockStorage {
         session_id: SessionId,
         outcome: TaskSuccessOutcome,
     ) -> Result<(), StorageResponseError> {
+        let delay = *lock(&self.inner.success_report_delay);
+        tokio::time::sleep(delay).await;
         let (serialized_outputs, children) = match outcome {
             TaskSuccessOutcome::Regular {
                 serialized_outputs,
@@ -641,6 +649,7 @@ struct StorageInner {
     /// returning. Lets a test cancel the runtime while a registration is in flight.
     block_register: AtomicBool,
     register_barrier: Mutex<Option<Arc<Barrier>>>,
+    success_report_delay: Mutex<Duration>,
 }
 
 /// Shared state behind [`MockLiveness`].
