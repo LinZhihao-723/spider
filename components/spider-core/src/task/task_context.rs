@@ -9,7 +9,8 @@ use crate::types::id::ResourceGroupId;
 use crate::types::id::TaskId;
 use crate::types::id::TaskInstanceId;
 
-/// Metadata for one task execution, including any serialized task-graph outputs.
+/// Metadata for one task execution. For a commit task, it includes the job's serialized task-graph
+/// outputs and the final values of the aggregators that the job defines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedTaskContext")]
 pub struct TaskContext {
@@ -17,11 +18,20 @@ pub struct TaskContext {
     task_id: TaskId,
     task_instance_id: TaskInstanceId,
     resource_group_id: ResourceGroupId,
+
+    /// The raw [`SerializedTaskOutputs`] for a commit task: the task-graph outputs, together with
+    /// the final values of the aggregators that the job defines.
+    ///
+    /// [`SerializedTaskOutputs`]: crate::types::io::SerializedTaskOutputs
     serialized_task_graph_outputs: Option<Vec<u8>>,
 }
 
 impl TaskContext {
-    /// Creates task metadata with serialized task-graph outputs for commit tasks.
+    /// Creates task metadata. For a commit task, `serialized_task_graph_outputs` is a raw
+    /// [`SerializedTaskOutputs`]: the task-graph outputs, together with the final values of the
+    /// aggregators that the job defines.
+    ///
+    /// [`SerializedTaskOutputs`]: crate::types::io::SerializedTaskOutputs
     ///
     /// # Returns
     ///

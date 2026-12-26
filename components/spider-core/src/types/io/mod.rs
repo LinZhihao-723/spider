@@ -1,5 +1,7 @@
 mod task_graph_input;
 
+use std::borrow::Cow;
+
 use serde::Deserialize;
 use serde::Serialize;
 use spider_utils::wire::StreamDeserializer;
@@ -16,6 +18,8 @@ pub use task_graph_input::TaskGraphInputError;
 use crate::compression::decode_zstd_bytes;
 use crate::compression::encode_zstd_bytes;
 use crate::compression::{self};
+use crate::task::AggregatorId;
+use crate::task::AggregatorValue;
 use crate::task::TdlContext;
 use crate::task::TimeoutPolicy;
 use crate::types::id::TaskInstanceId;
@@ -47,6 +51,10 @@ pub enum TaskOutputsError {
     /// The leading serialize-option byte of a raw buffer did not map to a known option.
     #[error("unknown task outputs serialize option: {0}")]
     UnknownOption(u8),
+
+    /// The bytes behind the task outputs were not a valid encoding of aggregator values.
+    #[error("invalid aggregator values: {0}")]
+    InvalidAggregatorValues(#[from] rmp_serde::decode::Error),
 }
 
 /// Selects how a [`Vec<TaskOutput>`] is encoded into a [`SerializedTaskOutputs`] payload.
@@ -65,6 +73,9 @@ pub enum TaskOutputsSerializeOption {
 }
 
 /// A serialized bundle of task outputs together with the encoding used to produce it.
+///
+/// The bundle for a job's commit task also carries the final values of the aggregators that the job
+/// defines (see [`Self::serialize_with_aggregator_values`]).
 ///
 /// Compression, if required, is performed in a single shot over the whole wire buffer; streaming
 /// compression is not yet supported.
@@ -85,23 +96,12 @@ impl SerializedTaskOutputs {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`WireFrameBuilder::append_payload`]'s errors.
-    /// * [`encode_zstd_bytes`]'s errors.
+    /// * [`Self::serialize_parts`]'s errors.
     pub fn serialize(
         task_outputs: &[TaskOutput],
         option: TaskOutputsSerializeOption,
     ) -> Result<Self, TaskOutputsError> {
-        let mut builder = WireFrameBuilder::new();
-        for output in task_outputs {
-            builder.append_payload(output)?;
-        }
-        let wire_bytes = builder.release();
-
-        let payload = match option {
-            TaskOutputsSerializeOption::Wire => wire_bytes,
-            TaskOutputsSerializeOption::ZstdWire => encode_zstd_bytes(&wire_bytes)?,
-        };
-        Ok(Self { option, payload })
+        Self::serialize_parts(task_outputs, &[], option)
     }
 
     /// Serializes `task_outputs` with a hardcoded size hint heuristic to determine whether to apply
@@ -119,16 +119,48 @@ impl SerializedTaskOutputs {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::serialize`]'s errors.
+    /// * [`Self::serialize_with_aggregator_values`]'s errors.
     pub fn serialize_with_size_hint(task_outputs: &[TaskOutput]) -> Result<Self, TaskOutputsError> {
+        Self::serialize_with_aggregator_values(task_outputs, &[])
+    }
+
+    /// Serializes `task_outputs` like [`Self::serialize_with_size_hint`], together with
+    /// `aggregator_values`, which count toward the size hint.
+    ///
+    /// Without aggregator values, the result is the same as that of
+    /// [`Self::serialize_with_size_hint`]. Deserializing the task outputs ignores the aggregator
+    /// values. Use [`Self::deserialize_aggregator_values_from_raw`] to read them.
+    ///
+    /// # Returns
+    ///
+    /// The serialized task outputs with the aggregator values on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::serialize_parts`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the aggregator values fail to serialize, which writing to memory rules out.
+    pub fn serialize_with_aggregator_values(
+        task_outputs: &[TaskOutput],
+        aggregator_values: &[(AggregatorId, AggregatorValue)],
+    ) -> Result<Self, TaskOutputsError> {
         const COMPRESSION_THRESHOLD: usize = 1_024;
-        let total_size = task_outputs.iter().map(std::vec::Vec::len).sum::<usize>();
+        let trailer = if aggregator_values.is_empty() {
+            Vec::new()
+        } else {
+            rmp_serde::to_vec(aggregator_values).expect("aggregator values should serialize")
+        };
+        let total_size = task_outputs.iter().map(std::vec::Vec::len).sum::<usize>() + trailer.len();
         let option = if total_size > COMPRESSION_THRESHOLD {
             TaskOutputsSerializeOption::ZstdWire
         } else {
             TaskOutputsSerializeOption::Wire
         };
-        Self::serialize(task_outputs, option)
+        Self::serialize_parts(task_outputs, &trailer, option)
     }
 
     /// Packs the bundle into a raw byte buffer for storage.
@@ -212,6 +244,69 @@ impl SerializedTaskOutputs {
         Ok(outputs)
     }
 
+    /// Unpacks a raw byte buffer produced by [`Self::to_raw`] and deserializes the aggregator
+    /// values that the task outputs were serialized with.
+    ///
+    /// # Returns
+    ///
+    /// The aggregator values on success. They are empty if the task outputs were serialized without
+    /// any.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::split_raw`]'s errors.
+    /// * [`decode_zstd_bytes`]'s errors.
+    /// * [`WireFrameBuilder::unframe_payload_slices`]'s errors.
+    /// * [`rmp_serde::from_slice`]'s errors.
+    pub fn deserialize_aggregator_values_from_raw(
+        raw_bytes: &[u8],
+    ) -> Result<Vec<(AggregatorId, AggregatorValue)>, TaskOutputsError> {
+        let (option, payload_bytes) = Self::split_raw(raw_bytes)?;
+        let wire_bytes = match option {
+            TaskOutputsSerializeOption::Wire => Cow::Borrowed(payload_bytes),
+            TaskOutputsSerializeOption::ZstdWire => Cow::Owned(decode_zstd_bytes(payload_bytes)?),
+        };
+        let (_, trailer) = WireFrameBuilder::unframe_payload_slices(&wire_bytes)?;
+        if trailer.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(rmp_serde::from_slice(trailer)?)
+    }
+
+    /// Serializes `task_outputs` and `trailer`, the bytes to store behind them, into the encoding
+    /// selected by `option`.
+    ///
+    /// # Returns
+    ///
+    /// The serialized task outputs with the trailer on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`WireFrameBuilder::append_payload`]'s errors.
+    /// * [`encode_zstd_bytes`]'s errors.
+    fn serialize_parts(
+        task_outputs: &[TaskOutput],
+        trailer: &[u8],
+        option: TaskOutputsSerializeOption,
+    ) -> Result<Self, TaskOutputsError> {
+        let mut builder = WireFrameBuilder::new();
+        for output in task_outputs {
+            builder.append_payload(output)?;
+        }
+        let mut wire_bytes = builder.release();
+        wire_bytes.extend_from_slice(trailer);
+
+        let payload = match option {
+            TaskOutputsSerializeOption::Wire => wire_bytes,
+            TaskOutputsSerializeOption::ZstdWire => encode_zstd_bytes(&wire_bytes)?,
+        };
+        Ok(Self { option, payload })
+    }
+
     /// Splits a raw byte buffer produced by [`Self::to_raw`] into its serialize option and a
     /// borrowed slice of the payload bytes that follow it.
     ///
@@ -283,6 +378,24 @@ impl TaskInputsSerializer {
     pub fn append(&mut self, input: TaskInput) -> Result<(), WireError> {
         let TaskInput::ValuePayload(bytes) = input;
         self.builder.append_payload(&bytes)
+    }
+
+    /// Serializes `value` into msgpack and appends it as a task input.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ValueType` - The type of the value to serialize, which may be unsized.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`WireFrameBuilder::append_serialize`]'s errors.
+    pub fn append_serialize<ValueType: Serialize + ?Sized>(
+        &mut self,
+        value: &ValueType,
+    ) -> Result<(), WireError> {
+        self.builder.append_serialize(value)
     }
 
     /// Finalizes the count header and returns the completed wire-format buffer.
@@ -443,6 +556,13 @@ pub struct ExecutionContext {
     pub task_instance_id: TaskInstanceId,
     pub tdl_context: TdlContext,
     pub timeout_policy: TimeoutPolicy,
+
+    /// What the task instance reads:
+    ///
+    /// * For a task of the task graph, its inputs, as serialized by [`TaskInputsSerializer`].
+    /// * For a commit task, the job's outputs and the final values of the aggregators that the job
+    ///   defines, as a raw [`SerializedTaskOutputs`].
+    /// * For a cleanup task, nothing.
     pub serialized_task_io: Vec<u8>,
 }
 
@@ -870,6 +990,64 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn aggregator_values_are_read_back_without_changing_the_outputs() -> anyhow::Result<()> {
+        let aggregator_values = [
+            (AggregatorId::new(2), AggregatorValue::Null),
+            (AggregatorId::new(3), AggregatorValue::Int64(-7)),
+            (AggregatorId::new(4), AggregatorValue::Float64(0.5)),
+            (AggregatorId::new(5), AggregatorValue::Overflow),
+        ];
+
+        // The second dataset is large enough to be compressed.
+        for outputs in [vec![encode(&99i64)], vec![vec![7u8; 4096], Vec::new()]] {
+            for aggregator_values in [aggregator_values.as_slice(), &[]] {
+                let raw = SerializedTaskOutputs::serialize_with_aggregator_values(
+                    &outputs,
+                    aggregator_values,
+                )?
+                .to_raw();
+                assert_eq!(
+                    SerializedTaskOutputs::deserialize_aggregator_values_from_raw(&raw)?,
+                    aggregator_values
+                );
+                assert_eq!(SerializedTaskOutputs::deserialize_from_raw(&raw)?, outputs);
+                assert_eq!(
+                    SerializedTaskOutputs::from_raw(&raw)?.deserialize()?,
+                    outputs
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregator_values_count_toward_the_compression_threshold() -> anyhow::Result<()> {
+        let aggregator_values: Vec<_> = (0..1024)
+            .map(|raw_id| (AggregatorId::new(raw_id), AggregatorValue::Null))
+            .collect();
+        let serialized =
+            SerializedTaskOutputs::serialize_with_aggregator_values(&[], &aggregator_values)?;
+        assert_eq!(serialized.option, TaskOutputsSerializeOption::ZstdWire);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_aggregator_values_are_rejected() -> anyhow::Result<()> {
+        // 0xC1 is a reserved/invalid msgpack byte.
+        const INVALID_MSGPACK: u8 = 0xc1;
+
+        let mut raw =
+            SerializedTaskOutputs::serialize(&[], TaskOutputsSerializeOption::Wire)?.to_raw();
+        raw.push(INVALID_MSGPACK);
+        let result = SerializedTaskOutputs::deserialize_aggregator_values_from_raw(&raw);
+        assert!(
+            matches!(result, Err(TaskOutputsError::InvalidAggregatorValues(_))),
+            "unexpected result {result:?}"
+        );
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 use spider_core::compression::decode_bounded_zstd_bytes;
 use spider_core::compression::{self};
 pub use spider_core::job::submission::CompressedJobSubmission;
+use spider_core::task::AggregatorId;
 use spider_core::task::TaskGraph;
 use spider_core::task::{self};
 use spider_core::types::io::TaskGraphInput;
@@ -29,6 +30,19 @@ pub enum JobSubmissionError {
     /// The number of positional job inputs does not match the number of graph inputs.
     #[error("task graph input size mismatch: expected {expected}, got {actual}")]
     TaskGraphInputSizeMismatch { expected: usize, actual: usize },
+
+    /// An aggregator refers to an aggregator that the parent job doesn't have, or that differs from
+    /// it.
+    #[error(
+        "aggregator {} refers to the parent job's aggregator {}, which doesn't exist or has \
+         another operation or value type",
+        aggregator.get(),
+        inherited_from.get()
+    )]
+    InvalidInheritedAggregator {
+        aggregator: AggregatorId,
+        inherited_from: AggregatorId,
+    },
 }
 
 /// A validated wrapper around a task graph, its corresponding job inputs, and the compressed

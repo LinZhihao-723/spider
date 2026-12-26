@@ -563,6 +563,7 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+    use crate::cache::aggregator::JobAggregators;
     use crate::db::DbError;
     use crate::job_submission::create_validated_submission;
 
@@ -826,7 +827,7 @@ mod tests {
         registered_at: SystemTime,
     ) -> JobId {
         let _ = tcb
-            .register_task_instance(task_instance_id)
+            .register_task_instance(task_instance_id, &JobAggregators::default())
             .await
             .expect("TCB registration should succeed");
         let metadata = make_task_instance_metadata(
@@ -863,7 +864,7 @@ mod tests {
         let tcb = build_single_task_tcb().await;
         let task_instance_id = 1;
         let _ = tcb
-            .register_task_instance(task_instance_id)
+            .register_task_instance(task_instance_id, &JobAggregators::default())
             .await
             .expect("TCB registration should succeed");
         let metadata = make_task_instance_metadata(
@@ -994,7 +995,7 @@ mod tests {
         let tcb = build_single_task_tcb().await;
         let task_instance_id = 1;
         let _ = tcb
-            .register_task_instance(task_instance_id)
+            .register_task_instance(task_instance_id, &JobAggregators::default())
             .await
             .expect("TCB registration should succeed");
         let metadata = make_task_instance_metadata(
@@ -1037,7 +1038,8 @@ mod tests {
             },
         )?;
         let tcb = build_single_task_tcb().await;
-        tcb.register_task_instance(1).await?;
+        tcb.register_task_instance(1, &JobAggregators::default())
+            .await?;
         let metadata = make_task_instance_metadata(
             TaskId::Index(0),
             1,

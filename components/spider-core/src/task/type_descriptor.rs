@@ -2,6 +2,7 @@ use non_empty_string::NonEmptyString;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::task::AggregatorId;
 use crate::task::Error;
 
 /// Type descriptor for all supported integer types.
@@ -135,6 +136,33 @@ impl ValueTypeDescriptor {
 pub enum DataTypeDescriptor {
     Value(ValueTypeDescriptor),
     SharedValue(ValueTypeDescriptor),
+
+    /// A connection to an aggregator of the task graph. An output is applied to the aggregator, and
+    /// an input is the aggregator's value when the task instance is created.
+    ///
+    /// The position is nullable, with NULL for an aggregator without a value. In a task function,
+    /// it is an `Option<int64>` or an `Option<double>`, and `Option<double>` for an input from an
+    /// [`Ave`](crate::task::AggregatorOperation::Ave) aggregator. An output to an
+    /// [`NthLargest`](crate::task::AggregatorOperation::NthLargest) or an
+    /// [`NthSmallest`](crate::task::AggregatorOperation::NthSmallest) aggregator is a list of at
+    /// most [`MAX_RANGES_PER_CONTRIBUTION`](crate::job::submission::MAX_RANGES_PER_CONTRIBUTION)
+    /// ranges instead, an `Option<List<RankedRange<int64>>>` or an
+    /// `Option<List<RankedRange<double>>>`. An empty list has the same effect as NULL.
+    ///
+    /// A task's outputs are applied in ascending order of the IDs, and its inputs are read in
+    /// descending order. So if the value read from one aggregator includes the output of another
+    /// task, then the values read from all aggregators with lower IDs include that task's outputs
+    /// too. Nothing else is guaranteed across aggregators.
+    ///
+    /// # NOTE
+    ///
+    /// * An input that is declared as a plain `int64` or `double` fails to decode when it is NULL.
+    /// * An input from a [`Sum`](crate::task::AggregatorOperation::Sum) aggregator of integers is
+    ///   clamped to the range of `int64`. A task that uses the number itself must treat both bounds
+    ///   as an overflow.
+    /// * An input from an [`Ave`](crate::task::AggregatorOperation::Ave) aggregator of integers is
+    ///   NaN once 2^32 - 1 or more integers have been applied.
+    Aggregator(AggregatorId),
 }
 
 impl DataTypeDescriptor {

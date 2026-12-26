@@ -49,7 +49,8 @@ async fn outputs_over_the_packet_size_fail_the_job() -> anyhow::Result<()> {
     env.assert_job_state(job_id, JobState::Failed).await;
     let error = env.service.get_job_error(job_id).await?;
     assert!(
-        error.starts_with("job outputs of") && error.contains("serialized bytes exceed the limit"),
+        error.starts_with("job outputs and aggregator state of")
+            && error.contains("serialized bytes exceed the limit"),
         "unexpected error `{error}`"
     );
     assert!(!env.has_outputs(job_id).await);

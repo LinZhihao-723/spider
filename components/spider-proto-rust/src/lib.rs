@@ -1,5 +1,6 @@
 //! Rust gRPC protocol definitions generated from Spider protobuf files.
 
+pub mod aggregator;
 pub mod assignment;
 pub mod error;
 pub mod id;

@@ -1,3 +1,4 @@
+pub mod aggregator;
 pub mod cache;
 mod config;
 pub mod db;

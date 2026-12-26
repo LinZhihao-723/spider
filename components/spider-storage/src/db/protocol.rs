@@ -13,6 +13,8 @@ use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
 
+use crate::aggregator::InheritedAggregatorState;
+use crate::aggregator::JobAggregatorState;
 use crate::db::error::DbError;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
@@ -41,7 +43,7 @@ pub struct RecoverableJobContext {
 impl RecoverableJobContext {
     /// Factory function.
     ///
-    /// Takes the data that the job's state needs from `submission` and `outputs`.
+    /// Takes the data that the job's state needs from `submission` and `stored_results`.
     ///
     /// # Returns
     ///
@@ -54,25 +56,36 @@ impl RecoverableJobContext {
     ///
     /// * [`DbError::CorruptedDbState`] if:
     ///   * `state` is not recoverable.
-    ///   * The job has no outputs while it blocks on its children or is commit-ready.
+    ///   * The job has no outputs, or no aggregator state that matches its task graph, while it
+    ///     blocks on its children or is commit-ready.
     ///   * The job is commit-ready without a commit task, or cleanup-ready without a cleanup task.
     pub fn create(
         id: JobId,
         resource_group_id: ResourceGroupId,
         state: JobState,
         submission: ValidatedJobSubmission,
-        outputs: Option<Vec<TaskOutput>>,
+        stored_results: StoredJobResults,
         lineage: Option<JobLineage>,
         depth: u32,
     ) -> Result<Self, DbError> {
+        let StoredJobResults {
+            outputs,
+            aggregator_state,
+        } = stored_results;
         let corrupted = |what: &str| DbError::CorruptedDbState(format!("job `{id}` {what}"));
         let task_graph = submission.task_graph();
+        let matching_aggregator_state = || {
+            Some(aggregator_state.unwrap_or_default())
+                .filter(|aggregator_state| aggregator_state.matches(task_graph.get_aggregators()))
+                .ok_or_else(|| corrupted("has no aggregator state that matches its task graph"))
+        };
         let state = match state {
             JobState::Ready => RecoverableJobState::Ready,
             JobState::Running => RecoverableJobState::Running,
             JobState::BlockingOnChildren => RecoverableJobState::BlockingOnChildren {
                 outputs: outputs
                     .ok_or_else(|| corrupted("blocks on its children without outputs"))?,
+                aggregator_state: matching_aggregator_state()?,
             },
             JobState::CommitReady => RecoverableJobState::CommitReady {
                 commit_task: task_graph
@@ -80,6 +93,7 @@ impl RecoverableJobContext {
                     .cloned()
                     .ok_or_else(|| corrupted("is commit-ready without a commit task"))?,
                 outputs: outputs.ok_or_else(|| corrupted("is commit-ready without outputs"))?,
+                aggregator_state: matching_aggregator_state()?,
             },
             JobState::CleanupReady => RecoverableJobState::CleanupReady {
                 cleanup_task: task_graph
@@ -165,17 +179,26 @@ pub struct RecoverableJobParts {
     pub depth: u32,
 }
 
+/// The results that the row of a recoverable job stores.
+#[derive(Debug, Default)]
+pub struct StoredJobResults {
+    pub outputs: Option<Vec<TaskOutput>>,
+    pub aggregator_state: Option<JobAggregatorState>,
+}
+
 /// The state of a recoverable job, with the data that the state needs.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum RecoverableJobState {
     Ready,
     Running,
     BlockingOnChildren {
         outputs: Vec<TaskOutput>,
+        aggregator_state: JobAggregatorState,
     },
     CommitReady {
         commit_task: TerminationTaskDescriptor,
         outputs: Vec<TaskOutput>,
+        aggregator_state: JobAggregatorState,
     },
     CleanupReady {
         cleanup_task: TerminationTaskDescriptor,
@@ -213,7 +236,7 @@ pub struct ChildStateCount {
 }
 
 /// One guarded job state update of a tree transition.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JobStateUpdate {
     pub job_id: JobId,
 
@@ -227,6 +250,9 @@ pub struct JobStateUpdate {
 
     /// The error message to persist, if any.
     pub error_message: Option<String>,
+
+    /// The aggregator state to persist, if any.
+    pub aggregator_state: Option<JobAggregatorState>,
 }
 
 impl JobStateUpdate {
@@ -234,7 +260,8 @@ impl JobStateUpdate {
     ///
     /// # Returns
     ///
-    /// An update of `job_id` from `from` to `to` that writes no outputs and no error message.
+    /// An update of `job_id` from `from` to `to` that writes no outputs, no error message and no
+    /// aggregator state.
     #[must_use]
     pub const fn new(job_id: JobId, from: JobState, to: JobState) -> Self {
         Self {
@@ -243,6 +270,7 @@ impl JobStateUpdate {
             to,
             outputs: None,
             error_message: None,
+            aggregator_state: None,
         }
     }
 }
@@ -304,7 +332,7 @@ impl std::fmt::Debug for ChildJobInsertion<'_> {
 ///
 /// * `'buffer_lifetime` - The lifetime of the compressed job submissions that its child insertions
 ///   borrow.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TreeTransition<'buffer_lifetime> {
     /// At most one update per job.
     pub updates: Vec<JobStateUpdate>,
@@ -424,6 +452,49 @@ pub trait ExternalJobOrchestration {
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn get_outputs(&self, job_id: JobId) -> Result<Vec<TaskOutput>, DbError>;
 
+    /// Gets the stored aggregator state of a job.
+    ///
+    /// # Parameters
+    ///
+    /// * `job_id` - The ID of the job.
+    ///
+    /// # Returns
+    ///
+    /// The aggregator state of the job on success, or [`None`] if the job stored none, as a job
+    /// without aggregators does. The job's task graph isn't checked, so a job with aggregators
+    /// whose stored state is missing gives [`None`] too.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::JobNotFound`] if the `job_id` does not exist.
+    /// * [`DbError::UnexpectedJobState`] if the job is not in [`JobState::Succeeded`] state.
+    /// * [`DbError::ValueDeserializationFailure`] if the aggregator state deserialization fails.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn get_aggregator_state(
+        &self,
+        job_id: JobId,
+    ) -> Result<Option<JobAggregatorState>, DbError>;
+
+    /// Gets the direct children of a job.
+    ///
+    /// # Parameters
+    ///
+    /// * `job_id` - The ID of the job.
+    ///
+    /// # Returns
+    ///
+    /// The IDs of the job's children, in ascending order, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::JobNotFound`] if the `job_id` does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn get_child_ids(&self, job_id: JobId) -> Result<Vec<JobId>, DbError>;
+
     /// Gets the error message of a job.
     ///
     /// # Parameters
@@ -468,8 +539,8 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     /// ## Returned directly
     ///
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
-    /// * [`DbError::OutputsTooLarge`] if an update's serialized outputs and error message together
-    ///   are too large for one statement. Nothing is sent to the database then.
+    /// * [`DbError::OutputsTooLarge`] if an update's serialized outputs, aggregator state and error
+    ///   message together are too large for one statement. Nothing is sent to the database then.
     /// * [`DbError::ErrorMessageTooLarge`] if an update's error message alone is too large for one
     ///   statement. Nothing is sent to the database then.
     /// * [`DbError::ChildTooLarge`] if a child insertion's payload is too large for one statement.
@@ -493,7 +564,8 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     /// the compressed serialized size of one child job.
     fn max_statement_payload(&self) -> u64;
 
-    /// Deletes all expired terminated jobs.
+    /// Deletes all expired terminated jobs, except those whose tree's root exists and isn't
+    /// terminated: recovering the tree needs their rows.
     ///
     /// # Parameters
     ///
@@ -533,7 +605,10 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     ///   * It has only one of a parent and a root.
     ///   * It has no outputs while it blocks on its children or is commit-ready.
     ///   * It is commit-ready without a commit task, or cleanup-ready without a cleanup task.
-    /// * [`DbError::ValueDeserializationFailure`] if persisted outputs are invalid.
+    ///   * It has aggregators, but no aggregator state that matches them, while it blocks on its
+    ///     children or is commit-ready.
+    /// * [`DbError::ValueDeserializationFailure`] if persisted outputs or aggregator states are
+    ///   invalid.
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn get_recoverable_jobs(&self) -> Result<Vec<RecoverableJobContext>, DbError>;
 
@@ -564,6 +639,34 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
         &self,
         parent_ids: &[JobId],
     ) -> Result<HashMap<JobId, Vec<ChildStateCount>>, DbError>;
+
+    /// Gets what the succeeded descendants of the jobs `ancestor_ids` contributed to the
+    /// aggregators that they inherit. A descendant counts if every job between it and its ancestor
+    /// has succeeded too.
+    ///
+    /// This method doesn't guarantee atomicity. It's meant for recovery at startup, before serving
+    /// starts and while the fence keeps a previous instance from writing, so no job changes while
+    /// it runs.
+    ///
+    /// # Parameters
+    ///
+    /// * `ancestor_ids` - The IDs of the jobs whose succeeded descendants to visit. None of them
+    ///   may have succeeded.
+    ///
+    /// # Returns
+    ///
+    /// The contributions of each visited descendant on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ValueDeserializationFailure`] if a persisted aggregator state is invalid.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn get_succeeded_descendant_contributions(
+        &self,
+        ancestor_ids: &[JobId],
+    ) -> Result<Vec<InheritedAggregatorState>, DbError>;
 }
 
 /// Defines the storage interface for resource group management in the database.
@@ -817,6 +920,9 @@ pub trait SessionManagement {
 #[cfg(test)]
 mod tests {
     use spider_core::job::JobState;
+    use spider_core::task::AggregatorDescriptor;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorValueType;
     use spider_core::task::TdlContext;
     use spider_core::task::TerminationTaskDescriptor;
     use spider_core::types::id::JobId;
@@ -825,10 +931,14 @@ mod tests {
 
     use super::RecoverableJobContext;
     use super::RecoverableJobState;
+    use super::StoredJobResults;
+    use crate::aggregator::JobAggregatorState;
+    use crate::aggregator::StoredAggregatorState;
     use crate::db::error::DbError;
     use crate::job_submission::ValidatedJobSubmission;
     use crate::job_submission::create_validated_submission;
     use crate::state::test_utils::create_test_task_graph_input;
+    use crate::state::test_utils::create_test_task_graph_with_aggregators;
     use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
 
     const JOB_ID: JobId = JobId::from(3);
@@ -877,13 +987,17 @@ mod tests {
             (JobState::Running, RecoverableJobState::Running),
             (
                 JobState::BlockingOnChildren,
-                RecoverableJobState::BlockingOnChildren { outputs: outputs() },
+                RecoverableJobState::BlockingOnChildren {
+                    outputs: outputs(),
+                    aggregator_state: JobAggregatorState::default(),
+                },
             ),
             (
                 JobState::CommitReady,
                 RecoverableJobState::CommitReady {
                     commit_task: termination_task("commit"),
                     outputs: outputs(),
+                    aggregator_state: JobAggregatorState::default(),
                 },
             ),
             (
@@ -898,7 +1012,10 @@ mod tests {
                 ResourceGroupId::random(),
                 state,
                 submission(),
-                Some(outputs()),
+                StoredJobResults {
+                    outputs: Some(outputs()),
+                    aggregator_state: None,
+                },
                 None,
                 0,
             )?;
@@ -959,7 +1076,10 @@ mod tests {
                 ResourceGroupId::random(),
                 state,
                 submission,
-                outputs,
+                StoredJobResults {
+                    outputs,
+                    aggregator_state: None,
+                },
                 None,
                 0,
             )
@@ -975,18 +1095,87 @@ mod tests {
     }
 
     #[test]
+    fn a_context_needs_a_matching_aggregator_state_only_after_its_regular_tasks()
+    -> anyhow::Result<()> {
+        const SUM: AggregatorDescriptor = AggregatorDescriptor {
+            operation: AggregatorOperation::Sum,
+            value_type: AggregatorValueType::Int64,
+            inherited_from: None,
+        };
+
+        let create_state =
+            |state: JobState,
+             descriptors: &[AggregatorDescriptor],
+             aggregator_state: Option<JobAggregatorState>| {
+                RecoverableJobContext::create(
+                    JOB_ID,
+                    ResourceGroupId::random(),
+                    state,
+                    create_validated_submission(
+                        create_test_task_graph_with_aggregators(descriptors),
+                        create_test_task_graph_input(),
+                    ),
+                    StoredJobResults {
+                        outputs: Some(outputs()),
+                        aggregator_state,
+                    },
+                    None,
+                    0,
+                )
+                .map(|context| context.into_parts().state)
+            };
+        let state_of = |num_aggregators: usize| JobAggregatorState {
+            owned: vec![StoredAggregatorState::new(AggregatorOperation::Sum); num_aggregators],
+            inherited: Vec::new(),
+        };
+
+        assert_eq!(
+            create_state(JobState::Running, &[SUM], None)?,
+            RecoverableJobState::Running
+        );
+        for (descriptors, stored_state, expected_state) in [
+            ([].as_slice(), None, JobAggregatorState::default()),
+            (&[SUM], Some(state_of(1)), state_of(1)),
+        ] {
+            assert_eq!(
+                create_state(JobState::BlockingOnChildren, descriptors, stored_state)?,
+                RecoverableJobState::BlockingOnChildren {
+                    outputs: outputs(),
+                    aggregator_state: expected_state,
+                }
+            );
+        }
+        for stored_state in [None, Some(state_of(2))] {
+            let result = create_state(JobState::BlockingOnChildren, &[SUM], stored_state.clone());
+            assert!(
+                matches!(
+                    &result,
+                    Err(DbError::CorruptedDbState(message))
+                        if message.ends_with("has no aggregator state that matches its task graph")
+                ),
+                "{stored_state:?} gave {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn job_state_maps_every_recoverable_state() {
         for (state, expected) in [
             (RecoverableJobState::Ready, JobState::Ready),
             (RecoverableJobState::Running, JobState::Running),
             (
-                RecoverableJobState::BlockingOnChildren { outputs: outputs() },
+                RecoverableJobState::BlockingOnChildren {
+                    outputs: outputs(),
+                    aggregator_state: JobAggregatorState::default(),
+                },
                 JobState::BlockingOnChildren,
             ),
             (
                 RecoverableJobState::CommitReady {
                     commit_task: termination_task("commit"),
                     outputs: outputs(),
+                    aggregator_state: JobAggregatorState::default(),
                 },
                 JobState::CommitReady,
             ),

@@ -4,6 +4,7 @@ use sqlx::MySqlPool;
 
 use crate::db::DbError;
 use crate::db::mariadb::execution_manager::ExecutionManagerState;
+use crate::db::mariadb::mysql_error::is_lock_wait_timeout;
 use crate::limits::MAX_DEPTH;
 
 pub(super) const RESOURCE_GROUPS_TABLE_NAME: &str = "resource_groups";
@@ -44,6 +45,41 @@ pub(super) async fn create_tables(pool: &MySqlPool) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Adds the columns that the tables of an older storage service lack.
+///
+/// Changing a table waits for every transaction that uses it, so this must run after the storage
+/// fence has ended the transactions of older storage sessions. An attempt that times out waiting
+/// for a lock is retried.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::Query::execute`]'s errors, as [`DbError`].
+pub(super) async fn add_missing_columns(pool: &MySqlPool) -> Result<(), DbError> {
+    const MAX_ATTEMPTS: usize = 5;
+    const ADD_AGGREGATOR_STATE_QUERY: &str = formatcp!(
+        "ALTER TABLE `{JOBS_TABLE_NAME}` WAIT 5 ADD COLUMN IF NOT EXISTS \
+         `serialized_aggregator_state` LONGBLOB;"
+    );
+
+    let mut attempt = 1;
+    loop {
+        match sqlx::query(ADD_AGGREGATOR_STATE_QUERY).execute(pool).await {
+            Ok(_) => return Ok(()),
+            Err(e) if is_lock_wait_timeout(&e) && attempt < MAX_ATTEMPTS => {
+                tracing::warn!(
+                    attempt,
+                    table = JOBS_TABLE_NAME,
+                    "Timed out waiting to add missing columns. Retrying."
+                );
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 const _: () = assert!(
     MAX_DEPTH >> DepthColumn::BITS == 0,
     "`MAX_DEPTH` must fit in the `depth` column"
@@ -74,6 +110,7 @@ CREATE TABLE IF NOT EXISTS `{JOBS_TABLE_NAME}` (
   `compressed_serialized_task_graph` LONGBLOB NOT NULL,
   `compressed_serialized_job_inputs` LONGBLOB NOT NULL,
   `serialized_job_outputs` LONGBLOB,
+  `serialized_aggregator_state` LONGBLOB,
   `error_message` LONGTEXT,
   `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

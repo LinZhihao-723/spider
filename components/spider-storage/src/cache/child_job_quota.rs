@@ -5,6 +5,7 @@ use tokio::sync::Mutex;
 use tokio::sync::MutexGuard;
 use tokio::task::JoinError;
 
+use crate::cache::aggregator::JobAggregators;
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
@@ -317,6 +318,27 @@ pub(super) struct PreparedChildren<'quota> {
 }
 
 impl PreparedChildren<'_> {
+    /// Checks the aggregators that the children inherit against `aggregators`, those of the
+    /// children's job, in report order.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobAggregators::check_inheritance`]'s errors, as [`ReportRejection::InvalidChild`], for
+    ///   the first child that inherits an aggregator that the job doesn't have.
+    pub(super) fn check_aggregator_inheritance(
+        &self,
+        aggregators: &JobAggregators,
+    ) -> Result<(), ReportRejection> {
+        for (index, child) in self.children.iter().enumerate() {
+            aggregators
+                .check_inheritance(child.aggregators())
+                .map_err(|source| ReportRejection::InvalidChild { index, source })?;
+        }
+        Ok(())
+    }
+
     /// Applies the children of a report whose task instance has succeeded: counts them against the
     /// job's limits for as long as the job lives, and unlocks the quota.
     ///
@@ -350,6 +372,10 @@ mod tests {
 
     use spider_core::compression::decode_zstd_bytes;
     use spider_core::compression::encode_zstd_bytes;
+    use spider_core::task::AggregatorDescriptor;
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorValueType;
     use spider_core::types::io::TaskGraphInputBuilder;
 
     use super::*;
@@ -358,6 +384,7 @@ mod tests {
     use crate::state::test_utils::create_test_child_submission;
     use crate::state::test_utils::create_test_child_submissions;
     use crate::state::test_utils::create_test_task_graph;
+    use crate::state::test_utils::create_test_task_graph_with_aggregators;
 
     /// # Returns
     ///
@@ -519,6 +546,42 @@ mod tests {
                 "the task's failure gave {cache_error:?}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_child_that_inherits_an_unknown_aggregator_is_reported_by_its_index()
+    -> anyhow::Result<()> {
+        let inheriting_child = CompressedJobSubmission {
+            compressed_serialized_task_graph: compress_task_graph(
+                &create_test_task_graph_with_aggregators(&[AggregatorDescriptor {
+                    operation: AggregatorOperation::Sum,
+                    value_type: AggregatorValueType::Int64,
+                    inherited_from: Some(AggregatorId::new(0)),
+                }]),
+            ),
+            ..create_test_child_submission(0)
+        };
+        let quota = ChildJobQuota::default();
+        let result = quota
+            .lock()
+            .await
+            .prepare_children(reported_children(vec![
+                create_test_child_submission(0),
+                inheriting_child,
+            ]))
+            .await?
+            .check_aggregator_inheritance(&JobAggregators::default());
+        assert!(
+            matches!(
+                result,
+                Err(ReportRejection::InvalidChild {
+                    index: 1,
+                    source: JobSubmissionError::InvalidInheritedAggregator { .. },
+                })
+            ),
+            "unexpected result {result:?}"
+        );
         Ok(())
     }
 

@@ -195,7 +195,7 @@ struct UpdateStatement {
     from: JobState,
     to: JobState,
     error_message: Option<String>,
-    rows: UpdateRows,
+    rows: Vec<UpdateRow>,
 }
 
 impl UpdateStatement {
@@ -203,9 +203,10 @@ impl UpdateStatement {
     ///
     /// Updates are grouped by their `from` and `to` states, whether they carry outputs, and their
     /// error message. Groups that carry outputs come first. Each group is cut into statements of at
-    /// most [`IN_LIST_MAX_IDS`] rows. Serialized outputs and the shared error message count toward
-    /// `max_payload`, capped at `max_row_payload`. A single row may exceed `max_payload` provided
-    /// its outputs and error message together fit `max_row_payload`.
+    /// most [`IN_LIST_MAX_IDS`] rows. Serialized outputs, serialized aggregator states and the
+    /// shared error message count toward `max_payload`, capped at `max_row_payload`. A single row
+    /// may exceed `max_payload` provided its outputs, aggregator state and error message together
+    /// fit `max_row_payload`.
     ///
     /// # Returns
     ///
@@ -216,8 +217,8 @@ impl UpdateStatement {
     /// ## Returned directly
     ///
     /// * [`DbError::ErrorMessageTooLarge`] if any error message exceeds `max_row_payload`.
-    /// * [`DbError::OutputsTooLarge`] if any serialized outputs exceed the space remaining in
-    ///   `max_row_payload` after their error message.
+    /// * [`DbError::OutputsTooLarge`] if any serialized outputs and aggregator state together
+    ///   exceed the space remaining in `max_row_payload` after their error message.
     ///
     /// ## Forwarded from calls
     ///
@@ -244,7 +245,6 @@ impl UpdateStatement {
                 });
             }
 
-            let max_outputs_size = max_row_payload - error_size;
             let serialized_outputs = update
                 .outputs
                 .map(|outputs| {
@@ -253,55 +253,35 @@ impl UpdateStatement {
                         .map_err(|e| DbError::ValueSerializationFailure(Box::new(e)))
                 })
                 .transpose()?;
-            if let Some(size) = serialized_outputs
-                .as_ref()
-                .map(|outputs| outputs.len() as u64)
-                .filter(|size| *size > max_outputs_size)
-            {
+            let row = UpdateRow {
+                job_id: update.job_id,
+                serialized_outputs,
+                serialized_aggregator_state: update
+                    .aggregator_state
+                    .map(|aggregator_state| aggregator_state.to_bytes()),
+            };
+            let max_row_size = max_row_payload - error_size;
+            if row.payload_size() > max_row_size {
                 return Err(DbError::OutputsTooLarge {
-                    job_id: update.job_id,
-                    size,
-                    limit: max_outputs_size,
+                    job_id: row.job_id,
+                    size: row.payload_size(),
+                    limit: max_row_size,
                 });
             }
 
-            match serialized_outputs {
-                Some(serialized_outputs) => UpdateGroup::add(
-                    &mut outputs_groups,
-                    update.from,
-                    update.to,
-                    update.error_message,
-                    OutputsRow {
-                        job_id: update.job_id,
-                        serialized_outputs,
-                    },
-                ),
-                None => UpdateGroup::add(
-                    &mut plain_groups,
-                    update.from,
-                    update.to,
-                    update.error_message,
-                    update.job_id,
-                ),
-            }
+            let groups = if row.serialized_outputs.is_some() {
+                &mut outputs_groups
+            } else {
+                &mut plain_groups
+            };
+            UpdateGroup::add(groups, update.from, update.to, update.error_message, row);
         }
 
-        let mut statements = Vec::new();
-        for group in outputs_groups {
-            statements.extend(group.into_statements(
-                max_payload,
-                |row| row.serialized_outputs.len() as u64,
-                UpdateRows::WithOutputs,
-            ));
-        }
-        for group in plain_groups {
-            statements.extend(group.into_statements(
-                max_payload,
-                |_| 0,
-                UpdateRows::WithoutOutputs,
-            ));
-        }
-        Ok(statements)
+        Ok(outputs_groups
+            .into_iter()
+            .chain(plain_groups)
+            .flat_map(|group| group.into_statements(max_payload))
+            .collect())
     }
 
     /// Builds the statement's SQL text and binds in one pass. With `fence`, the statement also
@@ -315,6 +295,8 @@ impl UpdateStatement {
             "UPDATE `{table}` FORCE INDEX (PRIMARY) SET `state` = ",
             table = JOBS_TABLE_NAME,
         );
+        const OUTPUTS_COLUMN: &str = "`serialized_job_outputs`";
+        const AGGREGATOR_STATE_COLUMN: &str = "`serialized_aggregator_state`";
         const FENCE_PREDICATE_PREFIX: &str = formatcp!(
             " AND EXISTS (SELECT 1 FROM `{table}` WHERE `id` = ",
             table = STORAGE_FENCE_TABLE_NAME,
@@ -322,17 +304,15 @@ impl UpdateStatement {
 
         let mut query_builder = QueryBuilder::new(UPDATE_PREFIX);
         query_builder.push_bind(self.to);
-        if let UpdateRows::WithOutputs(rows) = &self.rows {
-            query_builder.push(", `serialized_job_outputs` = CASE `id`");
-            for row in rows {
-                query_builder
-                    .push(" WHEN ")
-                    .push_bind(row.job_id)
-                    .push(" THEN ")
-                    .push_bind(row.serialized_outputs.as_slice());
-            }
-            query_builder.push(" END");
-        }
+        self.push_column_assignment(&mut query_builder, OUTPUTS_COLUMN, " END", |row| {
+            row.serialized_outputs.as_deref()
+        });
+        self.push_column_assignment(
+            &mut query_builder,
+            AGGREGATOR_STATE_COLUMN,
+            formatcp!(" ELSE {AGGREGATOR_STATE_COLUMN} END"),
+            |row| row.serialized_aggregator_state.as_deref(),
+        );
         if let Some(error_message) = &self.error_message {
             query_builder
                 .push(", `error_message` = ")
@@ -343,9 +323,9 @@ impl UpdateStatement {
         }
         query_builder.push(" WHERE `id` IN (");
         let mut job_ids = query_builder.separated(",");
-        self.rows.for_each_job_id(|job_id| {
-            job_ids.push_bind(job_id);
-        });
+        for row in &self.rows {
+            job_ids.push_bind(row.job_id);
+        }
         query_builder.push(") AND `state` = ").push_bind(self.from);
         if let Some(fence) = fence {
             query_builder
@@ -357,6 +337,39 @@ impl UpdateStatement {
         }
         query_builder.push(';');
         query_builder
+    }
+
+    /// Appends an assignment to `column`, whose value is a `CASE` with an arm for every row that
+    /// has a `payload` and the end `case_end`. Appends nothing if no row has a `payload`.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'statement` - The lifetime of the statement, whose payloads `query_builder` borrows.
+    fn push_column_assignment<'statement>(
+        &'statement self,
+        query_builder: &mut QueryBuilder<'statement, MySql>,
+        column: &str,
+        case_end: &str,
+        payload: impl Fn(&'statement UpdateRow) -> Option<&'statement [u8]>,
+    ) {
+        let mut has_payload = false;
+        for row in &self.rows {
+            let Some(payload) = payload(row) else {
+                continue;
+            };
+            if !has_payload {
+                query_builder.push(format_args!(", {column} = CASE `id`"));
+                has_payload = true;
+            }
+            query_builder
+                .push(" WHEN ")
+                .push_bind(row.job_id)
+                .push(" THEN ")
+                .push_bind(payload);
+        }
+        if has_payload {
+            query_builder.push(case_end);
+        }
     }
 
     /// Checks that `matched_rows`, the number of rows that the statement matched, covers every one
@@ -372,8 +385,7 @@ impl UpdateStatement {
         if matched_rows == self.rows.len() as u64 {
             return Ok(());
         }
-        let mut job_ids = Vec::with_capacity(self.rows.len());
-        self.rows.for_each_job_id(|job_id| job_ids.push(job_id));
+        let job_ids: Vec<JobId> = self.rows.iter().map(|row| row.job_id).collect();
         Err(DbError::CorruptedDbState(format!(
             "expected jobs {job_ids:?} in state {from} to move to {to}, but only {matched_rows} \
              of them matched",
@@ -383,64 +395,37 @@ impl UpdateStatement {
     }
 }
 
-/// The rows of an [`UpdateStatement`]: either every row carries outputs or none does.
+/// A row of an [`UpdateStatement`]. Either every row of a statement carries outputs or none does.
 #[derive(Debug)]
-enum UpdateRows {
-    WithOutputs(Vec<OutputsRow>),
-    WithoutOutputs(Vec<JobId>),
-}
-
-impl UpdateRows {
-    const fn len(&self) -> usize {
-        match self {
-            Self::WithOutputs(rows) => rows.len(),
-            Self::WithoutOutputs(job_ids) => job_ids.len(),
-        }
-    }
-
-    /// Calls `func` with the job ID of each row, in row order.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `FuncType` - The type of `func`, which visits a job ID.
-    fn for_each_job_id<FuncType: FnMut(JobId)>(&self, mut func: FuncType) {
-        match self {
-            Self::WithOutputs(rows) => {
-                for row in rows {
-                    func(row.job_id);
-                }
-            }
-            Self::WithoutOutputs(job_ids) => {
-                for job_id in job_ids {
-                    func(*job_id);
-                }
-            }
-        }
-    }
-}
-
-/// A row of an [`UpdateStatement`] that carries outputs.
-#[derive(Debug)]
-struct OutputsRow {
+struct UpdateRow {
     job_id: JobId,
-    serialized_outputs: Vec<u8>,
+    serialized_outputs: Option<Vec<u8>>,
+    serialized_aggregator_state: Option<Vec<u8>>,
+}
+
+impl UpdateRow {
+    /// # Returns
+    ///
+    /// The total size of the row's serialized outputs and aggregator state.
+    fn payload_size(&self) -> u64 {
+        [&self.serialized_outputs, &self.serialized_aggregator_state]
+            .into_iter()
+            .flatten()
+            .map(|payload| payload.len() as u64)
+            .sum()
+    }
 }
 
 /// The updates of a tree transition that share their `from` and `to` states and their error
 /// message, before they are cut into [`UpdateStatement`]s.
-///
-/// # Type Parameters
-///
-/// * `RowType` - The type of the group's rows: [`OutputsRow`] for updates that carry outputs, or
-///   [`JobId`] for updates that don't.
-struct UpdateGroup<RowType> {
+struct UpdateGroup {
     from: JobState,
     to: JobState,
     error_message: Option<String>,
-    rows: Vec<RowType>,
+    rows: Vec<UpdateRow>,
 }
 
-impl<RowType> UpdateGroup<RowType> {
+impl UpdateGroup {
     /// Adds `row` to the group in `groups` with the given `from`, `to`, and `error_message`,
     /// creating that group at the end of `groups` if none exists.
     fn add(
@@ -448,7 +433,7 @@ impl<RowType> UpdateGroup<RowType> {
         from: JobState,
         to: JobState,
         error_message: Option<String>,
-        row: RowType,
+        row: UpdateRow,
     ) {
         // A transition has few distinct groups, so a linear scan is cheap, and it keeps the groups
         // in the order their first update arrived.
@@ -467,27 +452,14 @@ impl<RowType> UpdateGroup<RowType> {
     }
 
     /// Cuts the group into statements of at most [`IN_LIST_MAX_IDS`] rows. A statement's payload is
-    /// the group's error message plus each row's `row_payload`, and a statement takes no further
-    /// row once that row would push its payload past `max_payload`, but always takes its first row.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `RowPayloadType` - The type of `row_payload`, which returns a row's payload size.
-    /// * `IntoRowsType` - The type of `into_rows`, which wraps a statement's rows into
-    ///   [`UpdateRows`].
+    /// the group's error message plus each row's [`UpdateRow::payload_size`], and a statement takes
+    /// no further row once that row would push its payload past `max_payload`, but always takes its
+    /// first row.
     ///
     /// # Returns
     ///
-    /// The statements, in row order, with each statement's rows wrapped by `into_rows`.
-    fn into_statements<
-        RowPayloadType: Fn(&RowType) -> u64,
-        IntoRowsType: Fn(Vec<RowType>) -> UpdateRows,
-    >(
-        self,
-        max_payload: u64,
-        row_payload: RowPayloadType,
-        into_rows: IntoRowsType,
-    ) -> Vec<UpdateStatement> {
+    /// The statements, in row order.
+    fn into_statements(self, max_payload: u64) -> Vec<UpdateStatement> {
         let base_payload = self
             .error_message
             .as_ref()
@@ -498,7 +470,7 @@ impl<RowType> UpdateGroup<RowType> {
             let mut chunk = Vec::new();
             let mut payload = base_payload;
             while let Some(row) = rows.peek() {
-                let row_payload = row_payload(row);
+                let row_payload = row.payload_size();
                 if !chunk.is_empty()
                     && (chunk.len() == IN_LIST_MAX_IDS || payload + row_payload > max_payload)
                 {
@@ -511,7 +483,7 @@ impl<RowType> UpdateGroup<RowType> {
                 from: self.from,
                 to: self.to,
                 error_message: self.error_message.clone(),
-                rows: into_rows(chunk),
+                rows: chunk,
             });
         }
         statements
@@ -681,6 +653,7 @@ async fn insert_child_job_rows(
 #[cfg(test)]
 mod tests {
     use spider_core::job::JobState;
+    use spider_core::task::AggregatorOperation;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::io::SerializedTaskOutputs;
@@ -691,6 +664,8 @@ mod tests {
     use super::chunk_by_rows_and_payload;
     use super::chunk_child_insertions;
     use super::exceeds_max_allowed_packet;
+    use crate::aggregator::JobAggregatorState;
+    use crate::aggregator::StoredAggregatorState;
     use crate::db::ChildJobInsertion;
     use crate::db::DbError;
     use crate::db::ExternalJobOrchestration;
@@ -868,6 +843,173 @@ mod tests {
     }
 
     #[test]
+    fn aggregator_states_count_toward_the_payload_limits_of_their_rows() -> anyhow::Result<()> {
+        let outputs = vec![vec![1, 2, 3]];
+        let output_size = SerializedTaskOutputs::serialize_with_size_hint(&outputs)?
+            .to_raw()
+            .len() as u64;
+        let aggregator_state = sum_states(1);
+        let row_size = output_size + aggregator_state.to_bytes().len() as u64;
+        let updates: Vec<_> = (0..3)
+            .map(|id| JobStateUpdate {
+                outputs: Some(outputs.clone()),
+                aggregator_state: Some(aggregator_state.clone()),
+                ..JobStateUpdate::new(JobId::from(id), JobState::Running, JobState::Succeeded)
+            })
+            .collect();
+
+        let statements = UpdateStatement::group(updates.clone(), 2 * row_size, u64::MAX)?;
+        assert_eq!(
+            statements
+                .iter()
+                .map(|statement| statement.rows.len())
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        UpdateStatement::group(updates.clone(), 0, row_size)?;
+        let result = UpdateStatement::group(updates, 0, row_size - 1);
+        assert!(
+            matches!(
+                result,
+                Err(DbError::OutputsTooLarge { job_id, size, limit })
+                    if job_id == JobId::from(0) && size == row_size && limit == row_size - 1
+            ),
+            "unexpected result {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_rows_with_an_aggregator_state_change_the_text_of_their_statement() -> anyhow::Result<()>
+    {
+        const FENCE: FencePredicate = FencePredicate {
+            fence_id: 0,
+            session_id: 0,
+        };
+
+        let blocking_to_succeeded = |id: u64, num_aggregators: Option<usize>| JobStateUpdate {
+            aggregator_state: num_aggregators.map(sum_states),
+            ..JobStateUpdate::new(
+                JobId::from(id),
+                JobState::BlockingOnChildren,
+                JobState::Succeeded,
+            )
+        };
+        let running_to_succeeded = |num_aggregators: Option<usize>| JobStateUpdate {
+            outputs: Some(vec![vec![1]]),
+            aggregator_state: num_aggregators.map(sum_states),
+            ..JobStateUpdate::new(JobId::from(1), JobState::Running, JobState::Succeeded)
+        };
+        for (updates, expected_sql) in [
+            (
+                vec![running_to_succeeded(None)],
+                "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ?, `serialized_job_outputs` = \
+                 CASE `id` WHEN ? THEN ? END, `ended_at` = CURRENT_TIMESTAMP WHERE `id` IN (?) \
+                 AND `state` = ? AND EXISTS (SELECT 1 FROM `storage_fence` WHERE `id` = ? AND \
+                 `session_id` = ? LOCK IN SHARE MODE);",
+            ),
+            (
+                vec![running_to_succeeded(Some(1))],
+                "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ?, `serialized_job_outputs` = \
+                 CASE `id` WHEN ? THEN ? END, `serialized_aggregator_state` = CASE `id` WHEN ? \
+                 THEN ? ELSE `serialized_aggregator_state` END, `ended_at` = CURRENT_TIMESTAMP \
+                 WHERE `id` IN (?) AND `state` = ? AND EXISTS (SELECT 1 FROM `storage_fence` \
+                 WHERE `id` = ? AND `session_id` = ? LOCK IN SHARE MODE);",
+            ),
+            (
+                vec![
+                    blocking_to_succeeded(1, None),
+                    blocking_to_succeeded(2, None),
+                ],
+                "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ?, `ended_at` = \
+                 CURRENT_TIMESTAMP WHERE `id` IN (?,?) AND `state` = ? AND EXISTS (SELECT 1 FROM \
+                 `storage_fence` WHERE `id` = ? AND `session_id` = ? LOCK IN SHARE MODE);",
+            ),
+            (
+                vec![
+                    blocking_to_succeeded(1, None),
+                    blocking_to_succeeded(2, Some(1)),
+                    blocking_to_succeeded(3, Some(2)),
+                ],
+                "UPDATE `jobs` FORCE INDEX (PRIMARY) SET `state` = ?, \
+                 `serialized_aggregator_state` = CASE `id` WHEN ? THEN ? WHEN ? THEN ? ELSE \
+                 `serialized_aggregator_state` END, `ended_at` = CURRENT_TIMESTAMP WHERE `id` IN \
+                 (?,?,?) AND `state` = ? AND EXISTS (SELECT 1 FROM `storage_fence` WHERE `id` = ? \
+                 AND `session_id` = ? LOCK IN SHARE MODE);",
+            ),
+        ] {
+            let statements = UpdateStatement::group(updates, u64::MAX, u64::MAX)?;
+            let sqls: Vec<String> = statements
+                .iter()
+                .map(|statement| statement.build_query(Some(FENCE)).sql().to_string())
+                .collect();
+            assert_eq!(sqls, [expected_sql]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn an_update_keeps_the_aggregator_state_of_the_rows_that_it_gives_none()
+    -> anyhow::Result<()> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let job = create_test_prepared_child(0).await;
+        let mut job_ids = Vec::new();
+        for _ in 0..3 {
+            job_ids.push(
+                storage
+                    .register(resource_group_id, job.submission())
+                    .await?,
+            );
+        }
+        for (from, to, states) in [
+            (JobState::Ready, JobState::Running, [None, None, None]),
+            (
+                JobState::Running,
+                JobState::BlockingOnChildren,
+                [Some(1), Some(2), None],
+            ),
+            (
+                JobState::BlockingOnChildren,
+                JobState::Succeeded,
+                [None, Some(3), None],
+            ),
+        ] {
+            storage
+                .apply_tree_transition(TreeTransition {
+                    updates: job_ids
+                        .iter()
+                        .zip(states)
+                        .map(|(job_id, num_aggregators)| JobStateUpdate {
+                            aggregator_state: num_aggregators.map(sum_states),
+                            ..JobStateUpdate::new(*job_id, from, to)
+                        })
+                        .collect(),
+                    child_insertions: Vec::new(),
+                })
+                .await?;
+        }
+
+        let stored_states: Vec<Option<Vec<u8>>> =
+            sqlx::query_scalar("SELECT `serialized_aggregator_state` FROM `jobs` ORDER BY `id`;")
+                .fetch_all(&raw_pool)
+                .await?;
+        assert_eq!(
+            stored_states,
+            [Some(1), Some(3), None]
+                .map(|num_aggregators| Some(sum_states(num_aggregators?).to_bytes()))
+        );
+        raw_pool.close().await;
+        drop(storage);
+        isolated_test_db.drop_database().await;
+        Ok(())
+    }
+
+    #[test]
     fn rows_are_cut_by_rows_and_by_payload() {
         let chunk_sizes = |num_rows: usize, max_payload: u64| {
             let row_payloads = vec![100u64; num_rows];
@@ -1016,6 +1158,16 @@ mod tests {
         drop(storage);
         isolated_test_db.drop_database().await;
         Ok(())
+    }
+
+    /// # Returns
+    ///
+    /// The stored state of a job that defines `num_aggregators` SUM aggregators without values.
+    fn sum_states(num_aggregators: usize) -> JobAggregatorState {
+        JobAggregatorState {
+            owned: vec![StoredAggregatorState::new(AggregatorOperation::Sum); num_aggregators],
+            inherited: Vec::new(),
+        }
     }
 }
 

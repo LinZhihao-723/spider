@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use spider_core::job::submission::TaskSuccessOutcome;
+use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_proto_rust::common;
@@ -611,6 +612,50 @@ impl<
         }))
     }
 
+    async fn get_job_aggregator_values(
+        &self,
+        request: Request<storage::JobIdRequest>,
+    ) -> Result<Response<storage::JobAggregatorValuesResponse>, Status> {
+        let job_id = request.into_inner().unpack()?;
+        tracing::info!(
+            job_id = job_id.get(),
+            "Job aggregator values request received."
+        );
+
+        match self.inner.get_job_aggregator_values(job_id).await {
+            Ok(values) => Ok(Response::new(storage::JobAggregatorValuesResponse {
+                first_aggregator_id: values
+                    .first()
+                    .map_or(0, |(aggregator_id, _)| aggregator_id.get()),
+                values: values
+                    .into_iter()
+                    .map(|(_, value)| storage::AggregatorValue::from(value))
+                    .collect(),
+            })),
+            Err(error) => {
+                Err(self
+                    .job_orchestration_service_error_handler(error, "get_job_aggregator_values"))
+            }
+        }
+    }
+
+    async fn get_child_job_ids(
+        &self,
+        request: Request<storage::JobIdRequest>,
+    ) -> Result<Response<storage::JobIdsResponse>, Status> {
+        let job_id = request.into_inner().unpack()?;
+        tracing::info!(job_id = job_id.get(), "Child job IDs request received.");
+
+        match self.inner.get_child_job_ids(job_id).await {
+            Ok(child_ids) => Ok(Response::new(storage::JobIdsResponse {
+                job_ids: child_ids.iter().map(JobId::get).collect(),
+            })),
+            Err(error) => {
+                Err(self.job_orchestration_service_error_handler(error, "get_child_job_ids"))
+            }
+        }
+    }
+
     async fn get_job_error(
         &self,
         request: Request<storage::JobIdRequest>,
@@ -1021,24 +1066,33 @@ fn make_job_state_response(
 #[cfg(test)]
 mod tests {
     use spider_core::job::JobState;
+    use spider_core::task::AggregatorDescriptor;
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorValue;
+    use spider_core::task::AggregatorValueType;
     use spider_core::task::ExecutionPolicy;
     use spider_core::task::TdlContext;
     use spider_core::task::TerminationTaskDescriptor;
     use spider_core::types::id::ExecutionManagerId;
+    use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::id::TaskId;
     use spider_core::types::io::TaskOutputsSerializer;
     use spider_proto_rust::common;
     use spider_proto_rust::storage;
+    use spider_proto_rust::storage::JobOrchestrationService;
     use spider_proto_rust::storage::TaskInstanceManagementService;
     use spider_utils::shutdown::ShutdownHandle;
     use tonic::Code;
     use tonic::Request;
+    use tonic::Response;
     use tonic::Status;
 
     use super::GrpcServiceState;
     use crate::db::DbError;
     use crate::inbound_queue::create_inbound_queue;
+    use crate::job_submission::CompressedJobSubmission;
     use crate::job_submission::compress_job_inputs;
     use crate::job_submission::compress_task_graph;
     use crate::state::JobCache;
@@ -1050,8 +1104,20 @@ mod tests {
     use crate::state::test_utils::MockInboundQueueSender;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
     use crate::state::test_utils::create_test_task_graph_input;
+    use crate::state::test_utils::create_test_task_graph_with_aggregators;
     use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
     use crate::test_hooks::TestHooks;
+
+    const SUM: AggregatorDescriptor = AggregatorDescriptor {
+        operation: AggregatorOperation::Sum,
+        value_type: AggregatorValueType::Int64,
+        inherited_from: None,
+    };
+
+    const INHERITED_SUM: AggregatorDescriptor = AggregatorDescriptor {
+        inherited_from: Some(AggregatorId::new(0)),
+        ..SUM
+    };
 
     type TestGrpcServiceState =
         GrpcServiceState<MockInboundQueueSender, MockDbConnector, MockTaskInstancePoolConnector>;
@@ -1188,6 +1254,213 @@ mod tests {
             assert_eq!(status.code(), Code::Unavailable, "{name}");
             assert!(!shutdown_handle.is_cancelled(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn aggregator_values_are_served_with_their_ids_once_a_job_has_succeeded()
+    -> anyhow::Result<()> {
+        let grpc = create_test_grpc_service(ShutdownHandle::new());
+        let root_id = start_aggregator_job(&grpc, &[SUM]).await?;
+        assert_eq!(child_job_ids(&grpc, root_id).await?, []);
+        run_only_task(
+            &grpc,
+            root_id,
+            TaskOutputsSerializer::from_tuple(&(1,))?,
+            vec![CompressedJobSubmission {
+                compressed_serialized_task_graph: compress_task_graph(
+                    &create_test_task_graph_with_aggregators(&[INHERITED_SUM, SUM, SUM]),
+                ),
+                compressed_serialized_job_inputs: compress_job_inputs(
+                    &create_test_task_graph_input(),
+                ),
+            }],
+        )
+        .await?;
+        let [child_id] = child_job_ids(&grpc, root_id).await?[..] else {
+            panic!("the root should have one child");
+        };
+        for job_id in [root_id, child_id] {
+            assert_eq!(
+                aggregator_values(&grpc, job_id)
+                    .await
+                    .map_err(|status| status.code()),
+                Err(Code::FailedPrecondition)
+            );
+        }
+
+        run_only_task(
+            &grpc,
+            child_id,
+            TaskOutputsSerializer::from_tuple(&(2, 3, None::<i64>))?,
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(
+            aggregator_values(&grpc, root_id).await?,
+            storage::JobAggregatorValuesResponse {
+                first_aggregator_id: 0,
+                values: vec![AggregatorValue::Int64(3).into()],
+            }
+        );
+        assert_eq!(
+            aggregator_values(&grpc, child_id).await?,
+            storage::JobAggregatorValuesResponse {
+                first_aggregator_id: 1,
+                values: vec![
+                    AggregatorValue::Int64(3).into(),
+                    AggregatorValue::Null.into()
+                ],
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aggregator_requests_for_invalid_jobs_are_rejected() -> anyhow::Result<()> {
+        let grpc = create_test_grpc_service(ShutdownHandle::new());
+        let inheriting_root = start_aggregator_job(&grpc, &[INHERITED_SUM]).await;
+        assert_eq!(
+            inheriting_root.map_err(|status| status.code()),
+            Err(Code::InvalidArgument)
+        );
+
+        let unknown_id = JobId::from(u64::MAX);
+        assert_eq!(
+            aggregator_values(&grpc, unknown_id)
+                .await
+                .map_err(|status| status.code()),
+            Err(Code::NotFound)
+        );
+        assert_eq!(
+            child_job_ids(&grpc, unknown_id)
+                .await
+                .map_err(|status| status.code()),
+            Err(Code::NotFound)
+        );
+
+        let cancelled_id = start_aggregator_job(&grpc, &[SUM]).await?;
+        grpc.inner.cancel_job(cancelled_id).await?;
+        assert_eq!(
+            aggregator_values(&grpc, cancelled_id)
+                .await
+                .map_err(|status| status.code()),
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(child_job_ids(&grpc, cancelled_id).await?, []);
+        Ok(())
+    }
+
+    /// Registers and starts a root job with [`create_test_task_graph_with_aggregators`]'s task
+    /// graph for `aggregators`.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobOrchestrationService::register_job`]'s errors.
+    /// * [`JobOrchestrationService::start_job`]'s errors.
+    async fn start_aggregator_job(
+        grpc: &TestGrpcServiceState,
+        aggregators: &[AggregatorDescriptor],
+    ) -> Result<JobId, Status> {
+        let job_id = grpc
+            .register_job(Request::new(storage::RegisterJobRequest {
+                resource_group_id: ResourceGroupId::random().get(),
+                compressed_serialized_task_graph: compress_task_graph(
+                    &create_test_task_graph_with_aggregators(aggregators),
+                ),
+                compressed_serialized_task_graph_input: compress_job_inputs(
+                    &create_test_task_graph_input(),
+                ),
+            }))
+            .await?
+            .into_inner()
+            .job_id;
+        grpc.start_job(Request::new(storage::JobIdRequest { job_id }))
+            .await?;
+        Ok(JobId::from(job_id))
+    }
+
+    /// Runs the task 0 of `job_id` to success with `serialized_outputs` and `children`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ServiceState::create_task_instance`]'s errors.
+    /// * [`ServiceState::succeed_task_instance`]'s errors.
+    async fn run_only_task(
+        grpc: &TestGrpcServiceState,
+        job_id: JobId,
+        serialized_outputs: Vec<u8>,
+        children: Vec<CompressedJobSubmission>,
+    ) -> Result<(), StorageServerError> {
+        let instance = grpc
+            .inner
+            .create_task_instance(0, job_id, TaskId::Index(0), ExecutionManagerId::random())
+            .await?;
+        grpc.inner
+            .succeed_task_instance(
+                0,
+                job_id,
+                instance.task_instance_id,
+                0,
+                serialized_outputs,
+                children,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// # Returns
+    ///
+    /// The response to a request for the aggregator values of `job_id` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobOrchestrationService::get_job_aggregator_values`]'s errors.
+    async fn aggregator_values(
+        grpc: &TestGrpcServiceState,
+        job_id: JobId,
+    ) -> Result<storage::JobAggregatorValuesResponse, Status> {
+        grpc.get_job_aggregator_values(Request::new(storage::JobIdRequest {
+            job_id: job_id.get(),
+        }))
+        .await
+        .map(Response::into_inner)
+    }
+
+    /// # Returns
+    ///
+    /// The IDs in the response to a request for the children of `job_id` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobOrchestrationService::get_child_job_ids`]'s errors.
+    async fn child_job_ids(
+        grpc: &TestGrpcServiceState,
+        job_id: JobId,
+    ) -> Result<Vec<JobId>, Status> {
+        grpc.get_child_job_ids(Request::new(storage::JobIdRequest {
+            job_id: job_id.get(),
+        }))
+        .await
+        .map(|response| {
+            response
+                .into_inner()
+                .job_ids
+                .into_iter()
+                .map(JobId::from)
+                .collect()
+        })
     }
 
     /// # Returns

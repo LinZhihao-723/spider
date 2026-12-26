@@ -57,6 +57,7 @@ huntsman-nn-core = { path = "examples/huntsman/nn/core" }
 integration-test-tasks = { path = "tests/huntsman/integration-test-tasks" }
 libloading = "0.8.9"
 non-empty-string = { version = "0.2.6", features = ["serde"] }
+portable-atomic = "1.15.0"
 proc-macro2 = "1.0.107"
 prost = "0.14.4"
 quote = "1.0.47"

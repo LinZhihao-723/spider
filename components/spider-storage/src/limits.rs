@@ -38,6 +38,9 @@ pub const MAX_EVENTS_PER_ROUND: usize = 256;
 /// The maximum number of bytes of job outputs and child payloads that one round of a tree's
 /// committer writes. The round's first event that writes any is admitted even if it alone exceeds
 /// this.
+///
+/// The aggregator states that the round writes don't count, although the state of one job can take
+/// about 5 MB.
 pub const MAX_ROUND_PAYLOAD: u64 = 16 * 1024 * 1024;
 
 /// The maximum number of characters of a terminal failure's message that the failed job stores. A

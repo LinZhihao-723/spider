@@ -4,6 +4,8 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use spider_core::job::JobState;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorValue;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -182,6 +184,40 @@ impl SpiderClient {
         self.job_orchestration.get_job_outputs(job_id).await
     }
 
+    /// Gets the final values of the aggregators that a job defines, for a root or a child job. The
+    /// values of the aggregators that the job inherits are left out. They are read from the job
+    /// that defines them.
+    ///
+    /// # Returns
+    ///
+    /// The ID and the final value of each aggregator that the job defines, in ascending order of
+    /// the IDs, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::JobNotFound`] if no job with `job_id` exists.
+    /// * [`ClientError::InvalidJobState`] if the job has not yet succeeded.
+    /// * [`ClientError::InvalidArgument`] if the storage server rejects the request as invalid.
+    /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
+    ///   unauthenticated.
+    /// * [`ClientError::Deserialization`] if the server returned a kind of value that this client
+    ///   doesn't know.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
+    ///   or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status, including a client-side transport
+    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
+    pub async fn get_job_aggregator_values(
+        &self,
+        job_id: JobId,
+    ) -> Result<Vec<(AggregatorId, AggregatorValue)>, ClientError> {
+        self.job_orchestration
+            .get_job_aggregator_values(job_id)
+            .await
+    }
+
     /// Gets a job's error message.
     ///
     /// # Returns
@@ -204,6 +240,30 @@ impl SpiderClient {
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_job_error(&self, job_id: JobId) -> Result<String, ClientError> {
         self.job_orchestration.get_job_error(job_id).await
+    }
+
+    /// Gets the IDs of a job's direct children, for a root or a child job in any state.
+    ///
+    /// # Returns
+    ///
+    /// The IDs of the children created so far, in ascending order, on success. They are complete
+    /// once the job has succeeded.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::JobNotFound`] if no job with `job_id` exists.
+    /// * [`ClientError::InvalidArgument`] if the storage server rejects the request as invalid.
+    /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
+    ///   unauthenticated.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
+    ///   or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status, including a client-side transport
+    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
+    pub async fn get_child_job_ids(&self, job_id: JobId) -> Result<Vec<JobId>, ClientError> {
+        self.job_orchestration.get_child_job_ids(job_id).await
     }
 
     /// Registers an external resource group and returns its server-assigned id.
@@ -398,6 +458,8 @@ fn assert_client_futures_send(
     assert_send(&client.cancel_job(job_id));
     assert_send(&client.get_job_state(job_id));
     assert_send(&client.get_job_outputs(job_id));
+    assert_send(&client.get_job_aggregator_values(job_id));
+    assert_send(&client.get_child_job_ids(job_id));
     assert_send(&client.get_job_error(job_id));
     assert_send(&client.add_resource_group(credentials.clone()));
     assert_send(&client.add_or_verify_resource_group(credentials));

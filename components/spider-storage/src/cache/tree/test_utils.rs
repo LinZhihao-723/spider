@@ -14,6 +14,7 @@ use crate::cache::tree::TreeEventKind;
 use crate::cache::tree::recovery::RecoveredRow;
 use crate::db::JobLineage;
 use crate::db::RecoverableJobContext;
+use crate::db::StoredJobResults;
 use crate::job_submission::create_validated_submission;
 use crate::state::test_utils::MockDbConnector;
 use crate::state::test_utils::create_test_task_graph_input;
@@ -149,7 +150,10 @@ impl RecoveredRow {
                 ),
                 create_test_task_graph_input(),
             ),
-            Some(Vec::new()),
+            StoredJobResults {
+                outputs: Some(Vec::new()),
+                aggregator_state: None,
+            },
             self.lineage,
             0,
         )

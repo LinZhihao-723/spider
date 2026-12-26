@@ -93,6 +93,7 @@ use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
+use spider_storage::aggregator::InheritedAggregatorState;
 use spider_storage::cache::CheckedSuccessReport;
 use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::InternalError;
@@ -197,6 +198,13 @@ impl InternalJobOrchestration for NoopDbConnector {
         _parent_ids: &[JobId],
     ) -> Result<HashMap<JobId, Vec<ChildStateCount>>, DbError> {
         Ok(HashMap::new())
+    }
+
+    async fn get_succeeded_descendant_contributions(
+        &self,
+        _ancestor_ids: &[JobId],
+    ) -> Result<Vec<InheritedAggregatorState>, DbError> {
+        Ok(Vec::new())
     }
 }
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use semver::Version;
 use semver::VersionReq;
 use serde::Deserialize;
@@ -15,6 +17,11 @@ use strum::IntoEnumIterator;
 
 use crate::compression::decode_zstd_bytes;
 use crate::compression::encode_zstd_bytes;
+use crate::job::submission::MAX_AGGREGATORS_PER_JOB;
+use crate::job::submission::MAX_NTH;
+use crate::task::AggregatorDescriptor;
+use crate::task::AggregatorId;
+use crate::task::AggregatorOperation;
 use crate::task::DataTypeDescriptor;
 use crate::task::Error;
 
@@ -186,6 +193,7 @@ impl Default for ExecutionPolicy {
 /// * TDL context (including package name and task function name).
 /// * Execution policy (e.g., retry and concurrency settings).
 /// * Task inputs and outputs, represented as data-flow dependencies (positionally).
+/// * Aggregators connected to the positions after those inputs and outputs.
 /// * Parent and child tasks, connected by data-flow or control-flow dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -199,6 +207,7 @@ pub struct Task {
     has_dataflow_children: bool,
     input_dep_indices: Vec<DataflowDependencyIndex>,
     output_dep_indices: Vec<DataflowDependencyIndex>,
+    aggregator_connections: Arc<AggregatorConnections>,
 }
 
 impl Task {
@@ -219,7 +228,8 @@ impl Task {
 
     /// # Returns
     ///
-    /// Whether all inputs of this task are job inputs. Such a task is considered an input task.
+    /// Whether all inputs of this task are job inputs, apart from those connected to aggregators.
+    /// Such a task is considered an input task.
     #[must_use]
     pub const fn is_input_task(&self) -> bool {
         self.has_only_job_inputs
@@ -263,6 +273,15 @@ impl Task {
         self.output_dep_indices.as_slice()
     }
 
+    /// # Returns
+    ///
+    /// The aggregators connected to the last positions of this task. Consecutive tasks with the
+    /// same connections share them.
+    #[must_use]
+    pub const fn get_aggregator_connections(&self) -> &Arc<AggregatorConnections> {
+        &self.aggregator_connections
+    }
+
     #[must_use]
     pub const fn get_tdl_context(&self) -> &TdlContext {
         &self.tdl_context
@@ -271,42 +290,6 @@ impl Task {
     #[must_use]
     pub const fn get_execution_policy(&self) -> &ExecutionPolicy {
         &self.execution_policy
-    }
-
-    /// Creates a task with no child tasks.
-    ///
-    /// # Returns
-    ///
-    /// The newly created task.
-    fn new(
-        idx: TaskIndex,
-        tdl_context: TdlContext,
-        execution_policy: Option<ExecutionPolicy>,
-        has_only_job_inputs: bool,
-        input_dep_indices: Vec<DataflowDependencyIndex>,
-        output_dep_indices: Vec<DataflowDependencyIndex>,
-        parent_indices: ParentIndices,
-    ) -> Self {
-        let has_control_only_parents = parent_indices
-            .tagged_indices
-            .iter()
-            .any(|tagged_parent_idx| tagged_parent_idx.parent_source == ParentSource::WaitFor);
-        Self {
-            idx,
-            tdl_context,
-            execution_policy: execution_policy.unwrap_or_default(),
-            has_only_job_inputs,
-            parent_indices: parent_indices
-                .tagged_indices
-                .into_iter()
-                .map(|tagged_parent_idx| tagged_parent_idx.task_idx)
-                .collect(),
-            has_control_only_parents,
-            child_indices: Vec::new(),
-            has_dataflow_children: false,
-            input_dep_indices,
-            output_dep_indices,
-        }
     }
 
     /// Adds a task index as a child.
@@ -347,6 +330,49 @@ impl Task {
             .copied()
             .filter(|parent_idx| dataflow_parent_idx_iter.next_if_eq(parent_idx).is_none())
             .collect()
+    }
+}
+
+/// The aggregators connected to the last positions of a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregatorConnections {
+    inputs: Vec<AggregatorId>,
+    outputs: Vec<AggregatorId>,
+}
+
+impl AggregatorConnections {
+    /// # Returns
+    ///
+    /// The aggregators connected to the last input positions, in ascending order.
+    #[must_use]
+    pub const fn get_inputs(&self) -> &[AggregatorId] {
+        self.inputs.as_slice()
+    }
+
+    /// # Returns
+    ///
+    /// The aggregators connected to the last output positions, in ascending order.
+    #[must_use]
+    pub const fn get_outputs(&self) -> &[AggregatorId] {
+        self.outputs.as_slice()
+    }
+
+    /// # Returns
+    ///
+    /// Whether these are the connections of a task whose last inputs are `last_inputs` and whose
+    /// last outputs are `last_outputs`.
+    fn matches(
+        &self,
+        last_inputs: &[DataTypeDescriptor],
+        last_outputs: &[DataTypeDescriptor],
+    ) -> bool {
+        let are_connected = |ids: &[AggregatorId], type_descriptors: &[DataTypeDescriptor]| {
+            ids.len() == type_descriptors.len()
+                && ids.iter().zip(type_descriptors).all(|(id, type_descriptor)| {
+                    matches!(type_descriptor, DataTypeDescriptor::Aggregator(other) if other == id)
+                })
+        };
+        are_connected(&self.inputs, last_inputs) && are_connected(&self.outputs, last_outputs)
     }
 }
 
@@ -426,17 +452,24 @@ pub struct TaskDescriptor {
     pub execution_policy: Option<ExecutionPolicy>,
 
     /// The data types of the task's positional inputs, in order.
+    ///
+    /// The inputs connected to aggregators must come last, in ascending order of the
+    /// [`AggregatorId`]s, without duplicates.
     pub inputs: Vec<DataTypeDescriptor>,
 
     /// The data types of the task's positional outputs, in order.
+    ///
+    /// The outputs connected to aggregators must come last, in ascending order of the
+    /// [`AggregatorId`]s, without duplicates. They are neither graph outputs nor sources of other
+    /// tasks' inputs.
     pub outputs: Vec<DataTypeDescriptor>,
 
-    /// The source of each positional input.
+    /// The source of each positional input that isn't connected to an aggregator.
     ///
     /// * `Some(sources)`: Each input comes from a specific task output in the graph. The vector
-    ///   length must match the length of `inputs`.
-    /// * `None`: All inputs are graph inputs (i.e., external inputs with no source tasks). This
-    ///   indicates the task is an input task to the graph.
+    ///   length must match the number of these inputs.
+    /// * `None`: All these inputs are graph inputs (i.e., external inputs with no source tasks).
+    ///   This indicates the task is an input task to the graph.
     pub input_sources: Option<Vec<TaskInputOutputIndex>>,
 
     /// Tasks that must succeed before this task can be scheduled, in addition to the tasks implied
@@ -462,6 +495,7 @@ pub struct TerminationTaskDescriptor {
 /// An in-memory representation of a directed acyclic graph (DAG) of tasks and their dependencies.
 #[derive(Debug, PartialEq, Eq, Default)]
 pub struct TaskGraph {
+    aggregators: Vec<AggregatorDescriptor>,
     dataflow_deps: Vec<DataflowDependency>,
     tasks: Vec<Task>,
     commit_task: Option<TerminationTaskDescriptor>,
@@ -556,6 +590,7 @@ impl TaskGraph {
             policy.validate()?;
         }
         Ok(Self {
+            aggregators: Vec::new(),
             dataflow_deps: Vec::new(),
             tasks: Vec::new(),
             commit_task,
@@ -610,6 +645,74 @@ impl TaskGraph {
         rmp_serde::to_vec_named(&self).map_err(Into::into)
     }
 
+    /// Inserts a new aggregator into the graph.
+    ///
+    /// The aggregators inherited from the parent job must be inserted before the ones that this job
+    /// defines, in ascending order of the parent job's IDs, without duplicates.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the newly inserted aggregator on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`Error::InvalidAggregator`] if:
+    ///   * The graph already has [`MAX_AGGREGATORS_PER_JOB`] aggregators.
+    ///   * `descriptor` is inherited, but the previous aggregator is defined by this job.
+    ///   * `descriptor` is inherited, but its ID in the parent job isn't greater than the previous
+    ///     aggregator's.
+    ///   * `descriptor` is an [`AggregatorOperation::NthLargest`] or an
+    ///     [`AggregatorOperation::NthSmallest`] whose `n` exceeds [`MAX_NTH`].
+    ///
+    /// # Panics
+    ///
+    /// Never: [`MAX_AGGREGATORS_PER_JOB`] fits in an [`AggregatorId`].
+    pub fn insert_aggregator(
+        &mut self,
+        descriptor: AggregatorDescriptor,
+    ) -> Result<AggregatorId, Error> {
+        if self.aggregators.len() >= MAX_AGGREGATORS_PER_JOB {
+            return Err(Error::InvalidAggregator(format!(
+                "a task graph can't have more than {MAX_AGGREGATORS_PER_JOB} aggregators"
+            )));
+        }
+        if let Some(inherited_from) = descriptor.inherited_from
+            && let Some(previous) = self.aggregators.last()
+        {
+            let Some(previous_inherited_from) = previous.inherited_from else {
+                return Err(Error::InvalidAggregator(format!(
+                    "the aggregator inherited from the parent job's aggregator {} must be \
+                     inserted before the aggregators that the job defines",
+                    inherited_from.get()
+                )));
+            };
+            if inherited_from <= previous_inherited_from {
+                return Err(Error::InvalidAggregator(format!(
+                    "inherited aggregators must be in ascending order of the parent job's IDs \
+                     without duplicates, but {} follows {}",
+                    inherited_from.get(),
+                    previous_inherited_from.get()
+                )));
+            }
+        }
+
+        if let AggregatorOperation::NthLargest { n } | AggregatorOperation::NthSmallest { n } =
+            descriptor.operation
+            && n.get() > MAX_NTH
+        {
+            return Err(Error::InvalidAggregator(format!(
+                "the n of an aggregator can't exceed {MAX_NTH}, but is {n}"
+            )));
+        }
+
+        let raw_id = u32::try_from(self.aggregators.len())
+            .expect("the number of aggregators should be bounded by `MAX_AGGREGATORS_PER_JOB`");
+        self.aggregators.push(descriptor);
+        Ok(AggregatorId::new(raw_id))
+    }
+
     /// Inserts a new task into the graph with the given details.
     ///
     /// The task graph is only updated after the task descriptor has been validated. If the
@@ -624,6 +727,7 @@ impl TaskGraph {
     /// ## Forwarded from calls
     ///
     /// * [`ExecutionPolicy::validate`]'s errors.
+    /// * [`Self::validate_and_split_off_aggregator_connections`]'s errors.
     /// * [`Self::validate_and_retrieve_input_dep_indices`]'s errors.
     /// * [`Self::validate_and_compute_parent_indices`]'s errors.
     ///
@@ -635,14 +739,17 @@ impl TaskGraph {
         let TaskDescriptor {
             tdl_context,
             execution_policy,
-            inputs,
-            outputs,
+            mut inputs,
+            mut outputs,
             input_sources,
             wait_for,
         } = task_descriptor;
         if let Some(execution_policy) = &execution_policy {
             execution_policy.validate()?;
         }
+
+        let aggregator_connections =
+            self.validate_and_split_off_aggregator_connections(&mut inputs, &mut outputs)?;
 
         let has_only_job_inputs = input_sources.is_none();
         let sourced_input_dep_indices = input_sources
@@ -689,16 +796,36 @@ impl TaskGraph {
             output_dep_indices.push(output_dep_idx);
         }
 
-        self.tasks.push(Task::new(
-            task_idx,
+        let has_control_only_parents = parent_indices
+            .tagged_indices
+            .iter()
+            .any(|tagged_parent_idx| tagged_parent_idx.parent_source == ParentSource::WaitFor);
+        self.tasks.push(Task {
+            idx: task_idx,
             tdl_context,
-            execution_policy,
+            execution_policy: execution_policy.unwrap_or_default(),
             has_only_job_inputs,
+            parent_indices: parent_indices
+                .tagged_indices
+                .into_iter()
+                .map(|tagged_parent_idx| tagged_parent_idx.task_idx)
+                .collect(),
+            has_control_only_parents,
+            child_indices: Vec::new(),
+            has_dataflow_children: false,
             input_dep_indices,
             output_dep_indices,
-            parent_indices,
-        ));
+            aggregator_connections,
+        });
         Ok(task_idx)
+    }
+
+    /// # Returns
+    ///
+    /// The aggregators of the task graph, by [`AggregatorId`].
+    #[must_use]
+    pub const fn get_aggregators(&self) -> &[AggregatorDescriptor] {
+        self.aggregators.as_slice()
     }
 
     /// Retrieves a reference to task from the given task index.
@@ -743,7 +870,8 @@ impl TaskGraph {
     /// # Returns
     ///
     /// * [`Some(&DataflowDependency)`] if the task and input position are valid.
-    /// * [`None`] if the task index or input position is out of bounds.
+    /// * [`None`] if the task index or input position is out of bounds, or the input is connected
+    ///   to an aggregator.
     #[must_use]
     pub fn get_task_input(&self, index: TaskInputOutputIndex) -> Option<&DataflowDependency> {
         let input_dep_idx = self
@@ -758,7 +886,8 @@ impl TaskGraph {
     /// # Returns
     ///
     /// * [`Some(&DataflowDependency)`] if the task and output position are valid.
-    /// * [`None`] if the task index or output position is out of bounds.
+    /// * [`None`] if the task index or output position is out of bounds, or the output is connected
+    ///   to an aggregator.
     #[must_use]
     pub fn get_task_output(&self, index: TaskInputOutputIndex) -> Option<&DataflowDependency> {
         let output_dep_idx = self
@@ -786,6 +915,102 @@ impl TaskGraph {
     #[must_use]
     pub const fn get_cleanup_task_descriptor(&self) -> Option<&TerminationTaskDescriptor> {
         self.cleanup_task.as_ref()
+    }
+
+    /// Validates the aggregator connections of the task to be inserted, and removes them from
+    /// `inputs` and `outputs`.
+    ///
+    /// # Returns
+    ///
+    /// The connections on success, which are the ones of the last inserted task if both tasks have
+    /// the same.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::validate_connected_positions`]'s errors.
+    fn validate_and_split_off_aggregator_connections(
+        &self,
+        inputs: &mut Vec<DataTypeDescriptor>,
+        outputs: &mut Vec<DataTypeDescriptor>,
+    ) -> Result<Arc<AggregatorConnections>, Error> {
+        let count_unconnected = |type_descriptors: &[DataTypeDescriptor]| {
+            type_descriptors
+                .iter()
+                .position(|type_descriptor| {
+                    matches!(type_descriptor, DataTypeDescriptor::Aggregator(_))
+                })
+                .unwrap_or(type_descriptors.len())
+        };
+        let num_unconnected_inputs = count_unconnected(inputs);
+        let num_unconnected_outputs = count_unconnected(outputs);
+        let last_inputs = &inputs[num_unconnected_inputs..];
+        let last_outputs = &outputs[num_unconnected_outputs..];
+
+        let previous_connections = self.tasks.last().map(Task::get_aggregator_connections);
+        let connections = match previous_connections {
+            Some(previous) if previous.matches(last_inputs, last_outputs) => previous.clone(),
+            _ => Arc::new(AggregatorConnections {
+                inputs: self.validate_connected_positions(num_unconnected_inputs, last_inputs)?,
+                outputs: self
+                    .validate_connected_positions(num_unconnected_outputs, last_outputs)?,
+            }),
+        };
+
+        inputs.truncate(num_unconnected_inputs);
+        outputs.truncate(num_unconnected_outputs);
+        Ok(connections)
+    }
+
+    /// Validates the last inputs or outputs of the task to be inserted, `type_descriptors`, which
+    /// start at `first_position` with one that is connected to an aggregator.
+    ///
+    /// # Returns
+    ///
+    /// The connected aggregators, in ascending order, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`Error::InvalidAggregatorConnection`] if:
+    ///   * A position that isn't connected to an aggregator follows one that is.
+    ///   * A connected aggregator doesn't exist in the graph.
+    ///   * The connected aggregators aren't in ascending order without duplicates.
+    fn validate_connected_positions(
+        &self,
+        first_position: usize,
+        type_descriptors: &[DataTypeDescriptor],
+    ) -> Result<Vec<AggregatorId>, Error> {
+        let mut connected: Vec<AggregatorId> = Vec::with_capacity(type_descriptors.len());
+        for (offset, type_descriptor) in type_descriptors.iter().enumerate() {
+            let position = first_position + offset;
+            let DataTypeDescriptor::Aggregator(id) = type_descriptor else {
+                return Err(Error::InvalidAggregatorConnection(format!(
+                    "position {position} isn't connected to an aggregator, but follows a position \
+                     that is"
+                )));
+            };
+            if id.get() as usize >= self.aggregators.len() {
+                return Err(Error::InvalidAggregatorConnection(format!(
+                    "position {position} is connected to aggregator {}, which doesn't exist",
+                    id.get()
+                )));
+            }
+            if let Some(previous_id) = connected.last()
+                && id <= previous_id
+            {
+                return Err(Error::InvalidAggregatorConnection(format!(
+                    "connected aggregators must be in ascending order without duplicates, but \
+                     position {position} is connected to aggregator {} after aggregator {}",
+                    id.get(),
+                    previous_id.get()
+                )));
+            }
+            connected.push(*id);
+        }
+        Ok(connected)
     }
 
     /// Validates the control-flow dependencies of the task to be inserted, and computes its parent
@@ -982,6 +1207,13 @@ impl TaskGraph {
                         .get_type_descriptor()
                         .clone()
                 })
+                .chain(
+                    task.get_aggregator_connections()
+                        .get_inputs()
+                        .iter()
+                        .copied()
+                        .map(DataTypeDescriptor::Aggregator),
+                )
                 .collect();
             let outputs: Vec<_> = task
                 .get_output_dep_indices()
@@ -993,6 +1225,13 @@ impl TaskGraph {
                         .get_type_descriptor()
                         .clone()
                 })
+                .chain(
+                    task.get_aggregator_connections()
+                        .get_outputs()
+                        .iter()
+                        .copied()
+                        .map(DataTypeDescriptor::Aggregator),
+                )
                 .collect();
             let input_sources: Option<Vec<_>> = if task.is_input_task() {
                 None
@@ -1035,10 +1274,20 @@ impl Serialize for TaskGraph {
         &self,
         serializer: SerializerImpl,
     ) -> Result<SerializerImpl::Ok, SerializerImpl::Error> {
-        let mut map = serializer.serialize_map(Some(SerializableTaskGraphField::COUNT))?;
+        let num_omitted_fields = usize::from(self.aggregators.is_empty());
+        let mut map = serializer
+            .serialize_map(Some(SerializableTaskGraphField::COUNT - num_omitted_fields))?;
         // Iterate the field enum to ensure all fields are serialized and only once.
         for field in SerializableTaskGraphField::iter() {
             match field {
+                SerializableTaskGraphField::Aggregators => {
+                    if !self.aggregators.is_empty() {
+                        map.serialize_entry(
+                            SerializableTaskGraphField::Aggregators.as_ref(),
+                            &self.aggregators,
+                        )?;
+                    }
+                }
                 SerializableTaskGraphField::Tasks => map.serialize_entry(
                     SerializableTaskGraphField::Tasks.as_ref(),
                     &TaskDescriptorSequence { graph: self },
@@ -1120,12 +1369,13 @@ enum ParentSource {
     WaitFor,
 }
 
-/// Fields of a serializable task graph.
+/// Fields of a serializable task graph, in serialization order.
 #[derive(Deserialize, EnumIter, EnumCount, AsRefStr)]
 #[serde(field_identifier, rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 enum SerializableTaskGraphField {
     SchemaVersion,
+    Aggregators,
     Tasks,
     CommitTask,
     CleanupTask,
@@ -1149,6 +1399,7 @@ impl<'deserializer_lifetime> Visitor<'deserializer_lifetime> for TaskGraphVisito
         mut map: MapAccessImpl,
     ) -> Result<TaskGraph, MapAccessImpl::Error> {
         let mut schema_version_raw: Option<String> = None;
+        let mut aggregators_result: Option<Result<Vec<AggregatorDescriptor>, _>> = None;
         let mut tasks_result: Option<Result<Vec<TaskDescriptor>, _>> = None;
         let mut commit_task_result: Option<Result<Option<TerminationTaskDescriptor>, _>> = None;
         let mut cleanup_task_result: Option<Result<Option<TerminationTaskDescriptor>, _>> = None;
@@ -1162,6 +1413,14 @@ impl<'deserializer_lifetime> Visitor<'deserializer_lifetime> for TaskGraphVisito
                         ));
                     }
                     schema_version_raw = Some(map.next_value()?);
+                }
+                SerializableTaskGraphField::Aggregators => {
+                    if aggregators_result.is_some() {
+                        return Err(de::Error::duplicate_field(
+                            SerializableTaskGraphField::Aggregators.as_ref(),
+                        ));
+                    }
+                    aggregators_result = Some(map.next_value());
                 }
                 SerializableTaskGraphField::Tasks => {
                     if tasks_result.is_some() {
@@ -1222,6 +1481,14 @@ impl<'deserializer_lifetime> Visitor<'deserializer_lifetime> for TaskGraphVisito
                 "failed to create task graph during deserialization: {error}"
             ))
         })?;
+        let aggregators = aggregators_result.transpose()?.unwrap_or_default();
+        for (idx, descriptor) in aggregators.into_iter().enumerate() {
+            graph.insert_aggregator(descriptor).map_err(|error| {
+                de::Error::custom(format!(
+                    "failed to insert aggregator (index={idx}) during deserialization: {error}"
+                ))
+            })?;
+        }
         for (idx, task_descriptor) in tasks_result?.into_iter().enumerate() {
             let inserted_idx = graph.insert_task(task_descriptor).map_err(|error| {
                 de::Error::custom(format!(
@@ -1264,14 +1531,22 @@ impl Serialize for TaskDescriptorSequence<'_> {
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
+    use std::num::NonZeroU64;
 
     use super::*;
+    use crate::task::AggregatorValueType;
     use crate::task::DataTypeDescriptor;
     use crate::task::IntTypeDescriptor;
     use crate::task::MapKeyTypeDescriptor;
     use crate::task::ValueTypeDescriptor;
 
     const TEST_PACKAGE: &str = "test_pkg";
+
+    const DEFINED_AGGREGATOR: AggregatorDescriptor = AggregatorDescriptor {
+        operation: AggregatorOperation::Sum,
+        value_type: AggregatorValueType::Int64,
+        inherited_from: None,
+    };
 
     /// Creates a complex task graph with the following structure:
     ///
@@ -3032,6 +3307,319 @@ mod tests {
             expected_output_indices
         );
         Ok(())
+    }
+
+    #[test]
+    fn aggregator_ids_follow_the_insertion_order() -> anyhow::Result<()> {
+        let mut graph = TaskGraph::default();
+        let descriptors = [
+            inherited_aggregator(1),
+            inherited_aggregator(4),
+            DEFINED_AGGREGATOR,
+            DEFINED_AGGREGATOR,
+        ];
+        for (raw_id, descriptor) in (0..).zip(descriptors) {
+            assert_eq!(
+                graph.insert_aggregator(descriptor)?,
+                AggregatorId::new(raw_id)
+            );
+        }
+        assert_eq!(graph.get_aggregators(), descriptors);
+        Ok(())
+    }
+
+    #[test]
+    fn insert_aggregator_rejects_out_of_order_inherited_aggregators() -> anyhow::Result<()> {
+        for (previous, descriptor) in [
+            (DEFINED_AGGREGATOR, inherited_aggregator(0)),
+            (inherited_aggregator(1), inherited_aggregator(1)),
+            (inherited_aggregator(1), inherited_aggregator(0)),
+        ] {
+            let mut graph = TaskGraph::default();
+            graph.insert_aggregator(previous)?;
+            let result = graph.insert_aggregator(descriptor);
+            assert!(
+                matches!(result, Err(Error::InvalidAggregator(_))),
+                "unexpected result for {descriptor:?} after {previous:?}: {result:?}"
+            );
+            assert_eq!(graph.get_aggregators(), [previous]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn insert_aggregator_rejects_aggregators_over_the_limit() -> anyhow::Result<()> {
+        let mut graph = TaskGraph::default();
+        for _ in 0..MAX_AGGREGATORS_PER_JOB {
+            graph.insert_aggregator(DEFINED_AGGREGATOR)?;
+        }
+        assert!(matches!(
+            graph.insert_aggregator(DEFINED_AGGREGATOR),
+            Err(Error::InvalidAggregator(_))
+        ));
+        assert_eq!(graph.get_aggregators().len(), MAX_AGGREGATORS_PER_JOB);
+        Ok(())
+    }
+
+    #[test]
+    fn insert_aggregator_rejects_an_nth_value_over_the_limit() -> anyhow::Result<()> {
+        let create = |is_largest: bool, n: u64| -> anyhow::Result<AggregatorDescriptor> {
+            let n = NonZeroU64::try_from(n)?;
+            Ok(AggregatorDescriptor {
+                operation: if is_largest {
+                    AggregatorOperation::NthLargest { n }
+                } else {
+                    AggregatorOperation::NthSmallest { n }
+                },
+                ..DEFINED_AGGREGATOR
+            })
+        };
+        for is_largest in [true, false] {
+            let mut graph = TaskGraph::default();
+            for n in [1, MAX_NTH] {
+                graph.insert_aggregator(create(is_largest, n)?)?;
+            }
+            for n in [MAX_NTH + 1, u64::MAX] {
+                let result = graph.insert_aggregator(create(is_largest, n)?);
+                assert!(
+                    matches!(result, Err(Error::InvalidAggregator(_))),
+                    "unexpected result for {n}: {result:?}"
+                );
+            }
+            assert_eq!(graph.get_aggregators().len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn connected_positions_are_neither_graph_inputs_nor_graph_outputs() -> anyhow::Result<()> {
+        let int32_type = DataTypeDescriptor::Value(ValueTypeDescriptor::int32());
+        let mut graph = TaskGraph::default();
+        let ids = [
+            graph.insert_aggregator(DEFINED_AGGREGATOR)?,
+            graph.insert_aggregator(DEFINED_AGGREGATOR)?,
+        ];
+        let connections = ids.map(DataTypeDescriptor::Aggregator);
+
+        let input_task_idx = graph.insert_task(TaskDescriptor {
+            inputs: [vec![int32_type.clone()], connections.to_vec()].concat(),
+            outputs: vec![int32_type.clone(), connections[1].clone()],
+            ..new_task_descriptor("fn_1")
+        })?;
+        let sourced_task_idx = graph.insert_task(TaskDescriptor {
+            inputs: vec![int32_type.clone(), connections[0].clone()],
+            outputs: connections.to_vec(),
+            input_sources: Some(vec![TaskInputOutputIndex {
+                task_idx: input_task_idx,
+                position: 0,
+            }]),
+            ..new_task_descriptor("fn_2")
+        })?;
+        let connected_only_task_idx = graph.insert_task(TaskDescriptor {
+            inputs: connections.to_vec(),
+            outputs: vec![int32_type],
+            wait_for: vec![sourced_task_idx],
+            ..new_task_descriptor("fn_3")
+        })?;
+
+        let input_task = graph
+            .get_task(input_task_idx)
+            .expect("input task should exist");
+        assert_eq!(input_task.get_aggregator_connections().get_inputs(), ids);
+        assert_eq!(
+            input_task.get_aggregator_connections().get_outputs(),
+            [ids[1]]
+        );
+        assert_eq!(input_task.get_input_dep_indices().len(), 1);
+        assert_eq!(input_task.get_output_dep_indices().len(), 1);
+        let sourced_task = graph
+            .get_task(sourced_task_idx)
+            .expect("sourced task should exist");
+        assert_eq!(
+            sourced_task.get_aggregator_connections().get_inputs(),
+            [ids[0]]
+        );
+        assert_eq!(sourced_task.get_aggregator_connections().get_outputs(), ids);
+        assert!(!sourced_task.is_input_task());
+        assert!(sourced_task.is_output_task());
+        let connected_only_task = graph
+            .get_task(connected_only_task_idx)
+            .expect("connected-only task should exist");
+        assert!(connected_only_task.is_input_task());
+
+        assert_eq!(
+            graph.get_task_graph_input_indices(),
+            input_task.get_input_dep_indices()
+        );
+        assert_eq!(
+            graph.get_task_graph_output_indices(),
+            connected_only_task.get_output_dep_indices()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_task_keeps_its_own_connections() -> anyhow::Result<()> {
+        let mut graph = TaskGraph::default();
+        let ids = [
+            graph.insert_aggregator(DEFINED_AGGREGATOR)?,
+            graph.insert_aggregator(DEFINED_AGGREGATOR)?,
+            graph.insert_aggregator(DEFINED_AGGREGATOR)?,
+        ];
+        // Consecutive tasks differ in one list only.
+        let connections: [(&[AggregatorId], &[AggregatorId]); 9] = [
+            (&[], &[]),
+            (&[], &ids[..1]),
+            (&ids[..1], &ids[..1]),
+            (&ids[..1], &ids[..2]),
+            (&ids[..2], &ids[..2]),
+            (&ids[1..], &ids[..2]),
+            (&ids[1..], &ids[1..]),
+            (&ids[1..], &[]),
+            (&[], &[]),
+        ];
+
+        let connect = |ids: &[AggregatorId]| -> Vec<DataTypeDescriptor> {
+            std::iter::once(DataTypeDescriptor::Value(ValueTypeDescriptor::int32()))
+                .chain(ids.iter().copied().map(DataTypeDescriptor::Aggregator))
+                .collect()
+        };
+        for (inputs, outputs) in connections {
+            graph.insert_task(TaskDescriptor {
+                inputs: connect(inputs),
+                outputs: connect(outputs),
+                ..new_task_descriptor("fn_1")
+            })?;
+        }
+
+        for (task_idx, (inputs, outputs)) in connections.into_iter().enumerate() {
+            let task = graph.get_task(task_idx).expect("task should exist");
+            let actual = task.get_aggregator_connections();
+            assert_eq!(actual.get_inputs(), inputs, "inputs of task {task_idx}");
+            assert_eq!(actual.get_outputs(), outputs, "outputs of task {task_idx}");
+            assert_eq!(task.get_input_dep_indices().len(), 1);
+            assert_eq!(task.get_output_dep_indices().len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_tasks_share_the_same_connections() -> anyhow::Result<()> {
+        let mut graph = build_connected_graph();
+        let task_idx = graph.insert_task(TaskDescriptor {
+            outputs: vec![DataTypeDescriptor::Aggregator(AggregatorId::new(0))],
+            ..new_task_descriptor("fn_2")
+        })?;
+        let [first, second] = [0, task_idx].map(|task_idx| {
+            graph
+                .get_task(task_idx)
+                .expect("task should exist")
+                .get_aggregator_connections()
+        });
+        assert!(Arc::ptr_eq(first, second));
+        Ok(())
+    }
+
+    #[test]
+    fn connected_output_is_not_an_input_source() {
+        let mut graph = build_connected_graph();
+        let result = graph.insert_task(TaskDescriptor {
+            inputs: vec![DataTypeDescriptor::Value(ValueTypeDescriptor::int64())],
+            input_sources: Some(vec![TaskInputOutputIndex {
+                task_idx: 0,
+                position: 1,
+            }]),
+            ..new_task_descriptor("fn_2")
+        });
+        assert_invalid_task_inputs(&result);
+    }
+
+    #[test]
+    fn connected_input_has_no_input_source() {
+        let mut graph = build_connected_graph();
+        let source = TaskInputOutputIndex {
+            task_idx: 0,
+            position: 0,
+        };
+        let result = graph.insert_task(TaskDescriptor {
+            inputs: vec![
+                DataTypeDescriptor::Value(ValueTypeDescriptor::int32()),
+                DataTypeDescriptor::Aggregator(AggregatorId::new(0)),
+            ],
+            input_sources: Some(vec![source, source]),
+            ..new_task_descriptor("fn_2")
+        });
+        assert_invalid_task_inputs(&result);
+    }
+
+    #[test]
+    fn insert_task_rejects_invalid_connections_without_changing_the_graph() {
+        let int32_type = DataTypeDescriptor::Value(ValueTypeDescriptor::int32());
+        let connection = |raw_id| DataTypeDescriptor::Aggregator(AggregatorId::new(raw_id));
+        let mut graph = build_connected_graph();
+        for invalid in [
+            vec![connection(0), int32_type],
+            vec![connection(1), connection(0)],
+            vec![connection(1), connection(1)],
+            vec![connection(0), connection(2)],
+        ] {
+            for descriptor in [
+                TaskDescriptor {
+                    inputs: invalid.clone(),
+                    ..new_task_descriptor("fn_2")
+                },
+                TaskDescriptor {
+                    outputs: invalid,
+                    ..new_task_descriptor("fn_2")
+                },
+            ] {
+                let result = graph.insert_task(descriptor.clone());
+                assert!(
+                    matches!(result, Err(Error::InvalidAggregatorConnection(_))),
+                    "unexpected result for {descriptor:?}: {result:?}"
+                );
+            }
+        }
+        assert_eq!(graph, build_connected_graph());
+    }
+
+    /// # Returns
+    ///
+    /// [`DEFINED_AGGREGATOR`] inherited from the parent job's aggregator `raw_parent_id` instead.
+    const fn inherited_aggregator(raw_parent_id: u32) -> AggregatorDescriptor {
+        AggregatorDescriptor {
+            inherited_from: Some(AggregatorId::new(raw_parent_id)),
+            ..DEFINED_AGGREGATOR
+        }
+    }
+
+    /// Builds a task graph with two aggregators and one input task, which has an `Int32` output
+    /// followed by an output connected to aggregator 0.
+    ///
+    /// # Returns
+    ///
+    /// The built task graph.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any insertion fails.
+    fn build_connected_graph() -> TaskGraph {
+        let mut graph = TaskGraph::default();
+        for _ in 0..2 {
+            graph
+                .insert_aggregator(DEFINED_AGGREGATOR)
+                .expect("aggregator insertion should succeed");
+        }
+        graph
+            .insert_task(TaskDescriptor {
+                outputs: vec![
+                    DataTypeDescriptor::Value(ValueTypeDescriptor::int32()),
+                    DataTypeDescriptor::Aggregator(AggregatorId::new(0)),
+                ],
+                ..new_task_descriptor("fn_1")
+            })
+            .expect("task insertion should succeed");
+        graph
     }
 
     /// # Returns

@@ -59,7 +59,10 @@ pub enum DbError {
     #[error("a child insertion's payload was rejected by the database: {0}")]
     PayloadRejected(#[source] sqlx::error::Error),
 
-    #[error("job outputs of {size} serialized bytes exceed the limit of {limit} bytes")]
+    #[error(
+        "job outputs and aggregator state of {size} serialized bytes exceed the limit of {limit} \
+         bytes"
+    )]
     OutputsTooLarge {
         job_id: JobId,
         size: u64,

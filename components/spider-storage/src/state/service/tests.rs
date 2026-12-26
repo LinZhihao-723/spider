@@ -8,6 +8,11 @@ use std::time::Duration;
 
 use spider_core::compression::encode_zstd_bytes;
 use spider_core::job::JobState;
+use spider_core::task::AggregatorDescriptor;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorOperation;
+use spider_core::task::AggregatorValue;
+use spider_core::task::AggregatorValueType;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
 use spider_core::task::TaskDescriptor;
@@ -28,6 +33,7 @@ use spider_core::types::io::TaskOutputsSerializer;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_utils::config::Host;
 use spider_utils::shutdown::ShutdownHandle;
+use spider_utils::wire::unframe;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::cache::error::CacheError;
@@ -38,6 +44,7 @@ use crate::cache::job::SharedJobControlBlock;
 use crate::cache::tree::TreeControlBlock;
 use crate::db::DbError;
 use crate::db::RecoverableJobContext;
+use crate::db::StoredJobResults;
 use crate::inbound_queue::CleanupTaskMarker;
 use crate::inbound_queue::CommitTaskMarker;
 use crate::inbound_queue::InboundQueueSender;
@@ -69,6 +76,12 @@ use crate::state::test_utils::create_test_task_graph;
 use crate::state::test_utils::create_test_task_graph_input;
 use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
 use crate::test_hooks::TestHooks;
+
+const SUM: AggregatorDescriptor = AggregatorDescriptor {
+    operation: AggregatorOperation::Sum,
+    value_type: AggregatorValueType::Int64,
+    inherited_from: None,
+};
 
 type TestServiceStateWithInboundQueue =
     ServiceState<InboundQueueSenderHandle, MockDbConnector, MockTaskInstancePoolConnector>;
@@ -448,9 +461,12 @@ async fn cancel_job_enqueues_cleanup_task_of_recovered_commit_ready_job() -> any
             ResourceGroupId::random(),
             JobState::CommitReady,
             create_validated_submission(task_graph, create_test_task_graph_input()),
-            Some(TaskOutputsSerializer::deserialize(
-                &create_test_serialized_outputs(),
-            )?),
+            StoredJobResults {
+                outputs: Some(TaskOutputsSerializer::deserialize(
+                    &create_test_serialized_outputs(),
+                )?),
+                aggregator_state: None,
+            },
             None,
             0,
         )?,
@@ -458,6 +474,7 @@ async fn cancel_job_enqueues_cleanup_task_of_recovered_commit_ready_job() -> any
         MockTaskInstancePoolConnector,
         TestHooks::default(),
         tree,
+        None,
     )
     .await?;
     service.insert_tree(jcb, receivers).await?;
@@ -902,6 +919,155 @@ async fn succeed_task_instance_with_outputs_too_large_for_the_database_fails_the
     assert_eq!(
         db.errors.get(&job_id).map(|stored| stored.clone()),
         Some(expected_message)
+    );
+    assert!(!service.inner.shutdown_handle.is_fatal());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_reads_the_aggregators_of_its_inputs_and_updates_those_of_its_outputs()
+-> anyhow::Result<()> {
+    let service = create_test_service();
+    let mut task_graph = SubmittedTaskGraph::new(None, None)?;
+    let connections = [
+        DataTypeDescriptor::Aggregator(task_graph.insert_aggregator(SUM)?),
+        DataTypeDescriptor::Aggregator(task_graph.insert_aggregator(SUM)?),
+    ];
+    for (input, output) in [(0, 1), (1, 0)] {
+        task_graph.insert_task(TaskDescriptor {
+            tdl_context: TdlContext {
+                package: "test_pkg".to_owned(),
+                task_func: "test_fn".to_owned(),
+            },
+            execution_policy: None,
+            inputs: vec![connections[input].clone()],
+            outputs: vec![connections[output].clone()],
+            input_sources: None,
+            wait_for: Vec::new(),
+        })?;
+    }
+    let job_id = service
+        .register_job(
+            ResourceGroupId::random(),
+            compress_task_graph(&task_graph),
+            create_empty_compressed_serialized_task_graph_input(),
+        )
+        .await?;
+    service.start_job(job_id).await?;
+
+    for (task_index, expected_input, contribution) in [(0, None, 5), (1, Some(5), 7)] {
+        let context = service
+            .create_task_instance(
+                TEST_SESSION_ID,
+                job_id,
+                TaskId::Index(task_index),
+                ExecutionManagerId::random(),
+            )
+            .await?;
+        let inputs = unframe(&context.serialized_task_io)?;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(
+            rmp_serde::from_slice::<Option<i64>>(&inputs[0])?,
+            expected_input,
+            "input of task {task_index}"
+        );
+        service
+            .succeed_task_instance(
+                TEST_SESSION_ID,
+                job_id,
+                context.task_instance_id,
+                task_index,
+                TaskOutputsSerializer::from_tuple(&(contribution,))?,
+                Vec::new(),
+            )
+            .await?;
+    }
+
+    assert_eq!(
+        service.get_job_aggregator_values(job_id).await?,
+        [
+            (AggregatorId::new(0), AggregatorValue::Int64(7)),
+            (AggregatorId::new(1), AggregatorValue::Int64(5)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn outputs_too_large_for_the_database_fail_a_job_with_aggregators_without_a_state()
+-> anyhow::Result<()> {
+    let db = MockDbConnector::default();
+    let service = create_test_service_with_db(db.clone());
+    let bytes_type = DataTypeDescriptor::Value(ValueTypeDescriptor::bytes());
+    let mut task_graph = SubmittedTaskGraph::new(None, None)?;
+    let aggregator = DataTypeDescriptor::Aggregator(task_graph.insert_aggregator(SUM)?);
+    task_graph.insert_task(TaskDescriptor {
+        tdl_context: TdlContext {
+            package: "test_pkg".to_owned(),
+            task_func: "test_fn".to_owned(),
+        },
+        execution_policy: None,
+        inputs: vec![bytes_type.clone()],
+        outputs: vec![bytes_type, aggregator],
+        input_sources: None,
+        wait_for: Vec::new(),
+    })?;
+    let mut job_ids = Vec::new();
+    for output_size in [usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1, 1] {
+        let job_id = service
+            .register_job(
+                ResourceGroupId::random(),
+                compress_task_graph(&task_graph),
+                compress_job_inputs(&create_test_task_graph_input()),
+            )
+            .await?;
+        service.start_job(job_id).await?;
+        let context = service
+            .create_task_instance(
+                TEST_SESSION_ID,
+                job_id,
+                TaskId::Index(0),
+                ExecutionManagerId::random(),
+            )
+            .await?;
+        let expected_state = if output_size > 1 {
+            JobState::Failed
+        } else {
+            JobState::Succeeded
+        };
+        assert_eq!(
+            service
+                .succeed_task_instance(
+                    TEST_SESSION_ID,
+                    job_id,
+                    context.task_instance_id,
+                    0,
+                    TaskOutputsSerializer::from_tuple(&(vec![0u8; output_size], 5))?,
+                    Vec::new(),
+                )
+                .await?,
+            expected_state
+        );
+        job_ids.push(job_id);
+    }
+
+    let [failed_id, succeeded_id] = job_ids[..] else {
+        panic!("two jobs should have run");
+    };
+    assert!(!db.aggregator_states.contains_key(&failed_id));
+    let failed_values = service.get_job_aggregator_values(failed_id).await;
+    assert!(
+        matches!(
+            failed_values,
+            Err(StorageServerError::Cache(CacheError::StaleState(
+                StaleStateError::JobNotSucceeded(JobState::Failed)
+            )))
+        ),
+        "unexpected result {failed_values:?}"
+    );
+    assert_eq!(
+        service.get_job_aggregator_values(succeeded_id).await?,
+        [(AggregatorId::new(0), AggregatorValue::Int64(5))]
     );
     assert!(!service.inner.shutdown_handle.is_fatal());
     Ok(())

@@ -24,6 +24,7 @@ use crate::db::mariadb::fence::DEFAULT_FENCE_ID;
 use crate::db::mariadb::fence::bump_fence;
 use crate::db::mariadb::schema::SESSIONS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::schema::add_missing_columns;
 use crate::db::mariadb::schema::create_tables;
 use crate::db::mariadb::tree_transition::MAX_STATEMENT_OVERHEAD;
 use crate::db::mariadb::tree_transition::MAX_STATEMENT_PAYLOAD;
@@ -54,6 +55,7 @@ impl MariaDbStorageConnector {
     /// * [`create_tables`]'s errors.
     /// * [`sqlx::query::Query::execute`]'s errors.
     /// * [`bump_fence`]'s errors.
+    /// * [`add_missing_columns`]'s errors.
     /// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
     pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
         const SET_WAIT_TIMEOUT_QUERY: &str =
@@ -101,6 +103,7 @@ impl MariaDbStorageConnector {
                 .last_insert_id(),
         );
         bump_fence(&pool, fence_id, session_id).await?;
+        add_missing_columns(&pool).await?;
         let max_allowed_packet: u64 = sqlx::query_scalar(SELECT_MAX_ALLOWED_PACKET_QUERY)
             .fetch_one(&pool)
             .await?;

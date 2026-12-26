@@ -383,6 +383,66 @@ async fn connect_kills_an_orphaned_fence_holder_when_privileged() -> anyhow::Res
     Ok(())
 }
 
+/// An orphaned transaction of an older storage service holds the fence and has changed a row of the
+/// table that lacks a column.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn connect_adds_a_missing_column_after_killing_an_orphan() -> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let root_config = DatabaseConfig {
+        credentials: root_credentials(),
+        ..config.clone()
+    };
+    let older = connect(&config).await;
+    let rg_id = create_test_resource_group(&older).await;
+    let job_id = older
+        .register(rg_id, flat_submission().compressed())
+        .await?;
+    let raw_pool = create_raw_pool(&config).await;
+    sqlx::query("ALTER TABLE `jobs` DROP COLUMN `serialized_aggregator_state`;")
+        .execute(&raw_pool)
+        .await?;
+    let mut orphan_connection = raw_pool.acquire().await?;
+    let mut orphan_tx = orphan_connection.begin().await?;
+    sqlx::query(SELECT_FENCE_FOR_SHARE_QUERY)
+        .bind(test_fence_id(&config))
+        .execute(&mut *orphan_tx)
+        .await?;
+    sqlx::query("UPDATE `jobs` SET `state` = ? WHERE `id` = ?;")
+        .bind(JobState::Running)
+        .bind(job_id)
+        .execute(&mut *orphan_tx)
+        .await?;
+
+    let newer = tokio::time::timeout(Duration::from_secs(4), connect(&root_config))
+        .await
+        .expect("connect should kill the orphaned fence holder before it changes the table");
+
+    assert!(
+        orphan_tx.commit().await.is_err(),
+        "the orphaned transaction's connection should have been killed"
+    );
+    assert_eq!(
+        job_states(&raw_pool).await,
+        [(job_id, JobState::Ready)],
+        "the orphaned transaction's change should be rolled back"
+    );
+    let num_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM `information_schema`.`columns` WHERE `table_schema` = DATABASE() \
+         AND `table_name` = 'jobs' AND `column_name` = 'serialized_aggregator_state';",
+    )
+    .fetch_one(&raw_pool)
+    .await?;
+    assert_eq!(num_columns, 1);
+    drop(orphan_connection);
+    drop(older);
+    drop(newer);
+    raw_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires MariaDB"]
 async fn connect_retries_the_fence_bump_without_the_process_privilege() -> anyhow::Result<()> {

@@ -126,9 +126,9 @@ impl<'in_flight_lifetime> PlannedRound<'in_flight_lifetime> {
     /// Turns an error of the round's write that one event of the round causes into a failure, on
     /// the regular lane, of that event's job:
     ///
-    /// * A [`DbError::OutputsTooLarge`] fails the job whose outputs the database rejects: the
-    ///   round's planned [`TreeEventKind::RegularTasksDone`] event of that job becomes that
-    ///   failure.
+    /// * A [`DbError::OutputsTooLarge`] fails the job whose outputs and aggregator state the
+    ///   database rejects: the round's planned [`TreeEventKind::RegularTasksDone`] event of that
+    ///   job becomes that failure.
     /// * A [`DbError::ChildTooLarge`] fails the child's parent if one of its events registers
     ///   children: that registering event becomes that failure.
     ///

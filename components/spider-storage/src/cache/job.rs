@@ -5,6 +5,9 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use spider_core::job::JobState;
+use spider_core::task::AggregatorDescriptor;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorValue;
 use spider_core::task::TaskIndex;
 use spider_core::task::TaskState;
 use spider_core::types::id::ExecutionManagerId;
@@ -18,6 +21,7 @@ use spider_core::types::io::TaskOutput;
 use tokio::sync::RwLockReadGuard;
 use tokio::sync::RwLockWriteGuard;
 
+use crate::cache::aggregator::JobAggregators;
 use crate::cache::child_job_quota::CheckedSuccessReport;
 use crate::cache::child_job_quota::ChildJobQuota;
 use crate::cache::child_job_quota::PreparedChildren;
@@ -27,6 +31,7 @@ use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
 use crate::cache::task::PreparedChild;
+use crate::cache::task::PreparedSuccessReport;
 use crate::cache::task::SharedTaskControlBlock;
 use crate::cache::task::TaskGraph;
 use crate::cache::tree::Lane;
@@ -35,6 +40,7 @@ use crate::cache::tree::TreeEvent;
 use crate::cache::tree::TreeEventKind;
 use crate::cache::tree::TreeEventOutcome;
 use crate::cache::tree::TreeNode;
+use crate::db::DbError;
 use crate::db::RecoverableJobContext;
 use crate::db::RecoverableJobParts;
 use crate::db::RecoverableJobState;
@@ -50,10 +56,10 @@ use crate::test_hooks::TestHooks;
 
 /// A shareable control block for a job.
 ///
-/// All mutable state but the job's child job quota, including the task graph, connectors, and
-/// inbound-queue sender, is held inside the underlying [`JobExecutionState`] and protected by
-/// [`JobExecutionStateHandle`]'s read-write lock. Its job-level transitions are events of the job's
-/// tree, which the tree's committer applies.
+/// All mutable state but the job's child job quota and aggregators, including the task graph,
+/// connectors, and inbound-queue sender, is held inside the underlying [`JobExecutionState`] and
+/// protected by [`JobExecutionStateHandle`]'s read-write lock. Its job-level transitions are events
+/// of the job's tree, which the tree's committer applies.
 ///
 /// # Type Parameters
 ///
@@ -74,6 +80,8 @@ impl<
 {
     /// Factory function.
     ///
+    /// Creates the control block of a root. `job_submission` must not inherit aggregators.
+    ///
     /// # Returns
     ///
     /// The created [`SharedJobControlBlock`], whose job-level events go to `tree`, on success.
@@ -93,6 +101,8 @@ impl<
         tree: TreeControlBlock,
     ) -> Result<Self, CacheError> {
         let num_tasks = job_submission.task_graph().get_num_tasks();
+        let aggregators =
+            JobAggregators::create(id, job_submission.task_graph().get_aggregators(), None);
         let task_graph = TaskGraph::create(job_submission).await?;
         let job_execution_state = JobExecutionState {
             state: JobState::Ready,
@@ -108,6 +118,7 @@ impl<
                 parent_id: None,
                 depth: 0,
                 child_job_quota: ChildJobQuota::default(),
+                aggregators,
                 hooks,
                 tree,
                 job_execution_state: JobExecutionStateHandle {
@@ -121,7 +132,8 @@ impl<
     ///
     /// Creates the control block of a child of `parent` from its prepared child: a
     /// [`JobState::Running`] job one level below `parent`, owned by `parent`'s owner, in `parent`'s
-    /// tree.
+    /// tree. The child must only inherit aggregators that `parent` has (see
+    /// [`JobAggregators::check_inheritance`]).
     ///
     /// # Returns
     ///
@@ -137,7 +149,7 @@ impl<
         let task_instance_pool_connector =
             parent_execution_state.task_instance_pool_connector.clone();
         drop(parent_execution_state);
-        let (task_graph, num_tasks) = prepared_child.into_parts();
+        let (task_graph, num_tasks, aggregators) = prepared_child.into_parts();
         let job_execution_state = JobExecutionState {
             state: JobState::Running,
             task_graph,
@@ -152,6 +164,11 @@ impl<
                 parent_id: Some(parent_jcb.id),
                 depth: parent.child_depth(),
                 child_job_quota: ChildJobQuota::default(),
+                aggregators: JobAggregators::create(
+                    id,
+                    &aggregators,
+                    Some(&parent_jcb.aggregators),
+                ),
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
                 job_execution_state: JobExecutionStateHandle {
@@ -163,7 +180,11 @@ impl<
 
     /// Recovers a job control block from the given recoverable job context (assumed to be returned
     /// from persistent storage), as a job under the context's parent at the context's depth in
-    /// `tree`.
+    /// `tree`. `parent` is the control block of the context's parent, or [`None`] if the job is a
+    /// root or cleanup-ready.
+    ///
+    /// The recovered job applies what its regular tasks contributed to its aggregators, including
+    /// those that it inherits, if the tasks are done.
     ///
     /// # NOTE
     ///
@@ -179,12 +200,14 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`TaskGraph::create`]'s errors.
+    /// * [`Self::recover_aggregators`]'s errors.
     pub async fn recover(
         recoverable_job_context: RecoverableJobContext,
         inbound_queue_sender: InboundQueueSenderType,
         task_instance_pool_connector: TaskInstancePoolConnectorType,
         hooks: TestHooks,
         tree: TreeControlBlock,
+        parent: Option<&Self>,
     ) -> Result<Self, CacheError> {
         let RecoverableJobParts {
             id,
@@ -195,13 +218,22 @@ impl<
             depth,
         } = recoverable_job_context.into_parts();
         let state = recoverable_state.job_state();
+        let aggregators = if state == JobState::CleanupReady {
+            JobAggregators::default()
+        } else {
+            Self::recover_aggregators(id, submission.task_graph().get_aggregators(), parent)?
+        };
         let (num_incomplete_tasks, task_graph) = match recoverable_state {
             RecoverableJobState::Ready | RecoverableJobState::Running => {
                 let num_tasks = submission.task_graph().get_num_tasks();
                 let task_graph = TaskGraph::create(submission).await?;
                 (num_tasks, task_graph)
             }
-            RecoverableJobState::BlockingOnChildren { outputs } => {
+            RecoverableJobState::BlockingOnChildren {
+                outputs,
+                aggregator_state,
+            } => {
+                aggregators.restore(&aggregator_state);
                 let task_graph = TaskGraph::recover_without_regular_tasks(
                     submission
                         .task_graph()
@@ -218,7 +250,9 @@ impl<
             RecoverableJobState::CommitReady {
                 commit_task,
                 outputs,
+                aggregator_state,
             } => {
+                aggregators.restore(&aggregator_state);
                 let task_graph = TaskGraph::recover_without_regular_tasks(
                     Some(commit_task),
                     submission
@@ -248,6 +282,7 @@ impl<
                 parent_id: lineage.map(|lineage| lineage.parent_id),
                 depth,
                 child_job_quota: ChildJobQuota::default(),
+                aggregators,
                 hooks,
                 tree,
                 job_execution_state: JobExecutionStateHandle {
@@ -320,6 +355,28 @@ impl<
         let outputs = job.task_graph.read_output_payloads().await?;
         drop(job);
         Ok(outputs)
+    }
+
+    /// Gets the values of the aggregators that the job defines.
+    ///
+    /// # Returns
+    ///
+    /// The value of each aggregator that the job defines, in ascending order of the IDs, on
+    /// success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobExecutionStateHandle::read_succeeded`]'s errors.
+    pub async fn get_aggregator_values(
+        &self,
+    ) -> Result<Vec<(AggregatorId, AggregatorValue)>, CacheError> {
+        let jcb = &self.inner;
+        let job = jcb.job_execution_state.read_succeeded().await?;
+        let values = jcb.aggregators.owned_values();
+        drop(job);
+        Ok(values)
     }
 
     /// Starts the job: submits its start, with the job's ready tasks, to the job's tree and waits
@@ -713,6 +770,14 @@ impl<
 
     /// # Returns
     ///
+    /// The aggregators that the job's tasks can use.
+    #[must_use]
+    pub(crate) fn aggregators(&self) -> &JobAggregators {
+        &self.inner.aggregators
+    }
+
+    /// # Returns
+    ///
     /// The depth of the job's children in its tree.
     #[must_use]
     pub(crate) fn child_depth(&self) -> u32 {
@@ -825,6 +890,7 @@ impl<
     ///   as it is for a report without children.
     /// * The children are checked against the job's per-job child limits.
     /// * The children are decoded on the blocking pool, then built.
+    /// * The aggregators that the children inherit are checked against the job's.
     ///
     /// # Returns
     ///
@@ -843,6 +909,7 @@ impl<
     /// * [`SharedTaskControlBlock::admit_task_instance_success`]'s errors.
     /// * [`JobControlBlock::hit_hook`]'s errors.
     /// * [`ChildJobQuotaGuard::prepare_children`]'s errors.
+    /// * [`PreparedChildren::check_aggregator_inheritance`]'s errors.
     ///
     /// [`ChildJobQuotaGuard::prepare_children`]:
     ///     crate::cache::child_job_quota::ChildJobQuotaGuard::prepare_children
@@ -864,7 +931,7 @@ impl<
         }
         let child_job_quota_guard = jcb.child_job_quota.lock().await;
         let job = jcb.job_execution_state.read_running().await?;
-        tcb.admit_task_instance_success(task_instance_id, task_outputs.len())
+        tcb.admit_task_instance_success(task_instance_id, task_outputs, &jcb.aggregators)
             .await?;
         drop(job);
         jcb.hit_hook(
@@ -872,9 +939,38 @@ impl<
             Some(task_instance_id),
         )
         .await?;
-        child_job_quota_guard
+        let prepared_children = child_job_quota_guard
             .prepare_children(reported_children)
-            .await
+            .await?;
+        prepared_children.check_aggregator_inheritance(&jcb.aggregators)?;
+        Ok(prepared_children)
+    }
+
+    /// Recovers the aggregators of the job `id`, whose task graph lists `descriptors`, without the
+    /// contributions that the job stored.
+    ///
+    /// # Returns
+    ///
+    /// The aggregators, which share those that the job inherits with `parent`, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobAggregators::check_inheritance`]'s errors, as [`DbError::CorruptedDbState`], if the
+    ///   job inherits an aggregator that `parent` doesn't have.
+    fn recover_aggregators(
+        id: JobId,
+        descriptors: &[AggregatorDescriptor],
+        parent: Option<&Self>,
+    ) -> Result<JobAggregators, DbError> {
+        let no_aggregators = JobAggregators::default();
+        let parent_aggregators = parent.map(Self::aggregators);
+        parent_aggregators
+            .unwrap_or(&no_aggregators)
+            .check_inheritance(descriptors)
+            .map_err(|error| DbError::CorruptedDbState(format!("job `{id}`: {error}")))?;
+        Ok(JobAggregators::create(id, descriptors, parent_aggregators))
     }
 
     /// Marks the task instance as succeeded with `task_outputs`, and stores `prepared_children`, if
@@ -914,8 +1010,11 @@ impl<
         let (ready_task_indices, partial_mutation_guard) = tcb
             .succeed_task_instance(
                 task_instance_id,
-                task_outputs,
-                prepared_children,
+                PreparedSuccessReport {
+                    task_outputs,
+                    prepared_children,
+                },
+                &jcb.aggregators,
                 || -> PartialMutationGuard<'_> {
                     jcb.partial_mutation_guard(TaskId::Index(tcb.index()), task_instance_id)
                 },
@@ -1072,7 +1171,9 @@ impl<
         let task_instance_id = job
             .task_instance_pool_connector
             .get_next_available_task_instance_id();
-        let execution_context = tcb.register_task_instance(task_instance_id).await?;
+        let execution_context = tcb
+            .register_task_instance(task_instance_id, &jcb.aggregators)
+            .await?;
 
         let partial_mutation_guard =
             jcb.partial_mutation_guard(TaskId::Index(task_index), task_instance_id);
@@ -1120,7 +1221,7 @@ impl<
     /// * [`TaskGraph::read_output_payloads`]'s errors.
     /// * [`SharedTerminationTaskControlBlock::register_task_instance`]'s errors.
     /// * [`TaskInstancePoolConnector::register_termination_task_instance`]'s errors.
-    /// * [`SerializedTaskOutputs::serialize_with_size_hint`]'s errors, as
+    /// * [`SerializedTaskOutputs::serialize_with_aggregator_values`]'s errors, as
     ///   [`InternalError::TaskOutputs`].
     async fn create_commit_task_instance(
         jcb: &JobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
@@ -1132,10 +1233,12 @@ impl<
             .get_commit_task_control_block()
             .ok_or(InternalError::UndefinedCommitTask)?;
         let task_graph_outputs = job.task_graph.read_output_payloads().await?;
-        let serialized_task_io =
-            SerializedTaskOutputs::serialize_with_size_hint(&task_graph_outputs)
-                .map_err(InternalError::TaskOutputs)?
-                .to_raw();
+        let serialized_task_io = SerializedTaskOutputs::serialize_with_aggregator_values(
+            &task_graph_outputs,
+            &jcb.aggregators.owned_values(),
+        )
+        .map_err(InternalError::TaskOutputs)?
+        .to_raw();
         let task_instance_id = job
             .task_instance_pool_connector
             .get_next_available_task_instance_id();
@@ -1226,9 +1329,9 @@ impl<
 /// The control block for a job.
 ///
 /// This struct holds the immutable identity of a job and its place in its tree, its child job
-/// quota, its test hooks, the control block of its tree, and a handle to its execution state. All
-/// other mutable state and the connectors live inside [`JobExecutionState`] and are protected by
-/// the read-write lock in [`JobExecutionStateHandle`].
+/// quota, its aggregators, its test hooks, the control block of its tree, and a handle to its
+/// execution state. All other mutable state and the connectors live inside [`JobExecutionState`]
+/// and are protected by the read-write lock in [`JobExecutionStateHandle`].
 ///
 /// # Type Parameters
 ///
@@ -1243,6 +1346,7 @@ struct JobControlBlock<
     parent_id: Option<JobId>,
     depth: u32,
     child_job_quota: ChildJobQuota,
+    aggregators: JobAggregators,
     hooks: TestHooks,
     tree: TreeControlBlock,
     job_execution_state:
@@ -1599,6 +1703,7 @@ mod tests {
     use crate::cache::error::InternalError;
     use crate::cache::tree::ChildJobUsage;
     use crate::db::JobLineage;
+    use crate::db::StoredJobResults;
     use crate::job_submission::create_validated_submission;
     use crate::state::test_utils::MockInboundQueueSender;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
@@ -2237,7 +2342,10 @@ mod tests {
                 ),
                 create_test_task_graph_input(),
             ),
-            Some(outputs.clone()),
+            StoredJobResults {
+                outputs: Some(outputs.clone()),
+                aggregator_state: None,
+            },
             Some(JobLineage {
                 parent_id: PARENT_ID,
                 root_id: JOB_ID,
@@ -2251,6 +2359,7 @@ mod tests {
             MockTaskInstancePoolConnector,
             TestHooks::default(),
             tree,
+            None,
         )
         .await?;
         assert_eq!(
@@ -2336,7 +2445,7 @@ mod tests {
     ) -> Result<(), CacheError> {
         task_control_block(jcb, task_index)
             .await
-            .register_task_instance(task_instance_id)
+            .register_task_instance(task_instance_id, &JobAggregators::default())
             .await?;
         Ok(())
     }

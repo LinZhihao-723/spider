@@ -30,4 +30,8 @@ pub enum Error {
     /// A protobuf [`crate::common::TaskId`] was missing.
     #[error("task id is missing")]
     TaskIdMissing,
+
+    /// A protobuf [`crate::storage::AggregatorValue`] carried no known `value`.
+    #[error("aggregator value missing or of an unknown kind")]
+    AggregatorValueKindMissing,
 }

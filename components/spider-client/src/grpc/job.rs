@@ -3,6 +3,8 @@
 use std::num::NonZeroUsize;
 
 use spider_core::job::JobState;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorValue;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -253,6 +255,45 @@ impl JobOrchestrationClient {
             .map_err(|error| ClientError::Deserialization(error.to_string()))
     }
 
+    /// Gets the final values of the aggregators that a job defines.
+    ///
+    /// # Returns
+    ///
+    /// The ID and the final value of each aggregator that the job defines, in ascending order of
+    /// the IDs, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`job_aggregator_values_response_to_result`]'s errors.
+    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`JobOrchestrationServiceClient::get_job_aggregator_values`]'s errors, mapped by their
+    ///   gRPC status code into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    pub async fn get_job_aggregator_values(
+        &self,
+        job_id: JobId,
+    ) -> Result<Vec<(AggregatorId, AggregatorValue)>, ClientError> {
+        let pool = self.connection_pool.clone();
+        let response = call_with_retry(self.retry_config, move || {
+            let mut client = pool.get_client();
+            let request = storage::JobIdRequest {
+                job_id: job_id.get(),
+            };
+            async move { client.get_job_aggregator_values(request).await }
+        })
+        .await
+        .map_err(|status| job_status_to_error(&status))?
+        .into_inner();
+
+        job_aggregator_values_response_to_result(response)
+    }
+
     /// Gets a job's error message.
     ///
     /// # Returns
@@ -286,6 +327,38 @@ impl JobOrchestrationClient {
 
         Ok(response.error_message)
     }
+
+    /// Gets the IDs of a job's direct children.
+    ///
+    /// # Returns
+    ///
+    /// The IDs of the children created so far, in ascending order, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidArgument`],
+    ///   [`ClientError::Unauthenticated`], [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`JobOrchestrationServiceClient::get_child_job_ids`]'s errors, mapped by their gRPC status
+    ///   code into [`ClientError::JobNotFound`], [`ClientError::InvalidArgument`],
+    ///   [`ClientError::Unauthenticated`], [`ClientError::Transport`] or [`ClientError::Server`].
+    pub async fn get_child_job_ids(&self, job_id: JobId) -> Result<Vec<JobId>, ClientError> {
+        let pool = self.connection_pool.clone();
+        let response = call_with_retry(self.retry_config, move || {
+            let mut client = pool.get_client();
+            let request = storage::JobIdRequest {
+                job_id: job_id.get(),
+            };
+            async move { client.get_child_job_ids(request).await }
+        })
+        .await
+        .map_err(|status| job_status_to_error(&status))?
+        .into_inner();
+
+        Ok(response.job_ids.into_iter().map(JobId::from).collect())
+    }
 }
 
 /// Converts a [`storage::JobStateResponse`] into a [`JobState`].
@@ -314,6 +387,40 @@ fn job_state_response_to_result(
     })
 }
 
+/// Converts a [`storage::JobAggregatorValuesResponse`] into the [`AggregatorValue`]s it carries.
+///
+/// # Returns
+///
+/// The values carried by `response`, in order, with the IDs of their aggregators, on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`ClientError::Deserialization`] if the ID of an aggregator doesn't fit in [`AggregatorId`].
+///
+/// ## Forwarded from calls
+///
+/// * [`AggregatorValue::try_from`]'s errors, as [`ClientError::Deserialization`].
+fn job_aggregator_values_response_to_result(
+    response: storage::JobAggregatorValuesResponse,
+) -> Result<Vec<(AggregatorId, AggregatorValue)>, ClientError> {
+    let first_id = response.first_aggregator_id;
+    (0..)
+        .zip(response.values)
+        .map(|(offset, value)| {
+            let raw_id = first_id.checked_add(offset).ok_or_else(|| {
+                ClientError::Deserialization(format!(
+                    "no aggregator ID is {offset} above the first ID {first_id}"
+                ))
+            })?;
+            let value = AggregatorValue::try_from(value)
+                .map_err(|error| ClientError::Deserialization(error.to_string()))?;
+            Ok((AggregatorId::new(raw_id), value))
+        })
+        .collect()
+}
+
 /// Maps a job-orchestration gRPC [`Status`] to a [`ClientError`].
 ///
 /// # Returns
@@ -336,5 +443,66 @@ fn job_status_to_error(status: &Status) -> ClientError {
         Code::Unauthenticated => ClientError::Unauthenticated(status.message().to_owned()),
         Code::Unavailable => ClientError::Transport(status.message().to_owned()),
         _ => ClientError::Server(status.message().to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorValue;
+    use spider_proto_rust::storage;
+
+    use super::job_aggregator_values_response_to_result;
+    use crate::error::ClientError;
+
+    #[test]
+    fn aggregator_values_are_paired_with_the_ids_of_their_aggregators() {
+        let values = [
+            (AggregatorId::new(2), AggregatorValue::Int64(3)),
+            (AggregatorId::new(3), AggregatorValue::Null),
+            (AggregatorId::new(4), AggregatorValue::Float64(0.5)),
+        ];
+        let response = storage::JobAggregatorValuesResponse {
+            first_aggregator_id: 2,
+            values: values.map(|(_, value)| value.into()).to_vec(),
+        };
+        assert_eq!(
+            job_aggregator_values_response_to_result(response)
+                .expect("known aggregator values should be accepted"),
+            values
+        );
+    }
+
+    #[test]
+    fn aggregator_ids_that_overflow_are_a_deserialization_error() {
+        let response = |num_values| storage::JobAggregatorValuesResponse {
+            first_aggregator_id: u32::MAX,
+            values: vec![AggregatorValue::Null.into(); num_values],
+        };
+        assert_eq!(
+            job_aggregator_values_response_to_result(response(1))
+                .expect("the largest ID should be accepted"),
+            [(AggregatorId::new(u32::MAX), AggregatorValue::Null)]
+        );
+        let result = job_aggregator_values_response_to_result(response(2));
+        assert!(
+            matches!(result, Err(ClientError::Deserialization(_))),
+            "unexpected result {result:?}"
+        );
+    }
+
+    #[test]
+    fn unset_aggregator_value_is_a_deserialization_error() {
+        let response = storage::JobAggregatorValuesResponse {
+            first_aggregator_id: 0,
+            values: vec![
+                AggregatorValue::Int64(3).into(),
+                storage::AggregatorValue { value: None },
+            ],
+        };
+        assert!(matches!(
+            job_aggregator_values_response_to_result(response),
+            Err(ClientError::Deserialization(_))
+        ));
     }
 }

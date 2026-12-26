@@ -42,6 +42,59 @@ Each task defines a finite, ordered list of task outputs.
 * Each output position produces at most one instance of the declared type upon successful task
   execution.
 
+### Aggregators
+
+A task graph may define aggregators: values that tasks update and read while the job runs.
+
+* Each aggregator has an operation (sum, average, minimum, maximum, or a bound for the Nth largest
+  or Nth smallest value), a value type (`int64` or `double`), and an ID, which is its position in
+  the task graph's list of aggregators. Its value is NULL until a task provides one that isn't NULL,
+  or, for a bound, until tasks have reported N values.
+* An aggregator is either defined by the job, or inherited from the parent job's task graph. An
+  inherited aggregator is the same value holder as the parent's. Inherited aggregators precede the
+  defined ones, in ascending order of the parent's IDs.
+* A task input or output may be connected to an aggregator. An output is applied to the aggregator
+  when the task succeeds, and an input is the aggregator's value when the task instance is created.
+* Within the inputs and within the outputs of a task, the connected positions come last, in ascending
+  order of the aggregators' IDs, without duplicates.
+* A task's outputs are applied in ascending order of the IDs, and its inputs are read in descending
+  order. So if the value read from one aggregator includes the output of another task, then the
+  values read from all aggregators with lower IDs include that task's outputs too. Nothing else is
+  guaranteed across aggregators.
+* Aggregators of integers can overflow: a sum outside the range of `int64`, and an average of
+  2^32 - 1 or more integers. A task input is then the nearest bound of `int64` for the sum, and NaN
+  for the average.
+
+#### The Nth largest and the Nth smallest value
+
+An aggregator can give a bound for the Nth largest or the Nth smallest of all values that tasks
+have, for example to skip data that can't be among the N newest results. N is a part of the
+operation, and is at most 2^32.
+
+* A task doesn't report its values, but ranges of them: a list of pairs of a bound and a count,
+  where each pair states that `count` values rank at `bound` or better. A larger value ranks better
+  for the Nth largest value, and a smaller one for the Nth smallest. `RankedRange::split_sorted` in
+  `spider_tdl::std` makes the ranges from sorted values.
+* A report has at most 64 ranges, in any order, and each count is at least 1. The bounds have the
+  aggregator's value type, so an integer isn't a bound for `double`. A report that breaks these
+  rules fails its task instance. An empty list is the same as NULL.
+* No two reports may count the same value, and each task should report only its best N values. If
+  values are counted twice, the bound can rank above the true Nth value.
+* The aggregator's value is NULL until the reported counts add up to N. From then on it is a bound
+  that never ranks above the true Nth value of all values reported so far. It isn't necessarily the
+  exact Nth value: how close it gets depends on how finely the tasks split their values.
+* The bound only gets better, except that a restart of the storage service can bring back a worse
+  one or NULL, because the tasks of running jobs run again.
+* A value that ranks below the aggregator's value can't be one of the best N, but a value equal to
+  it can.
+* Values of type `double` are in IEEE 754 total order, in which -0.0 is below 0.0, and any NaN is
+  above all other values.
+
+#### Aggregators and other positions
+
+A connected position is neither a job input nor a job output, and isn't part of any data-flow
+dependency. The rest of this document refers only to the other positions.
+
 ### Task dependencies
 
 There are two types of dependencies between tasks in the task graph: data flow dependencies and
@@ -139,7 +192,8 @@ manually triggered after a failed execution.
 We refer to these stages collectively as termination tasks. Termination tasks do not produce
 outputs or accept explicit inputs. Instead:
 
-Commit tasks can access the inputs of input tasks and the outputs of output tasks.
+Commit tasks can access the inputs of input tasks, the outputs of output tasks, and the final values
+of the aggregators that the job defines.
 Cleanup tasks can only access the inputs of input tasks, as they must not assume any
 successful execution state within the task graph.
 

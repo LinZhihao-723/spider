@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::job::submission::MAX_CHILDREN_PER_JOB;
 use spider_core::job::submission::MAX_TASK_CHILDREN_SIZE;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorValue;
 use spider_core::task::TaskContext as CoreTaskContext;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
@@ -92,6 +94,34 @@ impl TaskContext {
                 let task_graph_outputs = SerializedTaskOutputs::deserialize_from_raw(bytes)
                     .map_err(|e| TdlError::DeserializationError(e.to_string()))?;
                 Ok(Some(task_graph_outputs))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deserializes the final values of the aggregators that the job defines, carried by this
+    /// context. The aggregators that the job inherits aren't final yet, and are left out.
+    ///
+    /// # Returns
+    ///
+    /// The ID and the final value of each aggregator that the job defines, in ascending order of
+    /// the IDs, or `None` if this isn't a commit task, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SerializedTaskOutputs::deserialize_aggregator_values_from_raw`]'s errors, as
+    ///   [`TdlError::DeserializationError`].
+    pub fn get_aggregator_values(
+        &self,
+    ) -> Result<Option<Vec<(AggregatorId, AggregatorValue)>>, TdlError> {
+        match self.raw.serialized_task_graph_outputs() {
+            Some(bytes) => {
+                let aggregator_values =
+                    SerializedTaskOutputs::deserialize_aggregator_values_from_raw(bytes)
+                        .map_err(|e| TdlError::DeserializationError(e.to_string()))?;
+                Ok(Some(aggregator_values))
             }
             None => Ok(None),
         }

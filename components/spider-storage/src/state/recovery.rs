@@ -160,7 +160,8 @@ pub(super) async fn recover_trees<
 /// Recovers `tree`, a tree that keeps every tree invariant, with `structure` as its rebuilt
 /// structure (see [`LoadedTree::check`]): recovers the control block of each loaded job, under the
 /// job's parent at its loaded depth, with its job-level events going to a new control block of the
-/// tree.
+/// tree, and then applies what the tree's succeeded jobs contributed to the aggregators of the
+/// recovered jobs.
 ///
 /// # Type Parameters
 ///
@@ -177,6 +178,12 @@ pub(super) async fn recover_trees<
 ///
 /// * [`SharedJobControlBlock::recover`]'s errors, as [`CacheError::Internal`], wrapped in
 ///   [`InternalError::JobRecoveryFailure`].
+/// * [`JobAggregators::merge_descendant`]'s errors, as [`CacheError::Internal`], wrapped in
+///   [`InternalError::JobRecoveryFailure`].
+///
+/// # Panics
+///
+/// Panics if a succeeded job contributed to an aggregator of a job that isn't loaded.
 async fn recover_tree<
     InboundQueueSenderType: InboundQueueSender,
     TaskInstancePoolConnectorType: TaskInstancePoolConnector,
@@ -191,7 +198,7 @@ async fn recover_tree<
     RecoveredJobTree<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     StorageServerError,
 > {
-    let (root_id, contexts) = tree.into_parts();
+    let (root_id, contexts, descendant_contributions) = tree.into_parts();
     let (tree_control_block, receivers) = TreeControlBlock::new(shutdown_handle);
     let mut jcbs = Vec::with_capacity(contexts.len());
     for context in contexts {
@@ -206,6 +213,7 @@ async fn recover_tree<
             task_instance_pool_connector.clone(),
             hooks.clone(),
             tree_control_block.clone(),
+            parent_id.and_then(|parent_id| find_jcb(&jcbs, parent_id)),
         )
         .await
         .map_err(|source| {
@@ -224,11 +232,45 @@ async fn recover_tree<
         );
         jcbs.push(jcb);
     }
+    for contribution in descendant_contributions {
+        find_jcb(&jcbs, contribution.owner_id)
+            .expect("the owner of a loaded contribution should be loaded")
+            .aggregators()
+            .merge_descendant(&contribution)
+            .map_err(|source| {
+                CacheError::Internal(InternalError::JobRecoveryFailure {
+                    job_id: contribution.owner_id,
+                    root_id,
+                    source: Box::new(source.into()),
+                })
+            })?;
+    }
     Ok(RecoveredJobTree {
         structure,
         jcbs,
         receivers,
     })
+}
+
+/// # Type Parameters
+///
+/// * `InboundQueueSenderType` - The inbound queue sender type.
+/// * `TaskInstancePoolConnectorType` - The task instance pool connector type.
+///
+/// # Returns
+///
+/// The control block of `job_id` in `jcbs`, which must be in ascending order of the job IDs, or
+/// [`None`] if it isn't there.
+fn find_jcb<
+    InboundQueueSenderType: InboundQueueSender,
+    TaskInstancePoolConnectorType: TaskInstancePoolConnector,
+>(
+    jcbs: &[SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>],
+    job_id: JobId,
+) -> Option<&SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>> {
+    jcbs.binary_search_by_key(&job_id.get(), |jcb| jcb.id().get())
+        .ok()
+        .map(|index| &jcbs[index])
 }
 
 /// Fails each broken tree of `failures` as a whole: logs each failure, and writes the updates of
@@ -320,23 +362,36 @@ fn recovery_join_error_to_cache_error(join_error: JoinError) -> CacheError {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::time::Duration;
 
     use spider_core::job::JobState;
+    use spider_core::task::AggregatorDescriptor;
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorValueType;
     use spider_core::types::id::ResourceGroupId;
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::aggregator::InheritedAggregatorState;
+    use crate::aggregator::JobAggregatorState;
+    use crate::aggregator::OperationKind;
+    use crate::aggregator::PartialState;
+    use crate::aggregator::StoredAggregatorState;
     use crate::db::JobLineage;
     use crate::db::RecoverableJobContext;
+    use crate::db::StoredJobResults;
     use crate::job_submission::create_validated_submission;
     use crate::state::test_utils::MockDbConnector;
     use crate::state::test_utils::MockInboundQueueSender;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
     use crate::state::test_utils::create_test_task_graph;
     use crate::state::test_utils::create_test_task_graph_input;
+    use crate::state::test_utils::create_test_task_graph_with_aggregators;
 
     const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+    const OWNER_ID: JobId = JobId::from(1);
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_recovered_tree_is_returned_exactly_once() -> anyhow::Result<()> {
@@ -352,7 +407,7 @@ mod tests {
                     create_test_task_graph(),
                     create_test_task_graph_input(),
                 ),
-                None,
+                StoredJobResults::default(),
                 None,
                 0,
             )?;
@@ -431,6 +486,82 @@ mod tests {
                 ),
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stored_contribution_that_its_owner_does_not_take_fails_the_recovery()
+    -> anyhow::Result<()> {
+        const SUM: AggregatorOperation = AggregatorOperation::Sum;
+        const SECOND_LARGEST: AggregatorOperation = AggregatorOperation::NthLargest {
+            n: NonZeroU64::MIN.saturating_add(1),
+        };
+        const THIRD_LARGEST: AggregatorOperation = AggregatorOperation::NthLargest {
+            n: NonZeroU64::MIN.saturating_add(2),
+        };
+        const SECOND_SMALLEST: AggregatorOperation = AggregatorOperation::NthSmallest {
+            n: NonZeroU64::MIN.saturating_add(1),
+        };
+
+        let int64 = AggregatorValueType::Int64;
+        let float64 = AggregatorValueType::Float64;
+        for (owner_operation, operation, value_type, slot, is_valid) in [
+            (SUM, SUM, int64, 0, true),
+            (SUM, SUM, int64, 1, false),
+            (SUM, AggregatorOperation::Max, int64, 0, false),
+            (SUM, SUM, float64, 0, false),
+            (SUM, SECOND_LARGEST, int64, 0, false),
+            (SECOND_LARGEST, SECOND_LARGEST, int64, 0, true),
+            (SECOND_LARGEST, SECOND_LARGEST, float64, 0, false),
+            (SECOND_LARGEST, THIRD_LARGEST, int64, 0, false),
+            (SECOND_LARGEST, SECOND_SMALLEST, int64, 0, false),
+            (SECOND_LARGEST, SUM, int64, 0, false),
+        ] {
+            let has_ranges = OperationKind::from(operation).has_ranges();
+            let payload = match (has_ranges, value_type) {
+                (true, AggregatorValueType::Int64) => rmp_serde::to_vec(&[(1, 1)])?,
+                (true, AggregatorValueType::Float64) => rmp_serde::to_vec(&[(1.0, 1)])?,
+                (false, _) => rmp_serde::to_vec(&1)?,
+            };
+            let contribution = InheritedAggregatorState {
+                owner_id: OWNER_ID,
+                slot,
+                state: StoredAggregatorState::from_partial(
+                    operation,
+                    PartialState::decode(operation.into(), value_type, &payload)?,
+                ),
+            };
+            let error = recover_trees(
+                &create_db_with_contribution(owner_operation, contribution.clone()),
+                &ShutdownHandle::new(),
+                &MockInboundQueueSender,
+                &MockTaskInstancePoolConnector,
+                &TestHooks::default(),
+            )
+            .await
+            .err();
+            if is_valid {
+                assert!(error.is_none(), "{contribution:?} gave {error:?}");
+                continue;
+            }
+            let Some(StorageServerError::Cache(CacheError::Internal(
+                InternalError::JobRecoveryFailure {
+                    job_id: OWNER_ID,
+                    root_id: OWNER_ID,
+                    source,
+                },
+            ))) = error
+            else {
+                panic!("{contribution:?} gave {error:?}");
+            };
+            assert!(
+                matches!(
+                    *source,
+                    CacheError::Internal(InternalError::Db(DbError::CorruptedDbState(_)))
+                ),
+                "{contribution:?} gave {source:?}"
+            );
+        }
         Ok(())
     }
 
@@ -534,24 +665,101 @@ mod tests {
         Ok(())
     }
 
+    /// # Returns
+    ///
+    /// A database with the tree of [`OWNER_ID`], a job that defines an aggregator of integers with
+    /// `operation` and blocks on two children: a running one that inherits the aggregator, and a
+    /// succeeded one that stored `contribution`.
+    fn create_db_with_contribution(
+        operation: AggregatorOperation,
+        contribution: InheritedAggregatorState,
+    ) -> MockDbConnector {
+        const RUNNING_CHILD_ID: JobId = JobId::from(2);
+        const SUCCEEDED_CHILD_ID: JobId = JobId::from(3);
+
+        let descriptor = AggregatorDescriptor {
+            operation,
+            value_type: AggregatorValueType::Int64,
+            inherited_from: None,
+        };
+        let db = MockDbConnector::default();
+        load_with_aggregators(
+            &db,
+            OWNER_ID,
+            JobState::BlockingOnChildren,
+            &[descriptor],
+            Some(JobAggregatorState {
+                owned: vec![StoredAggregatorState::new(operation)],
+                inherited: Vec::new(),
+            }),
+            None,
+        );
+        load_with_aggregators(
+            &db,
+            RUNNING_CHILD_ID,
+            JobState::Running,
+            &[AggregatorDescriptor {
+                inherited_from: Some(AggregatorId::new(0)),
+                ..descriptor
+            }],
+            None,
+            Some(OWNER_ID),
+        );
+        db.states.insert(SUCCEEDED_CHILD_ID, JobState::Succeeded);
+        db.parents.insert(SUCCEEDED_CHILD_ID, OWNER_ID);
+        db.aggregator_states.insert(
+            SUCCEEDED_CHILD_ID,
+            JobAggregatorState {
+                owned: Vec::new(),
+                inherited: vec![contribution],
+            },
+        );
+        db
+    }
+
     /// Loads the job `id` as a recoverable job in `state`, as a child of `parent_id` if any, with
     /// its row in `db`.
+    fn load(db: &MockDbConnector, id: u64, state: JobState, parent_id: Option<u64>) {
+        load_with_aggregators(
+            db,
+            JobId::from(id),
+            state,
+            &[],
+            None,
+            parent_id.map(JobId::from),
+        );
+    }
+
+    /// Loads a job like [`load`], with `aggregators` in its task graph and with the stored
+    /// `aggregator_state`.
     ///
     /// # Panics
     ///
     /// Panics if the job's context can't be created.
-    fn load(db: &MockDbConnector, id: u64, state: JobState, parent_id: Option<u64>) {
-        let job_id = JobId::from(id);
+    fn load_with_aggregators(
+        db: &MockDbConnector,
+        job_id: JobId,
+        state: JobState,
+        aggregators: &[AggregatorDescriptor],
+        aggregator_state: Option<JobAggregatorState>,
+        parent_id: Option<JobId>,
+    ) {
         let lineage = parent_id.map(|parent_id| JobLineage {
-            parent_id: JobId::from(parent_id),
-            root_id: JobId::from(parent_id),
+            parent_id,
+            root_id: parent_id,
         });
         let context = RecoverableJobContext::create(
             job_id,
             ResourceGroupId::random(),
             state,
-            create_validated_submission(create_test_task_graph(), create_test_task_graph_input()),
-            Some(Vec::new()),
+            create_validated_submission(
+                create_test_task_graph_with_aggregators(aggregators),
+                create_test_task_graph_input(),
+            ),
+            StoredJobResults {
+                outputs: Some(Vec::new()),
+                aggregator_state,
+            },
             lineage,
             u32::from(lineage.is_some()),
         )

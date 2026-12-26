@@ -15,6 +15,7 @@ use dashmap::mapref::entry::Entry;
 use rand::Rng;
 use rand::SeedableRng;
 use spider_core::job::JobState;
+use spider_core::task::AggregatorDescriptor;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
 use spider_core::task::TaskDescriptor;
@@ -35,6 +36,8 @@ use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
 use spider_utils::shutdown::ShutdownHandle;
 
+use crate::aggregator::InheritedAggregatorState;
+use crate::aggregator::JobAggregatorState;
 use crate::cache::CheckedSuccessReport;
 use crate::cache::error::InternalError;
 use crate::cache::job::SharedJobControlBlock;
@@ -47,6 +50,7 @@ use crate::db::ChildStateCount;
 use crate::db::DbError;
 use crate::db::DbStorage;
 use crate::db::ExecutionManagerLivenessManagement;
+use crate::db::ExpectedStates;
 use crate::db::ExternalJobOrchestration;
 use crate::db::InternalJobOrchestration;
 use crate::db::RecoverableJobContext;
@@ -119,6 +123,7 @@ pub struct MockDbConnector {
     pub states: Arc<DashMap<JobId, JobState>>,
     pub errors: Arc<DashMap<JobId, String>>,
     pub outputs: Arc<DashMap<JobId, Vec<TaskOutput>>>,
+    pub aggregator_states: Arc<DashMap<JobId, JobAggregatorState>>,
 
     /// The parent of every inserted child job.
     pub parents: Arc<DashMap<JobId, JobId>>,
@@ -206,6 +211,35 @@ impl ExternalJobOrchestration for MockDbConnector {
             .ok_or(DbError::JobNotFound(job_id))
     }
 
+    async fn get_aggregator_state(
+        &self,
+        job_id: JobId,
+    ) -> Result<Option<JobAggregatorState>, DbError> {
+        let state = self.get_state(job_id).await?;
+        if state != JobState::Succeeded {
+            return Err(DbError::UnexpectedJobState {
+                current: state,
+                expected: ExpectedStates(vec![JobState::Succeeded]),
+            });
+        }
+        Ok(self
+            .aggregator_states
+            .get(&job_id)
+            .map(|state| state.clone()))
+    }
+
+    async fn get_child_ids(&self, job_id: JobId) -> Result<Vec<JobId>, DbError> {
+        self.get_state(job_id).await?;
+        let mut child_ids: Vec<JobId> = self
+            .parents
+            .iter()
+            .filter(|entry| *entry.value() == job_id)
+            .map(|entry| *entry.key())
+            .collect();
+        child_ids.sort_unstable_by_key(JobId::get);
+        Ok(child_ids)
+    }
+
     async fn get_error(&self, job_id: JobId) -> Result<String, DbError> {
         self.errors
             .get(&job_id)
@@ -270,6 +304,10 @@ impl InternalJobOrchestration for MockDbConnector {
             }
             if let Some(error_message) = update.error_message {
                 self.errors.insert(update.job_id, error_message);
+            }
+            if let Some(aggregator_state) = update.aggregator_state {
+                self.aggregator_states
+                    .insert(update.job_id, aggregator_state);
             }
         }
         let mut child_ids: Vec<JobId> = transition
@@ -337,6 +375,26 @@ impl InternalJobOrchestration for MockDbConnector {
             }
         }
         Ok(child_state_counts)
+    }
+
+    async fn get_succeeded_descendant_contributions(
+        &self,
+        ancestor_ids: &[JobId],
+    ) -> Result<Vec<InheritedAggregatorState>, DbError> {
+        let mut contributions = Vec::new();
+        let mut parent_ids = ancestor_ids.to_vec();
+        while let Some(parent_id) = parent_ids.pop() {
+            for child_id in self.get_child_ids(parent_id).await? {
+                if self.get_state(child_id).await? != JobState::Succeeded {
+                    continue;
+                }
+                if let Some(state) = self.aggregator_states.get(&child_id) {
+                    contributions.extend_from_slice(&state.inherited);
+                    parent_ids.push(child_id);
+                }
+            }
+        }
+        Ok(contributions)
     }
 }
 
@@ -506,6 +564,7 @@ impl Default for MockDbConnector {
             states: Arc::new(DashMap::new()),
             errors: Arc::new(DashMap::new()),
             outputs: Arc::new(DashMap::new()),
+            aggregator_states: Arc::new(DashMap::new()),
             parents: Arc::new(DashMap::new()),
             roots: Arc::new(DashMap::new()),
             child_owner_ids: Arc::new(DashMap::new()),
@@ -564,6 +623,38 @@ pub fn create_test_task_graph_with_termination_tasks(
         .expect("task graph creation should succeed");
     task_graph
         .insert_task(create_test_task_descriptor(ExecutionPolicy::default()))
+        .expect("task insertion should succeed");
+    task_graph
+}
+
+/// # Returns
+///
+/// A task graph of one task with `aggregators`, whose only input is byte-typed and whose outputs
+/// are the contributions to `aggregators`.
+///
+/// # Panics
+///
+/// Panics if the graph fails to build.
+pub fn create_test_task_graph_with_aggregators(
+    aggregators: &[AggregatorDescriptor],
+) -> SubmittedTaskGraph {
+    let mut task_graph =
+        SubmittedTaskGraph::new(None, None).expect("task graph creation should succeed");
+    let outputs = aggregators
+        .iter()
+        .map(|descriptor| {
+            DataTypeDescriptor::Aggregator(
+                task_graph
+                    .insert_aggregator(*descriptor)
+                    .expect("aggregator insertion should succeed"),
+            )
+        })
+        .collect();
+    task_graph
+        .insert_task(TaskDescriptor {
+            outputs,
+            ..create_test_task_descriptor(ExecutionPolicy::default())
+        })
         .expect("task insertion should succeed");
     task_graph
 }

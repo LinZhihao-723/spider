@@ -1,4 +1,5 @@
 use spider_core::job::JobState;
+use spider_core::task::AggregatorId;
 use spider_core::task::TaskState;
 use spider_core::types::id::JobId;
 use spider_utils::wire::WireError;
@@ -230,6 +231,17 @@ pub enum StaleStateError {
 pub enum ReportRejection {
     #[error("task outputs length mismatch: expected {expected}, got {actual}")]
     OutputsLengthMismatch { expected: usize, actual: usize },
+
+    #[error(
+        "task output {position} is not a valid contribution to aggregator {}: {source}",
+        aggregator.get()
+    )]
+    InvalidAggregatorContribution {
+        position: usize,
+        aggregator: AggregatorId,
+        #[source]
+        source: rmp_serde::decode::Error,
+    },
 
     #[error("task outputs of {size} bytes exceed the limit of {limit} bytes")]
     OutputsTooLarge { size: u64, limit: u64 },

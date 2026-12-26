@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use spider_core::task::AggregatorConnections;
+use spider_core::task::AggregatorDescriptor;
 use spider_core::task::Task;
 use spider_core::task::TaskGraph as SubmittedTaskGraph;
 use spider_core::task::TaskIndex;
@@ -17,6 +19,8 @@ use spider_core::types::io::TaskInputsSerializer;
 use spider_core::types::io::TaskOutput;
 use tokio::sync::RwLock;
 
+use crate::cache::aggregator::Contribution;
+use crate::cache::aggregator::JobAggregators;
 use crate::cache::child_job_quota::PreparedChildren;
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
@@ -329,6 +333,7 @@ impl TaskGraph {
 /// after the report is admitted, while it holds the lock of its job's child job quota.
 pub struct PreparedChild {
     graph: TaskGraph,
+    aggregators: Vec<AggregatorDescriptor>,
     num_tasks: usize,
     submission: ValidatedCompressedJobSubmission,
 }
@@ -353,9 +358,11 @@ impl PreparedChild {
         let num_tasks = validated_submission.task_graph().get_num_tasks();
         let (submitted_task_graph, task_graph_input, submission) =
             validated_submission.into_parts();
+        let aggregators = submitted_task_graph.get_aggregators().to_vec();
         let graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
         Ok(Self {
             graph,
+            aggregators,
             num_tasks,
             submission,
         })
@@ -369,7 +376,16 @@ impl PreparedChild {
         &self.submission
     }
 
-    /// Consumes the prepared child and returns its task graph and the number of tasks in it.
+    /// # Returns
+    ///
+    /// The aggregators of the child's task graph.
+    #[must_use]
+    pub fn aggregators(&self) -> &[AggregatorDescriptor] {
+        &self.aggregators
+    }
+
+    /// Consumes the prepared child and returns its task graph, the number of tasks in it and its
+    /// aggregators.
     ///
     /// # Returns
     ///
@@ -377,9 +393,10 @@ impl PreparedChild {
     ///
     /// * The child's task graph.
     /// * The number of tasks in the task graph.
+    /// * The aggregators of the task graph.
     #[must_use]
-    pub fn into_parts(self) -> (TaskGraph, usize) {
-        (self.graph, self.num_tasks)
+    pub fn into_parts(self) -> (TaskGraph, usize, Vec<AggregatorDescriptor>) {
+        (self.graph, self.num_tasks, self.aggregators)
     }
 }
 
@@ -392,7 +409,8 @@ pub struct SharedTaskControlBlock {
 }
 
 impl SharedTaskControlBlock {
-    /// Registers a new task instance to the control block.
+    /// Registers a new task instance to the control block. The instance reads the task's
+    /// aggregators from `aggregators`, those of the task's job.
     ///
     /// # Returns
     ///
@@ -407,10 +425,11 @@ impl SharedTaskControlBlock {
     pub async fn register_task_instance(
         &self,
         instance_id: TaskInstanceId,
+        aggregators: &JobAggregators,
     ) -> Result<ExecutionContext, CacheError> {
         let mut tcb = self.inner.lock().await;
         tcb.base.ensure_registrable()?;
-        let serialized_task_io = tcb.fetch_inputs().await?;
+        let serialized_task_io = tcb.fetch_inputs(aggregators).await?;
         tcb.base.add_task_instance(instance_id);
         Ok(ExecutionContext {
             task_instance_id: instance_id,
@@ -488,40 +507,32 @@ impl SharedTaskControlBlock {
     }
 
     /// Checks that the task instance `instance_id` can still succeed with a report of
-    /// `num_task_outputs` outputs, and removes the instance from the instance pool if the task has
-    /// already terminated.
+    /// `task_outputs`, and removes the instance from the instance pool if the task has already
+    /// terminated. `aggregators` are those of the task's job.
     ///
     /// The control block is otherwise left unchanged.
     ///
     /// # Errors
     ///
-    /// ## Returned directly
-    ///
-    /// * [`ReportRejection::OutputsLengthMismatch`], as [`CacheError::ReportRejected`], if
-    ///   `num_task_outputs` doesn't match the number of outputs of the task.
-    ///
     /// ## Forwarded from calls
     ///
+    /// * [`TaskControlBlock::decode_contributions`]'s errors.
     /// * [`TaskControlBlockBase::admit_success`]'s errors.
     pub(super) async fn admit_task_instance_success(
         &self,
         instance_id: TaskInstanceId,
-        num_task_outputs: usize,
+        task_outputs: &[TaskOutput],
+        aggregators: &JobAggregators,
     ) -> Result<(), CacheError> {
         let mut tcb = self.inner.lock().await;
-        if num_task_outputs != tcb.outputs.len() {
-            return Err(ReportRejection::OutputsLengthMismatch {
-                expected: tcb.outputs.len(),
-                actual: num_task_outputs,
-            }
-            .into());
-        }
+        tcb.decode_contributions(task_outputs, aggregators)?;
         tcb.base.admit_success(instance_id)
     }
 
-    /// Marks a task instance as succeeded, stores the children that its report prepared, if any,
-    /// and counts them against the job's per-job child limits. A rejected report stores and counts
-    /// none.
+    /// Marks a task instance as succeeded, applies the outputs of `report` that are connected to
+    /// aggregators to `aggregators`, those of the task's job, stores the children that `report`
+    /// prepared, if any, and counts them against the job's per-job child limits. A rejected report
+    /// applies, stores and counts none.
     ///
     /// `new_partial_mutation_guard` creates the guard over the mutation once the task has
     /// succeeded. `hooks` fire at [`HookPoint::TaskSuccessBeforeSuccessorLock`] with the context
@@ -542,8 +553,6 @@ impl SharedTaskControlBlock {
     ///
     /// ## Returned directly
     ///
-    /// * [`ReportRejection::OutputsLengthMismatch`], as [`CacheError::ReportRejected`], if the
-    ///   number of task outputs doesn't match the number of outputs of the task.
     /// * [`InternalError::TaskGraphCorrupted`], as [`CacheError::Internal`], if:
     ///   * Attempting to mark a parent of a child task as completed, but the child task's
     ///     unfinished parent counter is already 0.
@@ -552,26 +561,25 @@ impl SharedTaskControlBlock {
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`TaskControlBlock::decode_contributions`]'s errors.
     /// * [`TaskControlBlockBase::succeed_task_instance`]'s errors.
     /// * [`TaskControlBlock::write_outputs`]'s errors.
     /// * [`TestHooks::hit`]'s errors.
     pub(super) async fn succeed_task_instance<'guard>(
         &self,
         instance_id: TaskInstanceId,
-        task_outputs: Vec<TaskOutput>,
-        prepared_children: Option<PreparedChildren<'_>>,
+        report: PreparedSuccessReport<'_>,
+        aggregators: &JobAggregators,
         new_partial_mutation_guard: impl FnOnce() -> PartialMutationGuard<'guard>,
         hooks: &TestHooks,
         context: impl FnOnce() -> HookContext,
     ) -> Result<(Vec<TaskIndex>, PartialMutationGuard<'guard>), CacheError> {
+        let PreparedSuccessReport {
+            task_outputs,
+            prepared_children,
+        } = report;
         let mut tcb = self.inner.lock().await;
-        if task_outputs.len() != tcb.outputs.len() {
-            return Err(ReportRejection::OutputsLengthMismatch {
-                expected: tcb.outputs.len(),
-                actual: task_outputs.len(),
-            }
-            .into());
-        }
+        let contributions = tcb.decode_contributions(&task_outputs, aggregators)?;
         tcb.base.succeed_task_instance(instance_id)?;
 
         let partial_mutation_guard = new_partial_mutation_guard();
@@ -579,6 +587,7 @@ impl SharedTaskControlBlock {
         // NOTE: The following execution can only fail due to internal errors because the cache
         // state has already been updated.
         tcb.write_outputs(task_outputs).await?;
+        aggregators.apply(&contributions);
         tcb.prepared_children = prepared_children.map_or_else(Vec::new, PreparedChildren::apply);
         hooks
             .hit(HookPoint::TaskSuccessBeforeSuccessorLock, context)
@@ -723,6 +732,7 @@ impl SharedTaskControlBlock {
             children,
             inputs: input_readers,
             outputs: output_writers,
+            aggregator_connections: task.get_aggregator_connections().clone(),
             prepared_children: Vec::new(),
         };
 
@@ -867,6 +877,16 @@ impl SharedTerminationTaskControlBlock {
             inner: Arc::new(tokio::sync::Mutex::new(tcb)),
         }
     }
+}
+
+/// The report of a task instance's success, with its children prepared.
+///
+/// # Type Parameters
+///
+/// * `'quota` - The lifetime of the child job quota that the children are counted against.
+pub(super) struct PreparedSuccessReport<'quota> {
+    pub(super) task_outputs: Vec<TaskOutput>,
+    pub(super) prepared_children: Option<PreparedChildren<'quota>>,
 }
 
 /// A pool of task instances that are currently running the same task.
@@ -1185,12 +1205,49 @@ struct TaskControlBlock {
     children: Vec<SharedTaskControlBlock>,
     inputs: Vec<InputReader>,
     outputs: Vec<OutputWriter>,
+
+    /// The aggregators that the task's last inputs and outputs are connected to.
+    aggregator_connections: Arc<AggregatorConnections>,
+
     prepared_children: Vec<PreparedChild>,
 }
 
 impl TaskControlBlock {
-    /// Writes the task outputs, whose number must match the number of outputs defined in the task
-    /// control block.
+    /// Checks the number of outputs that a report of the task has, and decodes those that are
+    /// connected to `aggregators`, which are those of the task's job.
+    ///
+    /// # Returns
+    ///
+    /// The report's contributions to the aggregators on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ReportRejection::OutputsLengthMismatch`] if the number of task outputs doesn't match the
+    ///   number of outputs of the task.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobAggregators::decode`]'s errors.
+    fn decode_contributions(
+        &self,
+        task_outputs: &[TaskOutput],
+        aggregators: &JobAggregators,
+    ) -> Result<Vec<Contribution>, ReportRejection> {
+        let connected = self.aggregator_connections.get_outputs();
+        let num_outputs = self.outputs.len() + connected.len();
+        if task_outputs.len() != num_outputs {
+            return Err(ReportRejection::OutputsLengthMismatch {
+                expected: num_outputs,
+                actual: task_outputs.len(),
+            });
+        }
+        aggregators.decode(connected, task_outputs)
+    }
+
+    /// Writes the task outputs that aren't connected to aggregators. The number of `task_outputs`
+    /// must match the number of outputs of the task.
     ///
     /// # Errors
     ///
@@ -1200,10 +1257,10 @@ impl TaskControlBlock {
     ///   written (the task output is assumed to be produced by a single source).
     async fn write_outputs(&self, task_outputs: Vec<TaskOutput>) -> Result<(), InternalError> {
         // Write task outputs
-        // NOTE: Currently, there is only one possible task output type (value payload) and thus we
-        // do not need to validate the type. In the future, when more task output types are
-        // supported, type validation should be done before any writes happens to avoid partial
-        // writes.
+        // NOTE: Currently, there is only one possible type (value payload) for the task outputs
+        // that aren't connected to aggregators and thus we do not need to validate the type. In the
+        // future, when more task output types are supported, type validation should be done before
+        // any writes happens to avoid partial writes.
         for (output_writer, task_output) in self.outputs.iter().zip(task_outputs) {
             let mut output = output_writer.write().await;
             if output.is_some() {
@@ -1219,8 +1276,9 @@ impl TaskControlBlock {
     ///
     /// # Returns
     ///
-    /// A vector of [`spider_core::types::io::TaskInput`] read from the input readers defined in the
-    /// task control block.
+    /// The serialized [`spider_core::types::io::TaskInput`]s read from the input readers defined in
+    /// the task control block, followed by the values that the task reads from `aggregators`, which
+    /// are those of the task's job.
     ///
     /// # Errors
     ///
@@ -1228,11 +1286,20 @@ impl TaskControlBlock {
     ///
     /// * [`InputReader::read_as_task_input`]'s errors.
     /// * [`TaskInputsSerializer::append`]'s errors, as [`InternalError::WireError`].
-    async fn fetch_inputs(&self) -> Result<Vec<u8>, CacheError> {
+    /// * [`AggregatorState::append_as_task_input`]'s errors, as [`InternalError::WireError`].
+    ///
+    /// [`AggregatorState::append_as_task_input`]:
+    ///     crate::aggregator::AggregatorState::append_as_task_input
+    async fn fetch_inputs(&self, aggregators: &JobAggregators) -> Result<Vec<u8>, CacheError> {
         let mut serializer = TaskInputsSerializer::new();
         for input_reader in &self.inputs {
             serializer
                 .append(input_reader.read_as_task_input().await?)
+                .map_err(InternalError::from)?;
+        }
+        for state in aggregators.read(self.aggregator_connections.get_inputs()) {
+            state
+                .append_as_task_input(&mut serializer)
                 .map_err(InternalError::from)?;
         }
         Ok(serializer.release())
@@ -1318,8 +1385,11 @@ mod tests {
         let (ready_task_indices, partial_mutation_guard) = tcb
             .succeed_task_instance(
                 id,
-                task_outputs,
-                child_job_quota.prepare_test_children(children).await,
+                PreparedSuccessReport {
+                    task_outputs,
+                    prepared_children: child_job_quota.prepare_test_children(children).await,
+                },
+                &JobAggregators::default(),
                 || PartialMutationGuard::new(&shutdown_handle, JobId::random()),
                 &TestHooks::default(),
                 HookContext::default,
@@ -1662,7 +1732,7 @@ mod tests {
             .expect("task should exist");
         let id = next_instance_id();
         let ctx = tcb
-            .register_task_instance(id)
+            .register_task_instance(id, &JobAggregators::default())
             .await
             .expect("register should succeed");
         let expected: Vec<TaskInput> = expected_inputs
@@ -1693,7 +1763,7 @@ mod tests {
         tokio::spawn(async move {
             let id = next_instance_id();
             let ctx = tcb
-                .register_task_instance(id)
+                .register_task_instance(id, &JobAggregators::default())
                 .await
                 .expect("register should succeed");
             let expected: Vec<TaskInput> = expected_inputs
@@ -1842,13 +1912,14 @@ mod tests {
     /// where the two types diverge:
     ///
     /// * **`build_tcb`** — how to construct the TCB with a given execution policy.
+    /// * **`register`** — how to call `register_task_instance` (the regular TCB requires the job's
+    ///   aggregators, while the termination TCB does not).
     /// * **`succeed`** — how to call `succeed_task_instance` (the regular TCB requires output
     ///   payloads, while the termination TCB does not).
     ///
-    /// `register_task_instance` and `fail_task_instance` share the same call signature across both
-    /// types, so they are called directly inside the macro body. The differing return types of
-    /// `register_task_instance` are handled by [`spawn_concurrent_registrations`]'s generic closure
-    /// parameter.
+    /// `fail_task_instance` has the same call signature across both types, so it is called directly
+    /// inside the macro body. The differing return types of `register_task_instance` are handled by
+    /// [`spawn_concurrent_registrations`]'s generic closure parameter.
     ///
     /// # Generated tests
     ///
@@ -1860,6 +1931,7 @@ mod tests {
     macro_rules! registration_test_suite {
         (
             build_tcb($max_instances:ident, $max_retry:ident) => $build_tcb:expr,
+            register($r_tcb:ident, $r_id:ident) => $register:expr,
             succeed($s_tcb:ident, $s_id:ident) => $succeed:expr $(,)?
         ) => {
             #[tokio::test(flavor = "multi_thread")]
@@ -1875,7 +1947,10 @@ mod tests {
                     let tcb = tcb.clone();
                     move |id: TaskInstanceId| {
                         let tcb = tcb.clone();
-                        async move { tcb.register_task_instance(id).await }
+                        async move {
+                            let ($r_tcb, $r_id) = (&tcb, id);
+                            $register
+                        }
                     }
                 };
                 let handles =
@@ -1906,7 +1981,10 @@ mod tests {
                     let tcb = tcb.clone();
                     move |id: TaskInstanceId| {
                         let tcb = tcb.clone();
-                        async move { tcb.register_task_instance(id).await }
+                        async move {
+                            let ($r_tcb, $r_id) = (&tcb, id);
+                            $register
+                        }
                     }
                 };
                 let handles = spawn_concurrent_registrations(&barrier, NUM_REGISTRATIONS, register);
@@ -1943,9 +2021,11 @@ mod tests {
 
                 // Register and succeed one instance to terminate the task.
                 let id = next_instance_id();
-                tcb.register_task_instance(id)
-                    .await
-                    .expect("first registration should succeed");
+                {
+                    let ($r_tcb, $r_id) = (&tcb, id);
+                    $register
+                }
+                .expect("first registration should succeed");
                 {
                     let ($s_tcb, $s_id) = (&tcb, id);
                     $succeed
@@ -1958,7 +2038,10 @@ mod tests {
                     let tcb = tcb.clone();
                     move |id: TaskInstanceId| {
                         let tcb = tcb.clone();
-                        async move { tcb.register_task_instance(id).await }
+                        async move {
+                            let ($r_tcb, $r_id) = (&tcb, id);
+                            $register
+                        }
                     }
                 };
                 let handles =
@@ -1988,9 +2071,11 @@ mod tests {
 
                 // Register and fail instance A.
                 let id_a = next_instance_id();
-                tcb.register_task_instance(id_a)
-                    .await
-                    .expect("registration A should succeed");
+                {
+                    let ($r_tcb, $r_id) = (&tcb, id_a);
+                    $register
+                }
+                .expect("registration A should succeed");
                 let state_after_fail = tcb
                     .fail_task_instance(id_a, "test failure".to_owned())
                     .await
@@ -2003,9 +2088,11 @@ mod tests {
 
                 // Register and succeed instance B.
                 let id_b = next_instance_id();
-                tcb.register_task_instance(id_b)
-                    .await
-                    .expect("registration B should succeed after A failed");
+                {
+                    let ($r_tcb, $r_id) = (&tcb, id_b);
+                    $register
+                }
+                .expect("registration B should succeed after A failed");
                 {
                     let ($s_tcb, $s_id) = (&tcb, id_b);
                     $succeed
@@ -2023,12 +2110,16 @@ mod tests {
                 // Register two instances.
                 let id_a = next_instance_id();
                 let id_b = next_instance_id();
-                tcb.register_task_instance(id_a)
-                    .await
-                    .expect("registration A should succeed");
-                tcb.register_task_instance(id_b)
-                    .await
-                    .expect("registration B should succeed");
+                {
+                    let ($r_tcb, $r_id) = (&tcb, id_a);
+                    $register
+                }
+                .expect("registration A should succeed");
+                {
+                    let ($r_tcb, $r_id) = (&tcb, id_b);
+                    $register
+                }
+                .expect("registration B should succeed");
 
                 // Fail instance A with no retries available.
                 let state_after_fail = tcb
@@ -2087,6 +2178,8 @@ mod tests {
                     .get_task_control_block(0)
                     .expect("task 0 should exist")
             },
+            register(tcb, id) =>
+                tcb.register_task_instance(id, &JobAggregators::default()).await,
             succeed(tcb, id) => succeed_instance(tcb, id, vec![vec![0u8; 4]]).await,
         }
     }
@@ -2097,6 +2190,7 @@ mod tests {
         registration_test_suite! {
             build_tcb(max_instances, max_retry) =>
                 build_termination_tcb(max_instances, max_retry).await,
+            register(tcb, id) => tcb.register_task_instance(id).await,
             succeed(tcb, id) => tcb.succeed_task_instance(id).await,
         }
     }
@@ -2310,7 +2404,7 @@ mod tests {
             .expect("task 0 should exist");
 
         let id_a = next_instance_id();
-        tcb.register_task_instance(id_a)
+        tcb.register_task_instance(id_a, &JobAggregators::default())
             .await
             .expect("registration A should succeed");
 
@@ -2336,7 +2430,7 @@ mod tests {
 
         // A new instance can still be registered.
         let id_b = next_instance_id();
-        tcb.register_task_instance(id_b)
+        tcb.register_task_instance(id_b, &JobAggregators::default())
             .await
             .expect("registration after force_remove should succeed");
     }
@@ -2352,10 +2446,10 @@ mod tests {
 
         let id_a = next_instance_id();
         let id_b = next_instance_id();
-        tcb.register_task_instance(id_a)
+        tcb.register_task_instance(id_a, &JobAggregators::default())
             .await
             .expect("registration A should succeed");
-        tcb.register_task_instance(id_b)
+        tcb.register_task_instance(id_b, &JobAggregators::default())
             .await
             .expect("registration B should succeed");
 
@@ -2401,7 +2495,9 @@ mod tests {
             .get_task_control_block(0)
             .expect("task 0 should exist");
         let live_instance_id = next_instance_id();
-        running_tcb.register_task_instance(live_instance_id).await?;
+        running_tcb
+            .register_task_instance(live_instance_id, &JobAggregators::default())
+            .await?;
 
         let succeeded_task_graph = build_task_graph_with_single_tcb(2, 0, 1, 1).await;
         let succeeded_tcb = succeeded_task_graph
@@ -2410,10 +2506,10 @@ mod tests {
         let succeeded_instance_id = next_instance_id();
         let surviving_instance_id = next_instance_id();
         succeeded_tcb
-            .register_task_instance(succeeded_instance_id)
+            .register_task_instance(succeeded_instance_id, &JobAggregators::default())
             .await?;
         succeeded_tcb
-            .register_task_instance(surviving_instance_id)
+            .register_task_instance(surviving_instance_id, &JobAggregators::default())
             .await?;
         succeed_instance(&succeeded_tcb, succeeded_instance_id, vec![vec![0u8; 4]]).await?;
 
@@ -2473,7 +2569,11 @@ mod tests {
         ] {
             let result = case
                 .tcb
-                .admit_task_instance_success(case.instance_id, case.num_task_outputs)
+                .admit_task_instance_success(
+                    case.instance_id,
+                    &vec![vec![0u8; 4]; case.num_task_outputs],
+                    &JobAggregators::default(),
+                )
                 .await;
             assert!(
                 (case.is_expected)(&result),
@@ -2491,7 +2591,8 @@ mod tests {
             .get_task_control_block(0)
             .expect("task 0 should exist");
         let instance_id = next_instance_id();
-        tcb.register_task_instance(instance_id).await?;
+        tcb.register_task_instance(instance_id, &JobAggregators::default())
+            .await?;
 
         let result = succeed_instance_with_children(
             &tcb,
@@ -2520,7 +2621,7 @@ mod tests {
             .expect("task 0 should exist");
         let cancelled_instance_id = next_instance_id();
         cancelled_tcb
-            .register_task_instance(cancelled_instance_id)
+            .register_task_instance(cancelled_instance_id, &JobAggregators::default())
             .await?;
         cancelled_tcb.cancel_non_terminal().await;
         let result = succeed_instance_with_children(
@@ -2595,7 +2696,8 @@ mod tests {
                 .get_task_control_block(task_index)
                 .expect("the task should exist");
             let instance_id = next_instance_id();
-            tcb.register_task_instance(instance_id).await?;
+            tcb.register_task_instance(instance_id, &JobAggregators::default())
+                .await?;
             succeed_instance_with_children(
                 &tcb,
                 instance_id,

@@ -6,6 +6,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use spider_core::job::JobState;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorValue;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
@@ -27,6 +29,7 @@ use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use crate::cache::CheckedSuccessReport;
+use crate::cache::aggregator::JobAggregators;
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
@@ -183,6 +186,8 @@ impl<
     /// * [`SharedJobControlBlock::create`]'s errors.
     /// * [`Self::insert_tree`]'s errors.
     /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
+    /// * [`JobAggregators::check_inheritance`]'s errors, as [`StorageServerError::BadRequest`], if
+    ///   the job inherits aggregators.
     /// * [`TestHooks::hit`]'s errors, as [`CacheError`].
     pub async fn register_job(
         &self,
@@ -195,6 +200,9 @@ impl<
             compressed_serialized_job_inputs: compressed_serialized_task_graph_input,
         })
         .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
+        JobAggregators::default()
+            .check_inheritance(job_submission.task_graph().get_aggregators())
+            .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
 
         let this = self.clone();
         self.spawn_body(async move {
@@ -392,6 +400,50 @@ impl<
         }
         self.uncached_root_state(job_id).await?;
         Ok(self.inner.db.get_outputs(job_id).await?)
+    }
+
+    /// Gets the values of the aggregators that a succeeded job, a root or a child, defines.
+    ///
+    /// # Returns
+    ///
+    /// The value of each aggregator that the job defines, in ascending order of the IDs, on
+    /// success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SharedJobControlBlock::get_aggregator_values`]'s errors, if the job is in the cache.
+    /// * [`ExternalJobOrchestration::get_aggregator_state`]'s errors, if the job is not in the
+    ///   cache (DB fallback).
+    pub async fn get_job_aggregator_values(
+        &self,
+        job_id: JobId,
+    ) -> Result<Vec<(AggregatorId, AggregatorValue)>, StorageServerError> {
+        if let Some(jcb) = self.inner.job_cache.get(job_id).await {
+            return Ok(jcb.get_aggregator_values().await?);
+        }
+        Ok(self
+            .inner
+            .db
+            .get_aggregator_state(job_id)
+            .await?
+            .map_or_else(Vec::new, |state| state.owned_values()))
+    }
+
+    /// Gets the direct children of a job.
+    ///
+    /// # Returns
+    ///
+    /// The IDs of the job's children, in ascending order, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ExternalJobOrchestration::get_child_ids`]'s errors.
+    pub async fn get_child_job_ids(&self, job_id: JobId) -> Result<Vec<JobId>, StorageServerError> {
+        Ok(self.inner.db.get_child_ids(job_id).await?)
     }
 
     /// Gets the error message of a job.

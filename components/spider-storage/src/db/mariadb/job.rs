@@ -9,15 +9,19 @@ use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
+use sqlx::QueryBuilder;
 use sqlx::mysql::MySqlArguments;
 use sqlx::query::Query;
 
+use crate::aggregator::InheritedAggregatorState;
+use crate::aggregator::JobAggregatorState;
 use crate::db::ChildStateCount;
 use crate::db::DbError;
 use crate::db::ExternalJobOrchestration;
 use crate::db::InternalJobOrchestration;
 use crate::db::JobLineage;
 use crate::db::RecoverableJobContext;
+use crate::db::StoredJobResults;
 use crate::db::TreeTransition;
 use crate::db::error::ExpectedStates;
 use crate::db::mariadb::MariaDbStorageConnector;
@@ -27,9 +31,11 @@ use crate::db::mariadb::mysql_error::has_mysql_error_number;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::tree_transition::IN_LIST_MAX_IDS;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
+use crate::limits::MAX_DEPTH;
 
 impl MariaDbStorageConnector {
     /// Builds the `jobs` insert of a registration with the fence in the statement. A fenced insert
@@ -190,6 +196,53 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
         Ok(outputs)
     }
 
+    async fn get_aggregator_state(
+        &self,
+        job_id: JobId,
+    ) -> Result<Option<JobAggregatorState>, DbError> {
+        const QUERY: &str = formatcp!(
+            "SELECT `state`, `serialized_aggregator_state` FROM `{table}` WHERE `id` = ?;",
+            table = JOBS_TABLE_NAME,
+        );
+
+        let Some((state, serialized_aggregator_state)) =
+            sqlx::query_as::<_, (JobState, Option<Vec<u8>>)>(QUERY)
+                .bind(job_id)
+                .fetch_optional(&self.pool)
+                .await?
+        else {
+            return Err(DbError::JobNotFound(job_id));
+        };
+
+        if state != JobState::Succeeded {
+            return Err(DbError::UnexpectedJobState {
+                current: state,
+                expected: ExpectedStates(vec![JobState::Succeeded]),
+            });
+        }
+
+        serialized_aggregator_state
+            .as_deref()
+            .map(deserialize_aggregator_state)
+            .transpose()
+    }
+
+    async fn get_child_ids(&self, job_id: JobId) -> Result<Vec<JobId>, DbError> {
+        const QUERY: &str = formatcp!(
+            "SELECT `id` FROM `{table}` WHERE `parent_id` = ? ORDER BY `id`;",
+            table = JOBS_TABLE_NAME,
+        );
+
+        let child_ids: Vec<JobId> = sqlx::query_scalar(QUERY)
+            .bind(job_id)
+            .fetch_all(&self.pool)
+            .await?;
+        if child_ids.is_empty() {
+            self.get_state(job_id).await?;
+        }
+        Ok(child_ids)
+    }
+
     async fn get_error(&self, job_id: JobId) -> Result<String, DbError> {
         const QUERY: &str = formatcp!(
             "SELECT `state`, `error_message` FROM `{table}` WHERE `id` = ?;",
@@ -238,9 +291,12 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         const DELETE_BATCH_SIZE: usize = 1000;
 
         const SELECT_CANDIDATES_QUERY: &str = formatcp!(
-            "SELECT `id` FROM `{table}` WHERE `state` IN \
-             ('{succeeded_state}','{failed_state}','{cancelled_state}') AND `ended_at` < NOW() - \
-             INTERVAL ? SECOND LIMIT {DELETE_BATCH_SIZE};",
+            "SELECT `job`.`id` FROM `{table}` `job` LEFT JOIN `{table}` `root` ON `root`.`id` = \
+             `job`.`root_id` WHERE `job`.`state` IN \
+             ('{succeeded_state}','{failed_state}','{cancelled_state}') AND `job`.`ended_at` < \
+             NOW() - INTERVAL ? SECOND AND (`root`.`id` IS NULL OR `root`.`state` IN \
+             ('{succeeded_state}','{failed_state}','{cancelled_state}')) LIMIT \
+             {DELETE_BATCH_SIZE};",
             table = JOBS_TABLE_NAME,
             succeeded_state = JobState::Succeeded.as_str(),
             failed_state = JobState::Failed.as_str(),
@@ -300,8 +356,9 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
     async fn get_recoverable_jobs(&self) -> Result<Vec<RecoverableJobContext>, DbError> {
         const SELECT_QUERY: &str = formatcp!(
             "SELECT `id`, `resource_group_id`, `state`, `compressed_serialized_task_graph`, \
-             `compressed_serialized_job_inputs`, `serialized_job_outputs`, `parent_id`, \
-             `root_id`, `depth` FROM `{table}` WHERE `state` IN \
+             `compressed_serialized_job_inputs`, `serialized_job_outputs`, \
+             `serialized_aggregator_state`, `parent_id`, `root_id`, `depth` FROM `{table}` WHERE \
+             `state` IN \
              ('{ready_state}','{running_state}','{blocking_on_children_state}','\
              {commit_ready_state}','{cleanup_ready_state}');",
             table = JOBS_TABLE_NAME,
@@ -324,10 +381,6 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         &self,
         parent_ids: &[JobId],
     ) -> Result<HashMap<JobId, Vec<ChildStateCount>>, DbError> {
-        use sqlx::QueryBuilder;
-
-        use crate::db::mariadb::tree_transition::IN_LIST_MAX_IDS;
-
         const QUERY_PREFIX: &str = formatcp!(
             "SELECT `parent_id`, `state`, COUNT(*) AS `num_children` FROM `{table}` WHERE \
              `parent_id` IN (",
@@ -361,6 +414,49 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
             }
         }
         Ok(child_state_counts)
+    }
+
+    async fn get_succeeded_descendant_contributions(
+        &self,
+        ancestor_ids: &[JobId],
+    ) -> Result<Vec<InheritedAggregatorState>, DbError> {
+        const QUERY_PREFIX: &str = formatcp!(
+            "SELECT `id`, `serialized_aggregator_state` FROM `{table}` WHERE `state` = \
+             '{succeeded_state}' AND `serialized_aggregator_state` IS NOT NULL AND `parent_id` IN \
+             (",
+            table = JOBS_TABLE_NAME,
+            succeeded_state = JobState::Succeeded.as_str(),
+        );
+
+        let mut contributions = Vec::new();
+        let mut parent_ids = ancestor_ids.to_vec();
+        for _ in 0..MAX_DEPTH {
+            let mut child_ids = Vec::new();
+            for parent_id_chunk in parent_ids.chunks(IN_LIST_MAX_IDS) {
+                let mut query_builder = QueryBuilder::<MySql>::new(QUERY_PREFIX);
+                let mut separated_parent_ids = query_builder.separated(",");
+                for parent_id in parent_id_chunk {
+                    separated_parent_ids.push_bind(parent_id);
+                }
+                query_builder.push(");");
+                let rows = query_builder
+                    .build_query_as::<(JobId, Vec<u8>)>()
+                    .persistent(false)
+                    .fetch_all(&self.pool)
+                    .await?;
+                for (child_id, serialized_aggregator_state) in rows {
+                    child_ids.push(child_id);
+                    contributions.extend(
+                        deserialize_aggregator_state(&serialized_aggregator_state)?.inherited,
+                    );
+                }
+            }
+            if child_ids.is_empty() {
+                break;
+            }
+            parent_ids = child_ids;
+        }
+        Ok(contributions)
     }
 }
 
@@ -398,6 +494,7 @@ struct RecoverableJobRowProjection {
     compressed_serialized_task_graph: Vec<u8>,
     compressed_serialized_job_inputs: Vec<u8>,
     serialized_job_outputs: Option<Vec<u8>>,
+    serialized_aggregator_state: Option<Vec<u8>>,
     parent_id: Option<JobId>,
     root_id: Option<JobId>,
     depth: DepthColumn,
@@ -421,6 +518,7 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
     /// ## Forwarded from calls
     ///
     /// * [`RecoverableJobContext::create`]'s errors.
+    /// * [`deserialize_aggregator_state`]'s errors.
     /// * [`ValidatedJobSubmission::create`]'s errors, as [`DbError::CorruptedDbState`].
     /// * [`SerializedTaskOutputs::deserialize_from_raw`]'s errors, as
     ///   [`DbError::ValueDeserializationFailure`].
@@ -453,16 +551,40 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
                     .map_err(|e| DbError::ValueDeserializationFailure(Box::new(e)))
             })
             .transpose()?;
+        let aggregator_state = row
+            .serialized_aggregator_state
+            .as_deref()
+            .map(deserialize_aggregator_state)
+            .transpose()?;
         Self::create(
             job_id,
             row.resource_group_id,
             row.state,
             submission,
-            outputs,
+            StoredJobResults {
+                outputs,
+                aggregator_state,
+            },
             lineage,
             u32::from(row.depth),
         )
     }
+}
+
+/// # Returns
+///
+/// The aggregator state stored as `serialized_aggregator_state` on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`JobAggregatorState::from_bytes`]'s errors, as [`DbError::ValueDeserializationFailure`].
+fn deserialize_aggregator_state(
+    serialized_aggregator_state: &[u8],
+) -> Result<JobAggregatorState, DbError> {
+    JobAggregatorState::from_bytes(serialized_aggregator_state)
+        .map_err(|e| DbError::ValueDeserializationFailure(Box::new(e)))
 }
 
 #[cfg(test)]
@@ -476,6 +598,7 @@ mod tests {
     use spider_core::types::io::TaskOutput;
 
     use super::RecoverableJobRowProjection;
+    use crate::aggregator::JobAggregatorState;
     use crate::db::DbError;
     use crate::db::JobLineage;
     use crate::db::RecoverableJobContext;
@@ -527,6 +650,7 @@ mod tests {
                     .expect("the outputs should serialize")
                     .to_raw(),
             ),
+            serialized_aggregator_state: None,
             parent_id: Some(JobId::from(2)),
             root_id: Some(JobId::from(1)),
             depth: 2,
@@ -569,7 +693,10 @@ mod tests {
                     root_id: JobId::from(1),
                 }),
                 2,
-                RecoverableJobState::BlockingOnChildren { outputs: outputs() },
+                RecoverableJobState::BlockingOnChildren {
+                    outputs: outputs(),
+                    aggregator_state: JobAggregatorState::default(),
+                },
             ),
             (
                 "a commit-ready child",
@@ -582,6 +709,7 @@ mod tests {
                 RecoverableJobState::CommitReady {
                     commit_task: termination_task("commit"),
                     outputs: outputs(),
+                    aggregator_state: JobAggregatorState::default(),
                 },
             ),
         ] {

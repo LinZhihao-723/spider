@@ -1,6 +1,8 @@
 //! Test-only construction of task contexts, available with the `test-utils` feature.
 
 use spider_core::job::submission::CompressedJobSubmission;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorValue;
 use spider_core::task::TaskContext as CoreTaskContext;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
@@ -28,6 +30,7 @@ pub struct TaskContextBuilder {
     task_instance_id: TaskInstanceId,
     resource_group_id: ResourceGroupId,
     task_graph_outputs: Option<Vec<TaskOutput>>,
+    aggregator_values: Vec<(AggregatorId, AggregatorValue)>,
 }
 
 impl TaskContextBuilder {
@@ -59,6 +62,23 @@ impl TaskContextBuilder {
     #[must_use]
     pub fn commit(task_graph_outputs: Vec<TaskOutput>) -> Self {
         Self::new(TaskId::Commit, Some(task_graph_outputs))
+    }
+
+    /// Creates a builder for a context of the commit task of a job that defines aggregators.
+    ///
+    /// # Returns
+    ///
+    /// The builder with the given task-graph outputs, the given final values of the aggregators
+    /// that the job defines, and the default metadata.
+    #[must_use]
+    pub fn commit_with_aggregator_values(
+        task_graph_outputs: Vec<TaskOutput>,
+        aggregator_values: Vec<(AggregatorId, AggregatorValue)>,
+    ) -> Self {
+        Self {
+            aggregator_values,
+            ..Self::commit(task_graph_outputs)
+        }
     }
 
     /// Sets the ID of the job the task belongs to.
@@ -107,7 +127,7 @@ impl TaskContextBuilder {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`SerializedTaskOutputs::serialize_with_size_hint`]'s errors.
+    /// * [`SerializedTaskOutputs::serialize_with_aggregator_values`]'s errors.
     ///
     /// # Panics
     ///
@@ -115,9 +135,13 @@ impl TaskContextBuilder {
     /// [`CoreTaskContext::new`] accepts for it.
     pub fn build(self) -> Result<(TaskContext, ChildJobSubmissionHandle), TaskOutputsError> {
         let serialized_task_graph_outputs = match self.task_graph_outputs {
-            Some(task_graph_outputs) => {
-                Some(SerializedTaskOutputs::serialize_with_size_hint(&task_graph_outputs)?.to_raw())
-            }
+            Some(task_graph_outputs) => Some(
+                SerializedTaskOutputs::serialize_with_aggregator_values(
+                    &task_graph_outputs,
+                    &self.aggregator_values,
+                )?
+                .to_raw(),
+            ),
             None => None,
         };
         let raw = CoreTaskContext::new(
@@ -149,6 +173,7 @@ impl TaskContextBuilder {
             task_instance_id: 0,
             resource_group_id: ResourceGroupId::random(),
             task_graph_outputs,
+            aggregator_values: Vec::new(),
         }
     }
 }
@@ -177,6 +202,8 @@ impl ChildJobSubmissionHandle {
 
 #[cfg(test)]
 mod tests {
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorValue;
     use spider_core::task::TaskGraph;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
@@ -201,6 +228,7 @@ mod tests {
         assert_eq!(task_context.task_instance_id(), 13);
         assert_eq!(task_context.resource_group_id(), resource_group_id);
         assert_eq!(task_context.get_task_graph_outputs()?, None);
+        assert_eq!(task_context.get_aggregator_values()?, None);
         Ok(())
     }
 
@@ -210,6 +238,7 @@ mod tests {
         assert_eq!(task_context.task_id(), TaskId::Cleanup);
         assert_eq!(task_context.task_instance_id(), 0);
         assert_eq!(task_context.get_task_graph_outputs()?, None);
+        assert_eq!(task_context.get_aggregator_values()?, None);
         Ok(())
     }
 
@@ -223,6 +252,35 @@ mod tests {
             task_context.get_task_graph_outputs()?,
             Some(task_graph_outputs)
         );
+        assert_eq!(task_context.get_aggregator_values()?, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_context_carries_aggregator_values_behind_outputs() -> anyhow::Result<()> {
+        let aggregator_values = vec![
+            (AggregatorId::new(2), AggregatorValue::Null),
+            (AggregatorId::new(3), AggregatorValue::Int64(-7)),
+            (AggregatorId::new(4), AggregatorValue::Float64(0.5)),
+            (AggregatorId::new(5), AggregatorValue::Overflow),
+        ];
+        // The second output is large enough for the outputs to be compressed.
+        for task_graph_outputs in [vec![vec![1, 2, 3]], vec![vec![1, 2, 3], vec![7; 4096]]] {
+            let (task_context, _child_job_submission_handle) =
+                TaskContextBuilder::commit_with_aggregator_values(
+                    task_graph_outputs.clone(),
+                    aggregator_values.clone(),
+                )
+                .build()?;
+            assert_eq!(
+                task_context.get_task_graph_outputs()?,
+                Some(task_graph_outputs)
+            );
+            assert_eq!(
+                task_context.get_aggregator_values()?,
+                Some(aggregator_values.clone())
+            );
+        }
         Ok(())
     }
 

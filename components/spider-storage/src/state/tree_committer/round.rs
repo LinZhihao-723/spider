@@ -140,7 +140,7 @@ impl<
         in_flight: &mut Vec<Pending>,
     ) -> Result<(), CacheError> {
         let Plan {
-            updates,
+            mut updates,
             mut publications,
             num_active_children,
             outcomes,
@@ -156,6 +156,9 @@ impl<
             // jobs changed and others not yet. Applying each job after its descendants means a
             // reader that sees a job's new state also sees the new states of the jobs below it.
             transitions.sort_by_key(|transition| Reverse(self.jcb(transition.job_id).depth()));
+            for update in &mut updates {
+                self.add_aggregator_state(update);
+            }
             let child_ids = match self
                 .env
                 .db
@@ -202,6 +205,24 @@ impl<
     /// Whether the committer's tree has no job left.
     pub(super) fn is_quiescent(&self) -> bool {
         self.structure.is_quiescent()
+    }
+
+    /// Adds the state of the job's aggregators to `update` if `update` moves the job on after its
+    /// regular tasks, or after all jobs below it, are done.
+    fn add_aggregator_state(&self, update: &mut JobStateUpdate) {
+        let is_moving_on = matches!(
+            update.to,
+            JobState::BlockingOnChildren | JobState::CommitReady | JobState::Succeeded
+        );
+        let aggregators = self.jcb(update.job_id).aggregators();
+        let is_state_changed = match update.from {
+            JobState::Running => !aggregators.is_empty(),
+            JobState::BlockingOnChildren => aggregators.has_owned(),
+            _ => false,
+        };
+        if is_moving_on && is_state_changed {
+            update.aggregator_state = Some(aggregators.to_job_state());
+        }
     }
 
     /// Applies `transition`, which the round has written to the database, to its job's control

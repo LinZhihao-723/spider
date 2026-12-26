@@ -1,7 +1,13 @@
+mod aggregator;
 mod task_context;
 mod task_graph;
 mod type_descriptor;
 
+pub use aggregator::AggregatorDescriptor;
+pub use aggregator::AggregatorId;
+pub use aggregator::AggregatorOperation;
+pub use aggregator::AggregatorValue;
+pub use aggregator::AggregatorValueType;
 pub use task_context::TaskContext;
 pub use task_graph::*;
 use thiserror::Error;
@@ -41,6 +47,12 @@ pub enum Error {
 
     #[error("invalid timeout policy: {0}")]
     InvalidTimeoutPolicy(String),
+
+    #[error("invalid aggregator: {0}")]
+    InvalidAggregator(String),
+
+    #[error("invalid aggregator connection: {0}")]
+    InvalidAggregatorConnection(String),
 }
 
 /// Enum for all possible states of a task.

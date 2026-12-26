@@ -17,6 +17,18 @@ pub const MAX_TASK_CHILDREN_SIZE: u64 = 16 * 1024 * 1024;
 /// The maximum depth of a job in its tree. A root is at depth 0.
 pub const MAX_DEPTH: u32 = 8;
 
+/// The maximum number of aggregators of one job, defined and inherited ones together.
+pub const MAX_AGGREGATORS_PER_JOB: usize = 1024;
+
+/// The maximum `n` of an [`NthLargest`](crate::task::AggregatorOperation::NthLargest) or an
+/// [`NthSmallest`](crate::task::AggregatorOperation::NthSmallest) aggregator.
+pub const MAX_NTH: u64 = 1 << 32;
+
+/// The maximum number of ranges that one task can report to an
+/// [`NthLargest`](crate::task::AggregatorOperation::NthLargest) or an
+/// [`NthSmallest`](crate::task::AggregatorOperation::NthSmallest) aggregator.
+pub const MAX_RANGES_PER_CONTRIBUTION: usize = 64;
+
 /// A job submission as submitted: its zstd-compressed serialized task graph and its zstd-compressed
 /// serialized job inputs, not validated yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

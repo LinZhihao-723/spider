@@ -3,6 +3,7 @@ mod mariadb;
 mod protocol;
 
 pub use error::DbError;
+pub use error::ExpectedStates;
 pub use mariadb::MariaDbStorageConnector;
 pub use protocol::ChildJobInsertion;
 pub use protocol::ChildStateCount;
@@ -18,4 +19,5 @@ pub use protocol::RecoverableJobState;
 pub use protocol::ResourceGroupManagement;
 pub use protocol::SchedulerRegistrationManagement;
 pub use protocol::SessionManagement;
+pub use protocol::StoredJobResults;
 pub use protocol::TreeTransition;

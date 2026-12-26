@@ -10,7 +10,9 @@ service JobOrchestrationService {
   rpc CancelJob(JobIdRequest) returns (JobStateResponse);
   rpc GetJobState(JobIdRequest) returns (JobStateResponse);
   rpc GetJobOutputs(JobIdRequest) returns (JobOutputsResponse);
+  rpc GetJobAggregatorValues(JobIdRequest) returns (JobAggregatorValuesResponse);
   rpc GetJobError(JobIdRequest) returns (JobErrorResponse);
+  rpc GetChildJobIds(JobIdRequest) returns (JobIdsResponse);
 }
 
 service TaskInstanceManagementService {
@@ -69,8 +71,27 @@ message JobOutputsResponse {
   bytes serialized_outputs = 1;
 }
 
+message JobAggregatorValuesResponse {
+  // The index of the first value. The job inherits all aggregators below it.
+  uint32 first_aggregator_id = 1;
+  repeated AggregatorValue values = 2;
+}
+
+message AggregatorValue {
+  oneof value {
+    common.Void null = 1;
+    sint64 int64_value = 2;
+    double float64_value = 3;
+    common.Void overflow = 4;
+  }
+}
+
 message JobErrorResponse {
   string error_message = 1;
+}
+
+message JobIdsResponse {
+  repeated uint64 job_ids = 1;
 }
 
 message PollReadyTasksRequest {

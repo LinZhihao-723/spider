@@ -14,14 +14,18 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorValue;
 use spider_core::task::TdlContext;
 use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::ExecutionContext;
+use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskInput;
 use spider_core::types::io::TaskInputsSerializer;
+use spider_core::types::io::TaskOutputsSerializer;
 use spider_execution_manager::executor_log_collection::{self};
 use spider_execution_manager::process_pool::ExecuteRequest;
 use spider_execution_manager::process_pool::Outcome;
@@ -326,6 +330,86 @@ async fn response_larger_than_eight_mib_preserves_outputs() -> anyhow::Result<()
     assert_eq!(
         children,
         [] as [spider_core::job::submission::CompressedJobSubmission; 0]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn nullable_inputs_and_outputs_carry_null() -> anyhow::Result<()> {
+    const VALUES: (Option<i64>, Option<f64>) = (Some(-7), None);
+
+    let pool = build_pool();
+    let inputs = [single_input(&VALUES.0), single_input(&VALUES.1)].concat();
+    let outcome = pool
+        .execute(make_request("echo_nullable", inputs), NORMAL_TIMEOUT)
+        .await?;
+    let Outcome::Success { outputs, .. } = outcome else {
+        panic!("expected Success, got {outcome:?}");
+    };
+    assert_eq!(outputs, TaskOutputsSerializer::from_tuple(&VALUES)?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn ranges_of_the_largest_values_reach_the_parent() -> anyhow::Result<()> {
+    const VALUES: [i64; 12] = [3, 50, 20, 11, 8, 40, 30, 7, 60, 15, 10, 9];
+
+    let pool = build_pool();
+    for (cutoff, expected_ranges) in [
+        // The best 10 of the 12 values, in ranges of 2.
+        (None, Some(vec![(50, 2), (30, 2), (15, 2), (10, 2), (8, 2)])),
+        (Some(30), Some(vec![(60, 1), (50, 1), (40, 1)])),
+        (Some(60), None),
+    ] {
+        let inputs = [
+            single_input(&VALUES),
+            single_input(&10_i64),
+            single_input(&cutoff),
+        ]
+        .concat();
+        let outcome = pool
+            .execute(
+                make_request("report_largest_values", inputs),
+                NORMAL_TIMEOUT,
+            )
+            .await?;
+        let Outcome::Success { outputs, .. } = outcome else {
+            panic!("expected Success, got {outcome:?}");
+        };
+        assert_eq!(
+            decode_single_output::<Option<Vec<(i64, i64)>>>(&outputs),
+            expected_ranges,
+            "with the cutoff {cutoff:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn commit_task_reads_aggregator_values() -> anyhow::Result<()> {
+    let aggregator_values = vec![
+        (AggregatorId::new(1), AggregatorValue::Int64(-7)),
+        (AggregatorId::new(2), AggregatorValue::Null),
+    ];
+
+    let pool = build_pool();
+    let mut request = make_request("echo_aggregator_values", Vec::new());
+    request.task_id = TaskId::Commit;
+    request.ctx.serialized_task_io = SerializedTaskOutputs::serialize_with_aggregator_values(
+        &[vec![1, 2, 3]],
+        &aggregator_values,
+    )?
+    .to_raw();
+    let outcome = pool.execute(request, NORMAL_TIMEOUT).await?;
+    let Outcome::Success { outputs, .. } = outcome else {
+        panic!("expected Success, got {outcome:?}");
+    };
+    assert_eq!(
+        decode_single_output::<Vec<(AggregatorId, AggregatorValue)>>(&outputs),
+        aggregator_values
     );
     Ok(())
 }

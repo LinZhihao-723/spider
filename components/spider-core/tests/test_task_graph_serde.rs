@@ -376,6 +376,34 @@ const TASK_GRAPH_IN_JSON: &str = r#"{
   ]
 }"#;
 
+const TASK_GRAPH_WITH_AGGREGATORS_IN_JSON: &str = r#"{
+  "schema_version": "0.1.0",
+  "commit_task": null,
+  "cleanup_task": null,
+  "tasks": [
+    {
+      "tdl_context": {"package": "test_pkg", "task_func": "fn_1"},
+      "inputs": [{"Value": {"Primitive": {"Int": "Int64"}}}, {"Aggregator": 0}, {"Aggregator": 1}],
+      "outputs": [{"Value": {"Bytes": {}}}, {"Aggregator": 1}, {"Aggregator": 3}],
+      "input_sources": null
+    },
+    {
+      "tdl_context": {"package": "test_pkg", "task_func": "fn_2"},
+      "inputs": [{"Value": {"Bytes": {}}}, {"Aggregator": 2}],
+      "outputs": [{"Aggregator": 2}],
+      "input_sources": [{"task_idx": 0, "position": 0}]
+    }
+  ],
+  "aggregators": [
+    {"operation": "Min", "value_type": "Int64", "inherited_from": 0},
+    {"operation": "Sum", "value_type": "Int64", "inherited_from": 3},
+    {"operation": "Ave", "value_type": "Float64"},
+    {"operation": "Max", "value_type": "Float64"},
+    {"operation": {"NthLargest": {"n": 1000}}, "value_type": "Int64"},
+    {"operation": {"NthSmallest": {"n": 4294967296}}, "value_type": "Float64"}
+  ]
+}"#;
+
 #[test]
 fn test_serde() {
     // Test JSON serde
@@ -571,5 +599,104 @@ fn control_flow_dependencies_round_trip_in_normalized_form() -> anyhow::Result<(
 
     let deserialized_task_graph_from_json = TaskGraph::from_json(&serialized_task_graph)?;
     assert_eq!(task_graph, deserialized_task_graph_from_json);
+    Ok(())
+}
+
+#[test]
+fn aggregators_and_connections_round_trip() -> anyhow::Result<()> {
+    let task_graph = TaskGraph::from_json(TASK_GRAPH_WITH_AGGREGATORS_IN_JSON)?;
+    assert_eq!(task_graph.get_aggregators().len(), 6);
+
+    let serialized_task_graph = task_graph.to_json()?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&serialized_task_graph)?,
+        serde_json::from_str::<serde_json::Value>(TASK_GRAPH_WITH_AGGREGATORS_IN_JSON)?
+    );
+    assert_eq!(TaskGraph::from_json(&serialized_task_graph)?, task_graph);
+    assert_eq!(
+        TaskGraph::from_msgpack(&task_graph.to_msgpack()?)?,
+        task_graph
+    );
+    assert_eq!(
+        TaskGraph::from_zstd_compressed_json(&task_graph.to_zstd_compressed_json()?)?,
+        task_graph
+    );
+    Ok(())
+}
+
+/// A decoder that doesn't know `aggregators` stops at the first unknown name. If a connected task
+/// came first, it would report a syntax error inside the tasks instead of naming the field.
+#[test]
+fn aggregators_are_serialized_before_tasks() -> anyhow::Result<()> {
+    let serialized_task_graph =
+        TaskGraph::from_json(TASK_GRAPH_WITH_AGGREGATORS_IN_JSON)?.to_json()?;
+    let aggregators_offset = serialized_task_graph.find("\"aggregators\":");
+    assert!(aggregators_offset.is_some());
+    assert!(aggregators_offset < serialized_task_graph.find("\"tasks\":"));
+    Ok(())
+}
+
+#[test]
+fn task_graph_without_aggregators_keeps_its_serialized_form() -> anyhow::Result<()> {
+    const SERIALIZED_TASK_GRAPH: &str = concat!(
+        r#"{"schema_version":"0.1.0","#,
+        r#""tasks":[{"tdl_context":{"package":"test_pkg","task_func":"fn_1"},"#,
+        r#""inputs":[{"Value":{"Primitive":{"Int":"Int32"}}}],"outputs":[],"#,
+        r#""input_sources":null}],"commit_task":null,"cleanup_task":null}"#,
+    );
+    // The leading byte of a msgpack map with 4 entries.
+    const MSGPACK_MAP_WITH_4_ENTRIES: u8 = 0x84;
+
+    let task_graph = TaskGraph::from_json(SERIALIZED_TASK_GRAPH)?;
+    assert_eq!(task_graph.to_json()?, SERIALIZED_TASK_GRAPH);
+    let msgpack = task_graph.to_msgpack()?;
+    assert_eq!(msgpack[0], MSGPACK_MAP_WITH_4_ENTRIES);
+    assert_eq!(TaskGraph::from_msgpack(&msgpack)?, task_graph);
+    Ok(())
+}
+
+#[test]
+fn decoding_rejects_invalid_aggregators_and_connections() -> anyhow::Result<()> {
+    const INVALID_CONNECTION: &str =
+        "failed to insert task (index=0) during deserialization: invalid aggregator connection: ";
+
+    let out_of_order_aggregator =
+        serde_json::json!({"operation": "Max", "value_type": "Float64", "inherited_from": 4});
+    for (pointer, invalid_value, expected_error) in [
+        (
+            "/aggregators/1/inherited_from",
+            0.into(),
+            "failed to insert aggregator (index=1) during deserialization: invalid aggregator: ",
+        ),
+        (
+            "/aggregators/3",
+            out_of_order_aggregator,
+            "failed to insert aggregator (index=3) during deserialization: invalid aggregator: ",
+        ),
+        (
+            "/aggregators/5/operation/NthSmallest/n",
+            4_294_967_297_u64.into(),
+            "failed to insert aggregator (index=5) during deserialization: invalid aggregator: ",
+        ),
+        ("/tasks/0/inputs/2/Aggregator", 6.into(), INVALID_CONNECTION),
+        (
+            "/tasks/0/outputs/2/Aggregator",
+            0.into(),
+            INVALID_CONNECTION,
+        ),
+    ] {
+        let mut task_graph: serde_json::Value =
+            serde_json::from_str(TASK_GRAPH_WITH_AGGREGATORS_IN_JSON)?;
+        *task_graph
+            .pointer_mut(pointer)
+            .expect("the pointer should name a value of the task graph") = invalid_value;
+        let error = TaskGraph::from_json(&task_graph.to_string())
+            .expect_err("deserialization should fail")
+            .to_string();
+        assert!(
+            error.contains(expected_error),
+            "expected an error with `{expected_error}` for `{pointer}`, got: {error}"
+        );
+    }
     Ok(())
 }

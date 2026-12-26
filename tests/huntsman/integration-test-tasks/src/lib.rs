@@ -15,6 +15,12 @@
 //!   serde cost, while the parent-side delta isolates IPC framing cost.
 //! * [`task_decl::assert_outputs_sum_zero`] — commit task: reads the job's task-graph outputs from
 //!   its [`TaskContext`](spider_tdl::TaskContext) and asserts the `i64` outputs sum to zero.
+//! * [`task_decl::echo_nullable`] — nullable inputs and outputs, as for positions connected to
+//!   aggregators.
+//! * [`task_decl::report_largest_values`] — ranges of sorted values, as for an aggregator of the
+//!   Nth largest value.
+//! * [`task_decl::echo_aggregator_values`] — commit task: returns the aggregator values that its
+//!   [`TaskContext`](spider_tdl::TaskContext) carries.
 //! * [`task_decl::assert_initialized`] — confirms the package's init hook ran on load.
 //!
 //! The package also registers an init hook ([`task_decl::package_init`]) that runs once when the
@@ -27,13 +33,21 @@
 pub const INSTRUMENT_SLEEP_US: u64 = 50;
 
 mod task_decl {
+    use std::cmp::Reverse;
+    use std::num::NonZeroUsize;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::thread::sleep;
     use std::time::Duration;
 
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorValue;
     use spider_tdl::TaskContext;
     use spider_tdl::TdlError;
+    use spider_tdl::r#std::List;
+    use spider_tdl::r#std::RankedRange;
+    use spider_tdl::r#std::double;
+    use spider_tdl::r#std::int64;
     use spider_tdl::task;
 
     use crate::INSTRUMENT_SLEEP_US;
@@ -201,6 +215,57 @@ mod task_decl {
         Ok(())
     }
 
+    /// Returns both nullable inputs as nullable outputs.
+    #[task(name = "echo_nullable")]
+    pub fn echo_nullable(
+        _ctx: TaskContext,
+        integer: Option<int64>,
+        floating_point: Option<double>,
+    ) -> Result<(Option<int64>, Option<double>), TdlError> {
+        Ok((integer, floating_point))
+    }
+
+    /// Returns ranges of `values` for an aggregator of the `n`th largest value, or NULL if none of
+    /// them is above `cutoff`, the aggregator's current value.
+    #[task(name = "report_largest_values")]
+    pub fn report_largest_values(
+        _ctx: TaskContext,
+        values: List<int64>,
+        n: int64,
+        cutoff: Option<int64>,
+    ) -> Result<Option<List<RankedRange<int64>>>, TdlError> {
+        const MAX_NUM_RANGES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(7);
+
+        let mut largest_values: Vec<_> = values
+            .into_iter()
+            .filter(|value| cutoff.is_none_or(|cutoff| *value > cutoff))
+            .collect();
+        largest_values.sort_unstable_by_key(|value| Reverse(*value));
+        largest_values.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+        Ok((!largest_values.is_empty())
+            .then(|| RankedRange::split_sorted(&largest_values, MAX_NUM_RANGES)))
+    }
+
+    /// Commit task that returns the final values of the aggregators that the job defines.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::ExecutionError`] if this isn't run as a commit task.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskContext::get_aggregator_values`]'s errors.
+    #[task(name = "echo_aggregator_values")]
+    pub fn echo_aggregator_values(
+        ctx: TaskContext,
+    ) -> Result<Vec<(AggregatorId, AggregatorValue)>, TdlError> {
+        ctx.get_aggregator_values()?.ok_or_else(|| {
+            TdlError::ExecutionError("echo_aggregator_values must run as a commit task".to_owned())
+        })
+    }
+
     /// Succeeds only if the package's init hook set the [`INITIALIZED`] flag on load.
     ///
     /// # Errors
@@ -285,6 +350,9 @@ spider_tdl::register_tdl_package! {
         task_decl::create_children_then_panic,
         task_decl::sleep_and_echo,
         task_decl::assert_outputs_sum_zero,
+        task_decl::echo_nullable,
+        task_decl::report_largest_values,
+        task_decl::echo_aggregator_values,
         task_decl::assert_initialized,
     ],
 }

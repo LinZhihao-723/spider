@@ -3,10 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 
+use crate::aggregator::InheritedAggregatorState;
 use crate::cache::tree::TreeStructure;
 use crate::cache::tree::Violation;
 use crate::db::ChildStateCount;
@@ -53,6 +55,10 @@ pub struct LoadedTree {
     root_id: JobId,
     jobs: Vec<LoadedJob>,
 
+    /// What succeeded jobs of the tree contributed to the aggregators of the tree's
+    /// [`JobState::BlockingOnChildren`] jobs.
+    descendant_contributions: Vec<InheritedAggregatorState>,
+
     /// The ID of the first job, of this tree or another, whose parent or root is loaded in the
     /// other tree, if any.
     misplaced_job_id: Option<JobId>,
@@ -60,10 +66,11 @@ pub struct LoadedTree {
 
 impl LoadedTree {
     /// Loads every recoverable job from `db`, counts the child rows of exactly those jobs by state,
-    /// and groups the jobs into trees by their roots, each job with its child rows.
+    /// gets what their succeeded descendants contributed to the aggregators that they inherit, and
+    /// groups the jobs into trees by their roots, each job with its child rows.
     ///
-    /// This is the only way to build loaded trees, so that the child row counts always belong to
-    /// the loaded jobs.
+    /// This is the only way to build loaded trees, so that the child row counts and the
+    /// contributions always belong to the loaded jobs.
     ///
     /// # Type Parameters
     ///
@@ -79,13 +86,38 @@ impl LoadedTree {
     ///
     /// * [`InternalJobOrchestration::get_recoverable_jobs`]'s errors.
     /// * [`InternalJobOrchestration::count_children_by_state`]'s errors.
+    /// * [`InternalJobOrchestration::get_succeeded_descendant_contributions`]'s errors.
     pub(crate) async fn load_from_db<DbConnectorType: InternalJobOrchestration>(
         db: &DbConnectorType,
     ) -> Result<Vec<Self>, DbError> {
         let contexts = db.get_recoverable_jobs().await?;
         let job_ids: Vec<JobId> = contexts.iter().map(RecoverableJobContext::id).collect();
         let child_state_counts = db.count_children_by_state(&job_ids).await?;
-        Ok(Self::group(contexts, child_state_counts))
+        let ids_of_jobs_with_aggregators: Vec<JobId> = contexts
+            .iter()
+            .filter(|context| {
+                matches!(
+                    context.state().job_state(),
+                    JobState::BlockingOnChildren | JobState::CommitReady
+                ) && !context
+                    .submission()
+                    .task_graph()
+                    .get_aggregators()
+                    .is_empty()
+            })
+            .map(RecoverableJobContext::id)
+            .collect();
+        let descendant_contributions = if ids_of_jobs_with_aggregators.is_empty() {
+            Vec::new()
+        } else {
+            db.get_succeeded_descendant_contributions(&ids_of_jobs_with_aggregators)
+                .await?
+        };
+        Ok(Self::group(
+            contexts,
+            child_state_counts,
+            descendant_contributions,
+        ))
     }
 
     /// # Returns
@@ -167,11 +199,20 @@ impl LoadedTree {
     ///
     /// * The ID of the tree's root.
     /// * The contexts of the tree's jobs, by ascending ID.
+    /// * What succeeded jobs of the tree contributed to the aggregators of the tree's
+    ///   [`JobState::BlockingOnChildren`] jobs.
     #[must_use]
-    pub(crate) fn into_parts(self) -> (JobId, Vec<RecoverableJobContext>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        JobId,
+        Vec<RecoverableJobContext>,
+        Vec<InheritedAggregatorState>,
+    ) {
         (
             self.root_id,
             self.jobs.into_iter().map(|job| job.context).collect(),
+            self.descendant_contributions,
         )
     }
 
@@ -241,6 +282,10 @@ impl LoadedTree {
     /// A job is misplaced if its parent's job or its root's job is loaded in another tree. Both
     /// trees then record the misplaced job, since it splits a tree between them.
     ///
+    /// Each of `descendant_contributions` goes to the tree of the job that owns its aggregator. It
+    /// is dropped unless that job is [`JobState::BlockingOnChildren`]: the state that a
+    /// [`JobState::CommitReady`] job stored already contains it.
+    ///
     /// # Returns
     ///
     /// The trees, by ascending root ID, each with its jobs by ascending ID.
@@ -248,6 +293,7 @@ impl LoadedTree {
     fn group(
         mut contexts: Vec<RecoverableJobContext>,
         mut child_state_counts: HashMap<JobId, Vec<ChildStateCount>>,
+        descendant_contributions: Vec<InheritedAggregatorState>,
     ) -> Vec<Self> {
         contexts.sort_unstable_by_key(|context| context.id().get());
         let root_ids: HashMap<JobId, JobId> = contexts
@@ -266,6 +312,22 @@ impl LoadedTree {
             {
                 misplaced_job_ids.entry(root_id).or_insert(job_id);
                 misplaced_job_ids.entry(other_root_id).or_insert(job_id);
+            }
+        }
+        let blocking_job_ids: HashSet<JobId> = contexts
+            .iter()
+            .filter(|context| context.state().job_state() == JobState::BlockingOnChildren)
+            .map(RecoverableJobContext::id)
+            .collect();
+        let mut contributions_by_root: HashMap<JobId, Vec<InheritedAggregatorState>> =
+            HashMap::new();
+        for contribution in descendant_contributions {
+            let owner_id = contribution.owner_id;
+            if blocking_job_ids.contains(&owner_id) {
+                contributions_by_root
+                    .entry(root_ids[&owner_id])
+                    .or_default()
+                    .push(contribution);
             }
         }
         let mut jobs_by_root: BTreeMap<u64, Vec<LoadedJob>> = BTreeMap::new();
@@ -292,6 +354,9 @@ impl LoadedTree {
                 Self {
                     root_id,
                     jobs,
+                    descendant_contributions: contributions_by_root
+                        .remove(&root_id)
+                        .unwrap_or_default(),
                     misplaced_job_id: misplaced_job_ids.get(&root_id).copied(),
                 }
             })
@@ -456,7 +521,7 @@ mod tests {
         let groups: Vec<(JobId, Vec<JobId>)> = trees
             .into_iter()
             .map(|tree| {
-                let (root_id, contexts) = tree.into_parts();
+                let (root_id, contexts, _) = tree.into_parts();
                 (
                     root_id,
                     contexts.iter().map(RecoverableJobContext::id).collect(),
