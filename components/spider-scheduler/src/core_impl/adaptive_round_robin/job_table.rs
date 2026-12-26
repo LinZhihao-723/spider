@@ -16,6 +16,7 @@ use spider_core::types::id::TaskId;
 
 use super::dispatch_queue::GroupQueue;
 use super::dispatch_queue::JobLane;
+use super::levels::Headroom;
 use super::levels::Level;
 
 new_key_type! {
@@ -83,6 +84,7 @@ pub(super) struct Group {
     pub(super) rg_id: ResourceGroupId,
     pub(super) queue: Arc<GroupQueue>,
     pub(super) level: Level,
+    pub(super) headroom: Headroom,
     pub(super) active: Vec<JobKey>,
     pub(super) pending: VecDeque<JobKey>,
     pub(super) num_buffered: usize,
@@ -93,11 +95,12 @@ pub(super) struct Group {
 }
 
 impl Group {
-    pub(super) const fn new(rg_id: ResourceGroupId, queue: Arc<GroupQueue>, level: Level) -> Self {
+    pub(super) fn new(rg_id: ResourceGroupId, queue: Arc<GroupQueue>, level: Level) -> Self {
         Self {
             rg_id,
             queue,
             level,
+            headroom: Headroom::default(),
             active: Vec::new(),
             pending: VecDeque::new(),
             num_buffered: 0,
@@ -106,6 +109,13 @@ impl Group {
             wanted_reserved: 0,
             next_job: 0,
         }
+    }
+
+    /// # Returns
+    ///
+    /// The level at which the reserved part is kept.
+    pub(super) const fn raised_level(&self) -> Level {
+        self.headroom.raise(self.level)
     }
 
     pub(super) fn num_reserved(&self) -> usize {

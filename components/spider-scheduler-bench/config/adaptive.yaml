@@ -25,3 +25,4 @@ runtime:
         reorderable_queue: true
         reserve_for_pinned: true
         propagate_termination: true
+        adaptive_headroom: true

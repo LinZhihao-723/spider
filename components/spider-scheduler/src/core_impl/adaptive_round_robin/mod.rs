@@ -136,6 +136,9 @@ pub struct AblationConfig {
 
     /// Whether the terminations reported by the storage service are applied.
     pub propagate_termination: bool,
+
+    /// Whether the dispatch queue is made deeper if it is emptied faster than the core refills it.
+    pub adaptive_headroom: bool,
 }
 
 impl Default for AblationConfig {
@@ -147,6 +150,7 @@ impl Default for AblationConfig {
             reorderable_queue: true,
             reserve_for_pinned: true,
             propagate_termination: true,
+            adaptive_headroom: true,
         }
     }
 }

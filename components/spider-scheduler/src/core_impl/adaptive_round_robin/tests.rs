@@ -834,6 +834,37 @@ async fn fixed_capacity_ignores_the_fleet() {
 }
 
 #[tokio::test]
+async fn late_refills_make_the_queue_deeper() {
+    const NUM_GENERAL: usize = 8;
+    const NUM_PINNED: usize = 4;
+
+    for adaptive_headroom in [true, false] {
+        let mut core = ManualCore::new(AdaptiveRoundRobinConfig {
+            ablation: AblationConfig {
+                adaptive_headroom,
+                ..AblationConfig::default()
+            },
+            ..AdaptiveRoundRobinConfig::default()
+        });
+        set_fleet(&core.fleet, NUM_GENERAL, &[(RG_A, NUM_PINNED)]);
+        core.apply(ready(RG_A, JOB_A, 0..1_000));
+        assert_eq!(core.queue.num_shared(), level(NUM_GENERAL).target);
+        assert_eq!(core.num_reserved_in(RG_A), level(NUM_PINNED).target);
+
+        while core.poll(Some(RG_A)).await.is_some() {}
+        core.run_pass();
+        assert_eq!(
+            level(NUM_GENERAL).target < core.queue.num_shared(),
+            adaptive_headroom
+        );
+        assert_eq!(
+            level(NUM_PINNED).target < core.num_reserved_in(RG_A),
+            adaptive_headroom
+        );
+    }
+}
+
+#[tokio::test]
 async fn ticking_core_serves_parked_requests() -> anyhow::Result<()> {
     let core = ManualCore::new(AdaptiveRoundRobinConfig {
         ablation: AblationConfig {

@@ -31,6 +31,7 @@ use super::job_table::Job;
 use super::job_table::JobKey;
 use super::job_table::Phase;
 use super::job_table::Tombstones;
+use super::levels::Headroom;
 use super::levels::Level;
 use super::stats::Gauges;
 use super::stats::Stats;
@@ -72,6 +73,7 @@ pub(super) struct AdaptiveRoundRobin {
     is_list_changed: bool,
     tombstones: Tombstones,
     fleet: FleetLevels,
+    shared_headroom: Headroom,
     num_buffered: usize,
     shared_num_buffered: Arc<AtomicUsize>,
     shared_num_polls: Arc<AtomicU64>,
@@ -107,6 +109,7 @@ impl AdaptiveRoundRobin {
             is_list_changed: false,
             tombstones: Tombstones::default(),
             fleet: FleetLevels::default(),
+            shared_headroom: Headroom::default(),
             num_buffered: 0,
             shared_num_buffered: Arc::default(),
             shared_num_polls: Arc::default(),
@@ -170,6 +173,7 @@ impl AdaptiveRoundRobin {
     ///
     /// * [`Self::apply`]'s errors.
     pub(super) fn pass(&mut self, events: Vec<Event>) -> Result<(), SchedulerError> {
+        self.observe_depth();
         if !events.is_empty() {
             // Applying a large batch must not let the queue run dry.
             self.refill();
@@ -450,7 +454,7 @@ impl AdaptiveRoundRobin {
             task_id,
             session_id: self.session_tracker.current(),
         });
-        if group.num_reserved() < group.level.target {
+        if group.num_reserved() < group.raised_level().target {
             group.queue.reserved.add_permits(1);
         } else {
             self.queue.add_shared(&group.queue, 1);
@@ -548,6 +552,31 @@ impl AdaptiveRoundRobin {
             .store(self.num_buffered, Ordering::Relaxed);
     }
 
+    /// Compares how far the queue has been emptied since the last pass with the levels it was filled
+    /// to.
+    fn observe_depth(&mut self) {
+        let ablation = &self.config.ablation;
+        if !ablation.adaptive_headroom
+            || ablation.fixed_queue_capacity.is_some()
+            || self.num_buffered == 0
+        {
+            return;
+        }
+        self.shared_headroom
+            .observe(self.fleet.shared_level, self.queue.num_shared());
+        for group_index in &self.listed {
+            let group = &mut self.groups[*group_index];
+            if group.num_buffered > 0 {
+                let num_reserved = group.num_reserved();
+                group.headroom.observe(group.level, num_reserved);
+            }
+        }
+    }
+
+    const fn shared_level(&self) -> Level {
+        self.shared_headroom.raise(self.fleet.shared_level)
+    }
+
     /// Moves pending jobs into the rotation of their group while there is room.
     fn promote_jobs(&mut self) {
         let capacity = self.config.active_job_list_capacity.get();
@@ -600,18 +629,14 @@ impl AdaptiveRoundRobin {
     /// Updates the depths below which a request wakes the core, along with each lane's share.
     fn write_refill_levels(&mut self) {
         let num_backlogged = self.num_backlogged_groups();
-        let shared_share = self
-            .fleet
-            .shared_level
-            .target
-            .div_ceil(num_backlogged.max(1));
+        let shared_share = self.shared_level().target.div_ceil(num_backlogged.max(1));
         for group_index in &self.listed {
             let group = &mut self.groups[*group_index];
             let is_reserve_needed =
                 group.num_buffered > 0 || (num_backlogged > 0 && self.fleet.num_general > 0);
             group.queue.reserved_refill_below.store(
                 if is_reserve_needed {
-                    group.level.trigger
+                    group.raised_level().trigger
                 } else {
                     0
                 },
@@ -629,7 +654,7 @@ impl AdaptiveRoundRobin {
             group.lane_share = if num_active == 0 {
                 0
             } else {
-                (group.level.target.saturating_add(shared_share))
+                (group.raised_level().target.saturating_add(shared_share))
                     .div_ceil(num_active)
                     .max(MIN_LANE_DEPTH)
             };
@@ -650,8 +675,7 @@ impl AdaptiveRoundRobin {
         let level = if self.num_buffered == 0 {
             0
         } else {
-            self.fleet
-                .shared_level
+            self.shared_level()
                 .trigger
                 .saturating_add(self.pinned_shortfall(|level| level.trigger))
         };
@@ -682,7 +706,7 @@ impl AdaptiveRoundRobin {
         for group_index in &self.listed {
             let group = &mut self.groups[*group_index];
             let num_waiting = group.queue.num_pinned_waiting.load(Ordering::SeqCst);
-            let max_reserved = group.level.target.saturating_add(num_waiting);
+            let max_reserved = group.raised_level().target.saturating_add(num_waiting);
             group.wanted_reserved = if group.num_buffered > 0 {
                 max_reserved
             } else {
@@ -718,8 +742,7 @@ impl AdaptiveRoundRobin {
         self.rotation = self.rotation.wrapping_add(1);
 
         let shared_target = self
-            .fleet
-            .shared_level
+            .shared_level()
             .target
             .saturating_add(num_general_waiting)
             .saturating_add(self.pinned_shortfall(|level| level.target));
@@ -900,7 +923,8 @@ impl AdaptiveRoundRobin {
 
     fn sample_margin(&mut self, is_fleet_changed: bool) {
         let floor = self.fleet.floor();
-        let is_floor_reachable = self.num_buffered > 0
+        let is_floor_reachable = floor <= self.depth() + self.num_buffered
+            && self.num_buffered > 0
             && (self.fleet.num_general > 0
                 || self.listed.iter().fold(0, |num_filled, group_index| {
                     let group = &self.groups[*group_index];
