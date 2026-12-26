@@ -747,8 +747,14 @@ impl AdaptiveRoundRobin {
 
     fn update_fleet_levels(&mut self, version: usize) {
         self.fleet = FleetLevels::new(version, &self.fleet_tracker, &self.config);
+        if self.fleet.shared_level.floor == 0 {
+            self.shared_headroom = Headroom::default();
+        }
         for group in &mut self.groups {
             group.level = self.fleet.pinned_level(group.rg_id);
+            if group.level.floor == 0 {
+                group.headroom = Headroom::default();
+            }
         }
     }
 
