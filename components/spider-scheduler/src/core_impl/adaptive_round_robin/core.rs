@@ -21,6 +21,7 @@ use spider_core::types::id::TaskId;
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio::task::coop::consume_budget;
+use tokio::task::yield_now;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -83,8 +84,15 @@ pub(super) struct AdaptiveRoundRobin {
     num_buffered: usize,
     shared_num_buffered: Arc<AtomicUsize>,
     shared_num_polls: Arc<AtomicU64>,
+    /// The empty lanes of retired jobs, whose allocations are left to later jobs.
+    spare_lanes: Vec<Arc<JobLane>>,
+
     rotation: usize,
     next_refill_at: Instant,
+
+    /// Whether the queue needs a refill that no request can ask for.
+    is_refill_due: bool,
+
     pub(super) stats: Stats,
 }
 
@@ -123,8 +131,10 @@ impl AdaptiveRoundRobin {
             num_buffered: 0,
             shared_num_buffered: Arc::default(),
             shared_num_polls: Arc::default(),
+            spare_lanes: Vec::new(),
             rotation: 0,
             next_refill_at: Instant::now(),
+            is_refill_due: false,
             stats,
         }
     }
@@ -176,20 +186,21 @@ impl AdaptiveRoundRobin {
         }
     }
 
-    /// Applies the given events and refills the dispatch queue.
+    /// Applies the given events and refills the dispatch queue. Only yields between two entries of an
+    /// event, right after a refill.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`Self::apply`]'s errors.
-    pub(super) fn pass(&mut self, events: Vec<Event>) -> Result<(), SchedulerError> {
+    pub(super) async fn pass(&mut self, events: Vec<Event>) -> Result<(), SchedulerError> {
         self.observe_depth();
         if !events.is_empty() {
             // Applying a large batch must not let the queue run dry.
             self.refill();
             for event in events {
-                self.apply(event)?;
+                self.apply(event).await?;
             }
         }
         self.refill();
@@ -264,7 +275,7 @@ impl AdaptiveRoundRobin {
         let mut is_reschedule_queue_open = true;
         let mut events = Vec::new();
         loop {
-            self.pass(std::mem::take(&mut events))?;
+            self.pass(std::mem::take(&mut events)).await?;
             consume_budget().await;
             let mut assignments = Vec::new();
             select! {
@@ -335,7 +346,7 @@ impl AdaptiveRoundRobin {
             if !assignments.is_empty() {
                 events.push(Event::Rescheduled(assignments));
             }
-            self.pass(events)?;
+            self.pass(events).await?;
         }
     }
 
@@ -344,11 +355,11 @@ impl AdaptiveRoundRobin {
     /// ## Forwarded from calls
     ///
     /// * [`Self::apply_inbound_update`]'s errors.
-    fn apply(&mut self, event: Event) -> Result<(), SchedulerError> {
+    async fn apply(&mut self, event: Event) -> Result<(), SchedulerError> {
         match event {
-            Event::Inbound(update) => self.apply_inbound_update(update),
+            Event::Inbound(update) => self.apply_inbound_update(update).await,
             Event::Rescheduled(assignments) => {
-                self.apply_rescheduled_assignments(assignments);
+                self.apply_rescheduled_assignments(assignments).await;
                 Ok(())
             }
         }
@@ -359,7 +370,7 @@ impl AdaptiveRoundRobin {
     /// ## Forwarded from calls
     ///
     /// * [`Self::apply_session_bump`]'s errors.
-    fn apply_inbound_update(&mut self, update: InboundUpdate) -> Result<(), SchedulerError> {
+    async fn apply_inbound_update(&mut self, update: InboundUpdate) -> Result<(), SchedulerError> {
         match update.session_id.cmp(&self.session_tracker.current()) {
             CmpOrdering::Less => return Ok(()),
             CmpOrdering::Equal => {}
@@ -368,8 +379,8 @@ impl AdaptiveRoundRobin {
 
         if self.config.ablation.propagate_termination {
             for job_id in update.terminated_job_ids {
+                self.refill_if_due().await;
                 self.close_job(job_id, Phase::Terminated);
-                self.refill_if_signalled();
             }
         }
 
@@ -378,23 +389,24 @@ impl AdaptiveRoundRobin {
         let mut applied = HashSet::new();
         for entry in finalizations {
             if applied.insert((entry.job_id, entry.task_id)) {
+                self.refill_if_due().await;
                 self.finalize_job(entry.resource_group_id, entry.job_id, entry.task_id);
-                self.refill_if_signalled();
             }
         }
 
         for batch in update.ready {
+            self.refill_if_due().await;
             self.buffer_tasks(batch.resource_group_id, batch.job_id, &batch.task_indices);
-            self.refill_if_signalled();
         }
         Ok(())
     }
 
-    fn apply_rescheduled_assignments(&mut self, assignments: Vec<TaskAssignment>) {
+    async fn apply_rescheduled_assignments(&mut self, assignments: Vec<TaskAssignment>) {
         for assignment in assignments {
             if assignment.session_id != self.session_tracker.current() {
                 continue;
             }
+            self.refill_if_due().await;
             match assignment.task_id {
                 TaskId::Index(task_index) => self.buffer_tasks(
                     assignment.resource_group_id,
@@ -407,7 +419,6 @@ impl AdaptiveRoundRobin {
                     assignment.task_id,
                 ),
             }
-            self.refill_if_signalled();
         }
     }
 
@@ -472,6 +483,7 @@ impl AdaptiveRoundRobin {
             session_id: self.session_tracker.current(),
         });
         self.queue.add_shared(&group.queue, 1);
+        self.is_refill_due |= group.num_buffered == 0;
         self.stats.num_published += 1;
     }
 
@@ -485,7 +497,13 @@ impl AdaptiveRoundRobin {
             let group_index = self.get_or_create_group(rg_id);
             let group = &mut self.groups[group_index];
             let lane = if self.config.ablation.reorderable_queue {
-                Arc::default()
+                self.spare_lanes
+                    .pop()
+                    .and_then(|mut lane| {
+                        *Arc::get_mut(&mut lane)?.is_closed.get_mut() = false;
+                        Some(lane)
+                    })
+                    .unwrap_or_default()
             } else {
                 group.queue.single_lane()
             };
@@ -498,9 +516,34 @@ impl AdaptiveRoundRobin {
         let job = &mut self.jobs[key];
         let group_index = job.group_index;
         let num_added = job.buffer(task_indices);
-        self.groups[group_index].num_buffered += num_added;
+        let was_dry = self.num_buffered == 0;
+        let group = &mut self.groups[group_index];
+        let was_group_dry = group.num_buffered == 0;
+        group.num_buffered += num_added;
         self.num_buffered += num_added;
         self.list_group(group_index);
+        if num_added > 0 && was_group_dry {
+            self.restore_refill_levels(group_index, was_dry);
+        }
+    }
+
+    /// Restores the levels that were reset because nothing was buffered in the group, or in any group
+    /// if `was_dry` is set.
+    fn restore_refill_levels(&mut self, group_index: usize, was_dry: bool) {
+        self.queue.signal().set_has_work(true);
+        let group = &self.groups[group_index];
+        let trigger = group.raised_level().trigger;
+        group
+            .queue
+            .reserved_refill_below
+            .store(trigger, Ordering::SeqCst);
+        self.is_refill_due |= group.num_reserved() < trigger
+            || group.queue.num_pinned_waiting.load(Ordering::SeqCst) > 0;
+        if was_dry {
+            let shared_trigger = self.write_shared_refill_level();
+            self.is_refill_due |=
+                self.queue.num_shared() < shared_trigger || self.queue.num_general_waiting() > 0;
+        }
     }
 
     fn get_or_create_group(&mut self, rg_id: ResourceGroupId) -> usize {
@@ -527,17 +570,28 @@ impl AdaptiveRoundRobin {
         }
     }
 
-    fn refill_if_signalled(&mut self) {
-        if !self.queue.signal().is_armed() && self.next_refill_at <= Instant::now() {
-            self.observe_depth();
-            self.refill();
+    /// Refills the queue before the next entry of an event if necessary, and lets the requests that
+    /// this serves run.
+    async fn refill_if_due(&mut self) {
+        if (!self.is_refill_due && self.queue.signal().is_armed())
+            || Instant::now() < self.next_refill_at
+        {
+            return;
         }
+        self.observe_depth();
+        self.refill();
+        let refill_interval = self
+            .next_refill_at
+            .saturating_duration_since(Instant::now());
+        yield_now().await;
+        self.next_refill_at = Instant::now() + refill_interval;
     }
 
     /// Fills the dispatch queue up to its target and arms the signal that starts the next refill.
     fn refill(&mut self) {
         let started_at = Instant::now();
-        self.promote_jobs();
+        self.is_refill_due = false;
+        let is_promotion_cut_short = self.promote_jobs();
         self.sync_listed_groups();
         let mut is_fleet_changed = false;
         loop {
@@ -568,7 +622,9 @@ impl AdaptiveRoundRobin {
         }
         self.queue.cover_shared_with_hints();
         // A request that took a claim before the level was raised has not compared with it.
-        if self.queue.num_shared() < self.write_shared_refill_level() {
+        if self.queue.num_shared() < self.write_shared_refill_level()
+            || (is_promotion_cut_short && self.has_room_for_pending_jobs())
+        {
             self.queue.signal().raise();
         }
 
@@ -578,24 +634,26 @@ impl AdaptiveRoundRobin {
         self.expect_floors();
         self.shared_num_buffered
             .store(self.num_buffered, Ordering::Relaxed);
-        self.next_refill_at = Instant::now() + started_at.elapsed().max(MIN_REFILL_INTERVAL);
+        self.next_refill_at = Instant::now()
+            + started_at
+                .elapsed()
+                .clamp(MIN_REFILL_INTERVAL, MAX_REFILL_INTERVAL);
     }
 
-    /// Compares how far the queue has been emptied since the last pass with the levels it was filled
-    /// to.
+    /// Compares how far the queue has been emptied since the last refill with the levels it was filled
+    /// to, except where that refill ran out of tasks.
     fn observe_depth(&mut self) {
         let ablation = &self.config.ablation;
-        if !ablation.adaptive_headroom
-            || ablation.fixed_queue_capacity.is_some()
-            || self.num_buffered == 0
-        {
+        if !ablation.adaptive_headroom || ablation.fixed_queue_capacity.is_some() {
             return;
         }
-        self.shared_headroom
-            .observe(self.fleet.shared_level, self.queue.num_shared());
+        if self.expected_shared_floor.is_some() {
+            self.shared_headroom
+                .observe(self.fleet.shared_level, self.queue.num_shared());
+        }
         for group_index in &self.listed {
             let group = &mut self.groups[*group_index];
-            if group.num_buffered > 0 {
+            if group.is_floor_expected {
                 let num_reserved = group.num_reserved();
                 group.headroom.observe(group.level, num_reserved);
             }
@@ -607,35 +665,72 @@ impl AdaptiveRoundRobin {
     }
 
     /// Moves pending jobs into the rotation of their group while there is room, but only a few at a
-    /// time if there are many groups. Jobs beyond that are only promoted by [`Self::publish`].
-    fn promote_jobs(&mut self) {
-        let capacity = self.config.active_job_list_capacity.get();
-        let group_share = capacity.div_ceil(self.num_backlogged_groups().max(1));
+    /// time. Jobs beyond that are only promoted by [`Self::publish`].
+    ///
+    /// # Returns
+    ///
+    /// Whether some group may have had room for more.
+    fn promote_jobs(&mut self) -> bool {
+        let limits = self.promotion_limits();
+        let mut is_cut_short = false;
         for group_index in &self.listed {
             let group = &mut self.groups[*group_index];
             if group.pending.is_empty() {
                 continue;
             }
-            let mut num_backlogged = group
-                .active
-                .iter()
-                .filter(|key| self.jobs[**key].num_buffered() > 0)
-                .count();
+            let lane_share = limits.lane_share(group);
+            let mut rotation = Rotation::new(&self.jobs, group);
             let num_lanes = group.active.len();
-            let max_promoted = if num_lanes - num_backlogged < group_share {
-                group_share
-            } else {
-                0
-            };
-            while num_backlogged < capacity
-                && group.active.len() - num_lanes < max_promoted
-                && group.promote_next(&mut self.jobs).is_some()
-            {
-                num_backlogged += 1;
+            while limits.has_room(&self.jobs, group, &rotation) {
+                if group.active.len() - num_lanes == limits.num_lanes {
+                    is_cut_short = true;
+                    break;
+                }
+                let Some(key) = group.promote_next(&mut self.jobs) else {
+                    break;
+                };
+                let num_buffered = self.jobs[key].num_buffered();
+                if num_buffered <= lane_share {
+                    rotation.num_dry_lanes += 1;
+                    rotation.num_dry_tasks += num_buffered;
+                } else {
+                    rotation.num_backlogged += 1;
+                }
+                rotation.num_small_jobs += usize::from(num_buffered <= MAX_SMALL_JOB_SIZE);
             }
             if self.config.ablation.reorderable_queue && group.active.len() != num_lanes {
                 sync_lanes(&self.jobs, group);
             }
+        }
+        is_cut_short
+    }
+
+    fn has_room_for_pending_jobs(&self) -> bool {
+        let limits = self.promotion_limits();
+        self.listed
+            .iter()
+            .map(|group_index| &self.groups[*group_index])
+            .any(|group| {
+                !group.pending.is_empty()
+                    && limits.has_room(&self.jobs, group, &Rotation::new(&self.jobs, group))
+            })
+    }
+
+    fn promotion_limits(&self) -> PromotionLimits {
+        let capacity = self.config.active_job_list_capacity.get();
+        let num_pending_groups = self
+            .listed
+            .iter()
+            .filter(|group_index| !self.groups[**group_index].pending.is_empty())
+            .count();
+        PromotionLimits {
+            capacity,
+            num_lanes: capacity.div_ceil(num_pending_groups.max(1)),
+            num_small_jobs: MAX_SMALL_JOBS.div_ceil(num_pending_groups.max(1)),
+            shared_share: self
+                .shared_level()
+                .target
+                .div_ceil(self.num_backlogged_groups().max(1)),
         }
     }
 
@@ -659,8 +754,7 @@ impl AdaptiveRoundRobin {
 
     /// Updates the depths below which a request wakes the core, along with each lane's share.
     fn write_refill_levels(&mut self) {
-        let num_backlogged = self.num_backlogged_groups();
-        let shared_share = self.shared_level().target.div_ceil(num_backlogged.max(1));
+        let limits = self.promotion_limits();
         for group_index in &self.listed {
             let group = &mut self.groups[*group_index];
             group.queue.reserved_refill_below.store(
@@ -675,18 +769,7 @@ impl AdaptiveRoundRobin {
                 continue;
             }
 
-            let num_active = group
-                .active
-                .iter()
-                .filter(|key| self.jobs[**key].num_buffered() > 0)
-                .count();
-            group.lane_share = if num_active == 0 {
-                0
-            } else {
-                (group.raised_level().target.saturating_add(shared_share))
-                    .div_ceil(num_active)
-                    .max(MIN_LANE_DEPTH)
-            };
+            group.lane_share = limits.lane_share(group);
             for key in &group.active {
                 let job = &self.jobs[*key];
                 let refill_below = if job.num_buffered() > 0 {
@@ -838,6 +921,12 @@ impl AdaptiveRoundRobin {
             true
         };
 
+        let mut batch = PublishedBatch {
+            num_lanes: group.active.len(),
+            num_exposed: 0,
+            max_reserved,
+        };
+        let is_reorderable = self.config.ablation.reorderable_queue;
         let mut backlogged = Vec::with_capacity(group.active.len());
         let mut num_published = 0;
         for key in &group.active {
@@ -856,9 +945,17 @@ impl AdaptiveRoundRobin {
             }
         }
 
-        let num_lanes = group.active.len();
         let mut next_job = group.next_job;
         while num_published < min_tasks {
+            if MAX_UNEXPOSED_TASKS <= num_published - batch.num_exposed {
+                batch.expose(
+                    &self.queue,
+                    &self.jobs,
+                    group,
+                    num_published,
+                    is_reorderable,
+                );
+            }
             if backlogged.is_empty() {
                 let Some(key) = group.promote_next(&mut self.jobs) else {
                     break;
@@ -877,22 +974,17 @@ impl AdaptiveRoundRobin {
             }
         }
 
-        if self.config.ablation.reorderable_queue && group.active.len() != num_lanes {
-            sync_lanes(&self.jobs, group);
-        }
+        batch.expose(
+            &self.queue,
+            &self.jobs,
+            group,
+            num_published,
+            is_reorderable,
+        );
         group.next_job = next_job;
         group.num_buffered -= num_published;
         self.num_buffered -= num_published;
         self.stats.num_published += u64::try_from(num_published).unwrap_or(u64::MAX);
-
-        // A claim may only be added once its assignment is queued.
-        let num_reserved = num_published.min(max_reserved);
-        if num_reserved > 0 {
-            group.queue.reserved.add_permits(num_reserved);
-        }
-        self.queue
-            .add_shared(&group.queue, num_published - num_reserved);
-        self.queue.cover_shared_with_hints();
     }
 
     /// Gives general requests what is set aside for pinned ones, as far as they wait for it.
@@ -918,6 +1010,7 @@ impl AdaptiveRoundRobin {
             groups,
             listed,
             config,
+            spare_lanes,
             ..
         } = self;
         listed.retain(|group_index| {
@@ -938,7 +1031,12 @@ impl AdaptiveRoundRobin {
                 if job_keys.get(&job.id) == Some(key) {
                     job_keys.remove(&job.id);
                 }
-                jobs.remove(*key);
+                if let Some(job) = jobs.remove(*key)
+                    && config.ablation.reorderable_queue
+                    && spare_lanes.len() < MAX_SPARE_LANES
+                {
+                    spare_lanes.push(job.lane);
+                }
                 false
             });
             if config.ablation.reorderable_queue && group.active.len() != num_active {
@@ -1023,10 +1121,23 @@ impl AdaptiveRoundRobin {
     }
 }
 
+/// The number of small jobs of all groups that take turns, which bounds the duration of a refill.
+const MAX_SMALL_JOBS: usize = 16_384;
+
+/// The number of buffered tasks up to which a job is small, so that others may wait until it is done.
+const MAX_SMALL_JOB_SIZE: usize = 64;
+
 /// The smallest number of assignments a job with enough buffered tasks keeps queued.
 const MIN_LANE_DEPTH: usize = 2;
 
 const MIN_REFILL_INTERVAL: Duration = Duration::from_micros(200);
+
+const MAX_REFILL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// The number of assignments that one refill queues in a group before requests can take them.
+const MAX_UNEXPOSED_TASKS: usize = 256;
+
+const MAX_SPARE_LANES: usize = 8_192;
 
 const MAX_RESERVED_JOBS: usize = 1_048_576;
 
@@ -1089,6 +1200,132 @@ impl FleetLevels {
 
     const fn floor(&self) -> usize {
         self.shared_level.plus(self.pinned_total).floor
+    }
+}
+
+/// What bounds the number of jobs that take turns.
+struct PromotionLimits {
+    /// The number of jobs with buffered tasks per group.
+    capacity: usize,
+
+    /// The number of jobs that one refill promotes per group, and of dry lanes that a group may have
+    /// however many tasks they hold.
+    num_lanes: usize,
+
+    /// The number of small jobs per group after which only a large one is promoted.
+    num_small_jobs: usize,
+
+    /// The part of the shared target that each group fills.
+    shared_share: usize,
+}
+
+impl PromotionLimits {
+    const fn group_target(&self, group: &Group) -> usize {
+        group
+            .raised_level()
+            .target
+            .saturating_add(self.shared_share)
+    }
+
+    /// # Returns
+    ///
+    /// The number of tasks each job of the group keeps queued once the pending ones are promoted.
+    fn lane_share(&self, group: &Group) -> usize {
+        let num_jobs = (group.active.len() + group.pending.len()).clamp(1, self.capacity);
+        self.group_target(group)
+            .div_ceil(num_jobs)
+            .max(MIN_LANE_DEPTH)
+    }
+
+    fn has_room(&self, jobs: &SlotMap<JobKey, Job>, group: &Group, rotation: &Rotation) -> bool {
+        let is_next_job_large = || {
+            group
+                .pending
+                .front()
+                .is_some_and(|key| MAX_SMALL_JOB_SIZE < jobs[*key].num_buffered())
+        };
+        rotation.num_backlogged < self.capacity
+            && (rotation.num_dry_lanes < self.num_lanes
+                || (rotation.num_dry_lanes < self.capacity
+                    && rotation.num_dry_tasks < self.group_target(group).saturating_mul(2)))
+            && (rotation.num_small_jobs < self.num_small_jobs || is_next_job_large())
+    }
+}
+
+/// The jobs of a group that take turns, where the lane of a job with nothing buffered is dry.
+#[allow(clippy::struct_field_names)]
+struct Rotation {
+    num_backlogged: usize,
+    num_dry_lanes: usize,
+    num_dry_tasks: usize,
+
+    /// The number of jobs with at most [`MAX_SMALL_JOB_SIZE`] buffered tasks.
+    num_small_jobs: usize,
+}
+
+impl Rotation {
+    fn new(jobs: &SlotMap<JobKey, Job>, group: &Group) -> Self {
+        let mut num_large_jobs = 0;
+        let mut num_backlogged = 0;
+        let mut num_backlogged_tasks = 0;
+        for key in &group.active {
+            let job = &jobs[*key];
+            if job.num_buffered() > 0 {
+                num_backlogged += 1;
+                num_backlogged_tasks += job.lane.queue.len();
+                num_large_jobs += usize::from(MAX_SMALL_JOB_SIZE < job.num_buffered());
+            }
+        }
+        Self {
+            num_backlogged,
+            num_dry_lanes: group.active.len() - num_backlogged,
+            num_dry_tasks: group
+                .queue
+                .num_claims()
+                .saturating_sub(num_backlogged_tasks),
+            num_small_jobs: group.active.len() - num_large_jobs,
+        }
+    }
+}
+
+/// The assignments that one refill queues in a group.
+struct PublishedBatch {
+    /// The number of lanes that requests know of.
+    num_lanes: usize,
+
+    /// The number of assignments that have a claim.
+    num_exposed: usize,
+
+    /// The number of claims to reserve before any is shared.
+    max_reserved: usize,
+}
+
+impl PublishedBatch {
+    /// Lets requests take the first `num_published` assignments of the batch, all of which must be
+    /// queued.
+    fn expose(
+        &mut self,
+        queue: &DispatchQueue,
+        jobs: &SlotMap<JobKey, Job>,
+        group: &Group,
+        num_published: usize,
+        is_reorderable: bool,
+    ) {
+        if is_reorderable && group.active.len() != self.num_lanes {
+            sync_lanes(jobs, group);
+            self.num_lanes = group.active.len();
+        }
+        let num_reserved =
+            num_published.min(self.max_reserved) - self.num_exposed.min(self.max_reserved);
+        if num_reserved > 0 {
+            group.queue.reserved.add_permits(num_reserved);
+        }
+        queue.add_shared(
+            &group.queue,
+            num_published - self.num_exposed - num_reserved,
+        );
+        queue.cover_shared_with_hints();
+        self.num_exposed = num_published;
     }
 }
 

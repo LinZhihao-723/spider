@@ -9,12 +9,14 @@ use std::future::Future;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
+use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
@@ -106,14 +108,11 @@ impl ManualCore {
     }
 
     fn run_pass(&mut self) {
-        self.core
-            .pass(Vec::new())
-            .expect("a pass without events should not fail");
+        poll_to_end(self.core.pass(Vec::new())).expect("a pass without events should not fail");
     }
 
     fn apply(&mut self, update: InboundUpdate) {
-        self.core
-            .pass(vec![Event::Inbound(update)])
+        poll_to_end(self.core.pass(vec![Event::Inbound(update)]))
             .expect("the update should be applied");
     }
 
@@ -224,6 +223,17 @@ fn finalizing(entries: Vec<InboundEntry>) -> InboundUpdate {
     InboundUpdate {
         finalizations: entries,
         ..InboundUpdate::default()
+    }
+}
+
+/// Runs a future that never waits for anything but its next turn.
+fn poll_to_end<FutureType: Future>(future: FutureType) -> FutureType::Output {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
     }
 }
 
@@ -501,6 +511,97 @@ async fn late_job_is_served_within_one_rotation_of_a_full_queue() {
     }
 }
 
+/// # Returns
+///
+/// The number of assignments dispatched to requests of `rg_id` until the first one of `job_id`. The
+/// core runs whenever it is woken.
+async fn count_dispatches_until(
+    core: &mut ManualCore,
+    rg_id: Option<ResourceGroupId>,
+    job_id: JobId,
+    max_dispatches: usize,
+) -> usize {
+    for num_dispatches in 1..=max_dispatches {
+        while !core.queue.signal().is_armed() {
+            core.run_pass();
+        }
+        let assignment = core.poll(rg_id).await.expect("the queue should be filled");
+        if assignment.job_id == job_id {
+            return num_dispatches;
+        }
+    }
+    panic!("{job_id} is not among {max_dispatches} dispatches");
+}
+
+#[tokio::test]
+async fn late_job_among_small_jobs_is_served_within_one_rotation() {
+    const LATE_JOB: JobId = JobId::from(999_999);
+    let groups = |num_groups: u64| (0..num_groups).map(ResourceGroupId::from);
+    for (num_groups, num_small_groups, num_small_jobs, num_tasks_per_small_job) in [
+        (2, 1, 100, 8),
+        (8, 1, 100, 8),
+        (16, 1, 20, 8),
+        (16, 1, 200, 8),
+        (64, 1, 5, 8),
+        (128, 1, 100, 8),
+        (2, 2, 100, 8),
+        (16, 16, 20, 8),
+        (16, 16, 60, 8),
+        (64, 64, 10, 8),
+        (16, 16, 50, 4),
+    ] {
+        for is_one_update in [true, false] {
+            let mut core = ManualCore::with_fleet(1024, &[]);
+            core.apply(ready_jobs(
+                groups(num_groups)
+                    .map(|rg_id| (rg_id, JobId::from(1_000 + rg_id.get()), 0..50_000)),
+            ));
+            let mut small_jobs: Vec<_> = (0..num_small_jobs)
+                .flat_map(|index| {
+                    groups(num_small_groups).map(move |rg_id| {
+                        let job_id = JobId::from(100_000 + index * num_small_groups + rg_id.get());
+                        (rg_id, job_id, 0..num_tasks_per_small_job)
+                    })
+                })
+                .collect();
+            if !is_one_update {
+                for job in std::mem::take(&mut small_jobs) {
+                    core.apply(ready_jobs([job]));
+                }
+            }
+            core.apply(ready_jobs(small_jobs));
+            core.apply(ready(RG_A, LATE_JOB, 0..10_000));
+            let num_jobs = num_small_jobs + 2;
+            let max_dispatches =
+                usize::try_from(num_groups * num_jobs).expect("the bound should be small");
+            count_dispatches_until(&mut core, None, LATE_JOB, max_dispatches).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_job_does_not_wait_for_the_last_tasks_of_a_pinned_group() {
+    const TAIL_JOB: JobId = JobId::from(999_998);
+    const LATE_JOB: JobId = JobId::from(999_999);
+    const NUM_PINNED: usize = 64;
+    for num_groups in [1, 16, 256] {
+        let mut core = ManualCore::with_fleet(0, &[(RG_A, NUM_PINNED)]);
+        core.apply(ready_jobs(
+            (0..num_groups)
+                .map(|group| {
+                    (
+                        ResourceGroupId::from(group),
+                        JobId::from(1_000 + group),
+                        0..10_000,
+                    )
+                })
+                .chain([(RG_A, TAIL_JOB, 0..level(NUM_PINNED).target / 2)]),
+        ));
+        core.apply(ready(RG_A, LATE_JOB, 0..10_000));
+        count_dispatches_until(&mut core, Some(RG_A), LATE_JOB, 3).await;
+    }
+}
+
 #[tokio::test]
 async fn queue_follows_the_fleet() {
     let mut core = ManualCore::with_fleet(16, &[(RG_A, 16)]);
@@ -623,11 +724,18 @@ async fn unfilled_reserve_is_queued_for_general_executors() {
 async fn whole_fleet_is_served_at_once_from_the_queue() {
     const NUM_GENERAL: usize = 96;
     const NUM_PINNED: usize = 32;
-    let mut core = ManualCore::with_fleet(NUM_GENERAL, &[(RG_A, NUM_PINNED), (RG_B, NUM_PINNED)]);
+    let mut core = ManualCore::with_fleet(0, &[]);
     core.apply(ready_jobs([
         (RG_A, JOB_A, 0..10_000),
         (RG_B, JOB_B, 0..10_000),
     ]));
+    // One refill fills the queue from both groups.
+    set_fleet(
+        &core.fleet,
+        NUM_GENERAL,
+        &[(RG_A, NUM_PINNED), (RG_B, NUM_PINNED)],
+    );
+    core.run_pass();
     // Lowers every level to where the next poll would start a refill.
     for _ in 0..level(NUM_GENERAL).target - level(NUM_GENERAL).trigger {
         assert!(core.poll(None).await.is_some());
@@ -776,19 +884,60 @@ async fn small_jobs_of_many_groups_do_not_flood_the_queue() {
 }
 
 #[tokio::test]
+async fn small_jobs_are_only_held_back_by_other_small_jobs() {
+    const NUM_GROUPS: u64 = 200;
+    const NUM_JOBS: u64 = 40_000;
+    let late_job_id = |group: u64| -> JobId { JobId::from(999_000 + group) };
+    for (num_tasks_per_job, max_depth) in [(4, 40_000), (100, usize::MAX)] {
+        let mut core = ManualCore::with_fleet(64, &[]);
+        core.apply(ready_jobs((0..NUM_JOBS).map(|job_id| {
+            (
+                ResourceGroupId::from(job_id % NUM_GROUPS),
+                JobId::from(job_id),
+                0..num_tasks_per_job,
+            )
+        })));
+        for _ in 0..NUM_JOBS / NUM_GROUPS {
+            core.run_pass();
+        }
+        let depth = core.queue.num_shared();
+        assert!(depth <= max_depth, "depth {depth}");
+        if num_tasks_per_job == 100 {
+            core.apply(ready_jobs((0..NUM_GROUPS).map(|group| {
+                (ResourceGroupId::from(group), late_job_id(group), 0..1)
+            })));
+            let max_dispatches = usize::try_from(NUM_JOBS + 2 * NUM_GROUPS).expect("small value");
+            count_dispatches_until(&mut core, None, late_job_id(0), max_dispatches).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn queue_is_refilled_while_an_update_is_applied() {
     const NUM_EXECUTORS: usize = 64;
+    const NUM_BUFFERED: usize = 1_000_000;
     const MIN_REFILLS: usize = 5;
-    let updates = [
-        ready_jobs((1_000..66_536).map(|job_id| (RG_B, JobId::from(job_id), 0..1))),
-        InboundUpdate {
-            terminated_job_ids: (1_000..501_000).map(JobId::from).collect(),
-            ..InboundUpdate::default()
-        },
+    let small_jobs = || -> InboundUpdate {
+        ready_jobs((1_000..66_536).map(|job_id| (RG_B, JobId::from(job_id), 0..1)))
+    };
+    let terminations = InboundUpdate {
+        terminated_job_ids: (1_000..501_000).map(JobId::from).collect(),
+        ..InboundUpdate::default()
+    };
+    let cases = [
+        (small_jobs(), NUM_BUFFERED, None),
+        (terminations, NUM_BUFFERED, None),
+        // Nothing is left buffered when the update arrives.
+        (small_jobs(), level(NUM_EXECUTORS).target, None),
+        // The group of the polled reserve has nothing queued when the update arrives.
+        (small_jobs(), NUM_BUFFERED, Some(RG_B)),
     ];
-    for update in updates {
-        let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[]);
-        core.apply(ready(RG_A, JOB_A, 0..1_000_000));
+    for (update, num_buffered, polled_rg_id) in cases {
+        let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[(RG_B, NUM_EXECUTORS)]);
+        if polled_rg_id.is_none() {
+            set_fleet(&core.fleet, NUM_EXECUTORS, &[(RG_B, 0)]);
+        }
+        core.apply(ready(RG_A, JOB_A, 0..num_buffered));
         let queue = core.queue.clone();
         let is_applied = Arc::new(AtomicBool::new(false));
         let core_thread = std::thread::spawn({
@@ -796,22 +945,67 @@ async fn queue_is_refilled_while_an_update_is_applied() {
             move || {
                 core.apply(update);
                 is_applied.store(true, Ordering::SeqCst);
+                core
             }
         });
+        let is_ready_for_the_fleet = || {
+            let depth = polled_rg_id.map_or_else(
+                || queue.num_shared().min(queue.num_available_hints()),
+                |rg_id| queue.group(rg_id).reserved.available_permits(),
+            );
+            level(NUM_EXECUTORS).trigger <= depth
+        };
         let mut num_refills = 0;
         while !is_applied.load(Ordering::SeqCst) {
-            for _ in 0..NUM_EXECUTORS {
-                assert!(poll(&queue, None).await.is_some());
+            if is_ready_for_the_fleet() {
+                for _ in 0..NUM_EXECUTORS {
+                    assert!(poll(&queue, polled_rg_id).await.is_some());
+                }
+                num_refills += usize::from(!is_applied.load(Ordering::SeqCst));
             }
-            while queue.num_shared().min(queue.num_available_hints()) < level(NUM_EXECUTORS).trigger
-                && !is_applied.load(Ordering::SeqCst)
-            {
-                std::thread::yield_now();
-            }
-            num_refills += usize::from(!is_applied.load(Ordering::SeqCst));
+            std::thread::yield_now();
         }
-        core_thread.join().expect("the update should be applied");
-        assert!(MIN_REFILLS <= num_refills, "{num_refills} refills");
+        let core = core_thread.join().expect("the update should be applied");
+        assert!(
+            MIN_REFILLS <= num_refills,
+            "{num_refills} refills with {num_buffered} tasks buffered before"
+        );
+        // A queue that was empty for lack of tasks is no reason to make it deeper.
+        let depth = core.queue.num_shared();
+        assert!(depth <= 512, "depth {depth}");
+    }
+}
+
+#[tokio::test]
+async fn parked_requests_are_served_while_an_update_is_applied() {
+    const NUM_ENTRIES: u64 = 65_536;
+    let small_jobs = ready_jobs((0..NUM_ENTRIES).map(|job_id| (RG_A, JobId::from(job_id), 0..1)));
+    let commits = finalizing(
+        (0..NUM_ENTRIES)
+            .map(|job_id| make_entry(RG_A, JobId::from(job_id), TaskId::Commit))
+            .collect(),
+    );
+    for update in [small_jobs, commits] {
+        for rg_id in [None, Some(RG_A)] {
+            let mut core = ManualCore::with_fleet(8, &[(RG_A, 8)]);
+            let update = update.clone();
+            let queue = core.queue.clone();
+            let mut context = Context::from_waker(Waker::noop());
+            let mut requests: Vec<_> = (0..8)
+                .map(|_| Box::pin(dequeue(&queue, rg_id, SERVED_WAIT)))
+                .collect();
+            for request in &mut requests {
+                assert!(request.as_mut().poll(&mut context).is_pending());
+            }
+            let mut pass = pin!(core.core.pass(vec![Event::Inbound(update)]));
+            while !requests.is_empty() {
+                assert!(
+                    pass.as_mut().poll(&mut context).is_pending(),
+                    "requests of {rg_id:?} should be served before the update is applied"
+                );
+                requests.retain_mut(|request| request.as_mut().poll(&mut context).is_pending());
+            }
+        }
     }
 }
 
