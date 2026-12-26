@@ -17,7 +17,7 @@ Sections 1 to 4 are enough to take the decisions. Section 5 explains the design,
 
 **Recommendation.** We built change 1 in two ways. *Lanes*, one queue per job that the core fills in advance, let requests take tasks without a shared lock, as the requirements ask. A *single lock* around all buffered tasks needs about a quarter of the code and performed about as well. We recommend the single lock if the no-lock requirement can be relaxed, and lanes in a reduced form otherwise ([decision 1](#decision-1-lanes-without-a-shared-request-lock-or-a-queue-behind-one-lock)). With the single lock there is no queue to size, so the executor count, the 1.5x floor, and the 256-job limit are not needed.
 
-**Headline numbers.** Medians from the final benchmark at `RUST_LOG=warn`; [section 6](#6-results) describes the workloads. "Best static" is the best of three tunings of the current scheduler *for that row* (of two in the `nn` row, where `tuned` was not run). No single tuning is best in all rows. The ranges of the two prototypes overlap wherever both were run.
+**Headline numbers.** Medians from the final benchmark at `RUST_LOG=warn`; [section 6](#6-results) describes the workloads. "Best static" is the best of three tunings of the current scheduler *for that row* (of two in the `nn` row, where `tuned` was not run). No single tuning is best in all rows. In this table, the ranges of the two prototypes overlap wherever both were run; [decision 1](#decision-1-lanes-without-a-shared-request-lock-or-a-queue-behind-one-lock) shows where they differ.
 
 | | Shipped defaults | Best static | Lanes (prototype) | Single lock (prototype) |
 |---|---|---|---|---|
@@ -93,14 +93,14 @@ Measured differences. In the other cases of the comparison the two are close, mo
 | 1024 EMs, 0 ms tasks, tasks/s | 319,527 | 322,515 |
 | Same, scheduler on 4 CPUs, tasks/s | 123,159 | 123,956 |
 | Standing backlog of 1M tasks, 256 EMs, tasks/s | 271,321 [267,933, 276,800] | 261,658 [252,728, 266,114] |
-| Late job behind 256 older jobs of its group, p50 | starved (over 20 s) | 23.1 ms |
+| Late job behind 256 older jobs of its group, p50 | starved (over 20 s); 12.6 ms with the limit at 512 ([decision 3](#decision-3-a-job-limit-of-256)) | 23.1 ms |
 | Empty answers in all burst cases | 0% | 0% |
 
 **For lanes:** they meet the requirement as written. They are 11% faster and have the lower median latency with 500,000 one-task jobs, and are 4% faster on the standing 1M backlog. They drop a task whose job closes while a request wakes up. They should depend less on contention on many-core or multi-socket machines, but their requests also share several atomic counters and two read locks; this was not measured for either version.
 
 **For the single lock:** about a quarter of the code, no job limit, no executor counting, and no floor that can be missed. It is 8% faster with 300,000 one-task jobs, and has the lower p99, p99.9, and maximum latency in both cases of the workload that we designed to hurt a lock.
 
-**Recommendation.** If the project owner is willing to relax the no-lock requirement, implement the single lock, on three conditions: check the job and session again after a request wakes up ([section 5.8](#58-the-single-lock-version); two prototype tests are marked `#[ignore]` for this), test it in the `nn` test, and measure how long the lock is held after very many jobs close, because closed jobs are skipped while the lock is held. If the requirement stands, implement the lanes in the reduced form of [section 9](#9-implementation-plan). The first four PRs are the same either way.
+**Recommendation.** If the project owner is willing to relax the no-lock requirement, implement the single lock, on three conditions: check the job and session again after a request wakes up ([section 5.8](#58-the-single-lock-version); two prototype tests are marked `#[ignore]` for this), test it in the `nn` test, and measure how long the lock is held after very many jobs close, because closed jobs are skipped while the lock is held. The single lock also makes requirement 2 unnecessary and does not use `num_executors` (requirement 9). Confirm that both can go, or add the field without using it. If the no-lock requirement stands, implement the lanes in the reduced form of [section 9](#9-implementation-plan). The first four PRs are the same either way.
 
 ### Decision 2: long poll or stream
 
@@ -123,7 +123,7 @@ At most `active_job_list_capacity` jobs with buffered tasks take turns in each g
 - With 512, it starts after 12.6 ms [3.65, 14.6] behind 256 older jobs. We measured nothing else at 512.
 - A higher limit changes behavior: 17 to 256 jobs of a group now share the fleet. Each starts sooner, but may finish later. If 16 was chosen to finish jobs early, keep it.
 
-**Recommendation:** 256 for lanes, configurable and documented. Not needed with the single lock.
+**Recommendation:** 256 for lanes, configurable and documented. With the single lock, all jobs of a group always take turns, and there is no setting to finish a few jobs first. If that is wanted, a limit would have to be added.
 
 ### Decision 4: drop the legacy fallback
 
@@ -157,9 +157,9 @@ Numbers are medians for the unmodified scheduler at `fc50d33a`. All were measure
 
 **3. Fixed tick.** The core [sleeps for the rest of each 5 ms tick](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-scheduler/src/core_impl/resource_group_round_robin/implementation.rs#L132-L158) even if the queue is empty and requests are waiting. With `cap32`, a single group gets at most 16 tasks per tick, or 3,200 per second. We measured about 2,400. With 5 ms tasks, 1024 EMs are 98.5% idle.
 
-**4. Fixed poll interval.** Storage [collects entries until the full wait has passed](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-storage/src/inbound_queue.rs#L295-L320) unless the requested maximum is reached, and the scheduler [waits for all three polls](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-scheduler/src/core_impl/inbound_queue_reader.rs#L174-L211) before it uses any result. Each newly ready task pays for this. A lone task takes 10.6 ms (p50), and a chain of 5 ms tasks takes 2.39x its ideal time. An idle scheduler polls 208 times per second.
+**4. Fixed poll interval.** Storage [collects entries until the full wait has passed](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-storage/src/inbound_queue.rs#L295-L320) unless the requested maximum is reached, and the scheduler [waits for all three polls](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-scheduler/src/core_impl/inbound_queue_reader.rs#L274-L279) before it uses any result. Each newly ready task pays for this. A lone task takes 10.6 ms (p50), and a chain of 5 ms tasks takes 2.39x its ideal time. An idle scheduler polls 208 times per second.
 
-**5. Termination is not propagated.** When a job fails or is cancelled, the committer [updates the cache and nothing else](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-storage/src/state/tree_committer/round.rs#L220-L229). The scheduler learns about it only if the job has a cleanup task. Without one, all of the job's roughly 5,000 ready tasks were still dispatched (4,968). With one, only the queued tasks leak: 9 with `cap32` and 1,024 with `cap4096`.
+**5. Termination is not propagated.** When a job fails or is cancelled, the committer [updates the cache and schedules its cleanup](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-storage/src/state/tree_committer/round.rs#L220-L229), but does not tell the scheduler. The scheduler learns about it only if the job has a cleanup task. Without one, all of the job's roughly 5,000 ready tasks were still dispatched (4,968). With one, only the queued tasks leak: 9 with `cap32` and 1,024 with `cap4096`.
 
 **Also found:**
 
@@ -196,7 +196,7 @@ flowchart LR
     Q --> EM["EMs"]
 ```
 
-**Proposed flow.** Events instead of waits, and an order that is fixed when an EM asks:
+**Proposed flow, with lanes.** Events instead of waits, and an order that is fixed when an EM asks. With the single lock, storage and the inbound link are the same, but there are no refills and no executor count:
 
 ```mermaid
 flowchart LR
@@ -325,7 +325,7 @@ sequenceDiagram
 - The committer [announces](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-storage/src/state/tree_committer/round.rs#L221-L236) each job that becomes `Failed` or `Cancelled`. `Succeeded` leaves nothing to drop.
 - The termination lane holds 65,536 job IDs and drops the oldest when full, so it never blocks the committer. Terminations are only hints: a lost one costs dispatches that storage rejects.
 - The core [closes the job](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L219-L253): it drops the buffered tasks, takes back the queued ones, and marks the lane closed. A request that already popped a task sees the mark and tries again.
-- A *tombstone* remembers the job for 300 s after it was last needed, so that entries that arrive late do not bring it back. A commit or cleanup task closes the job in the same way, and is then dispatched itself.
+- A *tombstone* remembers the job for 300 s after it was last needed, so that entries that arrive late do not bring it back. It holds the *phase* of the job: commit, cleanup, or terminated, in this order, all later than the phase of regular tasks. The phase only rises, and a task of an earlier phase is dropped. A commit or cleanup task closes the job in the same way, and is then dispatched itself.
 
 Tasks that already run are not interrupted.
 
@@ -388,7 +388,7 @@ The original request was to fix these five issues while meeting requirements 1, 
 
 In *lockstep*, all EMs start their tasks at the same moment. With *spread*, they start at different moments. Late jobs run in lockstep unless "spread" is stated.
 
-**Method.** The harness starts a real scheduler binary and connects it over gRPC to mock storage and mock EMs. All variants of a case ran back to back in rotating order, one run at a time. Cells are medians, with `[min, max]` where the spread matters. `RUST_LOG=warn` unless stated. n = 3, or 5 for the late-job and lone-task rows of 6.1, bursts, one-task jobs (decision 1), 4 CPUs, logging, and `nn`. Each harness run checks that every task is dispatched exactly once: this held in all of the 1,924 runs (417 million dispatches), except the 3 in which the current scheduler exits on the 1M backlog. Full tables: [`results/final`](https://github.com/LinZhihao-723/spider/blob/833846565e5a8c82496537b795e925156b2c6066/components/spider-scheduler-bench/results/final/README.md).
+**Method.** The harness starts a real scheduler binary and connects it over gRPC to mock storage and mock EMs. All variants of a case ran back to back in rotating order, one run at a time. Cells are medians, with `[min, max]` where the spread matters. `RUST_LOG=warn` unless stated. n = 3, or 5 for the late-job and lone-task rows of 6.1, bursts, one-task jobs (decision 1), 4 CPUs, logging, and `nn`. Each harness run checks that every task is dispatched exactly once: this held in all of the 1,924 runs (417 million dispatches), except the 3 in which the current scheduler exits on the 1M backlog. Full tables: [`results/final`](https://github.com/LinZhihao-723/spider/blob/7af1db527963e054e372f4c00786d4090ef30b3f/components/spider-scheduler-bench/results/final/README.md).
 
 **Caveats.**
 
@@ -464,7 +464,7 @@ The queue also fell below the floor in bursts of 1.5 calls per EM, by up to 16% 
 
 ### 6.4 Not covered
 
-Several machines or a real network; real services with more than 16 EMs or with pinned EMs; multi-socket hosts; CPUs other than x86, which matters for the memory ordering of the lanes; the single lock and `tuned` in `nn`; EMs with several executors. We did not profile the core, so two causes remain open: why passes become slow while many jobs arrive, and why the queue ran empty at 16 and 64 EMs.
+Several machines or a real network; real services with more than 16 EMs or with pinned EMs; multi-socket hosts; CPUs other than x86, which matters for the memory ordering of the lanes; the single lock and `tuned` in `nn`; EMs with several executors. We did not profile the core, so two causes remain open: why passes become slow when many jobs arrive, and why the queue ran empty at 16 and 64 EMs.
 
 ## 7. Known limitations
 
@@ -474,7 +474,7 @@ Pinned dispatches show the same effect between groups: they are not charged to t
 
 | Limitation | Measured | Applies to |
 |---|---|---|
-| Passes become slow while many jobs arrive | 2 to 5 passes per 100 ms instead of about 100, with refills in between. Maximum `NextTask` latency 42.2 ms with 500,000 one-task jobs, against 24.5 ms for the single lock | Lanes |
+| Passes become slow when many jobs arrive | Mostly 2 to 5 passes per 100 ms (at worst 1 or fewer) instead of about 100, until 1 to 2 s after the last job has arrived, with refills in between. Maximum `NextTask` latency 42.2 ms with 500,000 one-task jobs, against 24.5 ms for the single lock | Lanes |
 | A task handed to a waiting request is dispatched even if its job closes first | 0 [0, 7] tasks after a cancellation with a cleanup task. Lanes showed 0 [0, 0], and 3 [1, 10] in another block | Single lock |
 | Storage's ready lane is one FIFO for all jobs | Not measured. A job behind more than 1,048,576 undispatched tasks waits in storage | Both, as today |
 | If an EM disconnects between dequeue and `assign`, the assignment is not tracked | Not measured. [Same window as today](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-scheduler/src/service.rs#L96-L121) | Both, as today |
@@ -588,7 +588,7 @@ message InboundBatch {
 | `UNIMPLEMENTED` | Old storage | Falls back in the prototype. Proposed: exits |
 | Other | Defect | Exits |
 
-[`scheduler.proto`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-proto/scheduler/scheduler.proto):
+With lanes only, [`scheduler.proto`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-proto/scheduler/scheduler.proto):
 
 ```proto
 message HeartbeatRequest {
@@ -655,12 +655,12 @@ spiderConfig:
 ```
 
 - **Compose** has one configuration file per policy. Add one for the new policy, which `SPIDER_SCHEDULER_POLICY` then selects.
-- **PR 7** should ship an empty `config: {}` in the chart, since all fields have defaults. Users who set one of the removed keys in their own values must delete it.
+- **PR 7** should ship an empty `config: {}` in the chart, since all fields have defaults. Users who have one of the removed keys in their own values must delete it, including the `null` entries of the example above. Without a chart default, Helm passes `null` through, and the scheduler rejects the key and exits.
 - **Rollback after PR 7** needs all eight keys of the old policy, because it has no defaults for missing keys. It ignores keys that it does not know.
 
 ## Appendix C: Refills and correctness
 
-This appendix is about lanes. Only the paragraph on transport also applies to the single lock.
+This appendix is about lanes. Only invariant 4 and the paragraph on transport also apply to the single lock.
 
 ### Keeping refills short
 
@@ -680,7 +680,7 @@ The following has been reasoned through and tested, but not model-checked. x86 c
 1. **A claim always has a task.** Per group: queued tasks = free claims + claims held by requests that have not popped yet. The core [pushes tasks and publishes lanes before it adds claims](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L1314-L1337). A request takes a claim before it pops. `close_job` takes one claim for each task that it removes. `pop_item` can therefore scan again until it finds a task: if another request took "its" task, that request's own task is still there.
 2. **Every shared claim is covered by a hint.** After each refill, `living hints >= shared claims`. The core [reads the claims first, then the hints](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/dispatch_queue.rs#L215-L227), and adds the difference. A request first lowers the hint count, then looks for claims. Either the core sees the lowered count, or the request sees the claim. A surplus hint costs one empty scan.
 3. **The total number of shared claims never drops below zero.** It is raised before the group's count, and lowered after it.
-4. **Phases only rise.** A job goes from open to commit, cleanup, or terminated, and never back. An entry of a lower phase than the job's tombstone is dropped.
+4. **Phases only rise** ([section 5.7](#57-termination)). A job goes from open to commit, cleanup, or terminated, and never back. A task of an earlier phase than the job's tombstone is dropped.
 5. **Only the core publishes tasks and advances the session.**
 
 **No lost wakeup.** The order on both sides, with a sequentially consistent fence between the two steps:
@@ -724,7 +724,7 @@ A random stress test alone does not find lost wakeups, because any arriving upda
 | Fleet changes | `queue_follows_the_fleet`, `departed_pinned_executors_leave_no_reserve` |
 | Everything at once | `every_live_task_is_delivered_exactly_once_under_stress` |
 
-These are in [`adaptive_round_robin/tests.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/tests.rs). The termination cases in `queue_is_refilled_while_an_update_is_applied` and `rescheduled_assignments_are_dispatched_again` also belong to PR 6. The single lock has [its own version](https://github.com/LinZhihao-723/spider/blob/3b3f5ec88a11e5ae7d0f287488ae0546b747c834/components/spider-scheduler/src/core_impl/single_lock_round_robin/tests.rs) of those that apply, including two ignored tests for the missing check after a wakeup. `dequeues_alone_wake_the_core_below_the_trigger` and `parked_request_of_an_unknown_fleet_is_served` use an experiment switch and must be rewritten; the second needs another way to make every request wait. Transport tests are listed with PRs 3 and 4 in [section 9](#9-implementation-plan).
+These are in [`adaptive_round_robin/tests.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/tests.rs). The termination cases in `queue_is_refilled_while_an_update_is_applied`, `rescheduled_assignments_are_dispatched_again`, and `every_live_task_is_delivered_exactly_once_under_stress` also belong to PR 6. The single lock has [its own version](https://github.com/LinZhihao-723/spider/blob/3b3f5ec88a11e5ae7d0f287488ae0546b747c834/components/spider-scheduler/src/core_impl/single_lock_round_robin/tests.rs) of those that apply, including two ignored tests for the missing check after a wakeup. `dequeues_alone_wake_the_core_below_the_trigger` and `parked_request_of_an_unknown_fleet_is_served` use an experiment switch and must be rewritten; the second needs another way to make every request wait. Transport tests are listed with PRs 3 and 4 in [section 9](#9-implementation-plan).
 
 **Missing tests:**
 
@@ -735,7 +735,7 @@ These are in [`adaptive_round_robin/tests.rs`](https://github.com/LinZhihao-723/
 
 ## Appendix E: Reproducing the benchmark
 
-The workloads are described in the [harness README](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler-bench/README.md), the final method and all commands in [`results/final/README.md`](https://github.com/LinZhihao-723/spider/blob/833846565e5a8c82496537b795e925156b2c6066/components/spider-scheduler-bench/results/final/README.md).
+The workloads are described in the [harness README](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler-bench/README.md), the final method and all commands in [`results/final/README.md`](https://github.com/LinZhihao-723/spider/blob/7af1db527963e054e372f4c00786d4090ef30b3f/components/spider-scheduler-bench/results/final/README.md).
 
 The measured binaries were built from these commits:
 
