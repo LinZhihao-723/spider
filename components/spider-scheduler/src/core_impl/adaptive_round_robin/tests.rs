@@ -279,34 +279,37 @@ fn assert_idle_queue_is_consistent(queue: &DispatchQueue, rg_ids: &[ResourceGrou
     assert!(num_shared <= queue.num_living_hints());
 }
 
-#[tokio::test]
-async fn parked_general_request_of_an_unknown_fleet_is_served() -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_request_of_an_unknown_fleet_is_served() -> anyhow::Result<()> {
     const NUM_TASKS: usize = 5;
+    // Without a lane per job, nothing is queued for an empty fleet, so that every request parks.
     for reorderable_queue in [true, false] {
-        let core = ManualCore::new(AdaptiveRoundRobinConfig {
-            ablation: AblationConfig {
-                reorderable_queue,
-                ..AblationConfig::default()
-            },
-            ..AdaptiveRoundRobinConfig::default()
-        })
-        .start();
-        core.send(ready(RG_A, JOB_A, 0..NUM_TASKS)).await;
-        settle().await;
-        for task_index in 0..NUM_TASKS {
-            let assignment = dequeue(&core.queue, None, SERVED_WAIT).await;
-            assert_eq!(
-                assignment.map(|assignment| assignment.task_id),
-                Some(TaskId::Index(task_index)),
-                "with reorderable_queue set to {reorderable_queue}"
-            );
+        for rg_id in [None, Some(RG_A)] {
+            let core = ManualCore::new(AdaptiveRoundRobinConfig {
+                ablation: AblationConfig {
+                    reorderable_queue,
+                    ..AblationConfig::default()
+                },
+                ..AdaptiveRoundRobinConfig::default()
+            })
+            .start();
+            core.send(ready(RG_A, JOB_A, 0..NUM_TASKS)).await;
+            settle().await;
+            for task_index in 0..NUM_TASKS {
+                let assignment = dequeue(&core.queue, rg_id, SERVED_WAIT).await;
+                assert_eq!(
+                    assignment.map(|assignment| assignment.task_id),
+                    Some(TaskId::Index(task_index)),
+                    "request of {rg_id:?} with reorderable_queue set to {reorderable_queue}"
+                );
+            }
+            core.stop().await?;
         }
-        core.stop().await?;
     }
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn general_request_gets_what_is_reserved_for_busy_pinned_executors() -> anyhow::Result<()> {
     const NUM_TASKS: usize = 3;
     let core = ManualCore::with_fleet(0, &[(RG_A, 4)]).start();
@@ -320,7 +323,7 @@ async fn general_request_gets_what_is_reserved_for_busy_pinned_executors() -> an
     core.stop().await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_general_request_gets_a_single_arriving_task() -> anyhow::Result<()> {
     let core = ManualCore::with_fleet(8, &[]).start();
     let queue = core.queue.clone();
