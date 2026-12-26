@@ -33,16 +33,19 @@ of every case interleaved.
    and 1.5 calls per execution manager, 64 to 1024 of them, pinned ones, 64 groups, and single-task
    jobs. `cap4096` also passes with up to 4 groups, but with 64 groups 56 to 86% of its pinned calls
    are empty.
-5. **The queue itself does fall below 1.5x at times.** See the margins below. A burst of 1.5 calls
-   per execution manager takes the queue below the floor by up to 16% of it, and at 16 and 64
-   execution managers with 0 ms tasks, and once during the flood of jobs, it was found empty.
+5. **The queue itself does fall below 1.5x at times.** See the margins below. Without pinned
+   execution managers, a burst of 1.5 calls per execution manager takes the queue below the floor by
+   up to 16% of it. With pinned ones the lowest margin was -33 entries (64 pinned, reserve floor 96)
+   and -125 (256 pinned, reserve floor 384). `min_margin` does not record which part fell short; if
+   it was the reserve, that is about a third of its floor. At 16 and 64 execution managers with 0 ms
+   tasks, and once during the flood of jobs, the queue was found empty.
 6. **`single-lock` matches `adaptive` nearly everywhere with far less code** (about 600 lines
-   against 2,100, without tests, comments and blank lines), and the case meant to hurt a lock does
-   not favour the lanes clearly. While 1M tasks and 300,000 one-task jobs
-   arrive it is 8% faster than `adaptive`, with lower p99, p99.9 and maximum latencies. With 500,000
-   one-task jobs it is 10% slower, but its p99.9 is 13.3 ms against 21.8 ms and its maximum 24.5 ms
-   against 42.2 ms. It gives up one guarantee: a task already handed to a waiting request is still
-   dispatched if its job closes before that request wakes up.
+   against 2,300, without tests, comments and blank lines), and the case meant to hurt a lock does
+   not favour the lanes clearly. While 1M tasks and 300,000 one-task jobs arrive it is 8% faster
+   than `adaptive`, with lower p99, p99.9 and maximum latencies. With 500,000 one-task jobs it is
+   10% slower and its median latency is 3.60 ms against 2.91 ms, but its p99.9 is 13.3 ms against
+   21.8 ms and its maximum 24.5 ms against 42.2 ms. It gives up one guarantee: a task already handed
+   to a waiting request is still dispatched if its job closes before that request wakes up.
 7. **`adaptive` still starves a job behind 256 older ones of its group**, because at most 256 jobs
    per group take turns. With `active_job_list_capacity: 512` the same job starts after 12.6 ms.
    `single-lock` has no such limit and needs 23 ms.
