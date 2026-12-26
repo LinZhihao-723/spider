@@ -138,8 +138,9 @@ scheduler CPU per task against 83 us for `cap4096`, because it polls about 4,000
 - Real networks, several machines, or a scheduler with its own CPUs.
 - Real services with more than 16 execution managers, or with pinned ones.
 - The reason why the lanes fall behind while hundreds of thousands of jobs arrive. The stats show
-  that a refill pass then takes 20 to 50 ms instead of 1 ms, with refills in between, but no profile
-  was taken.
+  that a refill pass then mostly takes 20 to 50 ms, at worst more than 100 ms, instead of 1 ms, with
+  refills in between. This lasts until 1 to 2 s after the last job has arrived. No profile was
+  taken.
 - The reason for the empty queue at 16 and 64 execution managers. At 170,000 tasks per second a
   queue of 176 lasts 1 ms, so a short delay of the core thread is enough, but this was not traced.
 
