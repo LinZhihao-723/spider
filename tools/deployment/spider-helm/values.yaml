@@ -64,6 +64,7 @@ spiderConfig:
       bin_path: "/usr/local/bin/spider-task-executor"
       inherited_env: []
       max_log_line_bytes: 65536
+      num_executors: 1
       package_dir: "/opt/spider/packages"
 
   scheduler:
