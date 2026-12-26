@@ -100,7 +100,7 @@ impl SchedulerServiceState {
             .await?
         {
             None => {
-                tracing::info!(
+                tracing::debug!(
                     scheduler_id = % self.scheduler_id(),
                     em_id = % em_id,
                     "No task assignment available within the specified wait time."
@@ -108,7 +108,7 @@ impl SchedulerServiceState {
                 Ok(None)
             }
             Some(assignment) => {
-                tracing::info!(
+                tracing::debug!(
                     scheduler_id = % self.scheduler_id(),
                     em_id = % em_id,
                     assignment_id = % assignment.id,
@@ -131,7 +131,7 @@ impl SchedulerServiceState {
     /// This method does not currently return an error. The [`Result`] return type is retained for a
     /// uniform service surface alongside [`Self::next_task`] and [`Self::shutdown`].
     pub async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerServiceError> {
-        tracing::info!(
+        tracing::debug!(
             scheduler_id = % self.scheduler_id(),
             em_id = % em_id,
             "Execution manager heartbeat received."
