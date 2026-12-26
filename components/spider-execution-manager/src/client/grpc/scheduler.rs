@@ -88,6 +88,7 @@ impl SchedulerClient for GrpcSchedulerClient {
             .get_client()
             .heartbeat(scheduler::HeartbeatRequest {
                 execution_manager_id: em_id.get(),
+                num_executors: None,
             })
             .await
             .map_err(|status| status_to_error(&status))?;

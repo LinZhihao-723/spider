@@ -7,6 +7,7 @@ members = [
   "components/spider-execution-manager",
   "components/spider-proto-rust",
   "components/spider-scheduler",
+  "components/spider-scheduler-bench",
   "components/spider-storage",
   "components/spider-task-executor",
   "components/spider-tdl",
@@ -30,6 +31,7 @@ default-members = [
   "components/spider-execution-manager",
   "components/spider-proto-rust",
   "components/spider-scheduler",
+  "components/spider-scheduler-bench",
   "components/spider-storage",
   "components/spider-task-executor",
   "components/spider-tdl",
@@ -50,6 +52,7 @@ bytes = "1.12.1"
 clap = { version = "4.6.4", features = ["derive"] }
 const_format = "0.2.36"
 const-str = "1.1.0"
+crossbeam-queue = "0.3.12"
 dashmap = "6.2.1"
 futures-util = { version = "0.3.33", default-features = false, features = ["sink", "std"] }
 huntsman-complex-types = { path = "examples/huntsman/complex/types" }
@@ -85,6 +88,7 @@ tabled = "0.20.0"
 test-utils = { path = "tests/huntsman/test-utils" }
 thiserror = "2.0.19"
 tokio = "1.53.1"
+tokio-stream = "0.1.18"
 tokio-util = "0.7.19"
 tonic = "0.14.6"
 tonic-prost = "0.14.6"

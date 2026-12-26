@@ -1,0 +1,22 @@
+# The shipped defaults of tools/deployment/spider-helm/values.yaml. The harness overrides the
+# endpoints.
+host: "127.0.0.1"
+port: 0
+storage_endpoint: {host: "127.0.0.1", port: 0}
+connection_pool_size: 4
+runtime:
+  advertised_endpoint: {host: "127.0.0.1", port: 0}
+  em_registry:
+    dead_em_cutoff_sec: 30
+    liveness_tracking_interval_ms: 1000
+  scheduler:
+    policy: "resource_group_round_robin"
+    config:
+      active_job_list_capacity: 16
+      dispatch_queue_capacity: 32
+      ready_task_capacity: 1048576
+      commit_ready_task_capacity: 256
+      cleanup_ready_task_capacity: 256
+      storage_poll_timeout_ms: 10
+      tick_interval_ms: 5
+      finalizing_job_expiration_timeout_sec: 300

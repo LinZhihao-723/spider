@@ -36,6 +36,8 @@ pub struct TaskAssignmentRecord {
 pub struct HeartbeatRequest {
     #[prost(uint64, tag = "1")]
     pub execution_manager_id: u64,
+    #[prost(uint32, optional, tag = "2")]
+    pub num_executors: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ShutdownRequest {

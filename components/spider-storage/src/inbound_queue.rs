@@ -1,22 +1,28 @@
 //! In-memory inbound queue for schedulable tasks.
 //!
-//! The queue is a set of three independent, unbounded MPMC async channels — one for regular tasks,
-//! one for commit tasks, and one for cleanup tasks. Each channel carries an [`InboundQueueEntry`]
-//! parameterized by the lane-specific task kind: [`TaskIndex`] for the regular lane,
-//! [`CommitTaskMarker`] for the commit lane, and [`CleanupTaskMarker`] for the cleanup lane.
+//! The queue is a set of four independent MPMC async channels — unbounded ones for regular tasks,
+//! commit tasks, and cleanup tasks, and a bounded one for the IDs of terminated jobs. Each task
+//! channel carries an [`InboundQueueEntry`] parameterized by the lane-specific task kind:
+//! [`TaskIndex`] for the regular lane, [`CommitTaskMarker`] for the commit lane, and
+//! [`CleanupTaskMarker`] for the cleanup lane.
 //!
 //! [`InboundQueueSender`] routes each send to the matching channel, and
-//! [`InboundQueueReceiverHandle`] exposes three `recv_*` methods that each read from one channel
-//! with a `(max_items, wait_duration)` signature.
+//! [`InboundQueueReceiverHandle`] exposes three `recv_*` methods that each read from one task
+//! channel with a `(max_items, wait_duration)` signature, and a `try_drain` method that reads from
+//! all channels without waiting.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_channel::Receiver;
 use async_channel::Sender;
+use async_channel::TryRecvError;
 use async_trait::async_trait;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::TaskId;
+use tokio::sync::Notify;
 
 use crate::cache::error::InternalError;
 
@@ -44,6 +50,30 @@ pub struct InboundQueueEntry<TaskKind> {
     pub job_id: JobId,
     /// The per-lane task specifier.
     pub task_kind: TaskKind,
+}
+
+impl<TaskKind> InboundQueueEntry<TaskKind> {
+    const fn with_task_id(&self, task_id: TaskId) -> InboundQueueEntry<TaskId> {
+        InboundQueueEntry {
+            resource_group_id: self.resource_group_id,
+            job_id: self.job_id,
+            task_kind: task_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboundBatch {
+    pub seq: u64,
+    pub terminated_job_ids: Vec<JobId>,
+    pub tasks: Vec<InboundQueueEntry<TaskId>>,
+}
+
+impl InboundBatch {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.terminated_job_ids.is_empty() && self.tasks.is_empty()
+    }
 }
 
 /// Connector for publishing task execution events to the inbound queue.
@@ -108,14 +138,31 @@ pub trait InboundQueueSender: Clone + Send + Sync {
         resource_group_id: ResourceGroupId,
         job_id: JobId,
     ) -> Result<(), InternalError>;
+
+    /// Enqueues a signal indicating that the given job has failed or has been cancelled.
+    ///
+    /// # Parameters
+    ///
+    /// * `job_id` - The job ID.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError`] if enqueuing fails.
+    async fn send_job_terminated(&self, _job_id: JobId) -> Result<(), InternalError> {
+        Ok(())
+    }
 }
 
-/// A shareable inbound-queue sender backed by three MPMC channels.
+/// A shareable inbound-queue sender backed by four MPMC channels.
 #[derive(Clone)]
 pub struct InboundQueueSenderHandle {
     task: Sender<InboundQueueEntry<TaskIndex>>,
     commit: Sender<InboundQueueEntry<CommitTaskMarker>>,
     cleanup: Sender<InboundQueueEntry<CleanupTaskMarker>>,
+    terminated: Sender<JobId>,
+    arrival: Arc<Notify>,
 }
 
 #[async_trait]
@@ -136,6 +183,7 @@ impl InboundQueueSender for InboundQueueSenderHandle {
                 .try_send(entry)
                 .map_err(|_| InternalError::InboundQueueChannelClosed)?;
         }
+        self.arrival.notify_waiters();
         Ok(())
     }
 
@@ -151,7 +199,9 @@ impl InboundQueueSender for InboundQueueSenderHandle {
         };
         self.commit
             .try_send(entry)
-            .map_err(|_| InternalError::InboundQueueChannelClosed)
+            .map_err(|_| InternalError::InboundQueueChannelClosed)?;
+        self.arrival.notify_waiters();
+        Ok(())
     }
 
     async fn send_cleanup_ready(
@@ -166,11 +216,21 @@ impl InboundQueueSender for InboundQueueSenderHandle {
         };
         self.cleanup
             .try_send(entry)
-            .map_err(|_| InternalError::InboundQueueChannelClosed)
+            .map_err(|_| InternalError::InboundQueueChannelClosed)?;
+        self.arrival.notify_waiters();
+        Ok(())
+    }
+
+    async fn send_job_terminated(&self, job_id: JobId) -> Result<(), InternalError> {
+        self.terminated
+            .force_send(job_id)
+            .map_err(|_| InternalError::InboundQueueChannelClosed)?;
+        self.arrival.notify_waiters();
+        Ok(())
     }
 }
 
-/// A cloneable inbound-queue receiver that reads from all three lanes.
+/// A cloneable inbound-queue receiver that reads from all four lanes.
 ///
 /// Multiple consumers can clone this handle and concurrently receive from any lane; each entry is
 /// delivered to exactly one consumer.
@@ -179,6 +239,8 @@ pub struct InboundQueueReceiverHandle {
     task: Receiver<InboundQueueEntry<TaskIndex>>,
     commit: Receiver<InboundQueueEntry<CommitTaskMarker>>,
     cleanup: Receiver<InboundQueueEntry<CleanupTaskMarker>>,
+    terminated: Receiver<JobId>,
+    arrival: Arc<Notify>,
 }
 
 impl InboundQueueReceiverHandle {
@@ -241,6 +303,51 @@ impl InboundQueueReceiverHandle {
     ) -> Result<Vec<InboundQueueEntry<CleanupTaskMarker>>, InternalError> {
         recv_batch(&self.cleanup, max_items, wait).await
     }
+
+    /// Receives the queued entries of all lanes without waiting.
+    ///
+    /// # Returns
+    ///
+    /// Up to `max_terminations` terminated jobs and `max_entries` tasks, of which up to `max_ready`
+    /// are regular tasks, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`drain_lane`]'s errors.
+    pub fn try_drain(
+        &self,
+        max_ready: usize,
+        max_entries: usize,
+        max_terminations: usize,
+    ) -> Result<InboundBatch, InternalError> {
+        let terminated_job_ids = drain_lane(&self.terminated, max_terminations)?;
+        let mut tasks: Vec<_> = drain_lane(&self.cleanup, max_entries)?
+            .into_iter()
+            .map(|entry| entry.with_task_id(TaskId::Cleanup))
+            .collect();
+        tasks.extend(
+            drain_lane(&self.commit, max_entries - tasks.len())?
+                .into_iter()
+                .map(|entry| entry.with_task_id(TaskId::Commit)),
+        );
+        tasks.extend(
+            drain_lane(&self.task, max_ready.min(max_entries - tasks.len()))?
+                .into_iter()
+                .map(|entry| entry.with_task_id(TaskId::Index(entry.task_kind))),
+        );
+        Ok(InboundBatch {
+            seq: 0,
+            terminated_job_ids,
+            tasks,
+        })
+    }
+
+    #[must_use]
+    pub fn arrival(&self) -> &Notify {
+        &self.arrival
+    }
 }
 
 /// Factory function.
@@ -258,19 +365,27 @@ pub fn create_inbound_queue() -> (InboundQueueSenderHandle, InboundQueueReceiver
     let (task_tx, task_rx) = async_channel::unbounded();
     let (commit_tx, commit_rx) = async_channel::unbounded();
     let (cleanup_tx, cleanup_rx) = async_channel::unbounded();
+    let (terminated_tx, terminated_rx) = async_channel::bounded(TERMINATION_LANE_CAPACITY);
+    let arrival = Arc::new(Notify::new());
 
     let sender = InboundQueueSenderHandle {
         task: task_tx,
         commit: commit_tx,
         cleanup: cleanup_tx,
+        terminated: terminated_tx,
+        arrival: arrival.clone(),
     };
     let receiver = InboundQueueReceiverHandle {
         task: task_rx,
         commit: commit_rx,
         cleanup: cleanup_rx,
+        terminated: terminated_rx,
+        arrival,
     };
     (sender, receiver)
 }
+
+const TERMINATION_LANE_CAPACITY: usize = 65_536;
 
 /// Receives up to `max_items` entries from a lane within a total time interval specified by `wait`.
 ///
@@ -314,6 +429,36 @@ async fn recv_batch<TaskKind>(
         } else {
             // Timeout
             break;
+        }
+    }
+    Ok(entries)
+}
+
+/// Receives up to `max_items` entries from a lane without waiting.
+///
+/// # Type Parameters
+///
+/// * `EntryType` - The type of the lane's entries.
+///
+/// # Returns
+///
+/// The received entries on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`InternalError::InboundQueueChannelClosed`] if the channel is closed.
+fn drain_lane<EntryType>(
+    receiver: &Receiver<EntryType>,
+    max_items: usize,
+) -> Result<Vec<EntryType>, InternalError> {
+    let mut entries = Vec::with_capacity(max_items.min(receiver.len()));
+    while entries.len() < max_items {
+        match receiver.try_recv() {
+            Ok(entry) => entries.push(entry),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Closed) => return Err(InternalError::InboundQueueChannelClosed),
         }
     }
     Ok(entries)
@@ -442,12 +587,67 @@ mod tests {
                 .await,
             sender.send_commit_ready(resource_group_id, job_id).await,
             sender.send_cleanup_ready(resource_group_id, job_id).await,
+            sender.send_job_terminated(job_id).await,
         ] {
             assert!(
                 matches!(result, Err(InternalError::InboundQueueChannelClosed)),
                 "a send into a closed lane should fail, got {result:?}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn try_drain_limits_all_tasks_and_takes_regular_tasks_last() -> anyhow::Result<()> {
+        let (sender, receiver) = create_inbound_queue();
+        let resource_group_id = ResourceGroupId::default();
+        let job_id = JobId::default();
+        sender
+            .send_task_ready(resource_group_id, job_id, (0..4).collect())
+            .await?;
+        for _ in 0..2 {
+            sender.send_commit_ready(resource_group_id, job_id).await?;
+            sender.send_cleanup_ready(resource_group_id, job_id).await?;
+            sender.send_job_terminated(job_id).await?;
+        }
+
+        let drain = |max_ready, max_entries, max_terminations| -> anyhow::Result<_> {
+            let batch = receiver.try_drain(max_ready, max_entries, max_terminations)?;
+            let task_ids: Vec<_> = batch.tasks.iter().map(|entry| entry.task_kind).collect();
+            Ok((batch.terminated_job_ids.len(), task_ids))
+        };
+        assert_eq!(
+            drain(4, 3, 1)?,
+            (1, vec![TaskId::Cleanup, TaskId::Cleanup, TaskId::Commit])
+        );
+        assert_eq!(
+            drain(4, 3, 1)?,
+            (1, vec![TaskId::Commit, TaskId::Index(0), TaskId::Index(1)])
+        );
+        assert_eq!(drain(1, 3, 1)?, (0, vec![TaskId::Index(2)]));
+        assert_eq!(drain(4, 3, 1)?, (0, vec![TaskId::Index(3)]));
+        assert_eq!(drain(4, 3, 1)?, (0, vec![]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_termination_lane_drops_its_oldest_entries_without_waiting() -> anyhow::Result<()>
+    {
+        const NUM_DROPPED: usize = 10;
+        const NUM_SENT: usize = TERMINATION_LANE_CAPACITY + NUM_DROPPED;
+
+        let (sender, receiver) = create_inbound_queue();
+        let job_ids: Vec<JobId> = (0..NUM_SENT as u64).map(JobId::from).collect();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for job_id in &job_ids {
+                sender.send_job_terminated(*job_id).await?;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+
+        let batch = receiver.try_drain(0, 0, NUM_SENT)?;
+        assert_eq!(batch.terminated_job_ids, job_ids[NUM_DROPPED..]);
         Ok(())
     }
 }

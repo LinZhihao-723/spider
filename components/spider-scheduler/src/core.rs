@@ -8,6 +8,7 @@ use spider_core::types::id::TaskAssignmentId;
 
 use crate::dispatch_queue::SharedDispatchQueueHandle;
 use crate::error::SchedulerError;
+use crate::fleet::FleetTracker;
 use crate::storage_client::SchedulerStorageClient;
 use crate::types::TaskAssignment;
 
@@ -53,6 +54,13 @@ pub trait SchedulerCore: Send {
     /// A handle over the core's dispatch structure, for the execution-manager-facing service to
     /// drain.
     fn get_dispatch_queue_handle(&self) -> SharedDispatchQueueHandle;
+
+    /// # Returns
+    ///
+    /// The tracker through which the core learns about the connected execution managers.
+    fn get_fleet_tracker(&self) -> FleetTracker {
+        FleetTracker::default()
+    }
 
     /// Runs the scheduling loop until `cancellation_token` is triggered.
     ///

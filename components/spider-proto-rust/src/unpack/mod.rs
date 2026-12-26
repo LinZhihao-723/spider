@@ -12,6 +12,7 @@ mod scheduler;
 mod storage;
 
 pub use scheduler::NextTaskRequestPayload;
+pub use storage::PollInboundRequestPayload;
 use tonic::Code;
 use tonic::Status;
 

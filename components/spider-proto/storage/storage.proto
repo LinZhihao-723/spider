@@ -23,6 +23,8 @@ service InboundQueueService {
   rpc PollReadyTasks(PollReadyTasksRequest) returns (PollReadyTasksResponse);
   rpc PollReadyCommitTasks(PollReadyTasksRequest) returns (PollReadyTasksResponse);
   rpc PollReadyCleanupTasks(PollReadyTasksRequest) returns (PollReadyTasksResponse);
+  rpc PollInbound(PollInboundRequest) returns (InboundBatch);
+  rpc StreamInbound(stream InboundControl) returns (stream InboundBatch);
 }
 
 service ResourceGroupManagementService {
@@ -91,6 +93,28 @@ message ReadyTask {
   uint64 resource_group_id = 1;
   uint64 job_id = 2;
   common.TaskId task_id = 3;
+}
+
+message PollInboundRequest {
+  uint64 scheduler_id = 1;
+  uint64 session_id = 2;
+  uint64 acked_seq = 3;
+  uint64 max_ready = 4;
+  uint64 wait_ms = 5;
+}
+
+message InboundControl {
+  uint64 scheduler_id = 1;
+  uint64 session_id = 2;
+  uint64 acked_seq = 3;
+  uint64 ready_limit = 4;
+}
+
+message InboundBatch {
+  uint64 session_id = 1;
+  uint64 seq = 2;
+  repeated uint64 terminated_job_ids = 3;
+  repeated ReadyTask tasks = 4;
 }
 
 message RegisterTaskInstanceRequest {
