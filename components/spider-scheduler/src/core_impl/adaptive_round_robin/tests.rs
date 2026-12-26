@@ -747,6 +747,75 @@ async fn small_jobs_do_not_grow_a_full_queue() {
 }
 
 #[tokio::test]
+async fn small_jobs_of_many_groups_do_not_flood_the_queue() {
+    const NUM_EXECUTORS: usize = 64;
+    const NUM_GROUPS: u64 = 100;
+    const NUM_JOBS: u64 = 20_000;
+    let capacity = AdaptiveRoundRobinConfig::default()
+        .active_job_list_capacity
+        .get();
+    for num_tasks_per_job in [1, 2] {
+        let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[]);
+        core.apply(ready_jobs((0..NUM_JOBS).map(|job_id| {
+            (
+                ResourceGroupId::from(job_id % NUM_GROUPS),
+                JobId::from(job_id),
+                0..num_tasks_per_job,
+            )
+        })));
+        for _ in 0..20 {
+            let depth = core.queue.num_shared();
+            assert!(level(NUM_EXECUTORS).target <= depth, "depth {depth}");
+            assert!(depth <= 4 * num_tasks_per_job * capacity, "depth {depth}");
+            for _ in 0..NUM_EXECUTORS {
+                assert!(core.poll(None).await.is_some());
+            }
+            core.run_pass();
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_is_refilled_while_an_update_is_applied() {
+    const NUM_EXECUTORS: usize = 64;
+    const MIN_REFILLS: usize = 5;
+    let updates = [
+        ready_jobs((1_000..66_536).map(|job_id| (RG_B, JobId::from(job_id), 0..1))),
+        InboundUpdate {
+            terminated_job_ids: (1_000..501_000).map(JobId::from).collect(),
+            ..InboundUpdate::default()
+        },
+    ];
+    for update in updates {
+        let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[]);
+        core.apply(ready(RG_A, JOB_A, 0..1_000_000));
+        let queue = core.queue.clone();
+        let is_applied = Arc::new(AtomicBool::new(false));
+        let core_thread = std::thread::spawn({
+            let is_applied = Arc::clone(&is_applied);
+            move || {
+                core.apply(update);
+                is_applied.store(true, Ordering::SeqCst);
+            }
+        });
+        let mut num_refills = 0;
+        while !is_applied.load(Ordering::SeqCst) {
+            for _ in 0..NUM_EXECUTORS {
+                assert!(poll(&queue, None).await.is_some());
+            }
+            while queue.num_shared().min(queue.num_available_hints()) < level(NUM_EXECUTORS).trigger
+                && !is_applied.load(Ordering::SeqCst)
+            {
+                std::thread::yield_now();
+            }
+            num_refills += usize::from(!is_applied.load(Ordering::SeqCst));
+        }
+        core_thread.join().expect("the update should be applied");
+        assert!(MIN_REFILLS <= num_refills, "{num_refills} refills");
+    }
+}
+
+#[tokio::test]
 async fn margin_shows_every_floor_that_is_broken() {
     const NUM_GENERAL: usize = 960;
     const NUM_PINNED: usize = 64;

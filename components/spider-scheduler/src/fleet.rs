@@ -51,6 +51,10 @@ impl CoreSignal {
         fence(Ordering::SeqCst);
     }
 
+    pub(crate) fn is_armed(&self) -> bool {
+        self.inner.is_armed.load(Ordering::SeqCst)
+    }
+
     pub(crate) async fn notified(&self) {
         self.inner.notify.notified().await;
     }

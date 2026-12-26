@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use slotmap::SlotMap;
 use spider_core::session::SessionTracker;
@@ -29,6 +30,7 @@ use super::dispatch_queue::JobLane;
 use super::job_table::Group;
 use super::job_table::Job;
 use super::job_table::JobKey;
+use super::job_table::JobMap;
 use super::job_table::Phase;
 use super::job_table::Tombstones;
 use super::levels::Headroom;
@@ -63,7 +65,7 @@ pub(super) struct AdaptiveRoundRobin {
     session_tracker: SessionTracker,
     id_issuer: TaskAssignmentIdIssuer,
     pub(super) jobs: SlotMap<JobKey, Job>,
-    job_keys: HashMap<JobId, JobKey>,
+    job_keys: JobMap<JobKey>,
     pub(super) groups: Vec<Group>,
     group_indices: HashMap<ResourceGroupId, usize>,
 
@@ -82,6 +84,7 @@ pub(super) struct AdaptiveRoundRobin {
     shared_num_buffered: Arc<AtomicUsize>,
     shared_num_polls: Arc<AtomicU64>,
     rotation: usize,
+    next_refill_at: Instant,
     pub(super) stats: Stats,
 }
 
@@ -99,14 +102,16 @@ impl AdaptiveRoundRobin {
         id_issuer: TaskAssignmentIdIssuer,
     ) -> Self {
         let stats = Stats::new(config.stats_interval_ms);
+        let jobs =
+            SlotMap::with_capacity_and_key(config.ready_task_capacity.get().min(MAX_RESERVED_JOBS));
         Self {
             config,
             queue,
             fleet_tracker,
             session_tracker,
             id_issuer,
-            jobs: SlotMap::with_key(),
-            job_keys: HashMap::new(),
+            jobs,
+            job_keys: JobMap::default(),
             groups: Vec::new(),
             group_indices: HashMap::new(),
             listed: Vec::new(),
@@ -119,6 +124,7 @@ impl AdaptiveRoundRobin {
             shared_num_buffered: Arc::default(),
             shared_num_polls: Arc::default(),
             rotation: 0,
+            next_refill_at: Instant::now(),
             stats,
         }
     }
@@ -201,7 +207,7 @@ impl AdaptiveRoundRobin {
     /// Stops scheduling the regular tasks of a job.
     pub(super) fn close_job(&mut self, job_id: JobId, phase: Phase) {
         self.tombstones.raise(job_id, phase);
-        let Some(key) = self.job_keys.remove(&job_id) else {
+        let Some(key) = self.job_keys.shard_mut(job_id).remove(&job_id) else {
             return;
         };
         let job = &mut self.jobs[key];
@@ -363,6 +369,7 @@ impl AdaptiveRoundRobin {
         if self.config.ablation.propagate_termination {
             for job_id in update.terminated_job_ids {
                 self.close_job(job_id, Phase::Terminated);
+                self.refill_if_signalled();
             }
         }
 
@@ -372,11 +379,13 @@ impl AdaptiveRoundRobin {
         for entry in finalizations {
             if applied.insert((entry.job_id, entry.task_id)) {
                 self.finalize_job(entry.resource_group_id, entry.job_id, entry.task_id);
+                self.refill_if_signalled();
             }
         }
 
         for batch in update.ready {
             self.buffer_tasks(batch.resource_group_id, batch.job_id, &batch.task_indices);
+            self.refill_if_signalled();
         }
         Ok(())
     }
@@ -398,6 +407,7 @@ impl AdaptiveRoundRobin {
                     assignment.task_id,
                 ),
             }
+            self.refill_if_signalled();
         }
     }
 
@@ -469,7 +479,7 @@ impl AdaptiveRoundRobin {
         if self.tombstones.hit(job_id).is_some() {
             return;
         }
-        let key = if let Some(key) = self.job_keys.get(&job_id) {
+        let key = if let Some(key) = self.job_keys.shard(job_id).get(&job_id) {
             *key
         } else {
             let group_index = self.get_or_create_group(rg_id);
@@ -481,7 +491,7 @@ impl AdaptiveRoundRobin {
             };
             let key = self.jobs.insert(Job::new(job_id, group_index, lane));
             group.pending.push_back(key);
-            self.job_keys.insert(job_id, key);
+            self.job_keys.shard_mut(job_id).insert(job_id, key);
             key
         };
 
@@ -517,8 +527,16 @@ impl AdaptiveRoundRobin {
         }
     }
 
+    fn refill_if_signalled(&mut self) {
+        if !self.queue.signal().is_armed() && self.next_refill_at <= Instant::now() {
+            self.observe_depth();
+            self.refill();
+        }
+    }
+
     /// Fills the dispatch queue up to its target and arms the signal that starts the next refill.
     fn refill(&mut self) {
+        let started_at = Instant::now();
         self.promote_jobs();
         self.sync_listed_groups();
         let mut is_fleet_changed = false;
@@ -560,6 +578,7 @@ impl AdaptiveRoundRobin {
         self.expect_floors();
         self.shared_num_buffered
             .store(self.num_buffered, Ordering::Relaxed);
+        self.next_refill_at = Instant::now() + started_at.elapsed().max(MIN_REFILL_INTERVAL);
     }
 
     /// Compares how far the queue has been emptied since the last pass with the levels it was filled
@@ -587,10 +606,11 @@ impl AdaptiveRoundRobin {
         self.shared_headroom.raise(self.fleet.shared_level)
     }
 
-    /// Moves pending jobs into the rotation of their group while there is room. Jobs beyond that
-    /// are only promoted by [`Self::publish`].
+    /// Moves pending jobs into the rotation of their group while there is room, but only a few at a
+    /// time if there are many groups. Jobs beyond that are only promoted by [`Self::publish`].
     fn promote_jobs(&mut self) {
         let capacity = self.config.active_job_list_capacity.get();
+        let group_share = capacity.div_ceil(self.num_backlogged_groups().max(1));
         for group_index in &self.listed {
             let group = &mut self.groups[*group_index];
             if group.pending.is_empty() {
@@ -602,8 +622,13 @@ impl AdaptiveRoundRobin {
                 .filter(|key| self.jobs[**key].num_buffered() > 0)
                 .count();
             let num_lanes = group.active.len();
+            let max_promoted = if num_lanes - num_backlogged < group_share {
+                group_share
+            } else {
+                0
+            };
             while num_backlogged < capacity
-                && group.active.len() < capacity.saturating_mul(MAX_LANES_PER_TURN)
+                && group.active.len() - num_lanes < max_promoted
                 && group.promote_next(&mut self.jobs).is_some()
             {
                 num_backlogged += 1;
@@ -867,6 +892,7 @@ impl AdaptiveRoundRobin {
         }
         self.queue
             .add_shared(&group.queue, num_published - num_reserved);
+        self.queue.cover_shared_with_hints();
     }
 
     /// Gives general requests what is set aside for pinned ones, as far as they wait for it.
@@ -908,6 +934,7 @@ impl AdaptiveRoundRobin {
                         return true;
                     }
                 }
+                let job_keys = job_keys.shard_mut(job.id);
                 if job_keys.get(&job.id) == Some(key) {
                     job_keys.remove(&job.id);
                 }
@@ -999,9 +1026,9 @@ impl AdaptiveRoundRobin {
 /// The smallest number of assignments a job with enough buffered tasks keeps queued.
 const MIN_LANE_DEPTH: usize = 2;
 
-/// The number of lanes a group may have per job that takes turns before promoting a job requires
-/// that the dispatch queue needs its tasks.
-const MAX_LANES_PER_TURN: usize = 2;
+const MIN_REFILL_INTERVAL: Duration = Duration::from_micros(200);
+
+const MAX_RESERVED_JOBS: usize = 1_048_576;
 
 /// The number of rescheduled assignments applied by one pass.
 const MAX_RESCHEDULED_PER_PASS: usize = 8_192;

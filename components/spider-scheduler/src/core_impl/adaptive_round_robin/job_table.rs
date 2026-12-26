@@ -149,6 +149,40 @@ impl Group {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct JobMap<ValueType> {
+    shards: Vec<HashMap<JobId, ValueType>>,
+}
+
+impl<ValueType> JobMap<ValueType> {
+    pub(super) fn shard(&self, job_id: JobId) -> &HashMap<JobId, ValueType> {
+        &self.shards[Self::shard_index(job_id)]
+    }
+
+    pub(super) fn shard_mut(&mut self, job_id: JobId) -> &mut HashMap<JobId, ValueType> {
+        &mut self.shards[Self::shard_index(job_id)]
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    const fn shard_index(job_id: JobId) -> usize {
+        job_id.get() as usize % NUM_JOB_MAP_SHARDS
+    }
+}
+
+impl<ValueType> Default for JobMap<ValueType> {
+    fn default() -> Self {
+        Self {
+            shards: std::iter::repeat_with(HashMap::new)
+                .take(NUM_JOB_MAP_SHARDS)
+                .collect(),
+        }
+    }
+}
+
 /// How far a job has gone past its regular tasks. Later phases compare greater.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Phase {
@@ -173,7 +207,7 @@ impl Phase {
 /// The phases of the jobs whose regular tasks must no longer be dispatched.
 #[derive(Debug, Default)]
 pub(super) struct Tombstones {
-    phases: HashMap<JobId, (Phase, Instant)>,
+    phases: JobMap<(Phase, Instant)>,
     expiry_queue: VecDeque<(JobId, Instant)>,
 }
 
@@ -182,6 +216,7 @@ impl Tombstones {
     pub(super) fn raise(&mut self, job_id: JobId, phase: Phase) {
         let now = Instant::now();
         self.phases
+            .shard_mut(job_id)
             .entry(job_id)
             .and_modify(|(current, last_hit)| {
                 *current = phase.max(*current);
@@ -195,10 +230,13 @@ impl Tombstones {
 
     /// Looks up the phase of a job, which postpones the expiry of its tombstone.
     pub(super) fn hit(&mut self, job_id: JobId) -> Option<Phase> {
-        self.phases.get_mut(&job_id).map(|(phase, last_hit)| {
-            *last_hit = Instant::now();
-            *phase
-        })
+        self.phases
+            .shard_mut(job_id)
+            .get_mut(&job_id)
+            .map(|(phase, last_hit)| {
+                *last_hit = Instant::now();
+                *phase
+            })
     }
 
     pub(super) fn expire(&mut self, timeout: Duration) {
@@ -206,11 +244,11 @@ impl Tombstones {
             && timeout <= checked_at.elapsed()
         {
             self.expiry_queue.pop_front();
-            let Some((_, last_hit)) = self.phases.get(&job_id).copied() else {
+            let Some((_, last_hit)) = self.phases.shard(job_id).get(&job_id).copied() else {
                 continue;
             };
             if timeout <= last_hit.elapsed() {
-                self.phases.remove(&job_id);
+                self.phases.shard_mut(job_id).remove(&job_id);
             } else {
                 self.expiry_queue.push_back((job_id, last_hit));
             }
@@ -222,6 +260,8 @@ impl Tombstones {
         self.expiry_queue.clear();
     }
 }
+
+const NUM_JOB_MAP_SHARDS: usize = 64;
 
 /// A set of task indices stored as bitmap words, so that growing it moves few entries even if it
 /// holds a very large job.
@@ -303,11 +343,11 @@ mod tests {
         assert_eq!(tombstones.hit(JOB_A), Some(Phase::Terminated));
         std::thread::sleep(TIMEOUT * 6 / 10);
         tombstones.expire(TIMEOUT);
-        assert!(tombstones.phases.contains_key(&JOB_A));
-        assert!(!tombstones.phases.contains_key(&JOB_B));
+        assert!(tombstones.phases.shard(JOB_A).contains_key(&JOB_A));
+        assert!(!tombstones.phases.shard(JOB_B).contains_key(&JOB_B));
         std::thread::sleep(TIMEOUT);
         tombstones.expire(TIMEOUT);
-        assert!(tombstones.phases.is_empty());
+        assert!(tombstones.phases.shard(JOB_A).is_empty());
         assert!(tombstones.expiry_queue.is_empty());
     }
 }
