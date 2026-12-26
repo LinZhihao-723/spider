@@ -493,6 +493,7 @@ impl MockLiveness {
                 default_session: AtomicU64::new(initial_session),
                 register_calls: Mutex::new(Vec::new()),
                 heartbeat_count: AtomicU64::new(0),
+                heartbeat_delay: Mutex::new(Duration::ZERO),
                 heartbeat_notify: Notify::new(),
             }),
         }
@@ -510,6 +511,11 @@ impl MockLiveness {
     /// Updates the fallback session id returned by `heartbeat` when the response queue is empty.
     pub fn set_default_heartbeat_session(&self, session: SessionId) {
         self.inner.default_session.store(session, Ordering::Relaxed);
+    }
+
+    /// Makes every subsequent `heartbeat` call take `delay` to return.
+    pub fn set_heartbeat_delay(&self, delay: Duration) {
+        *lock(&self.inner.heartbeat_delay) = delay;
     }
 
     /// Queues `response` for the next `heartbeat` call (takes priority over the default session).
@@ -597,6 +603,8 @@ impl LivenessClient for MockLiveness {
     ) -> Result<SessionId, LivenessResponseError> {
         self.inner.heartbeat_count.fetch_add(1, Ordering::Relaxed);
         self.inner.heartbeat_notify.notify_waiters();
+        let delay = *lock(&self.inner.heartbeat_delay);
+        tokio::time::sleep(delay).await;
         let queued = lock(&self.inner.heartbeat_responses).pop_front();
         queued.unwrap_or_else(|| Ok(self.inner.default_session.load(Ordering::Relaxed)))
     }
@@ -683,6 +691,7 @@ struct LivenessInner {
     default_session: AtomicU64,
     register_calls: Mutex<Vec<(IpAddr, Option<ExternalResourceGroupCredentials>)>>,
     heartbeat_count: AtomicU64,
+    heartbeat_delay: Mutex<Duration>,
     heartbeat_notify: Notify,
 }
 

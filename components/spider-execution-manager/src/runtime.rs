@@ -25,8 +25,6 @@ use spider_utils::shutdown::ShutdownHandle;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
-use tokio_util::sync::DropGuard;
 use tokio_util::task::TaskTracker;
 
 use crate::client::LivenessClient;
@@ -114,7 +112,6 @@ pub struct Runtime<
     task_runner: Arc<TaskRunner<SchedulerClientType, StorageClientType>>,
     liveness_join: JoinHandle<()>,
     scheduler_heartbeat_join: JoinHandle<()>,
-    scheduler_heartbeat_guard: DropGuard,
     log_join: JoinHandle<()>,
     report_tracker: TaskTracker,
     shutdown_handle: ShutdownHandle,
@@ -199,13 +196,12 @@ impl<
 
         let scheduler_heartbeat_client = scheduler_client.clone();
         let scheduler_heartbeat_interval = config.scheduler_heartbeat_interval;
-        let scheduler_heartbeat_token = CancellationToken::new();
-        let scheduler_heartbeat_guard = scheduler_heartbeat_token.clone().drop_guard();
+        let scheduler_heartbeat_shutdown_handle = shutdown_handle.clone();
         let scheduler_heartbeat_join = tokio::spawn(async move {
             let mut interval = tokio::time::interval(scheduler_heartbeat_interval);
             loop {
                 tokio::select! {
-                    () = scheduler_heartbeat_token.cancelled() => {
+                    () = scheduler_heartbeat_shutdown_handle.cancelled() => {
                         tracing::info!(em_id = ? em_id, "Scheduler heartbeat task cancelled.");
                         break;
                     }
@@ -216,7 +212,8 @@ impl<
                                 error = ? e,
                                 "Failed to heartbeat to scheduler."
                             );
-                            // Will continue to try on the next tick (if the task is not cancelled).
+                            // Will continue to try on the next tick (if the runtime is not
+                            // cancelled).
                         }
                     }
                 }
@@ -237,12 +234,12 @@ impl<
                 liveness_handle,
                 scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
                 prev_assignments: Mutex::new(VecDeque::new()),
+                dispatch_tracker: TaskTracker::new(),
                 report_tracker: report_tracker.clone(),
                 shutdown_handle: shutdown_handle.clone(),
             }),
             liveness_join,
             scheduler_heartbeat_join,
-            scheduler_heartbeat_guard,
             log_join,
             report_tracker,
             shutdown_handle: shutdown_handle.clone(),
@@ -267,22 +264,35 @@ impl<
     ///
     /// # Errors
     ///
-    /// ## Forwarded from calls
+    /// ## Forwarded from values
     ///
-    /// * [`Self::run_main_loops`]'s errors.
+    /// * [`TaskRunner::run_main_loops`]'s errors.
     pub async fn run(self) -> Result<(), RuntimeError> {
         tracing::info!(em_id = ? self.em_id, "Runtime main loops starting.");
-        let result = self.run_main_loops().await;
-
+        let leave_scheduler = async {
+            self.shutdown_handle.cancelled().await;
+            match self.scheduler_heartbeat_join.await {
+                Ok(()) => {
+                    tracing::info!("Scheduler heartbeat task stopped.");
+                }
+                Err(e) => {
+                    tracing::error!(error = ? e, "Scheduler heartbeat task exited on panic.");
+                    self.shutdown_handle.shut_down_fatally();
+                }
+            }
+            let prev_assignments = self.task_runner.drain_prev_assignments().await;
+            self.scheduler_client
+                .shutdown(self.em_id, prev_assignments)
+                .await;
+        };
+        let (result, ()) = tokio::join!(self.task_runner.run_main_loops(), leave_scheduler);
         tracing::info!(em_id = ? self.em_id, "Runtime main loops exited. Shutting down.");
-        let prev_assignments = std::mem::take(&mut *self.task_runner.lock_prev_assignments());
 
         // NOTE: The task runner is dropped before the liveness actor and the executor log actor are
         // joined: it holds a [`LivenessHandle`] and, through the process pool, an
         // [`executor_log_collection::ExecutorLogHandle`], which must be closed to terminate the
         // actors.
         drop(self.task_runner);
-        drop(self.scheduler_heartbeat_guard);
 
         let join_liveness_actor = async {
             match self.liveness_join.await {
@@ -294,21 +304,6 @@ impl<
                     self.shutdown_handle.shut_down_fatally();
                 }
             }
-        };
-
-        let leave_scheduler = async {
-            match self.scheduler_heartbeat_join.await {
-                Ok(()) => {
-                    tracing::info!("Scheduler heartbeat task stopped.");
-                }
-                Err(e) => {
-                    tracing::error!(error = ? e, "Scheduler heartbeat task exited on panic.");
-                    self.shutdown_handle.shut_down_fatally();
-                }
-            }
-            self.scheduler_client
-                .shutdown(self.em_id, prev_assignments.into())
-                .await;
         };
 
         let log_join = self.log_join;
@@ -349,44 +344,9 @@ impl<
             }
         };
 
-        tokio::join!(
-            join_liveness_actor,
-            leave_scheduler,
-            join_log_actor,
-            join_reports,
-        );
+        tokio::join!(join_liveness_actor, join_log_actor, join_reports);
 
-        result
-    }
-
-    /// Runs one main loop per executor. As soon as one exits, the runtime is cancelled, and the
-    /// others finish the tasks they are running.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from values
-    ///
-    /// * [`TaskRunner::main_loop`]'s error, from the first main loop that returns one.
-    async fn run_main_loops(&self) -> Result<(), RuntimeError> {
-        let mut main_loops = JoinSet::new();
-        for _ in 0..self.task_runner.process_pool.get_num_executors().get() {
-            main_loops.spawn(Arc::clone(&self.task_runner).main_loop());
-        }
-
-        let mut result = Ok(());
-        while let Some(join_result) = main_loops.join_next().await {
-            match join_result {
-                Ok(main_loop_result) => {
-                    self.shutdown_handle.shut_down_gracefully();
-                    result = result.and(main_loop_result);
-                }
-                Err(e) => {
-                    tracing::error!(error = ? e, "Runtime main loop exited on panic.");
-                    self.shutdown_handle.shut_down_fatally();
-                }
-            }
-        }
-        // yscope-linter: allow(errors-doc-opaque): the first main loop's error, documented under
+        // yscope-linter: allow(errors-doc-opaque): the main loops' result, documented under
         // `Forwarded from values`
         result
     }
@@ -413,6 +373,7 @@ struct TaskRunner<
     liveness_handle: LivenessHandle,
     scheduler_poll_wait_ms: u64,
     prev_assignments: Mutex<VecDeque<TaskAssignmentRecord>>,
+    dispatch_tracker: TaskTracker,
     report_tracker: TaskTracker,
     shutdown_handle: ShutdownHandle,
 }
@@ -422,6 +383,38 @@ impl<
     StorageClientType: StorageClient + Clone + 'static,
 > TaskRunner<SchedulerClientType, StorageClientType>
 {
+    /// Runs one main loop per executor. As soon as one exits, the runtime is cancelled, and the
+    /// others finish the tasks they are running.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * [`Self::main_loop`]'s error, from the first main loop that returns one.
+    async fn run_main_loops(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        let mut main_loops = JoinSet::new();
+        for _ in 0..self.process_pool.get_num_executors().get() {
+            main_loops.spawn(Arc::clone(self).main_loop());
+        }
+
+        let mut result = Ok(());
+        while let Some(join_result) = main_loops.join_next().await {
+            match join_result {
+                Ok(main_loop_result) => {
+                    self.shutdown_handle.shut_down_gracefully();
+                    result = result.and(main_loop_result);
+                }
+                Err(e) => {
+                    tracing::error!(error = ? e, "Runtime main loop exited on panic.");
+                    self.shutdown_handle.shut_down_fatally();
+                }
+            }
+        }
+        // yscope-linter: allow(errors-doc-opaque): the first main loop's error, documented under
+        // `Forwarded from values`
+        result
+    }
+
     /// Iterates the main loop. Each iteration pulls a task assignment from the scheduler and runs
     /// it through the local pipeline. Returns when the runtime is cancelled or a fatal error
     /// occurs.
@@ -438,6 +431,7 @@ impl<
     /// * [`ProcessPool::execute`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
     async fn main_loop(self: Arc<Self>) -> Result<(), RuntimeError> {
         loop {
+            let dispatch_token = self.dispatch_tracker.token();
             let response = tokio::select! {
                 biased;
                 () = self.shutdown_handle.cancelled() => return Ok(()),
@@ -482,6 +476,7 @@ impl<
             let Some(execution_context) = self.register_task_instance(response).await? else {
                 continue;
             };
+            drop(dispatch_token);
             let task_instance_id = execution_context.task_instance_id;
 
             let hard_timeout =
@@ -640,14 +635,29 @@ impl<
     }
 
     /// Records `response`'s assignment as consumed, queueing it to be acknowledged to the scheduler
-    /// on the next [`SchedulerClient::next_task`] poll of any main loop, or at shutdown if the
-    /// loops exit first.
+    /// on the next [`SchedulerClient::next_task`] poll of any main loop, or at shutdown if no loop
+    /// polls again.
     fn mark_consume(&self, response: &SchedulerResponse) {
         self.lock_prev_assignments()
             .push_back(TaskAssignmentRecord::new(
                 response.task_assignment.id,
                 response.scheduler_id,
             ));
+    }
+
+    /// Waits until no main loop is polling the scheduler or registering a task instance, then takes
+    /// the consumed assignments that are not yet acknowledged to the scheduler.
+    ///
+    /// The runtime must be cancelled first. The main loops then consume no further assignment, even
+    /// if they are still running tasks.
+    ///
+    /// # Returns
+    ///
+    /// The records of the consumed assignments.
+    async fn drain_prev_assignments(&self) -> Vec<TaskAssignmentRecord> {
+        self.dispatch_tracker.close();
+        self.dispatch_tracker.wait().await;
+        std::mem::take(&mut *self.lock_prev_assignments()).into()
     }
 
     /// # Returns

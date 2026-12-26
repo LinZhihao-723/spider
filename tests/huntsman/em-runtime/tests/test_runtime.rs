@@ -200,28 +200,32 @@ impl RunningRuntime {
         );
     }
 
-    /// Asserts that the runtime still sends heartbeats to both the storage and the scheduler.
+    /// Asserts that the runtime, while it still runs the tasks assigned by `responses`, has left
+    /// the scheduler, acknowledged exactly these assignments, and keeps sending heartbeats to the
+    /// storage.
     ///
     /// # Panics
     ///
-    /// Panics if either of them doesn't receive several heartbeats within [`BOUNDED_WAIT`].
-    async fn assert_heartbeats_continue(&self) {
+    /// Panics if the assertion fails or doesn't hold within [`BOUNDED_WAIT`].
+    async fn assert_draining(&self, responses: &[SchedulerResponse]) {
         const NUM_HEARTBEATS: u64 = 3;
 
-        let liveness_target = self.liveness.heartbeat_count() + NUM_HEARTBEATS;
-        let scheduler_target = self.scheduler.heartbeat_count() + NUM_HEARTBEATS;
         assert!(
-            wait_until(
-                || self.liveness.heartbeat_count() >= liveness_target
-                    && self.scheduler.heartbeat_count() >= scheduler_target,
-                BOUNDED_WAIT
-            )
-            .await,
-            "expected {liveness_target} storage and {scheduler_target} scheduler heartbeats; got \
-             {} and {}",
-            self.liveness.heartbeat_count(),
-            self.scheduler.heartbeat_count()
+            wait_until(|| !self.scheduler.is_em_registered(), BOUNDED_WAIT).await,
+            "the runtime did not leave the scheduler"
         );
+        self.assert_acknowledged_exactly_once(responses);
+        assert!(
+            self.liveness
+                .wait_for_heartbeats(
+                    self.liveness.heartbeat_count() + NUM_HEARTBEATS,
+                    BOUNDED_WAIT
+                )
+                .await,
+            "the storage heartbeats stopped"
+        );
+        assert!(!self.scheduler.is_em_registered());
+        assert!(!self.join_handle.is_finished());
     }
 
     /// Waits for [`Runtime::run`] to return, bounded by [`BOUNDED_WAIT`].
@@ -1491,8 +1495,7 @@ async fn graceful_shutdown_finishes_and_reports_every_running_task() -> anyhow::
 
     runtime.shutdown_handle.shut_down_gracefully();
     runtime.push_task(SESSION_ID, 4, execution_context("always_fail", vec![]));
-    runtime.assert_heartbeats_continue().await;
-    assert!(!runtime.join_handle.is_finished());
+    runtime.assert_draining(&responses).await;
 
     signals.raise("release");
     runtime.join().await?;
@@ -1500,6 +1503,88 @@ async fn graceful_shutdown_finishes_and_reports_every_running_task() -> anyhow::
     assert_eq!(runtime.scheduler.call_count(), num_polls);
     assert_eq!(runtime.storage.success_reports().len(), NAMES.len());
     assert!(runtime.storage.failure_reports().is_empty());
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn shutdown_during_register_leaves_the_scheduler_before_the_running_tasks_finish()
+-> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NAMES: [&str; 2] = ["a", "b"];
+
+    let signals = SignalDir::new();
+    let mut runtime =
+        RunningRuntime::start(NAMES.len() + 1, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    let responses = runtime
+        .run_blocked_tasks(SESSION_ID, &signals, &NAMES, "release")
+        .await;
+
+    runtime.storage.block_register();
+    let interrupted = assignment_with_session(SESSION_ID);
+    runtime.scheduler.push(Ok(interrupted));
+    assert!(
+        wait_until(
+            || runtime.storage.register_calls().len() > NAMES.len(),
+            BOUNDED_WAIT
+        )
+        .await
+    );
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.assert_draining(&responses).await;
+    assert_eq!(
+        runtime.scheduler.outstanding(),
+        &[assignment_record(&interrupted)]
+    );
+
+    signals.raise("release");
+    runtime.join().await?;
+    assert_eq!(runtime.storage.success_reports().len(), NAMES.len());
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn assignments_consumed_during_shutdown_are_acknowledged() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    // More than the liveness actor can buffer, so that some main loops wait to request a refresh
+    // before they record their assignments as consumed.
+    const NUM_EXECUTORS: usize = 24;
+
+    let mut runtime =
+        RunningRuntime::start(NUM_EXECUTORS, SESSION_ID, SLOW_HEARTBEAT_INTERVAL).await?;
+    assert!(runtime.liveness.wait_for_heartbeats(1, BOUNDED_WAIT).await);
+    runtime
+        .liveness
+        .set_heartbeat_delay(Duration::from_millis(30));
+    runtime.storage.synchronize_registers(NUM_EXECUTORS);
+
+    let mut responses = Vec::new();
+    for _ in 0..NUM_EXECUTORS {
+        runtime
+            .storage
+            .push_register_response(Err(StorageResponseError::StaleSession(
+                "test drop".to_owned(),
+            )));
+        let response = assignment_with_session(SESSION_ID);
+        responses.push(response);
+        runtime.scheduler.push(Ok(response));
+    }
+    assert!(
+        wait_until(
+            || runtime.storage.register_calls().len() == NUM_EXECUTORS
+                && runtime.scheduler.open_requests() > 0,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert!(runtime.scheduler.open_requests() < NUM_EXECUTORS);
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
     runtime.assert_acknowledged_exactly_once(&responses);
     Ok(())
 }
@@ -1551,8 +1636,7 @@ async fn fatal_error_in_one_main_loop_stops_the_runtime_after_the_running_tasks(
     tokio::time::timeout(BOUNDED_WAIT, runtime.shutdown_handle.cancelled())
         .await
         .context("the fatal error did not cancel the runtime")?;
-    runtime.assert_heartbeats_continue().await;
-    assert!(!runtime.join_handle.is_finished());
+    runtime.assert_draining(&responses).await;
 
     signals.raise("release");
     let result = runtime.join().await;
@@ -1593,8 +1677,7 @@ async fn panic_in_one_main_loop_stops_the_runtime_fatally() -> anyhow::Result<()
         .await
         .context("the panic did not cancel the runtime")?;
     assert!(runtime.shutdown_handle.is_fatal());
-    runtime.assert_heartbeats_continue().await;
-    assert!(!runtime.join_handle.is_finished());
+    runtime.assert_draining(&responses).await;
 
     signals.raise("release");
     runtime.join().await?;
