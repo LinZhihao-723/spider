@@ -24,10 +24,18 @@ CASES = {
         for n in (256, 1024)
     },
     "W2-same-group-em0016": "late-arrival --ems 16 --late-tasks 200",
+    "W2-same-group-em0016-1s": "late-arrival --ems 16 --task-ms 1000 --trials 3 --late-tasks 32",
     "W2-same-group-em0256-1s": "late-arrival --task-ms 1000 --trials 3 --late-tasks 200",
+    "W2-same-group-em1024-1s": "late-arrival --ems 1024 --task-ms 1000 --trials 3 --late-tasks 200",
     "W2-spread-em0016": "late-arrival --ems 16 --late-tasks 200 --spread",
     **{f"W2-spread-em{n:04}": f"late-arrival --ems {n} --spread" for n in (256, 1024)},
+    "W2-spread-em0016-1s": (
+        "late-arrival --ems 16 --task-ms 1000 --trials 3 --late-tasks 32 --spread"
+    ),
     "W2-spread-em0256-1s": "late-arrival --task-ms 1000 --trials 3 --late-tasks 200 --spread",
+    "W2-spread-em1024-1s": (
+        "late-arrival --ems 1024 --task-ms 1000 --trials 3 --late-tasks 200 --spread"
+    ),
     "W3-sparse": "sparse",
     "W4-chain": "rounds",
     "W4-fanout64": "rounds --width 64 --rounds 40",
@@ -43,6 +51,12 @@ CASES = {
     "W9-back-to-back-em1024": "burst --ems 1024 --gap-ms 0",
     "W9-pinned": "burst --ems 192 --pinned-ems 64 --groups 4 --calls-per-em 1.5",
     "W9-pinned-64groups": "burst --ems 192 --pinned-ems 64 --groups 64 --calls-per-em 1.5",
+    "W9-pinned-64groups-em1024": (
+        "burst --ems 768 --pinned-ems 256 --groups 64 --calls-per-em 1.5 --depth-per-em 2"
+    ),
+    "W9-pinned-64groups-small-jobs": (
+        "burst --ems 192 --pinned-ems 64 --groups 64 --calls-per-em 1.5 --tasks-per-job 1"
+    ),
     "W9-growth": "growth",
     "W10-trickle": "trickle",
     **{
@@ -52,10 +66,12 @@ CASES = {
     "W12-pinned-only": "pinned-only",
 }
 
-# Run only when `--only` names them: the unmodified scheduler does not survive the backlog, because
+# Run only when `--only` names them: the unmodified scheduler does not survive the backlogs, because
 # its poll response outgrows tonic's 4 MiB decoding limit.
 EXTRA_CASES = {
     "X-backlog-1m": "throughput --ems 256 --seconds 2 --depth 1000000",
+    "W13-backlog-and-jobs": "flood",
+    "W13-many-jobs": "flood --backlog 500000 --jobs 500000",
     **{
         f"R-{case}-rtt{rtt}": f"--storage-rtt-ms {rtt} {CASES[case]}"
         for case in ("W3-sparse", "W4-chain", "W10-trickle")
@@ -87,6 +103,7 @@ VARIANTS = {
     ),
     "cap4096": baseline(dispatch_queue_capacity=4096),
     "cap4096-jobs256": baseline(dispatch_queue_capacity=4096, active_job_list_capacity=256),
+    "cap4096-new-binary": baseline(dispatch_queue_capacity=4096),
     "cap4096-info": INFO_LOGGING | baseline(dispatch_queue_capacity=4096),
     "cap4096-info-new-binary": INFO_LOGGING | baseline(dispatch_queue_capacity=4096),
     "null": baseline(),
@@ -94,6 +111,10 @@ VARIANTS = {
     "adaptive-info": INFO_LOGGING | adaptive(),
     "adaptive-stats": {
         **adaptive(stats_interval_ms=100),
+        "run_args": [STATS_LOG_LEVEL],
+    },
+    "adaptive-no-headroom-stats": {
+        **adaptive({"adaptive_headroom": "false"}, stats_interval_ms=100),
         "run_args": [STATS_LOG_LEVEL],
     },
     "adaptive-ticked": adaptive({"event_driven_refill": "false", "adaptive_headroom": "false"}),
@@ -105,6 +126,7 @@ VARIANTS = {
     "adaptive-no-headroom": adaptive({"adaptive_headroom": "false"}),
     "adaptive-legacy": adaptive(inbound_transport="legacy"),
     "adaptive-stream": adaptive(inbound_transport="stream"),
+    "single-lock": {"config": "single_lock.yaml"},
 }
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
@@ -118,6 +140,17 @@ def is_selected(case: str, prefixes: list[str]) -> bool:
         case.split("-")[0] == prefix if re.fullmatch(r"W\d+", prefix) else case.startswith(prefix)
         for prefix in prefixes
     )
+
+
+def harness_command(harness, scheduler, label, config, overrides, run_args):
+    command = [harness, "run", "--scheduler", scheduler, "--config", config, "--label", label]
+    for override in overrides:
+        command += ["--set", override]
+    return command + run_args
+
+
+def variant_overrides(variant):
+    return [f"{SCHEDULER_CONFIG}.{key}={value}" for key, value in variant.get("set", {}).items()]
 
 
 def main() -> int:
@@ -147,10 +180,7 @@ def main() -> int:
     args.config = args.config or (variant and str(CONFIG_DIR / variant["config"]))
     if not (args.scheduler and args.config and args.label):
         parser.error("--scheduler and either --variant or --config and --label are required")
-    overrides = [
-        f"{SCHEDULER_CONFIG}.{key}={value}" for key, value in variant.get("set", {}).items()
-    ]
-    overrides += args.set
+    overrides = variant_overrides(variant) + args.set
     run_args = variant.get("run_args", []) + args.run_arg
 
     out_path = args.out_dir / f"{args.label}.jsonl"
@@ -163,6 +193,9 @@ def main() -> int:
 
     prefixes = args.only.split(",")
     cases = {**CASES, **EXTRA_CASES} if args.only else CASES
+    command = harness_command(
+        args.harness, args.scheduler, args.label, args.config, overrides, run_args
+    )
     deadline = time.monotonic() + args.budget_seconds
     for repeat in range(1, args.repeats + 1):
         for case, workload in cases.items():
@@ -170,11 +203,6 @@ def main() -> int:
                 continue
             if time.monotonic() > deadline:
                 return 3
-            command = [args.harness, "run", "--scheduler", args.scheduler]
-            command += ["--config", args.config, "--label", args.label]
-            for override in overrides:
-                command += ["--set", override]
-            command += run_args
             load = os.getloadavg()[0]
             clocks = [time.clock_gettime(clock) for clock in CLOCKS]
             result = subprocess.run(

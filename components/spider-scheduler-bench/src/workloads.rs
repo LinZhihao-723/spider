@@ -25,6 +25,7 @@ use crate::analysis::Trace;
 use crate::analysis::jain_index;
 use crate::analysis::millis;
 use crate::analysis::summarize;
+use crate::analysis::unix_millis;
 use crate::fleet::Call;
 use crate::fleet::Fleet;
 use crate::fleet::ManualEm;
@@ -205,6 +206,24 @@ pub enum Workload {
         #[arg(long, default_value_t = 4096)]
         depth: u64,
     },
+
+    /// W13: a deep backlog and a flood of single-task jobs arriving at a busy fleet.
+    Flood {
+        #[arg(long, default_value_t = 1024)]
+        ems: usize,
+        #[arg(long, default_value_t = 0)]
+        task_ms: u64,
+        /// The tasks of one job that become ready together when the measurement starts.
+        #[arg(long, default_value_t = 1_000_000)]
+        backlog: u64,
+        #[arg(long, default_value_t = 300_000)]
+        jobs: u64,
+        /// The time over which the single-task jobs arrive.
+        #[arg(long, default_value_t = 1.5)]
+        arrival_seconds: f64,
+        #[arg(long, default_value_t = 3.0)]
+        seconds: f64,
+    },
 }
 
 impl Workload {
@@ -218,7 +237,8 @@ impl Workload {
             | Self::Idle { ems, .. }
             | Self::Growth { ems, .. }
             | Self::Trickle { ems, .. }
-            | Self::PinnedOnly { ems, .. } => *ems,
+            | Self::PinnedOnly { ems, .. }
+            | Self::Flood { ems, .. } => *ems,
             Self::Burst {
                 ems, pinned_ems, ..
             } => *ems + *pinned_ems,
@@ -244,7 +264,8 @@ impl Workload {
             | Self::Elasticity { task_ms, .. }
             | Self::GroupFairness { task_ms, .. }
             | Self::Trickle { task_ms, .. }
-            | Self::PinnedOnly { task_ms, .. } => Duration::from_millis(*task_ms),
+            | Self::PinnedOnly { task_ms, .. }
+            | Self::Flood { task_ms, .. } => Duration::from_millis(*task_ms),
             Self::Sparse { .. } | Self::Idle { .. } | Self::Burst { .. } | Self::Growth { .. } => {
                 Duration::ZERO
             }
@@ -259,6 +280,7 @@ impl Workload {
     ///
     /// * The workload's metrics.
     /// * The fleet's trace.
+    #[allow(clippy::too_many_lines)]
     pub async fn run(
         &self,
         storage: &MockStorage,
@@ -362,6 +384,18 @@ impl Workload {
                 depth,
                 ..
             } => bench.pinned_only(ems, seconds, depth).await,
+            Self::Flood {
+                ems,
+                backlog,
+                jobs,
+                arrival_seconds,
+                seconds,
+                ..
+            } => {
+                bench
+                    .flood(ems, backlog, jobs, arrival_seconds, seconds)
+                    .await
+            }
         }
     }
 }
@@ -382,6 +416,8 @@ const GROWTH_CALL_WAIT: Duration = Duration::from_secs(1);
 
 const DUPLICATE_GRACE: Duration = Duration::from_millis(100);
 const REFILL_INTERVAL: Duration = Duration::from_millis(1);
+
+const FLOOD_STANDING_DEPTH: u64 = 16_384;
 
 /// The number of trailing dispatches per running job over which W2 measures the late job's share.
 const SHARE_WINDOW_PER_JOB: usize = 16;
@@ -818,6 +854,7 @@ impl Bench<'_> {
                 (em.pinned_rg.is_some(), calls)
             }));
         }
+        let from = Instant::now();
         for _ in 0..plan.rounds {
             barrier.wait().await;
             barrier.wait().await;
@@ -826,6 +863,7 @@ impl Bench<'_> {
                 sleep(plan.gap).await;
             }
         }
+        let to = Instant::now();
         let mut general_calls = Vec::new();
         let mut pinned_calls = Vec::new();
         for handle in handles {
@@ -844,6 +882,7 @@ impl Bench<'_> {
         let trace = self.drain().await?;
 
         let mut metrics = json!({
+            "unix_ms": [unix_millis(from), unix_millis(to)],
             "general": summarize_burst(&general_calls, plan.rounds),
             "pinned": summarize_burst(&pinned_calls, plan.rounds),
         });
@@ -989,6 +1028,49 @@ impl Bench<'_> {
         drop(refill);
         let trace = self.drain().await?;
         Ok((trace.window(from, to), trace))
+    }
+
+    async fn flood(
+        mut self,
+        ems: usize,
+        backlog: u64,
+        num_jobs: u64,
+        arrival_seconds: f64,
+        seconds: f64,
+    ) -> anyhow::Result<(Value, Trace)> {
+        let standing_job = self.storage.create_job(1, None);
+        let refill = self.keep_backlog(&standing_job, FLOOD_STANDING_DEPTH);
+        self.fleet.start(ems, None);
+        sleep(WARM_UP).await;
+        let calm_from = Instant::now();
+        sleep(WARM_UP).await;
+        let from = Instant::now();
+        let storage = self.storage.clone();
+        let arrival = tokio::task::spawn_blocking(move || {
+            let backlog_job = storage.create_job(1, None);
+            storage.push_ready(&backlog_job, backlog);
+            let mut num_arrived = 0;
+            while num_arrived < num_jobs {
+                let progress = from.elapsed().as_secs_f64() / arrival_seconds;
+                let num_due = num_jobs.min(ceil_to_usize(num_jobs as f64 * progress) as u64);
+                for _ in num_arrived..num_due {
+                    let job = storage.create_job(1, None);
+                    storage.push_ready(&job, 1);
+                }
+                num_arrived = num_due;
+                std::thread::sleep(REFILL_INTERVAL);
+            }
+            Instant::now()
+        });
+        sleep(Duration::from_secs_f64(seconds)).await;
+        let to = Instant::now();
+        drop(refill);
+        let arrived_at = arrival.await?;
+        let trace = self.drain().await?;
+        let mut metrics = trace.window(from, to);
+        metrics["calm"] = trace.window(calm_from, from);
+        metrics["arrival_ms"] = json!(millis(from, arrived_at));
+        Ok((metrics, trace))
     }
 
     /// Keeps `job`'s undispatched tasks at `depth` until the returned guard is dropped.

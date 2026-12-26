@@ -48,6 +48,7 @@ Don't run two benchmarks at once: a run at 1024 execution managers uses the whol
 | W10 | `trickle`                     | What does a steady stream of single tasks cost?                  |
 | W11 | `late-arrival --older-jobs N` | How long does a job wait behind many others?                     |
 | W12 | `pinned-only`                 | Do pinned execution managers starve behind groups nobody serves? |
+| W13 | `flood`                       | Do calls stall while many small jobs join a deep backlog?        |
 
 Per-request events of the scheduler moved from the info to the debug level along with the adaptive
 policy, so a comparison at `--log-level info` has to separate the two: run `cap4096-info` with the
@@ -56,7 +57,13 @@ unmodified scheduler, and `cap4096-info-new-binary` with the scheduler that `ada
 which W11 needs.
 
 The `R-*` cases repeat W3, W4 and W10 with a simulated round trip to storage, and the variant
-`adaptive-stats` records the scheduler's periodic stats. Both run only when asked for by name.
+`adaptive-stats` records the scheduler's periodic stats. Both run only when asked for by name, and
+so does W13, whose backlog the unmodified scheduler does not survive.
+
+The variant `single-lock` needs a scheduler built from the branch
+`scheduler-single-lock-experiment`.
+
+`scripts/compare.py` runs the whole comparison between these variants, interleaved and in blocks.
 
 ## Extending the mock storage
 

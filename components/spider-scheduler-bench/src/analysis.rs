@@ -162,14 +162,15 @@ pub fn summarize(mut samples: Vec<f64>) -> Value {
         return json!({"n": 0});
     }
     samples.sort_unstable_by(f64::total_cmp);
-    let percentile = |p: usize| samples[(samples.len() - 1) * p / 100];
+    let per_mille = |p: usize| samples[(samples.len() - 1) * p / 1000];
     json!({
         "n": samples.len(),
         "mean": samples.iter().sum::<f64>() / samples.len() as f64,
         "min": samples[0],
-        "p50": percentile(50),
-        "p90": percentile(90),
-        "p99": percentile(99),
+        "p50": per_mille(500),
+        "p90": per_mille(900),
+        "p99": per_mille(990),
+        "p999": per_mille(999),
         "max": samples[samples.len() - 1],
     })
 }
@@ -183,7 +184,7 @@ pub fn jain_index(shares: &[u64]) -> f64 {
     sum * sum / (shares.len() as f64 * sum_of_squares)
 }
 
-fn unix_millis(instant: Instant) -> f64 {
+pub fn unix_millis(instant: Instant) -> f64 {
     (SystemTime::now() - instant.elapsed())
         .duration_since(UNIX_EPOCH)
         .expect("the wall clock must be past the epoch")

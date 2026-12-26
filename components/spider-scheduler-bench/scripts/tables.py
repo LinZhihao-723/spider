@@ -80,6 +80,7 @@ THROUGHPUT_COLUMNS = {
     "EM idle": get("metrics.em_idle_fraction"),
     "NextTask p50 ms": get("metrics.next_task_ms.p50"),
     "p99 ms": get("metrics.next_task_ms.p99"),
+    "p99.9 ms": get("metrics.next_task_ms.p999"),
     "max ms": get("metrics.next_task_ms.max"),
     "sched CPU us/task": cpu_micros_per_task,
     "sched cores": get("metrics.scheduler_cpu_cores"),
@@ -225,6 +226,20 @@ TABLES = [
         },
     ),
     (
+        "W13 flood of single-task jobs",
+        "W13",
+        {
+            "tasks/s": get("metrics.tasks_per_sec"),
+            "NextTask p50 ms": get("metrics.next_task_ms.p50"),
+            "p99 ms": get("metrics.next_task_ms.p99"),
+            "p99.9 ms": get("metrics.next_task_ms.p999"),
+            "max ms": get("metrics.next_task_ms.max"),
+            "calm tasks/s": get("metrics.calm.tasks_per_sec"),
+            "calm p99.9 ms": get("metrics.calm.next_task_ms.p999"),
+            "calm max ms": get("metrics.calm.next_task_ms.max"),
+        },
+    ),
+    (
         "Injected storage round trip",
         "R",
         {
@@ -235,6 +250,8 @@ TABLES = [
     ),
     ("Queue margin over the floor", "W1", MARGIN_COLUMNS),
     ("Queue margin over the floor", "W6", MARGIN_COLUMNS),
+    ("Queue margin over the floor", "W9", MARGIN_COLUMNS),
+    ("Queue margin over the floor", "W13", MARGIN_COLUMNS),
 ]
 
 
@@ -256,6 +273,8 @@ def main():
     runs = defaultdict(list)
     labels = []
     for path in map(Path, sys.argv[1:]):
+        if path.stem in ("discarded", "failed"):
+            continue
         labels.append(path.stem)
         for line in path.read_text().splitlines():
             run = json.loads(line)
