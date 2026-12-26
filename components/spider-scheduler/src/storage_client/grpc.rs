@@ -37,6 +37,8 @@ use crate::types::InboundEntry;
 
 const POLL_INBOUND_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
+const POLL_INBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 const STREAM_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// gRPC-backed [`SchedulerStorageClient`] implementation.
@@ -45,12 +47,14 @@ pub struct GrpcSchedulerStorageClient {
     inbound_queue: ConnectionPool<InboundQueueServiceClient<Channel>>,
     job_orchestration: ConnectionPool<JobOrchestrationServiceClient<Channel>>,
     scheduler_registration: ConnectionPool<SchedulerRegistrationServiceClient<Channel>>,
+    inbound_poll: InboundQueueServiceClient<Channel>,
     scheduler_id: Arc<OnceLock<SchedulerId>>,
     endpoint: Endpoint,
 }
 
 impl GrpcSchedulerStorageClient {
-    /// Connects pools of `pool_size` connections to the storage gRPC endpoint.
+    /// Connects pools of `pool_size` connections to the storage gRPC endpoint. Inbound polls use a
+    /// connection of their own, which is only established by the first one.
     ///
     /// # Returns
     ///
@@ -85,10 +89,18 @@ impl GrpcSchedulerStorageClient {
         .await
         .map_err(to_transport_error)?;
 
+        let inbound_poll = InboundQueueServiceClient::new(
+            endpoint
+                .clone()
+                .connect_timeout(POLL_INBOUND_CONNECT_TIMEOUT)
+                .connect_lazy(),
+        );
+
         Ok(Self {
             inbound_queue,
             job_orchestration,
             scheduler_registration,
+            inbound_poll,
             scheduler_id: Arc::default(),
             endpoint,
         })
@@ -201,14 +213,14 @@ impl SchedulerStorageClient for GrpcSchedulerStorageClient {
             max_ready: u64::try_from(max_ready).map_err(to_invalid_input_error)?,
             wait_ms: u64::try_from(wait.as_millis()).map_err(to_invalid_input_error)?,
         });
-        request.set_timeout(wait.saturating_add(POLL_INBOUND_DEADLINE_MARGIN));
-        let response = self
-            .inbound_queue
-            .get_client()
-            .poll_inbound(request)
-            .await
-            .map_err(|status| inbound_status_to_error(&status))?
-            .into_inner();
+        let timeout = wait.saturating_add(POLL_INBOUND_DEADLINE_MARGIN);
+        request.set_timeout(timeout);
+        let response =
+            tokio::time::timeout(timeout, self.inbound_poll.clone().poll_inbound(request))
+                .await
+                .map_err(to_transport_error)?
+                .map_err(|status| inbound_status_to_error(&status))?
+                .into_inner();
         inbound_batch_to_result(response)
     }
 
@@ -457,6 +469,8 @@ mod tests {
     use spider_proto_rust::storage::SchedulerRegistrationServiceServer;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+    use tokio::net::TcpSocket;
+    use tokio::net::TcpStream;
     use tonic::Response;
     use tonic::Streaming;
     use tonic::codegen::BoxStream;
@@ -716,6 +730,47 @@ mod tests {
                 "unexpected poll result: {result:?}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_inbound_gives_up_connecting_to_a_silent_host() -> anyhow::Result<()> {
+        const MAX_POLL_DURATION: Duration = Duration::from_secs(8);
+        const SILENCE: Duration = Duration::from_millis(300);
+
+        let socket = TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse()?)?;
+        let listener = socket.listen(4)?;
+        let address = listener.local_addr()?;
+        let endpoint = Endpoint::from_shared(format!("http://{address}"))?;
+        let client = GrpcSchedulerStorageClient::connect(endpoint, NonZeroUsize::MIN).await?;
+        client
+            .scheduler_id
+            .set(SchedulerId::from(SCHEDULER_ID))
+            .expect("the client should not be registered");
+
+        // Once the accept queue is full, the kernel drops further connection attempts.
+        for _ in 0..3 {
+            drop(listener.accept().await?);
+        }
+        let mut connections = Vec::new();
+        while let Ok(connection) = tokio::time::timeout(SILENCE, TcpStream::connect(address)).await
+        {
+            connections.push(connection?);
+        }
+
+        for _ in 0..2 {
+            let result = tokio::time::timeout(
+                MAX_POLL_DURATION,
+                client.poll_inbound(SESSION_ID, 1, 19, WAIT),
+            )
+            .await?;
+            assert!(
+                matches!(result, Err(StorageClientError::Transport(_))),
+                "unexpected poll result: {result:?}"
+            );
+        }
+        drop(connections);
         Ok(())
     }
 
