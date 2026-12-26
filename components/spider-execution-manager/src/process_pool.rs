@@ -3,6 +3,8 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -27,7 +29,6 @@ use tokio::process::Child;
 use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::process::Command;
-use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 use tokio_util::codec::FramedRead;
 use tokio_util::codec::FramedWrite;
@@ -185,7 +186,7 @@ impl ProcessPool {
         log_handle: ExecutorLogHandle,
     ) -> Result<Self, InternalError> {
         let num_executors = config.num_executors.get();
-        let mut this = Self {
+        let this = Self {
             config,
             next_executor_id: AtomicU64::new(0),
             log_handle,
@@ -196,7 +197,7 @@ impl ProcessPool {
             let handle = this.spawn_executor().inspect_err(|err| {
                 tracing::error!(err = ? err, "Failed to spawn executor process on construction.");
             })?;
-            this.idle_executors.get_mut().push(handle);
+            this.lock_idle_executors().push(handle);
         }
         Ok(this)
     }
@@ -250,9 +251,7 @@ impl ProcessPool {
         let task_instance_id = request.ctx.task_instance_id;
         let frame_request = build_request(request)?;
         let mut handle = self
-            .idle_executors
-            .lock()
-            .await
+            .lock_idle_executors()
             .pop()
             .ok_or(InternalError::NotRunning)?;
         tracing::info!(
@@ -284,7 +283,7 @@ impl ProcessPool {
             );
         }
 
-        self.idle_executors.lock().await.push(handle);
+        self.lock_idle_executors().push(handle);
         Ok(outcome)
     }
 
@@ -373,6 +372,19 @@ impl ProcessPool {
                     .new_codec(),
             ),
         })
+    }
+
+    /// # Returns
+    ///
+    /// A guard over the executors that are not running a task.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lock is poisoned.
+    fn lock_idle_executors(&self) -> MutexGuard<'_, Vec<ExecutorHandle>> {
+        self.idle_executors
+            .lock()
+            .expect("idle executors lock should not be poisoned")
     }
 }
 
@@ -832,12 +844,14 @@ mod tests {
             },
             log_handle,
         )?;
-        let executor_ids = async || -> HashSet<u64> {
-            let idle_executors = pool.idle_executors.lock().await;
-            idle_executors.iter().map(|e| e.executor_id).collect()
+        let executor_ids = || -> HashSet<u64> {
+            pool.lock_idle_executors()
+                .iter()
+                .map(|e| e.executor_id)
+                .collect()
         };
 
-        let initial_ids = executor_ids().await;
+        let initial_ids = executor_ids();
         assert_eq!(initial_ids.len(), NUM_EXECUTORS);
         let executions = (0..NUM_EXECUTORS).map(|_| {
             let request = ExecuteRequest {
@@ -854,7 +868,7 @@ mod tests {
                 "got {outcome:?}"
             );
         }
-        let replacement_ids = executor_ids().await;
+        let replacement_ids = executor_ids();
         assert_eq!(replacement_ids.len(), NUM_EXECUTORS);
         assert!(replacement_ids.is_disjoint(&initial_ids));
         Ok(())
