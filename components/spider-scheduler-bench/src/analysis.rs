@@ -1,8 +1,11 @@
 //! Correctness checks and statistics over the execution managers' logs.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 use serde_json::json;
@@ -59,6 +62,7 @@ impl Trace {
             .collect();
         let seconds = (to - from).as_secs_f64();
         json!({
+            "unix_ms": [unix_millis(from), unix_millis(to)],
             "seconds": seconds,
             "dispatched": latencies.len(),
             "tasks_per_sec": latencies.len() as f64 / seconds,
@@ -88,11 +92,15 @@ impl Trace {
         let mut num_ready = 0;
         let mut num_lost = 0_u64;
         let mut num_dropped_after_termination = 0_u64;
+        let mut num_unserved = 0_u64;
+        let pinned_rgs: Option<HashSet<u64>> =
+            self.em_logs.iter().map(|log| log.pinned_rg).collect();
         for job in storage.jobs() {
             let has_commit = job.has_commit.load(Ordering::Acquire);
             let has_cleanup = job.has_cleanup.load(Ordering::Acquire);
             let num_job_ready = job.num_ready.load(Ordering::Acquire);
             num_ready += num_job_ready;
+            let is_served = pinned_rgs.as_ref().is_none_or(|rgs| rgs.contains(&job.rg));
             let num_regular = num_job_ready - u64::from(has_commit) - u64::from(has_cleanup);
             for index in 0..num_regular {
                 if counts.remove(&(job.id, TaskKey::Index(index))).is_some() {
@@ -100,6 +108,8 @@ impl Trace {
                 }
                 if job.terminated_at.get().is_some() {
                     num_dropped_after_termination += 1;
+                } else if !is_served {
+                    num_unserved += 1;
                 } else {
                     num_lost += 1;
                 }
@@ -132,6 +142,7 @@ impl Trace {
             "unknown": num_unknown,
             "wrong_group": num_wrong_group,
             "dropped_after_termination": num_dropped_after_termination,
+            "unserved": num_unserved,
             "rpc_errors": num_rpc_errors,
             "rpc_error_sample": rpc_errors.iter().take(3).collect::<Vec<_>>(),
             "empty_responses": num_empty,
@@ -170,6 +181,14 @@ pub fn jain_index(shares: &[u64]) -> f64 {
     let sum: f64 = shares.iter().map(|share| *share as f64).sum();
     let sum_of_squares: f64 = shares.iter().map(|share| (*share as f64).powi(2)).sum();
     sum * sum / (shares.len() as f64 * sum_of_squares)
+}
+
+fn unix_millis(instant: Instant) -> f64 {
+    (SystemTime::now() - instant.elapsed())
+        .duration_since(UNIX_EPOCH)
+        .expect("the wall clock must be past the epoch")
+        .as_secs_f64()
+        * 1e3
 }
 
 fn overlap(start: Instant, end: Instant, from: Instant, to: Instant) -> f64 {

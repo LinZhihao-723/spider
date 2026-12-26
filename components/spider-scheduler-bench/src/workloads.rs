@@ -5,13 +5,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context;
 use anyhow::bail;
 use clap::Subcommand;
 use rand::Rng;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use tokio::sync::Barrier;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
@@ -20,11 +24,15 @@ use crate::analysis::Trace;
 use crate::analysis::jain_index;
 use crate::analysis::millis;
 use crate::analysis::summarize;
+use crate::fleet::Call;
 use crate::fleet::Fleet;
+use crate::fleet::ManualEm;
 use crate::scheduler_process::SchedulerProcess;
 use crate::scheduler_process::cpu_seconds;
+use crate::scheduler_process::thread_cpu_seconds;
 use crate::storage::Job;
 use crate::storage::MockStorage;
+use crate::storage::STORAGE_THREAD_NAME;
 use crate::storage::TaskKey;
 
 /// The workload to run.
@@ -44,8 +52,8 @@ pub enum Workload {
         groups: u64,
     },
 
-    /// W2: short jobs arriving one after another behind a job that saturates the fleet, the first
-    /// of them about 100 ms after the saturating job.
+    /// W2, W11: short jobs arriving one after another behind jobs that saturate the fleet, the
+    /// first of them about 100 ms after the saturating jobs.
     LateArrival {
         #[arg(long, default_value_t = 256)]
         ems: usize,
@@ -59,6 +67,9 @@ pub enum Workload {
         late_tasks: u64,
         #[arg(long)]
         other_group: bool,
+        /// The number of saturating jobs, which share `depth`.
+        #[arg(long, default_value_t = 1)]
+        older_jobs: u64,
     },
 
     /// W3: single-task jobs arriving at random phases on an idle fleet.
@@ -133,6 +144,59 @@ pub enum Workload {
         #[arg(long, default_value_t = 4.0)]
         seconds: f64,
     },
+
+    /// W9: rounds of simultaneous no-wait calls against a deep backlog.
+    Burst {
+        #[arg(long, default_value_t = 256)]
+        ems: usize,
+        /// Execution managers pinned to the first group, which call 1 ms after the general ones.
+        #[arg(long, default_value_t = 0)]
+        pinned_ems: usize,
+        #[arg(long, default_value_t = 1)]
+        groups: u64,
+        #[arg(long, default_value_t = 1.0)]
+        calls_per_em: f64,
+        #[arg(long, default_value_t = 20)]
+        gap_ms: u64,
+        #[arg(long, default_value_t = 200)]
+        rounds: usize,
+        #[arg(long, default_value_t = 10)]
+        depth_per_em: u64,
+    },
+
+    /// W9: a small known fleet and many unknown execution managers all call at once.
+    Growth {
+        #[arg(long, default_value_t = 16)]
+        initial_ems: usize,
+        #[arg(long, default_value_t = 1024)]
+        ems: usize,
+        #[arg(long, default_value_t = 10)]
+        depth_per_em: u64,
+    },
+
+    /// W10: tasks becoming ready one by one at a steady rate that leaves the fleet mostly idle.
+    Trickle {
+        #[arg(long, default_value_t = 1024)]
+        ems: usize,
+        #[arg(long, default_value_t = 5)]
+        task_ms: u64,
+        #[arg(long, default_value_t = 20_000)]
+        rate: u32,
+        #[arg(long, default_value_t = 3.0)]
+        seconds: f64,
+    },
+
+    /// W12: four groups with backlogs, and execution managers for the first one only.
+    PinnedOnly {
+        #[arg(long, default_value_t = 64)]
+        ems: usize,
+        #[arg(long, default_value_t = 20)]
+        task_ms: u64,
+        #[arg(long, default_value_t = 3.0)]
+        seconds: f64,
+        #[arg(long, default_value_t = 4096)]
+        depth: u64,
+    },
 }
 
 impl Workload {
@@ -143,7 +207,13 @@ impl Workload {
             | Self::Sparse { ems, .. }
             | Self::Rounds { ems, .. }
             | Self::Termination { ems, .. }
-            | Self::Idle { ems, .. } => *ems,
+            | Self::Idle { ems, .. }
+            | Self::Growth { ems, .. }
+            | Self::Trickle { ems, .. }
+            | Self::PinnedOnly { ems, .. } => *ems,
+            Self::Burst {
+                ems, pinned_ems, ..
+            } => *ems + *pinned_ems,
             Self::Elasticity { low, high, .. } => *low + *high,
             Self::GroupFairness {
                 general_ems,
@@ -160,8 +230,12 @@ impl Workload {
             | Self::Rounds { task_ms, .. }
             | Self::Termination { task_ms, .. }
             | Self::Elasticity { task_ms, .. }
-            | Self::GroupFairness { task_ms, .. } => Duration::from_millis(*task_ms),
-            Self::Sparse { .. } | Self::Idle { .. } => Duration::ZERO,
+            | Self::GroupFairness { task_ms, .. }
+            | Self::Trickle { task_ms, .. }
+            | Self::PinnedOnly { task_ms, .. } => Duration::from_millis(*task_ms),
+            Self::Sparse { .. } | Self::Idle { .. } | Self::Burst { .. } | Self::Growth { .. } => {
+                Duration::ZERO
+            }
         }
     }
 
@@ -198,11 +272,12 @@ impl Workload {
                 depth,
                 late_tasks,
                 other_group,
+                older_jobs,
                 ..
             } => {
                 let late_group = if other_group { 2 } else { 1 };
                 bench
-                    .late_arrival(ems, trials, depth, late_tasks, late_group)
+                    .late_arrival(ems, trials, depth, late_tasks, late_group, older_jobs)
                     .await
             }
             Self::Sparse { ems, samples } => bench.sparse(ems, samples).await,
@@ -235,6 +310,46 @@ impl Workload {
                     .await
             }
             Self::Idle { ems, seconds } => bench.idle(ems, seconds).await,
+            Self::Burst {
+                ems,
+                pinned_ems,
+                groups,
+                calls_per_em,
+                gap_ms,
+                rounds,
+                depth_per_em,
+            } => {
+                let depth = depth_per_em * (ems + pinned_ems) as u64;
+                bench
+                    .burst(BurstPlan {
+                        ems,
+                        pinned_ems,
+                        groups,
+                        calls_per_em,
+                        gap: Duration::from_millis(gap_ms),
+                        rounds,
+                        depth,
+                    })
+                    .await
+            }
+            Self::Growth {
+                initial_ems,
+                ems,
+                depth_per_em,
+            } => {
+                bench
+                    .growth(initial_ems, ems, depth_per_em * ems as u64)
+                    .await
+            }
+            Self::Trickle {
+                ems, rate, seconds, ..
+            } => bench.trickle(ems, rate, seconds).await,
+            Self::PinnedOnly {
+                ems,
+                seconds,
+                depth,
+                ..
+            } => bench.pinned_only(ems, seconds, depth).await,
         }
     }
 }
@@ -246,14 +361,31 @@ const WARM_UP: Duration = Duration::from_secs(1);
 const RAMP: Duration = Duration::from_secs(1);
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(40);
+
+const STARVATION_TIMEOUT: Duration = Duration::from_secs(20);
+
+const BURST_WARM_UP: Duration = Duration::from_millis(200);
+const PINNED_BURST_DELAY: Duration = Duration::from_millis(1);
+const GROWTH_CALL_WAIT: Duration = Duration::from_secs(1);
+
 const DUPLICATE_GRACE: Duration = Duration::from_millis(100);
 const REFILL_INTERVAL: Duration = Duration::from_millis(1);
 
-/// The number of trailing dispatches over which W2 measures the late job's share.
-const SHARE_WINDOW: usize = 32;
+/// The number of trailing dispatches per running job over which W2 measures the late job's share.
+const SHARE_WINDOW_PER_JOB: usize = 16;
 
-/// The share of [`SHARE_WINDOW`] at which the late job counts as having its fair half.
-const FAIR_SHARE: f64 = 0.45;
+/// The part of an even share at which the late job counts as having its fair share.
+const FAIR_SHARE: f64 = 0.9;
+
+struct BurstPlan {
+    ems: usize,
+    pinned_ems: usize,
+    groups: u64,
+    calls_per_em: f64,
+    gap: Duration,
+    rounds: usize,
+    depth: u64,
+}
 
 struct Bench<'scheduler_lifetime> {
     storage: MockStorage,
@@ -300,21 +432,35 @@ impl Bench<'_> {
         depth: u64,
         late_tasks: u64,
         late_group: u64,
+        num_older_jobs: u64,
     ) -> anyhow::Result<(Value, Trace)> {
         self.fleet.start(ems, None);
         sleep(Duration::from_millis(200)).await;
-        let job_a = self.storage.create_job(1, None);
-        let refill = self.keep_backlog(&job_a, depth);
+        let older_jobs: Vec<_> = (0..num_older_jobs)
+            .map(|_| self.storage.create_job(1, None))
+            .collect();
+        let older_job_ids = older_jobs[0].id..=older_jobs[older_jobs.len() - 1].id;
+        let refill = self.keep_backlogs(older_jobs, depth / num_older_jobs);
         let from = Instant::now();
         let mut arrivals = Vec::with_capacity(trials);
+        let mut num_starved = 0;
         for _ in 0..trials {
             let jitter = rand::rng().random_range(0..20_000);
             sleep(Duration::from_millis(100) + Duration::from_micros(jitter)).await;
             let job_b = self.storage.create_job(late_group, None);
             arrivals.push((job_b.id, self.storage.push_ready(&job_b, late_tasks)));
+            let starved_at = Instant::now() + STARVATION_TIMEOUT;
             while job_b.num_outstanding() > 0 {
                 self.ensure_scheduler_is_running()?;
+                if Instant::now() > starved_at && job_b.num_dispatched.load(Ordering::Acquire) == 0
+                {
+                    num_starved = 1;
+                    break;
+                }
                 sleep(Duration::from_millis(1)).await;
+            }
+            if num_starved > 0 {
+                break;
             }
         }
         let to = Instant::now();
@@ -324,6 +470,8 @@ impl Bench<'_> {
         let mut first_dispatch = Vec::new();
         let mut overtaken_by = Vec::new();
         let mut fair_share = Vec::new();
+        let share_window = SHARE_WINDOW_PER_JOB * (usize::try_from(num_older_jobs)? + 1);
+        let num_late_in_share = (FAIR_SHARE * SHARE_WINDOW_PER_JOB as f64).ceil() as usize;
         for (job_id, ready_at) in arrivals {
             let first_at = trace
                 .of_job(job_id)
@@ -332,21 +480,27 @@ impl Bench<'_> {
             first_dispatch.push(millis(ready_at, first_at));
             overtaken_by.push(
                 trace
-                    .of_job(job_a.id)
-                    .filter(|dispatch| (ready_at..first_at).contains(&dispatch.received_at))
+                    .dispatches
+                    .iter()
+                    .filter(|(dispatch, _)| {
+                        older_job_ids.contains(&dispatch.job_id)
+                            && (ready_at..first_at).contains(&dispatch.received_at)
+                    })
                     .count() as f64,
             );
             let after_arrival = &trace.dispatches[trace
                 .dispatches
                 .partition_point(|(dispatch, _)| dispatch.received_at < ready_at)..];
-            let reached_at = after_arrival.windows(SHARE_WINDOW).find_map(|window| {
-                let num_late = window
-                    .iter()
-                    .filter(|(dispatch, _)| dispatch.job_id == job_id)
-                    .count();
-                (num_late as f64 >= FAIR_SHARE * SHARE_WINDOW as f64)
-                    .then(|| window[SHARE_WINDOW - 1].0.received_at)
-            });
+            let late_positions: Vec<usize> = (0..after_arrival.len())
+                .filter(|index| after_arrival[*index].0.job_id == job_id)
+                .collect();
+            let reached_at = late_positions
+                .windows(num_late_in_share)
+                .find(|positions| positions[num_late_in_share - 1] - positions[0] < share_window)
+                .and_then(|positions| {
+                    let end = positions[num_late_in_share - 1].max(share_window - 1);
+                    Some(after_arrival.get(end)?.0.received_at)
+                });
             if let Some(reached_at) = reached_at {
                 fair_share.push(millis(ready_at, reached_at));
             }
@@ -356,6 +510,7 @@ impl Bench<'_> {
             "a_dispatched_before_b": summarize(overtaken_by),
             "fair_share_ms": summarize(fair_share),
             "first_trial_first_dispatch_ms": first_dispatch[0],
+            "starved_trials": num_starved,
             "overall": trace.window(from, to),
         });
         Ok((metrics, trace))
@@ -444,10 +599,7 @@ impl Bench<'_> {
         sleep(WARM_UP).await;
         doomed_refill.stop().await;
         let num_buffered = doomed.num_outstanding();
-        let terminated_at = self.storage.terminate(&doomed);
-        if with_cleanup {
-            self.storage.push_cleanup(&doomed);
-        }
+        let terminated_at = self.storage.terminate(&doomed, with_cleanup);
         let mut last_progress = Instant::now();
         let mut last_count = doomed.num_dispatched.load(Ordering::Acquire);
         while last_progress.elapsed() < Duration::from_secs(1) {
@@ -609,18 +761,233 @@ impl Bench<'_> {
         Ok((metrics, trace))
     }
 
+    async fn burst(mut self, plan: BurstPlan) -> anyhow::Result<(Value, Trace)> {
+        let jobs = (1..=plan.groups)
+            .map(|rg| self.storage.create_job(rg, None))
+            .collect();
+        let refill = self.keep_backlogs(jobs, plan.depth);
+        let general = self.fleet.enlist_manual(plan.ems, None);
+        let pinned = self.fleet.enlist_manual(plan.pinned_ems, Some(1));
+        let ems: Vec<_> = general.iter().chain(&pinned).cloned().collect();
+        introduce(&ems).await?;
+        sleep(BURST_WARM_UP).await;
+
+        let mut callers = Vec::new();
+        for (class, delay) in [(&general, Duration::ZERO), (&pinned, PINNED_BURST_DELAY)] {
+            let num_calls = (plan.calls_per_em * class.len() as f64).ceil() as usize;
+            callers.extend((0..num_calls).map(|index| (class[index % class.len()].clone(), delay)));
+        }
+        let barrier = Arc::new(Barrier::new(callers.len() + 1));
+        let mut handles = Vec::with_capacity(callers.len());
+        for (em, delay) in callers {
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                let mut calls = Vec::with_capacity(plan.rounds);
+                for _ in 0..plan.rounds {
+                    barrier.wait().await;
+                    if !delay.is_zero() {
+                        sleep(delay).await;
+                    }
+                    calls.push(em.call(Duration::ZERO).await);
+                    barrier.wait().await;
+                }
+                (em.pinned_rg.is_some(), calls)
+            }));
+        }
+        for _ in 0..plan.rounds {
+            barrier.wait().await;
+            barrier.wait().await;
+            self.ensure_scheduler_is_running()?;
+            if !plan.gap.is_zero() {
+                sleep(plan.gap).await;
+            }
+        }
+        let mut general_calls = Vec::new();
+        let mut pinned_calls = Vec::new();
+        for handle in handles {
+            let (is_pinned, calls) = handle.await?;
+            if is_pinned {
+                pinned_calls.push(calls);
+            } else {
+                general_calls.push(calls);
+            }
+        }
+        drop(refill);
+        sleep(DUPLICATE_GRACE).await;
+        drop((general, pinned));
+        self.fleet.dismiss_manual(ems).await?;
+        self.fleet.start(plan.ems, None);
+        let trace = self.drain().await?;
+
+        let mut metrics = json!({
+            "general": summarize_burst(&general_calls, plan.rounds),
+            "pinned": summarize_burst(&pinned_calls, plan.rounds),
+        });
+        general_calls.append(&mut pinned_calls);
+        metrics["all"] = summarize_burst(&general_calls, plan.rounds);
+        Ok((metrics, trace))
+    }
+
+    async fn growth(
+        mut self,
+        num_initial: usize,
+        num_final: usize,
+        depth: u64,
+    ) -> anyhow::Result<(Value, Trace)> {
+        let job = self.storage.create_job(1, None);
+        let refill = self.keep_backlog(&job, depth);
+        let ems = self.fleet.enlist_manual(num_final, None);
+        introduce(&ems[..num_initial]).await?;
+        sleep(BURST_WARM_UP).await;
+
+        let barrier = Arc::new(Barrier::new(num_final));
+        let mut handles = Vec::with_capacity(num_final);
+        for em in &ems {
+            let em = em.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let first_call = em.call(GROWTH_CALL_WAIT).await;
+                em.start_heartbeats();
+                let mut call = first_call;
+                let deadline = first_call.requested_at + DRAIN_TIMEOUT;
+                while !call.is_served && Instant::now() < deadline {
+                    call = em.call(GROWTH_CALL_WAIT).await;
+                }
+                (first_call, call)
+            }));
+        }
+        let mut released_at = None;
+        let mut served_at = Vec::with_capacity(num_final);
+        let mut num_first_calls_empty = 0;
+        for handle in handles {
+            let (first_call, last_call) = handle.await?;
+            released_at = released_at
+                .into_iter()
+                .chain([first_call.requested_at])
+                .min();
+            num_first_calls_empty += usize::from(!first_call.is_served);
+            if last_call.is_served {
+                served_at.push(last_call.received_at);
+            }
+        }
+        drop(refill);
+        sleep(DUPLICATE_GRACE).await;
+        self.fleet.dismiss_manual(ems).await?;
+        self.fleet.start(num_final, None);
+        let trace = self.drain().await?;
+
+        let released_at = released_at.context("the fleet must not be empty")?;
+        let served_after: Vec<f64> = served_at
+            .iter()
+            .map(|served_at| millis(released_at, *served_at))
+            .collect();
+        let metrics = json!({
+            "unserved_ems": num_final - served_after.len(),
+            "first_calls_empty": num_first_calls_empty,
+            "all_served_ms": served_after.iter().copied().fold(0.0, f64::max),
+            "served_after_ms": summarize(served_after),
+        });
+        Ok((metrics, trace))
+    }
+
+    async fn trickle(
+        mut self,
+        ems: usize,
+        rate: u32,
+        seconds: f64,
+    ) -> anyhow::Result<(Value, Trace)> {
+        self.fleet.start(ems, None);
+        sleep(WARM_UP).await;
+        let job = self.storage.create_job(1, None);
+        let num_tasks = (f64::from(rate) * seconds) as u32;
+        let scheduler_cpu_before = self.scheduler.cpu_seconds();
+        let storage_cpu_before = thread_cpu_seconds(STORAGE_THREAD_NAME);
+        let polls_before = self.storage.stats().num_polls();
+        let from = Instant::now();
+        let storage = self.storage.clone();
+        let (sender, receiver) = oneshot::channel();
+        let pushed_job = job.clone();
+        std::thread::spawn(move || {
+            let ready_at: Vec<Instant> = (0..num_tasks)
+                .map(|index| {
+                    let due = from + Duration::from_secs(1) * index / rate;
+                    while Instant::now() < due {
+                        std::hint::spin_loop();
+                    }
+                    storage.push_ready(&pushed_job, 1)
+                })
+                .collect();
+            let _ = sender.send(ready_at);
+        });
+        let ready_at = receiver.await?;
+        let to = Instant::now();
+        let num_polls = self.storage.stats().num_polls() - polls_before;
+        let scheduler_cpu = self.scheduler.cpu_seconds() - scheduler_cpu_before;
+        let storage_cpu = thread_cpu_seconds(STORAGE_THREAD_NAME) - storage_cpu_before;
+        let trace = self.drain().await?;
+
+        let delays = trace
+            .of_job(job.id)
+            .filter_map(|dispatch| {
+                let TaskKey::Index(index) = dispatch.task else {
+                    return None;
+                };
+                let ready_at = ready_at.get(usize::try_from(index).ok()?)?;
+                Some(millis(*ready_at, dispatch.received_at))
+            })
+            .collect();
+        let elapsed = (to - from).as_secs_f64();
+        let mut metrics = trace.window(from, to);
+        metrics["pushed_per_sec"] = json!(f64::from(num_tasks) / elapsed);
+        metrics["ready_to_dispatched_ms"] = summarize(delays);
+        metrics["storage_polls_per_sec"] = json!(num_polls as f64 / elapsed);
+        metrics["scheduler_cpu_us_per_task"] = json!(scheduler_cpu * 1e6 / f64::from(num_tasks));
+        metrics["storage_cpu_us_per_task"] = json!(storage_cpu * 1e6 / f64::from(num_tasks));
+        Ok((metrics, trace))
+    }
+
+    async fn pinned_only(
+        mut self,
+        ems: usize,
+        seconds: f64,
+        depth: u64,
+    ) -> anyhow::Result<(Value, Trace)> {
+        let jobs = (1..=4)
+            .map(|rg| self.storage.create_job(rg, None))
+            .collect();
+        let refill = self.keep_backlogs(jobs, depth);
+        self.fleet.start(ems, Some(1));
+        sleep(WARM_UP).await;
+        let from = Instant::now();
+        sleep(Duration::from_secs_f64(seconds)).await;
+        let to = Instant::now();
+        drop(refill);
+        let trace = self.drain().await?;
+        Ok((trace.window(from, to), trace))
+    }
+
     /// Keeps `job`'s undispatched tasks at `depth` until the returned guard is dropped.
     fn keep_backlog(&self, job: &Arc<Job>, depth: u64) -> Refill {
+        self.keep_backlogs(vec![job.clone()], depth)
+    }
+
+    /// Keeps the undispatched tasks of each of `jobs` at `depth` until the returned guard is
+    /// dropped.
+    fn keep_backlogs(&self, jobs: Vec<Arc<Job>>, depth: u64) -> Refill {
         let storage = self.storage.clone();
-        let job = job.clone();
-        storage.push_ready(&job, depth);
+        for job in &jobs {
+            storage.push_ready(job, depth);
+        }
         let token = CancellationToken::new();
         let guard = token.clone().drop_guard();
         let handle = tokio::spawn(async move {
             while !token.is_cancelled() {
-                let deficit = depth.saturating_sub(job.num_outstanding());
-                if deficit > depth / 32 {
-                    storage.push_ready(&job, deficit);
+                for job in &jobs {
+                    let deficit = depth.saturating_sub(job.num_outstanding());
+                    if deficit > depth / 32 {
+                        storage.push_ready(job, deficit);
+                    }
                 }
                 sleep(REFILL_INTERVAL).await;
             }
@@ -634,11 +1001,11 @@ impl Bench<'_> {
         self.fleet.set_task_duration_zero();
         let deadline = Instant::now() + DRAIN_TIMEOUT;
         while Instant::now() < deadline && self.scheduler.is_running()? {
-            let is_drained = self
-                .storage
-                .jobs()
-                .iter()
-                .all(|job| job.terminated_at.get().is_some() || job.num_outstanding() == 0);
+            let is_drained = self.storage.jobs().iter().all(|job| {
+                job.terminated_at.get().is_some()
+                    || job.num_outstanding() == 0
+                    || !self.fleet.serves(job.rg)
+            });
             if is_drained {
                 break;
             }
@@ -666,6 +1033,60 @@ impl Refill {
         drop(self.guard);
         let _ = self.handle.await;
     }
+}
+
+async fn introduce(ems: &[Arc<ManualEm>]) -> anyhow::Result<()> {
+    let mut calls = JoinSet::new();
+    for em in ems {
+        em.start_heartbeats();
+        let em = em.clone();
+        calls.spawn(async move { em.call(Duration::ZERO).await });
+    }
+    while let Some(call) = calls.join_next().await {
+        call?;
+    }
+    Ok(())
+}
+
+fn summarize_burst(callers: &[Vec<Call>], num_rounds: usize) -> Value {
+    if callers.is_empty() {
+        return Value::Null;
+    }
+    let mut empty_per_round = Vec::with_capacity(num_rounds);
+    let mut round_spans = Vec::with_capacity(num_rounds);
+    let mut release_spreads = Vec::with_capacity(num_rounds);
+    for round in 0..num_rounds {
+        let calls = || callers.iter().map(|calls| calls[round]);
+        empty_per_round.push(calls().filter(|call| !call.is_served).count());
+        let requested_at = calls().map(|call| call.requested_at);
+        let first_requested_at = requested_at.clone().min().expect("callers is not empty");
+        let last_requested_at = requested_at.max().expect("callers is not empty");
+        let last_received_at = calls()
+            .map(|call| call.received_at)
+            .max()
+            .expect("callers is not empty");
+        release_spreads.push(millis(first_requested_at, last_requested_at));
+        round_spans.push(millis(first_requested_at, last_received_at));
+    }
+    let latencies = callers
+        .iter()
+        .flatten()
+        .map(|call| millis(call.requested_at, call.received_at))
+        .collect();
+    let num_empty: usize = empty_per_round.iter().sum();
+    let calls_per_round = callers.len() as f64;
+    json!({
+        "calls": callers.len() * num_rounds,
+        "empty_calls": num_empty,
+        "empty_fraction": num_empty as f64 / (calls_per_round * num_rounds as f64),
+        "first_round_empty_fraction": empty_per_round[0] as f64 / calls_per_round,
+        "worst_round_empty_fraction":
+            empty_per_round.iter().max().copied().unwrap_or_default() as f64 / calls_per_round,
+        "rounds_with_empty": empty_per_round.iter().filter(|count| **count > 0).count(),
+        "call_ms": summarize(latencies),
+        "release_spread_ms": summarize(release_spreads),
+        "round_ms": summarize(round_spans),
+    })
 }
 
 /// # Returns

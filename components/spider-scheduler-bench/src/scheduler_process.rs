@@ -111,7 +111,7 @@ impl SchedulerProcess {
     ///
     /// # Returns
     ///
-    /// How it exited and what it logged.
+    /// How it exited, what it logged, and its periodic stats.
     pub async fn stop(mut self) -> anyhow::Result<Value> {
         let exited_early = !self.is_running()?;
         if !exited_early {
@@ -129,11 +129,13 @@ impl SchedulerProcess {
         };
         let log = std::fs::read_to_string(&self.log_path)?;
         let sample: Vec<&str> = log.lines().take(3).collect();
+        let stats: Vec<Value> = log.lines().filter_map(parse_stats_line).collect();
         Ok(json!({
             "exited_early": exited_early,
             "exit_code": exit_code,
             "log_lines": log.lines().count(),
             "log_sample": sample,
+            "stats": stats,
         }))
     }
 }
@@ -154,6 +156,32 @@ pub fn cpu_seconds(pid: u32) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
+pub fn thread_cpu_seconds(name: &str) -> f64 {
+    let nanos: u64 = std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|thread| {
+            std::fs::read_to_string(thread.path().join("comm"))
+                .is_ok_and(|comm| comm.trim_end() == name)
+        })
+        .filter_map(|thread| {
+            let stat = std::fs::read_to_string(thread.path().join("schedstat")).ok()?;
+            stat.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .sum();
+    Duration::from_nanos(nanos).as_secs_f64()
+}
+
+fn parse_stats_line(line: &str) -> Option<Value> {
+    let mut line: Value = serde_json::from_str(line).ok()?;
+    let timestamp = line["timestamp"].take();
+    let mut fields = line["fields"].take();
+    fields.get("passes")?;
+    fields["timestamp"] = timestamp;
+    Some(fields)
+}
+
 fn set_path(
     root: &mut yaml_serde::Value,
     path: &str,
@@ -172,4 +200,30 @@ fn set_path(
     }
     *node = value;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::parse_stats_line;
+
+    #[test]
+    fn only_stats_lines_are_parsed() {
+        let stats = json!({
+            "timestamp": "2026-01-01T00:00:00.123456Z",
+            "level": "INFO",
+            "fields": {"passes": 3, "min_margin": -1},
+        });
+        assert_eq!(
+            parse_stats_line(&stats.to_string()),
+            Some(json!({
+                "timestamp": "2026-01-01T00:00:00.123456Z",
+                "passes": 3,
+                "min_margin": -1,
+            }))
+        );
+        assert_eq!(parse_stats_line(r#"{"fields":{"message":"other"}}"#), None);
+        assert_eq!(parse_stats_line("not JSON"), None);
+    }
 }

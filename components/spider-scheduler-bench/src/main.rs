@@ -12,6 +12,7 @@ mod workloads;
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Args;
@@ -23,7 +24,9 @@ use tokio::net::TcpListener;
 use crate::fleet::Fleet;
 use crate::scheduler_process::SchedulerProcess;
 use crate::scheduler_process::SchedulerSpec;
+use crate::storage::InboundRpc;
 use crate::storage::MockStorage;
+use crate::storage::STORAGE_THREAD_NAME;
 use crate::workloads::Workload;
 
 #[derive(Debug, Parser)]
@@ -36,7 +39,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run one workload against a scheduler and print the result as JSON.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
 
     /// Serve the policy-free FIFO scheduler that measures the harness ceiling.
     NullScheduler {
@@ -71,6 +74,14 @@ struct RunArgs {
     #[arg(long)]
     scheduler_cpus: Option<String>,
 
+    /// The network round trip to simulate between the scheduler and storage.
+    #[arg(long, default_value_t = 0)]
+    storage_rtt_ms: u64,
+
+    /// Answer this RPC with `UNIMPLEMENTED`, as an older storage service does.
+    #[arg(long, value_enum, value_name = "RPC")]
+    storage_refuses: Vec<InboundRpc>,
+
     /// Write the result here instead of to the standard output.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -82,7 +93,7 @@ struct RunArgs {
 fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match Cli::parse().command {
-        Command::Run(args) => runtime.block_on(run(args)),
+        Command::Run(args) => runtime.block_on(run(*args)),
         Command::NullScheduler { config } => runtime.block_on(null_scheduler::run(&config)),
     }
 }
@@ -105,12 +116,16 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         std::env::temp_dir().join(format!("spider-scheduler-bench-{}", std::process::id()));
     std::fs::create_dir_all(&run_dir)?;
 
-    let storage = MockStorage::new();
+    let storage = MockStorage::new(
+        Duration::from_millis(args.storage_rtt_ms),
+        args.storage_refuses.clone(),
+    );
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let storage_port = listener.local_addr()?.port();
     let storage_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(STORAGE_WORKER_THREADS)
+        .thread_name(STORAGE_THREAD_NAME)
         .enable_all()
         .build()?;
     let service = storage.clone();
@@ -138,6 +153,8 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         "scheduler_config": scheduler.config["runtime"]["scheduler"],
         "log_level": spec.log_level,
         "scheduler_cpus": spec.cpus,
+        "storage_rtt_ms": args.storage_rtt_ms,
+        "storage_refuses": args.storage_refuses,
         "workload": args.workload,
         "metrics": metrics,
         "correctness": trace.check(&storage),

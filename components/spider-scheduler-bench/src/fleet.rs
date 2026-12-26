@@ -1,12 +1,15 @@
 //! The mock execution managers.
 
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context;
 use spider_proto_rust::scheduler;
 use spider_proto_rust::scheduler::SchedulerServiceClient;
 use spider_proto_rust::scheduler::next_task_response;
@@ -39,6 +42,103 @@ pub struct EmLog {
     pub rpc_errors: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub struct Call {
+    pub requested_at: Instant,
+    pub received_at: Instant,
+    pub is_served: bool,
+}
+
+pub struct ManualEm {
+    pub pinned_rg: Option<u64>,
+    id: u64,
+    client: Client,
+    storage: MockStorage,
+    log: Mutex<EmLog>,
+    finished: Mutex<Vec<scheduler::TaskAssignmentRecord>>,
+    heartbeats: OnceLock<JoinHandle<()>>,
+}
+
+impl ManualEm {
+    pub fn start_heartbeats(&self) {
+        self.heartbeats
+            .get_or_init(|| tokio::spawn(send_heartbeats(self.id, self.client.clone())));
+    }
+
+    pub async fn call(&self, wait: Duration) -> Call {
+        let prev_assignment = self.finished.lock().expect("finished tasks poisoned").pop();
+        let request = scheduler::NextTaskRequest {
+            execution_manager_id: self.id,
+            prev_assignment,
+            wait_time_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            resource_group_id: self.pinned_rg,
+        };
+        let mut client = self.client.clone();
+        let requested_at = Instant::now();
+        let response = client.next_task(request).await;
+        let received_at = Instant::now();
+        let mut log = self.log.lock().expect("EM log poisoned");
+        let is_served = match response.map(|response| response.into_inner().result) {
+            Ok(Some(next_task_response::Result::Assignment(assignment))) => {
+                if let Some(job) = self.storage.job(assignment.job_id) {
+                    job.num_dispatched.fetch_add(1, Ordering::AcqRel);
+                }
+                log.dispatches.push(Dispatch {
+                    rg: assignment.resource_group_id,
+                    job_id: assignment.job_id,
+                    task: TaskKey::from_proto(assignment.task_id)
+                        .expect("assignment must carry a task ID"),
+                    requested_at,
+                    received_at,
+                    finished_at: received_at,
+                });
+                self.finished.lock().expect("finished tasks poisoned").push(
+                    scheduler::TaskAssignmentRecord {
+                        id: assignment.id,
+                        from: assignment.scheduler_id,
+                    },
+                );
+                true
+            }
+            Ok(_) => {
+                log.num_empty_responses += 1;
+                false
+            }
+            Err(status) => {
+                log.rpc_errors.push(format!("NextTask: {status:?}"));
+                false
+            }
+        };
+        drop(log);
+        Call {
+            requested_at,
+            received_at,
+            is_served,
+        }
+    }
+
+    async fn shut_down(&self) {
+        if let Some(heartbeats) = self.heartbeats.get() {
+            heartbeats.abort();
+        }
+        let prev_assignments =
+            std::mem::take(&mut *self.finished.lock().expect("finished tasks poisoned"));
+        let farewell = self
+            .client
+            .clone()
+            .shutdown(scheduler::ShutdownRequest {
+                execution_manager_id: self.id,
+                prev_assignments,
+            })
+            .await;
+        let mut log = self.log.lock().expect("EM log poisoned");
+        log.stopped_at = Instant::now();
+        if let Err(status) = farewell {
+            log.rpc_errors.push(format!("Shutdown: {status:?}"));
+        }
+    }
+}
+
 /// A resizable fleet of execution managers, each on its own connection.
 pub struct Fleet {
     storage: MockStorage,
@@ -47,6 +147,7 @@ pub struct Fleet {
     next_em_id: u64,
     running: Vec<RunningEm>,
     stopping: Vec<JoinHandle<EmLog>>,
+    dismissed_logs: Vec<EmLog>,
 }
 
 impl Fleet {
@@ -78,6 +179,7 @@ impl Fleet {
             next_em_id: 1,
             running: Vec::new(),
             stopping: Vec::new(),
+            dismissed_logs: Vec::new(),
         })
     }
 
@@ -87,6 +189,12 @@ impl Fleet {
 
     pub const fn num_running(&self) -> usize {
         self.running.len()
+    }
+
+    pub fn serves(&self, rg: u64) -> bool {
+        self.running
+            .iter()
+            .any(|em| em.pinned_rg.is_none_or(|pinned_rg| pinned_rg == rg))
     }
 
     pub fn start(&mut self, count: usize, pinned_rg: Option<u64>) {
@@ -105,6 +213,7 @@ impl Fleet {
             };
             self.next_em_id += 1;
             self.running.push(RunningEm {
+                pinned_rg,
                 stop: em.stop.clone(),
                 client,
                 handle: tokio::spawn(em.run()),
@@ -121,9 +230,54 @@ impl Fleet {
         }
     }
 
+    pub fn enlist_manual(&mut self, count: usize, pinned_rg: Option<u64>) -> Vec<Arc<ManualEm>> {
+        (0..count)
+            .map(|_| {
+                let id = self.next_em_id;
+                self.next_em_id += 1;
+                Arc::new(ManualEm {
+                    pinned_rg,
+                    id,
+                    client: self
+                        .idle_clients
+                        .pop()
+                        .expect("the fleet must not outgrow its capacity"),
+                    storage: self.storage.clone(),
+                    log: Mutex::new(EmLog {
+                        pinned_rg,
+                        started_at: Instant::now(),
+                        stopped_at: Instant::now(),
+                        dispatches: Vec::new(),
+                        num_empty_responses: 0,
+                        rpc_errors: Vec::new(),
+                    }),
+                    finished: Mutex::new(Vec::new()),
+                    heartbeats: OnceLock::new(),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn dismiss_manual(&mut self, ems: Vec<Arc<ManualEm>>) -> anyhow::Result<()> {
+        let mut leaving = JoinSet::new();
+        for em in ems {
+            leaving.spawn(async move {
+                em.shut_down().await;
+                em
+            });
+        }
+        while let Some(em) = leaving.join_next().await {
+            let em = Arc::into_inner(em?).context("the execution manager is still in use")?;
+            self.idle_clients.push(em.client);
+            self.dismissed_logs
+                .push(em.log.into_inner().expect("EM log poisoned"));
+        }
+        Ok(())
+    }
+
     pub async fn finish(mut self) -> anyhow::Result<Vec<EmLog>> {
         self.stop(self.running.len());
-        let mut logs = Vec::with_capacity(self.stopping.len());
+        let mut logs = self.dismissed_logs;
         for handle in self.stopping {
             logs.push(handle.await?);
         }
@@ -142,6 +296,7 @@ const POLL_WAIT_MS: u64 = 1000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 struct RunningEm {
+    pinned_rg: Option<u64>,
     stop: Arc<AtomicBool>,
     client: Client,
     handle: JoinHandle<EmLog>,
@@ -210,6 +365,9 @@ impl ExecutionManager {
                 received_at,
                 finished_at: Instant::now(),
             });
+            if let (Some(job), TaskKey::Cleanup) = (&job, task) {
+                self.storage.push_termination(job);
+            }
             if let Some(sender) = job.as_ref().and_then(|job| job.finished_sender.as_ref()) {
                 let _ = sender.send(());
             }
