@@ -241,6 +241,7 @@ async fn send_heartbeats(execution_manager_id: u64, mut client: Client) {
         let _ = client
             .heartbeat(scheduler::HeartbeatRequest {
                 execution_manager_id,
+                num_executors: None,
             })
             .await;
     }

@@ -62,6 +62,41 @@ pub struct ReadyTask {
     pub task_id: ::core::option::Option<super::common::TaskId>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PollInboundRequest {
+    #[prost(uint64, tag = "1")]
+    pub scheduler_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub session_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub acked_seq: u64,
+    #[prost(uint64, tag = "4")]
+    pub max_ready: u64,
+    #[prost(uint64, tag = "5")]
+    pub wait_ms: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct InboundControl {
+    #[prost(uint64, tag = "1")]
+    pub scheduler_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub session_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub acked_seq: u64,
+    #[prost(uint64, tag = "4")]
+    pub ready_limit: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InboundBatch {
+    #[prost(uint64, tag = "1")]
+    pub session_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    #[prost(uint64, repeated, tag = "3")]
+    pub terminated_job_ids: ::prost::alloc::vec::Vec<u64>,
+    #[prost(message, repeated, tag = "4")]
+    pub tasks: ::prost::alloc::vec::Vec<ReadyTask>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RegisterTaskInstanceRequest {
     #[prost(uint64, tag = "1")]
     pub job_id: u64,
@@ -1658,6 +1693,51 @@ pub mod inbound_queue_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        pub async fn poll_inbound(
+            &mut self,
+            request: impl tonic::IntoRequest<super::PollInboundRequest>,
+        ) -> std::result::Result<tonic::Response<super::InboundBatch>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/storage.InboundQueueService/PollInbound",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("storage.InboundQueueService", "PollInbound"));
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn stream_inbound(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<Message = super::InboundControl>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::InboundBatch>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/storage.InboundQueueService/StreamInbound",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("storage.InboundQueueService", "StreamInbound"));
+            self.inner.streaming(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -1692,6 +1772,23 @@ pub mod inbound_queue_service_server {
             request: tonic::Request<super::PollReadyTasksRequest>,
         ) -> std::result::Result<
             tonic::Response<super::PollReadyTasksResponse>,
+            tonic::Status,
+        >;
+        async fn poll_inbound(
+            &self,
+            request: tonic::Request<super::PollInboundRequest>,
+        ) -> std::result::Result<tonic::Response<super::InboundBatch>, tonic::Status>;
+        /// Server streaming response type for the StreamInbound method.
+        type StreamInboundStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::InboundBatch, tonic::Status>,
+            >
+            + std::marker::Send
+            + 'static;
+        async fn stream_inbound(
+            &self,
+            request: tonic::Request<tonic::Streaming<super::InboundControl>>,
+        ) -> std::result::Result<
+            tonic::Response<Self::StreamInboundStream>,
             tonic::Status,
         >;
     }
@@ -1914,6 +2011,101 @@ pub mod inbound_queue_service_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/storage.InboundQueueService/PollInbound" => {
+                    #[allow(non_camel_case_types)]
+                    struct PollInboundSvc<T: InboundQueueService>(pub Arc<T>);
+                    impl<
+                        T: InboundQueueService,
+                    > tonic::server::UnaryService<super::PollInboundRequest>
+                    for PollInboundSvc<T> {
+                        type Response = super::InboundBatch;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::PollInboundRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as InboundQueueService>::poll_inbound(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = PollInboundSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/storage.InboundQueueService/StreamInbound" => {
+                    #[allow(non_camel_case_types)]
+                    struct StreamInboundSvc<T: InboundQueueService>(pub Arc<T>);
+                    impl<
+                        T: InboundQueueService,
+                    > tonic::server::StreamingService<super::InboundControl>
+                    for StreamInboundSvc<T> {
+                        type Response = super::InboundBatch;
+                        type ResponseStream = T::StreamInboundStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                tonic::Streaming<super::InboundControl>,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as InboundQueueService>::stream_inbound(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = StreamInboundSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

@@ -28,6 +28,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::Streaming;
+use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
@@ -224,6 +226,8 @@ impl MockStorage {
 
 #[async_trait]
 impl InboundQueueService for MockStorage {
+    type StreamInboundStream = BoxStream<storage::InboundBatch>;
+
     async fn poll_ready_tasks(
         &self,
         request: Request<storage::PollReadyTasksRequest>,
@@ -243,6 +247,20 @@ impl InboundQueueService for MockStorage {
         request: Request<storage::PollReadyTasksRequest>,
     ) -> Result<Response<storage::PollReadyTasksResponse>, Status> {
         self.poll(LANE_CLEANUP, request).await
+    }
+
+    async fn poll_inbound(
+        &self,
+        _request: Request<storage::PollInboundRequest>,
+    ) -> Result<Response<storage::InboundBatch>, Status> {
+        Err(Status::unimplemented("`PollInbound` is not implemented"))
+    }
+
+    async fn stream_inbound(
+        &self,
+        _request: Request<Streaming<storage::InboundControl>>,
+    ) -> Result<Response<Self::StreamInboundStream>, Status> {
+        Err(Status::unimplemented("`StreamInbound` is not implemented"))
     }
 }
 
