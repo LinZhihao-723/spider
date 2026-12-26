@@ -348,6 +348,6 @@ mod tests {
         std::thread::sleep(TIMEOUT);
         tombstones.expire(TIMEOUT);
         assert!(tombstones.phases.shard(JOB_A).is_empty());
-        assert!(tombstones.expiry_queue.is_empty());
+        assert_eq!(tombstones.expiry_queue, VecDeque::new());
     }
 }

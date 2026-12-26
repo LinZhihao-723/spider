@@ -199,7 +199,8 @@ impl DispatchQueue {
         num_taken
     }
 
-    /// Turns the claims reserved in the group into shared ones until at most `max_reserved` are left.
+    /// Turns the claims reserved in the group into shared ones until at most `max_reserved` are
+    /// left.
     pub(super) fn share_reserved_above(&self, group: &GroupQueue, max_reserved: usize) {
         let num_excess = group
             .reserved
