@@ -195,6 +195,7 @@ impl<
 
         let scheduler_heartbeat_client = scheduler_client.clone();
         let scheduler_heartbeat_interval = config.scheduler_heartbeat_interval;
+        let num_executors = process_pool.get_num_executors();
         let scheduler_heartbeat_shutdown_handle = shutdown_handle.clone();
         let scheduler_heartbeat_join = tokio::spawn(async move {
             let mut interval = tokio::time::interval(scheduler_heartbeat_interval);
@@ -205,7 +206,9 @@ impl<
                         break;
                     }
                     _ = interval.tick() => {
-                        if let Err(e) = scheduler_heartbeat_client.heartbeat(em_id).await {
+                        if let Err(e) =
+                            scheduler_heartbeat_client.heartbeat(em_id, num_executors).await
+                        {
                             tracing::warn!(
                                 em_id = ? em_id,
                                 error = ? e,

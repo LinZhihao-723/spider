@@ -1591,6 +1591,30 @@ async fn assignments_consumed_during_shutdown_are_acknowledged() -> anyhow::Resu
 
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn scheduler_heartbeat_reports_the_number_of_executors() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_EXECUTORS: usize = 4;
+
+    let mut runtime = RunningRuntime::start(NUM_EXECUTORS, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    assert!(
+        wait_until(
+            || runtime.scheduler.heartbeat_num_executors().is_some(),
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert_eq!(
+        runtime.scheduler.heartbeat_num_executors(),
+        NonZeroUsize::new(NUM_EXECUTORS)
+    );
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn heartbeat_in_flight_at_shutdown_does_not_register_the_em_again() -> anyhow::Result<()> {
     const SESSION_ID: SessionId = 5;
 

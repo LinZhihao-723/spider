@@ -2,6 +2,8 @@
 //!
 //! The execution manager acquires tasks from the scheduler through [`SchedulerClient`].
 
+use std::num::NonZeroUsize;
+
 use async_trait::async_trait;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::ResourceGroupId;
@@ -68,6 +70,7 @@ pub trait SchedulerClient: Send + Sync {
     /// # Parameters
     ///
     /// * `em_id` - The identity of the calling execution manager.
+    /// * `num_executors` - The number of tasks the execution manager runs concurrently.
     ///
     /// # Errors
     ///
@@ -75,7 +78,11 @@ pub trait SchedulerClient: Send + Sync {
     ///
     /// * [`SchedulerError::Transport`] if the connection was lost or the request timed out.
     /// * [`SchedulerError::Server`] if the scheduler returned an error response.
-    async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerError>;
+    async fn heartbeat(
+        &self,
+        em_id: ExecutionManagerId,
+        num_executors: NonZeroUsize,
+    ) -> Result<(), SchedulerError>;
 
     /// Signals the scheduler that the current execution manager is shutting down.
     ///

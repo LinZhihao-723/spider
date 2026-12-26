@@ -83,12 +83,16 @@ impl SchedulerClient for GrpcSchedulerClient {
         }
     }
 
-    async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
+    async fn heartbeat(
+        &self,
+        em_id: ExecutionManagerId,
+        num_executors: NonZeroUsize,
+    ) -> Result<(), SchedulerError> {
         self.connection_pool
             .get_client()
             .heartbeat(scheduler::HeartbeatRequest {
                 execution_manager_id: em_id.get(),
-                num_executors: None,
+                num_executors: Some(u32::try_from(num_executors.get()).unwrap_or(u32::MAX)),
             })
             .await
             .map_err(|status| status_to_error(&status))?;

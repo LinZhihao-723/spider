@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -67,6 +68,7 @@ impl MockScheduler {
                 open_requests: AtomicUsize::new(0),
                 max_open_requests: AtomicUsize::new(0),
                 heartbeat_count: AtomicU64::new(0),
+                heartbeat_num_executors: Mutex::new(None),
                 heartbeat_delay: Mutex::new(Duration::ZERO),
                 em_registered: AtomicBool::new(false),
             }),
@@ -154,6 +156,14 @@ impl MockScheduler {
 
     /// # Returns
     ///
+    /// The number of executors passed to the latest `heartbeat`, or `None` if there was none.
+    #[must_use]
+    pub fn heartbeat_num_executors(&self) -> Option<NonZeroUsize> {
+        *lock(&self.inner.heartbeat_num_executors)
+    }
+
+    /// # Returns
+    ///
     /// Whether the execution manager is registered: a heartbeat registers it, and a shutdown
     /// removes it.
     #[must_use]
@@ -202,9 +212,14 @@ impl SchedulerClient for MockScheduler {
         }
     }
 
-    async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
+    async fn heartbeat(
+        &self,
+        em_id: ExecutionManagerId,
+        num_executors: NonZeroUsize,
+    ) -> Result<(), SchedulerError> {
         self.inner.em_ids.insert(em_id);
         self.inner.heartbeat_count.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.inner.heartbeat_num_executors) = Some(num_executors);
         let delay = *lock(&self.inner.heartbeat_delay);
         tokio::time::sleep(delay).await;
         self.inner.em_registered.store(true, Ordering::SeqCst);
@@ -628,6 +643,7 @@ struct SchedulerInner {
     open_requests: AtomicUsize,
     max_open_requests: AtomicUsize,
     heartbeat_count: AtomicU64,
+    heartbeat_num_executors: Mutex<Option<NonZeroUsize>>,
     heartbeat_delay: Mutex<Duration>,
     em_registered: AtomicBool,
 }
