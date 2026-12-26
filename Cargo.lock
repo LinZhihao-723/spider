@@ -2056,6 +2056,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "spider-scheduler-bench"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "async-trait",
+ "clap",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "spider-proto-rust",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "yaml_serde",
+]
+
+[[package]]
 name = "spider-storage"
 version = "0.1.0-dev"
 dependencies = [
