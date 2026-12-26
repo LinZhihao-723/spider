@@ -1,8 +1,8 @@
 //! The jobs and resource groups buffered by the adaptive round-robin scheduler core.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -31,7 +31,7 @@ pub(super) struct Job {
     pub(super) group_index: usize,
     pub(super) lane: Arc<JobLane>,
     tasks: VecDeque<TaskIndex>,
-    buffered: HashSet<TaskIndex>,
+    buffered: TaskIndexSet,
 }
 
 impl Job {
@@ -41,7 +41,7 @@ impl Job {
             group_index,
             lane,
             tasks: VecDeque::new(),
-            buffered: HashSet::new(),
+            buffered: TaskIndexSet::default(),
         }
     }
 
@@ -54,7 +54,6 @@ impl Job {
     /// The number of tasks added, which excludes those already buffered.
     pub(super) fn buffer(&mut self, task_indices: &[TaskIndex]) -> usize {
         let num_buffered = self.tasks.len();
-        self.buffered.reserve(task_indices.len());
         for task_index in task_indices {
             if self.buffered.insert(*task_index) {
                 self.tasks.push_back(*task_index);
@@ -65,7 +64,7 @@ impl Job {
 
     pub(super) fn pop_buffered(&mut self) -> Option<TaskIndex> {
         let task_index = self.tasks.pop_front()?;
-        self.buffered.remove(&task_index);
+        self.buffered.remove(task_index);
         Some(task_index)
     }
 
@@ -73,7 +72,7 @@ impl Job {
     ///
     /// The number of buffered tasks dropped.
     pub(super) fn drop_buffered(&mut self) -> usize {
-        self.buffered = HashSet::new();
+        self.buffered = TaskIndexSet::default();
         std::mem::take(&mut self.tasks).len()
     }
 }
@@ -201,12 +200,64 @@ impl Tombstones {
     }
 }
 
+/// A set of task indices stored as bitmap words, so that growing it moves few entries even if it
+/// holds a very large job.
+#[derive(Debug, Default)]
+struct TaskIndexSet {
+    words: HashMap<usize, u64>,
+}
+
+impl TaskIndexSet {
+    const NUM_BITS_PER_WORD: usize = 64;
+
+    /// # Returns
+    ///
+    /// Whether the index was added, which is not the case if the set already contains it.
+    fn insert(&mut self, task_index: TaskIndex) -> bool {
+        let word = self
+            .words
+            .entry(task_index / Self::NUM_BITS_PER_WORD)
+            .or_default();
+        let bit = 1 << (task_index % Self::NUM_BITS_PER_WORD);
+        let is_new = *word & bit == 0;
+        *word |= bit;
+        is_new
+    }
+
+    fn remove(&mut self, task_index: TaskIndex) {
+        if let Entry::Occupied(mut word) = self.words.entry(task_index / Self::NUM_BITS_PER_WORD) {
+            *word.get_mut() &= !(1 << (task_index % Self::NUM_BITS_PER_WORD));
+            if *word.get() == 0 {
+                word.remove();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const JOB_A: JobId = JobId::from(1);
     const JOB_B: JobId = JobId::from(2);
+
+    #[test]
+    fn task_index_set_tells_new_indices_from_known_ones() {
+        const INDICES: [TaskIndex; 7] = [0, 63, 64, 65, 1_000_000, 1 << 40, TaskIndex::MAX];
+        let mut set = TaskIndexSet::default();
+        for _ in 0..2 {
+            assert!(INDICES.iter().all(|task_index| set.insert(*task_index)));
+            assert!(!INDICES.iter().any(|task_index| set.insert(*task_index)));
+            set.remove(1);
+            set.remove(64);
+            assert!(!set.insert(65));
+            assert!(set.insert(64));
+            for task_index in INDICES {
+                set.remove(task_index);
+            }
+            assert!(set.words.is_empty());
+        }
+    }
 
     #[test]
     fn phase_only_rises() {
