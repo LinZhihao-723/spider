@@ -17,11 +17,12 @@ target/release/spider-scheduler-bench run \
   late-arrival --ems 1024
 
 # The whole matrix for one variant, one JSON line per run. A call stops after about a minute with
-# exit status 3; repeat it until it returns 0.
+# exit status 3; repeat it until it returns 0. `--help` lists the predefined variants; `--config`,
+# `--label` and `--set` describe any other.
 cd components/spider-scheduler-bench
 scripts/sweep.py --harness ../../target/release/spider-scheduler-bench \
   --scheduler ../../target/release/spider-scheduler \
-  --config config/baseline.yaml --label my-variant --out-dir results/my-variant
+  --variant adaptive --out-dir results/my-variant
 
 # Markdown tables of `median [min, max]`, one row per variant.
 scripts/tables.py results/baseline/*.jsonl results/my-variant/*.jsonl
@@ -33,22 +34,30 @@ Don't run two benchmarks at once: a run at 1024 execution managers uses the whol
 
 ## Workloads
 
-| ID | Subcommand       | Question                                                             |
-|----|------------------|----------------------------------------------------------------------|
-| W1 | `throughput`     | How fast can a deep backlog be dispatched?                           |
-| W2 | `late-arrival`   | How long does a job wait behind one that saturates the fleet?        |
-| W3 | `sparse`         | How long does a lone task take to reach an idle fleet?               |
-| W4 | `rounds`         | What does each dependency level add to a job's makespan?             |
-| W5 | `termination`    | How many tasks of a terminated job are still dispatched?             |
-| W6 | `elasticity`     | Do throughput and latency hold when the fleet grows and shrinks?     |
-| W7 | `group-fairness` | How is the fleet shared between groups with unequal backlogs?        |
-| W8 | `idle`           | What does waiting cost?                                              |
+| ID  | Subcommand                    | Question                                                         |
+|-----|-------------------------------|------------------------------------------------------------------|
+| W1  | `throughput`                  | How fast can a deep backlog be dispatched?                       |
+| W2  | `late-arrival`                | How long does a job wait behind one that saturates the fleet?    |
+| W3  | `sparse`                      | How long does a lone task take to reach an idle fleet?           |
+| W4  | `rounds`                      | What does each dependency level add to a job's makespan?         |
+| W5  | `termination`                 | How many tasks of a terminated job are still dispatched?         |
+| W6  | `elasticity`                  | Do throughput and latency hold when the fleet grows and shrinks? |
+| W7  | `group-fairness`              | How is the fleet shared between groups with unequal backlogs?    |
+| W8  | `idle`                        | What does waiting cost?                                          |
+| W9  | `burst`, `growth`             | Does every execution manager get a task when all call at once?   |
+| W10 | `trickle`                     | What does a steady stream of single tasks cost?                  |
+| W11 | `late-arrival --older-jobs N` | How long does a job wait behind many others?                     |
+| W12 | `pinned-only`                 | Do pinned execution managers starve behind groups nobody serves? |
+
+The `R-*` cases repeat W3, W4 and W10 with a simulated round trip to storage, and the variant
+`adaptive-stats` records the scheduler's periodic stats. Both run only when asked for by name.
 
 ## Extending the mock storage
 
-`MockStorage` in `src/storage.rs` owns the ready lanes and the termination log. Workloads only call
+`MockStorage` in `src/storage.rs` owns the ready lanes and the termination lane. Workloads only call
 its `push_*` and `terminate` methods, so a new transport is a new gRPC method that reads the same
-state. The scheduler runs with `RUST_LOG=warn` unless `--log-level` says otherwise.
+state. `--storage-refuses` makes the mock answer `PollInbound` or `StreamInbound` as an older
+storage service does. The scheduler runs with `RUST_LOG=warn` unless `--log-level` says otherwise.
 
 Each sweep line records `clock_rate`, the speed of `CLOCK_MONOTONIC` against real time. A virtual
 machine may slew that clock by up to 10%, which scales every duration and rate alike, so compare

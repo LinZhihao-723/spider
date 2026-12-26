@@ -1,0 +1,27 @@
+# The adaptive policy with its default values. The harness overrides the endpoints.
+host: "127.0.0.1"
+port: 0
+storage_endpoint: {host: "127.0.0.1", port: 0}
+connection_pool_size: 4
+runtime:
+  advertised_endpoint: {host: "127.0.0.1", port: 0}
+  em_registry:
+    dead_em_cutoff_sec: 30
+    liveness_tracking_interval_ms: 1000
+  scheduler:
+    policy: "adaptive_round_robin"
+    config:
+      dispatch_queue_floor_factor: 1.5
+      active_job_list_capacity: 256
+      ready_task_capacity: 1048576
+      storage_poll_timeout_ms: 1000
+      finalizing_job_expiration_timeout_sec: 300
+      inbound_transport: "auto"
+      stats_interval_ms: 0
+      ablation:
+        event_driven_refill: true
+        tick_interval_ms: 5
+        fixed_queue_capacity: null
+        reorderable_queue: true
+        reserve_for_pinned: true
+        propagate_termination: true

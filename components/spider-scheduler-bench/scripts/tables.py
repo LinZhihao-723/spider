@@ -5,6 +5,7 @@ import json
 import statistics
 import sys
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 
@@ -30,6 +31,42 @@ def group_share(run):
     return max(counts) / sum(counts) if sum(counts) else None
 
 
+def percent(path):
+    read = get(path)
+
+    def scaled(run):
+        value = read(run)
+        return None if value is None else value * 100
+
+    return scaled
+
+
+def windows(node):
+    if isinstance(node, dict):
+        if "unix_ms" in node:
+            yield node["unix_ms"]
+        for child in node.values():
+            yield from windows(child)
+
+
+def stats_in(run, spans):
+    stats = get("process.stats")(run) or []
+    interval = get("scheduler_config.config.stats_interval_ms")(run) or 0
+    for line in stats:
+        moment = datetime.fromisoformat(line["timestamp"].replace("Z", "+00:00"))
+        unix_ms = moment.timestamp() * 1e3
+        if any(start + interval <= unix_ms <= end for start, end in spans):
+            yield line
+
+
+def lowest(field, path):
+    def read(run):
+        lines = stats_in(run, list(windows(get(path)(run))))
+        return min((line[field] for line in lines if line.get(field) is not None), default=None)
+
+    return read
+
+
 THROUGHPUT_COLUMNS = {
     "tasks/s": get("metrics.tasks_per_sec"),
     "EM idle": get("metrics.em_idle_fraction"),
@@ -41,21 +78,37 @@ THROUGHPUT_COLUMNS = {
     "harness cores": get("metrics.harness_cpu_cores"),
 }
 
+TRICKLE_COLUMNS = {
+    "pushed/s": get("metrics.pushed_per_sec"),
+    "ready to dispatched p50 ms": get("metrics.ready_to_dispatched_ms.p50"),
+    "p99 ms": get("metrics.ready_to_dispatched_ms.p99"),
+    "storage calls/s": get("metrics.storage_polls_per_sec"),
+    "sched CPU us/task": get("metrics.scheduler_cpu_us_per_task"),
+    "storage CPU us/task": get("metrics.storage_cpu_us_per_task"),
+}
+
+LATE_ARRIVAL_COLUMNS = {
+    "B first dispatch p50 ms": get("metrics.first_dispatch_ms.p50"),
+    "max ms": get("metrics.first_dispatch_ms.max"),
+    "older tasks before B p50": get("metrics.a_dispatched_before_b.p50"),
+    "B fair share p50 ms": get("metrics.fair_share_ms.p50"),
+    "starved trials": get("metrics.starved_trials"),
+    "tasks/s": get("metrics.overall.tasks_per_sec"),
+    "EM idle": get("metrics.overall.em_idle_fraction"),
+}
+
+MARGIN_COLUMNS = {
+    "lowest margin": lowest("min_margin", "metrics"),
+    "lowest depth": lowest("depth", "metrics"),
+    "W6 low, steady": lowest("min_margin", "metrics.low.steady"),
+    "W6 high, steady": lowest("min_margin", "metrics.high.steady"),
+    "W6 low again, steady": lowest("min_margin", "metrics.low_again.steady"),
+}
+
 TABLES = [
     ("W1 throughput", "W1", THROUGHPUT_COLUMNS),
     ("Backlog of 1M tasks", "X", THROUGHPUT_COLUMNS),
-    (
-        "W2 late arrival",
-        "W2",
-        {
-            "B first dispatch p50 ms": get("metrics.first_dispatch_ms.p50"),
-            "max ms": get("metrics.first_dispatch_ms.max"),
-            "A tasks before B p50": get("metrics.a_dispatched_before_b.p50"),
-            "B fair share p50 ms": get("metrics.fair_share_ms.p50"),
-            "tasks/s": get("metrics.overall.tasks_per_sec"),
-            "EM idle": get("metrics.overall.em_idle_fraction"),
-        },
-    ),
+    ("W2 late arrival", "W2", LATE_ARRIVAL_COLUMNS),
     (
         "W3 sparse arrival, ready to dispatched",
         "W3",
@@ -123,6 +176,55 @@ TABLES = [
             "sched CPU ms/s": get("metrics.scheduler_cpu_ms_per_sec"),
         },
     ),
+    *(
+        (
+            f"W9 simultaneous calls, {name}",
+            "W9",
+            {
+                "calls without a task %": percent(f"metrics.{key}.empty_fraction"),
+                "in the first round %": percent(f"metrics.{key}.first_round_empty_fraction"),
+                "in the worst round %": percent(f"metrics.{key}.worst_round_empty_fraction"),
+                "rounds with any": get(f"metrics.{key}.rounds_with_empty"),
+                "call p50 ms": get(f"metrics.{key}.call_ms.p50"),
+                "p99 ms": get(f"metrics.{key}.call_ms.p99"),
+                "max ms": get(f"metrics.{key}.call_ms.max"),
+            },
+        )
+        for name, key in (("all", "all"), ("pinned", "pinned"))
+    ),
+    (
+        "W9 growth",
+        "W9",
+        {
+            "all served ms": get("metrics.all_served_ms"),
+            "served p50 ms": get("metrics.served_after_ms.p50"),
+            "first calls without a task": get("metrics.first_calls_empty"),
+            "EMs never served": get("metrics.unserved_ems"),
+        },
+    ),
+    ("W10 trickle", "W10", TRICKLE_COLUMNS),
+    ("W11 many older jobs", "W11", LATE_ARRIVAL_COLUMNS),
+    (
+        "W12 pinned execution managers only",
+        "W12",
+        {
+            "tasks/s": get("metrics.tasks_per_sec"),
+            "EM idle": get("metrics.em_idle_fraction"),
+            "NextTask p99 ms": get("metrics.next_task_ms.p99"),
+            "lost": get("correctness.lost"),
+        },
+    ),
+    (
+        "Injected storage round trip",
+        "R",
+        {
+            "makespan ms": get("metrics.makespan_ms"),
+            "slowdown": get("metrics.slowdown"),
+            **TRICKLE_COLUMNS,
+        },
+    ),
+    ("Queue margin over the floor", "W1", MARGIN_COLUMNS),
+    ("Queue margin over the floor", "W6", MARGIN_COLUMNS),
 ]
 
 
@@ -148,18 +250,21 @@ def main():
         for line in path.read_text().splitlines():
             run = json.loads(line)
             runs[run["case"], path.stem].append(run)
-    for title, prefix, columns in TABLES:
-        if not any(case.startswith(prefix) for case, _ in runs):
-            continue
-        print(f"### {title}\n")
-        print("| case | variant | n | " + " | ".join(columns) + " |")
-        print("|---|---|---|" + "---|" * len(columns))
-        for case in sorted({case for case, _ in runs if case.startswith(prefix)}):
+    for title, family, columns in TABLES:
+        rows = []
+        for case in sorted({case for case, _ in runs if case.split("-")[0] == family}):
             for label in labels:
                 group = runs.get((case, label))
                 if group:
                     cells = [cell([read(run) for run in group]) for read in columns.values()]
-                    print(f"| {case} | {label} | {len(group)} | {' | '.join(cells)} |")
+                    if any(value != "-" for value in cells):
+                        rows.append(f"| {case} | {label} | {len(group)} | {' | '.join(cells)} |")
+        if not rows:
+            continue
+        print(f"### {title}\n")
+        print("| case | variant | n | " + " | ".join(columns) + " |")
+        print("|---|---|---|" + "---|" * len(columns))
+        print("\n".join(rows))
         print()
     all_runs = [run for group in runs.values() for run in group]
     bad = [run for run in all_runs if not run["correctness"]["ok"]]
