@@ -8,6 +8,7 @@ mod fleet;
 mod null_scheduler;
 mod scheduler_process;
 mod storage;
+mod storage_proxy;
 mod workloads;
 
 use std::path::Path;
@@ -27,6 +28,7 @@ use crate::scheduler_process::SchedulerSpec;
 use crate::storage::InboundRpc;
 use crate::storage::MockStorage;
 use crate::storage::STORAGE_THREAD_NAME;
+use crate::storage_proxy::StorageProxy;
 use crate::workloads::Workload;
 
 #[derive(Debug, Parser)]
@@ -82,6 +84,11 @@ struct RunArgs {
     #[arg(long, value_enum, value_name = "RPC")]
     storage_refuses: Vec<InboundRpc>,
 
+    /// Break every connection between the scheduler and storage at this interval, once the
+    /// scheduler has started.
+    #[arg(long)]
+    storage_break_ms: Option<u64>,
+
     /// Write the result here instead of to the standard output.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -122,26 +129,42 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
-    let storage_port = listener.local_addr()?.port();
-    let storage_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(STORAGE_WORKER_THREADS)
-        .thread_name(STORAGE_THREAD_NAME)
-        .enable_all()
-        .build()?;
+    let mut storage_port = listener.local_addr()?.port();
+    // Dropping a runtime in an async context panics, which would hide the error that ends the run.
+    let storage_runtime = Box::leak(Box::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(STORAGE_WORKER_THREADS)
+            .thread_name(STORAGE_THREAD_NAME)
+            .enable_all()
+            .build()?,
+    ));
     let service = storage.clone();
     storage_runtime.spawn(async move {
         let listener = TcpListener::from_std(listener).expect("the storage listener must be valid");
         service.serve(listener).await
     });
 
+    let proxy = StorageProxy::default();
+    if args.storage_break_ms.is_some() {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let proxied_port = std::mem::replace(&mut storage_port, listener.local_addr()?.port());
+        storage_runtime.spawn(proxy.clone().serve(listener, proxied_port));
+    }
+
     let mut scheduler = SchedulerProcess::spawn(&spec, storage_port, &run_dir).await?;
-    let fleet = Fleet::connect(
+    if let Some(interval) = args.storage_break_ms {
+        storage_runtime.spawn(proxy.break_connections(Duration::from_millis(interval)));
+    }
+    let mut fleet = Fleet::connect(
         storage.clone(),
         scheduler.port,
         args.workload.max_ems(),
         args.workload.task_duration(),
     )
     .await?;
+    if args.workload.is_spread() {
+        fleet.shorten_first_tasks();
+    }
     let (metrics, trace) = args
         .workload
         .run(&storage, fleet, &mut scheduler)
@@ -155,13 +178,13 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         "scheduler_cpus": spec.cpus,
         "storage_rtt_ms": args.storage_rtt_ms,
         "storage_refuses": args.storage_refuses,
+        "storage_break_ms": args.storage_break_ms,
         "workload": args.workload,
         "metrics": metrics,
         "correctness": trace.check(&storage),
         "storage": storage.stats().to_json(),
         "process": scheduler.stop().await?,
     });
-    storage_runtime.shutdown_background();
     std::fs::remove_dir_all(&run_dir)?;
 
     let text = serde_json::to_string_pretty(&result)?;

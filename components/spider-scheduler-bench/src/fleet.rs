@@ -10,6 +10,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
+use rand::Rng;
 use spider_proto_rust::scheduler;
 use spider_proto_rust::scheduler::SchedulerServiceClient;
 use spider_proto_rust::scheduler::next_task_response;
@@ -136,6 +137,7 @@ impl ManualEm {
         if let Err(status) = farewell {
             log.rpc_errors.push(format!("Shutdown: {status:?}"));
         }
+        drop(log);
     }
 }
 
@@ -143,6 +145,7 @@ impl ManualEm {
 pub struct Fleet {
     storage: MockStorage,
     task_micros: Arc<AtomicU64>,
+    is_first_task_shortened: bool,
     idle_clients: Vec<Client>,
     next_em_id: u64,
     running: Vec<RunningEm>,
@@ -175,6 +178,7 @@ impl Fleet {
         Ok(Self {
             storage,
             task_micros: Arc::new(AtomicU64::new(u64::try_from(task_duration.as_micros())?)),
+            is_first_task_shortened: false,
             idle_clients,
             next_em_id: 1,
             running: Vec::new(),
@@ -185,6 +189,12 @@ impl Fleet {
 
     pub fn set_task_duration_zero(&self) {
         self.task_micros.store(0, Ordering::Relaxed);
+    }
+
+    /// Makes execution managers started from now on finish their first task at a random time, so
+    /// that they do not all work in lockstep.
+    pub const fn shorten_first_tasks(&mut self) {
+        self.is_first_task_shortened = true;
     }
 
     pub const fn num_running(&self) -> usize {
@@ -209,6 +219,7 @@ impl Fleet {
                 client: client.clone(),
                 storage: self.storage.clone(),
                 task_micros: self.task_micros.clone(),
+                is_first_task_shortened: self.is_first_task_shortened,
                 stop: Arc::new(AtomicBool::new(false)),
             };
             self.next_em_id += 1;
@@ -308,6 +319,7 @@ struct ExecutionManager {
     client: Client,
     storage: MockStorage,
     task_micros: Arc<AtomicU64>,
+    is_first_task_shortened: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -353,7 +365,10 @@ impl ExecutionManager {
             if let Some(job) = &job {
                 job.num_dispatched.fetch_add(1, Ordering::AcqRel);
             }
-            let task_micros = self.task_micros.load(Ordering::Relaxed);
+            let mut task_micros = self.task_micros.load(Ordering::Relaxed);
+            if std::mem::take(&mut self.is_first_task_shortened) {
+                task_micros = rand::rng().random_range(0..=task_micros);
+            }
             if task_micros != 0 {
                 tokio::time::sleep(Duration::from_micros(task_micros)).await;
             }

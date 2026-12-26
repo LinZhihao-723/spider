@@ -272,17 +272,11 @@ impl MockStorage {
             let arrived = self.inner.arrival.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
-            {
-                let mut slot = self.inner.slot();
-                slot.ensure_current(generation)?;
-                slot.acknowledge(request.acked_seq);
-                if let Some(batch) = slot.unacked.front() {
-                    self.inner.inbound_stats().num_resent_batches += 1;
-                    return Ok(batch.clone());
-                }
-                if let Some(batch) = self.inner.take_batch(&mut slot, max_ready) {
-                    return Ok(batch);
-                }
+            let batch = self
+                .inner
+                .next_poll_batch(generation, request.acked_seq, max_ready)?;
+            if let Some(batch) = batch {
+                return Ok(batch);
             }
             tokio::select! {
                 () = arrived => {}
@@ -307,29 +301,19 @@ impl MockStorage {
             let arrived = self.inner.arrival.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
-            let mut batches = Vec::new();
-            {
-                let mut slot = self.inner.slot();
-                slot.ensure_current(generation)?;
-                if control.session_id == SESSION_ID {
-                    slot.acknowledge(control.acked_seq);
-                    if !is_resumed {
-                        is_resumed = true;
-                        batches.extend(slot.unacked.iter().cloned());
-                        self.inner.inbound_stats().num_resent_batches += batches.len() as u64;
-                    }
-                    while slot.unacked.len() < MAX_UNACKED_STREAM_BATCHES {
-                        let credit = control.ready_limit.saturating_sub(slot.num_ready_sent);
-                        let max_ready = usize::try_from(credit).unwrap_or(usize::MAX);
-                        let Some(batch) = self.inner.take_batch(&mut slot, max_ready) else {
-                            break;
-                        };
-                        batches.push(batch);
-                    }
-                } else if !is_session_announced {
-                    is_session_announced = true;
-                    batches.push(EMPTY_BATCH);
-                }
+            let mut batches = if control.session_id == SESSION_ID {
+                let batches = self
+                    .inner
+                    .next_stream_batches(generation, &control, !is_resumed)?;
+                is_resumed = true;
+                batches
+            } else {
+                self.inner.slot().ensure_current(generation)?;
+                Vec::new()
+            };
+            if control.session_id != SESSION_ID && !is_session_announced {
+                is_session_announced = true;
+                batches.push(EMPTY_BATCH);
             }
             self.inner.inbound_stats().num_stream_batches += batches.len() as u64;
             for batch in batches {
@@ -576,6 +560,50 @@ impl Inner {
         Ok(generation)
     }
 
+    fn next_poll_batch(
+        &self,
+        generation: u64,
+        acked_seq: u64,
+        max_ready: usize,
+    ) -> Result<Option<storage::InboundBatch>, Status> {
+        let mut slot = self.slot();
+        slot.ensure_current(generation)?;
+        slot.acknowledge(acked_seq);
+        if let Some(batch) = slot.unacked.front() {
+            self.inbound_stats().num_resent_batches += 1;
+            return Ok(Some(batch.clone()));
+        }
+        let batch = self.take_batch(&mut slot, max_ready);
+        drop(slot);
+        Ok(batch)
+    }
+
+    fn next_stream_batches(
+        &self,
+        generation: u64,
+        control: &storage::InboundControl,
+        is_resuming: bool,
+    ) -> Result<Vec<storage::InboundBatch>, Status> {
+        let mut slot = self.slot();
+        slot.ensure_current(generation)?;
+        slot.acknowledge(control.acked_seq);
+        let mut batches = Vec::new();
+        if is_resuming {
+            batches.extend(slot.unacked.iter().cloned());
+            self.inbound_stats().num_resent_batches += batches.len() as u64;
+        }
+        while slot.unacked.len() < MAX_UNACKED_STREAM_BATCHES {
+            let credit = control.ready_limit.saturating_sub(slot.num_ready_sent);
+            let max_ready = usize::try_from(credit).unwrap_or(usize::MAX);
+            let Some(batch) = self.take_batch(&mut slot, max_ready) else {
+                break;
+            };
+            batches.push(batch);
+        }
+        drop(slot);
+        Ok(batches)
+    }
+
     fn take_batch(
         &self,
         slot: &mut InboundSlot,
@@ -731,7 +759,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn into_proto(self) -> storage::ReadyTask {
+    const fn into_proto(self) -> storage::ReadyTask {
         storage::ReadyTask {
             resource_group_id: self.rg,
             job_id: self.job_id,

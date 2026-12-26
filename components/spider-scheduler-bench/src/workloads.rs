@@ -70,6 +70,10 @@ pub enum Workload {
         /// The number of saturating jobs, which share `depth`.
         #[arg(long, default_value_t = 1)]
         older_jobs: u64,
+        /// Let each execution manager finish its first task at a random time, so that they do not
+        /// all work in lockstep.
+        #[arg(long)]
+        spread: bool,
     },
 
     /// W3: single-task jobs arriving at random phases on an idle fleet.
@@ -221,6 +225,10 @@ impl Workload {
                 ..
             } => *general_ems + *pinned_ems,
         }
+    }
+
+    pub const fn is_spread(&self) -> bool {
+        matches!(self, Self::LateArrival { spread: true, .. })
     }
 
     pub const fn task_duration(&self) -> Duration {
@@ -471,7 +479,7 @@ impl Bench<'_> {
         let mut overtaken_by = Vec::new();
         let mut fair_share = Vec::new();
         let share_window = SHARE_WINDOW_PER_JOB * (usize::try_from(num_older_jobs)? + 1);
-        let num_late_in_share = (FAIR_SHARE * SHARE_WINDOW_PER_JOB as f64).ceil() as usize;
+        let num_late_in_share = ceil_to_usize(FAIR_SHARE * SHARE_WINDOW_PER_JOB as f64);
         for (job_id, ready_at) in arrivals {
             let first_at = trace
                 .of_job(job_id)
@@ -774,7 +782,7 @@ impl Bench<'_> {
 
         let mut callers = Vec::new();
         for (class, delay) in [(&general, Duration::ZERO), (&pinned, PINNED_BURST_DELAY)] {
-            let num_calls = (plan.calls_per_em * class.len() as f64).ceil() as usize;
+            let num_calls = ceil_to_usize(plan.calls_per_em * class.len() as f64);
             callers.extend((0..num_calls).map(|index| (class[index % class.len()].clone(), delay)));
         }
         let barrier = Arc::new(Barrier::new(callers.len() + 1));
@@ -900,7 +908,7 @@ impl Bench<'_> {
         self.fleet.start(ems, None);
         sleep(WARM_UP).await;
         let job = self.storage.create_job(1, None);
-        let num_tasks = (f64::from(rate) * seconds) as u32;
+        let num_tasks = u32::try_from(ceil_to_usize(f64::from(rate) * seconds))?;
         let scheduler_cpu_before = self.scheduler.cpu_seconds();
         let storage_cpu_before = thread_cpu_seconds(STORAGE_THREAD_NAME);
         let polls_before = self.storage.stats().num_polls();
@@ -1100,4 +1108,9 @@ fn delays(trace: &Trace, arrivals: &[(u64, Instant)]) -> Vec<f64> {
             Some(millis(*ready_at, dispatch.received_at))
         })
         .collect()
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+const fn ceil_to_usize(value: f64) -> usize {
+    value.ceil() as usize
 }
