@@ -23,6 +23,10 @@ pub enum StorageClientError {
     /// The storage transport failed or returned malformed data.
     #[error("storage transport error: {0}")]
     Transport(String),
+
+    /// The storage server does not support the requested operation.
+    #[error("operation not supported by the storage server")]
+    Unsupported,
 }
 
 /// Errors returned by the scheduler runtime and its components.

@@ -10,6 +10,7 @@ use spider_core::types::id::SessionId;
 use spider_utils::config::Host;
 
 use crate::error::StorageClientError;
+use crate::types::InboundBatch;
 use crate::types::InboundEntry;
 
 pub mod grpc;
@@ -39,6 +40,7 @@ pub trait SchedulerStorageClient: Send + Sync + Clone {
     ///
     /// ## Returned directly
     ///
+    /// * [`StorageClientError::InvalidInput`] if this client has already registered a scheduler.
     /// * [`StorageClientError::Server`] if the storage service returns an error.
     /// * [`StorageClientError::Transport`] if the storage transport fails or returns malformed
     ///   data.
@@ -130,6 +132,16 @@ pub trait SchedulerStorageClient: Send + Sync + Clone {
         max_items: usize,
         wait: Duration,
     ) -> Result<(SessionId, Vec<InboundEntry>), StorageClientError>;
+
+    async fn poll_inbound(
+        &self,
+        _session_id: SessionId,
+        _acked_seq: u64,
+        _max_ready: usize,
+        _wait: Duration,
+    ) -> Result<InboundBatch, StorageClientError> {
+        Err(StorageClientError::Unsupported)
+    }
 
     /// Reads the current state of a job.
     ///
