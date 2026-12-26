@@ -1,12 +1,12 @@
 //! Liveness actor — owns the periodic heartbeat to storage and the runtime's view of the current
 //! storage session id.
 //!
-//! The actor runs as a dedicated tokio task driven by [`tokio::select!`] over three sources:
+//! The actor runs as a dedicated tokio task driven by [`tokio::select!`] over two sources:
 //!
 //! 1. A [`tokio::time::interval`] driving periodic heartbeat ticks.
-//! 2. An [`mpsc`] command channel from the rest of the runtime.
-//! 3. A [`ShutdownHandle`] shared with the runtime.
+//! 2. An [`mpsc`] command channel from the rest of the runtime, which stops the actor when closed.
 
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use spider_core::session::SessionTracker;
@@ -103,31 +103,32 @@ struct LivenessActor<LivenessClientType: LivenessClient + Clone> {
 }
 
 impl<LivenessClientType: LivenessClient + Clone> LivenessActor<LivenessClientType> {
-    /// Drives the actor until cancellation or the command channel closes.
+    /// Drives the actor until a heartbeat fails fatally or the command channel closes.
     async fn run(mut self) {
         loop {
-            tokio::select! {
-                () = self.shutdown_handle.cancelled() => {
-                    tracing::info!("Cancellation token received. Liveness actor shutting down.");
-                    break;
-                },
+            let control_flow = tokio::select! {
                 cmd = self.cmd_receiver.recv() => if let Some(cmd) = cmd {
-                    self.on_command(&cmd).await;
+                    self.on_command(&cmd).await
                 } else {
                     tracing::info!("Command channel closed. Liveness actor shutting down.");
                     break;
                 },
                 _ = self.interval.tick() => self.send_heartbeat().await,
+            };
+            if control_flow.is_break() {
+                break;
             }
         }
     }
 
     /// Handles one command popped from the channel.
-    async fn on_command(&mut self, cmd: &LivenessCommand) {
+    ///
+    /// # Returns
+    ///
+    /// Whether the actor should continue or stop.
+    async fn on_command(&mut self, cmd: &LivenessCommand) -> ControlFlow<()> {
         match cmd {
-            LivenessCommand::Refresh => {
-                self.send_heartbeat().await;
-            }
+            LivenessCommand::Refresh => self.send_heartbeat().await,
         }
     }
 
@@ -137,7 +138,13 @@ impl<LivenessClientType: LivenessClient + Clone> LivenessActor<LivenessClientTyp
     /// Resetting the interval rate-limits refresh-triggered heartbeats: an off-schedule call
     /// (driven by [`LivenessCommand::Refresh`]) postpones the next scheduled tick, so the actor
     /// never sends two heartbeats closer together than `heartbeat_interval`.
-    async fn send_heartbeat(&mut self) {
+    ///
+    /// # Returns
+    ///
+    /// * [`ControlFlow::Break`] if the heartbeat failed fatally, in which case fatal shutdown is
+    ///   requested.
+    /// * [`ControlFlow::Continue`] otherwise.
+    async fn send_heartbeat(&mut self) -> ControlFlow<()> {
         match self.client.heartbeat(self.em_id).await {
             Ok(session_id) => {
                 let previous = self.session_tracker.current();
@@ -157,6 +164,7 @@ impl<LivenessClientType: LivenessClient + Clone> LivenessActor<LivenessClientTyp
                              the runtime."
                         );
                         self.shutdown_handle.shut_down_fatally();
+                        return ControlFlow::Break(());
                     }
                 }
             }
@@ -165,6 +173,7 @@ impl<LivenessClientType: LivenessClient + Clone> LivenessActor<LivenessClientTyp
                     "Liveness reports execution manager marked dead. Cancelling the runtime."
                 );
                 self.shutdown_handle.shut_down_fatally();
+                return ControlFlow::Break(());
             }
             Err(LivenessResponseError::ResourceGroupAuth) => {
                 tracing::error!(
@@ -172,6 +181,7 @@ impl<LivenessClientType: LivenessClient + Clone> LivenessActor<LivenessClientTyp
                      heartbeat. Cancelling the runtime."
                 );
                 self.shutdown_handle.shut_down_fatally();
+                return ControlFlow::Break(());
             }
             Err(LivenessResponseError::IllegalId(msg)) => {
                 tracing::error!(
@@ -179,12 +189,14 @@ impl<LivenessClientType: LivenessClient + Clone> LivenessActor<LivenessClientTyp
                     "Liveness rejected the execution manager ID. Cancelling the runtime."
                 );
                 self.shutdown_handle.shut_down_fatally();
+                return ControlFlow::Break(());
             }
             Err(LivenessResponseError::Transport(msg)) => {
                 tracing::warn!(err = %msg, "Heartbeat transport error; retrying next tick.");
             }
         }
         self.interval.reset();
+        ControlFlow::Continue(())
     }
 }
 
@@ -339,7 +351,7 @@ mod tests {
         let tracker = SessionTracker::new(5);
         let shutdown_handle = ShutdownHandle::new();
 
-        let (_handle, join) = spawn_actor(
+        let (handle, join) = spawn_actor(
             Arc::clone(&client),
             tracker.clone(),
             shutdown_handle.clone(),
@@ -349,7 +361,7 @@ mod tests {
         assert_eq!(tracker.current(), 7);
         assert!(!shutdown_handle.is_cancelled());
 
-        shutdown_handle.shut_down_gracefully();
+        drop(handle);
         join_actor(join).await;
     }
 
@@ -407,7 +419,7 @@ mod tests {
         client.wait_for_call().await;
         assert_eq!(tracker.current(), 6);
 
-        shutdown_handle.shut_down_gracefully();
+        drop(handle);
         join_actor(join).await;
     }
 
@@ -434,7 +446,7 @@ mod tests {
         assert_eq!(tracker.current(), 7);
         assert_eq!(client.call_count(), 2);
 
-        shutdown_handle.shut_down_gracefully();
+        drop(handle);
         join_actor(join).await;
     }
 }

@@ -200,6 +200,30 @@ impl RunningRuntime {
         );
     }
 
+    /// Asserts that the runtime still sends heartbeats to both the storage and the scheduler.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either of them doesn't receive several heartbeats within [`BOUNDED_WAIT`].
+    async fn assert_heartbeats_continue(&self) {
+        const NUM_HEARTBEATS: u64 = 3;
+
+        let liveness_target = self.liveness.heartbeat_count() + NUM_HEARTBEATS;
+        let scheduler_target = self.scheduler.heartbeat_count() + NUM_HEARTBEATS;
+        assert!(
+            wait_until(
+                || self.liveness.heartbeat_count() >= liveness_target
+                    && self.scheduler.heartbeat_count() >= scheduler_target,
+                BOUNDED_WAIT
+            )
+            .await,
+            "expected {liveness_target} storage and {scheduler_target} scheduler heartbeats; got \
+             {} and {}",
+            self.liveness.heartbeat_count(),
+            self.scheduler.heartbeat_count()
+        );
+    }
+
     /// Waits for [`Runtime::run`] to return, bounded by [`BOUNDED_WAIT`].
     ///
     /// # Returns
@@ -1059,7 +1083,7 @@ async fn drop_guard_cancels_token_when_run_future_dropped() -> anyhow::Result<()
     assert!(liveness.wait_for_heartbeats(2, BOUNDED_WAIT).await);
 
     // Dropping the `runtime.run()` future inside a short timeout drops the Runtime itself, which
-    // fires the `ShutdownGuard` and cancels the token the liveness actor watches.
+    // fires the `ShutdownGuard` and closes the liveness actor's command channel.
     let timeout_result = tokio::time::timeout(Duration::from_millis(150), runtime.run()).await;
     assert!(
         timeout_result.is_err(),
@@ -1069,7 +1093,7 @@ async fn drop_guard_cancels_token_when_run_future_dropped() -> anyhow::Result<()
     assert!(shutdown_handle.is_cancelled());
     assert!(!shutdown_handle.is_fatal());
 
-    // Give the actor a moment to observe cancellation and drain any in-flight heartbeat call.
+    // Give the actor a moment to observe the closed channel and drain any in-flight heartbeat call.
     tokio::time::sleep(2 * HEARTBEAT_INTERVAL).await;
     let snapshot = liveness.heartbeat_count();
 
@@ -1111,15 +1135,15 @@ async fn liveness_and_scheduler_heartbeats_advance_in_lockstep() -> anyhow::Resu
     scheduler.push(Ok(assignment_with_session(SESSION_ID)));
     storage.push_register_response(Err(StorageResponseError::CacheStale("skip".to_owned())));
 
-    // Dropping the `run` future fires the `ShutdownGuard`, which cancels the liveness actor and the
-    // scheduler heartbeat task at the same point.
+    // Dropping the `run` future stops the liveness actor and the scheduler heartbeat task at the
+    // same point.
     let timeout_result = tokio::time::timeout(RUN_WINDOW, runtime.run()).await;
     assert!(
         timeout_result.is_err(),
         "run unexpectedly returned within the window: {timeout_result:?}"
     );
 
-    // Let both tasks observe cancellation and stop before sampling their counters.
+    // Let both tasks stop before sampling their counters.
     tokio::time::sleep(2 * HEARTBEAT_INTERVAL).await;
 
     let liveness_beats = liveness.heartbeat_count();
@@ -1468,7 +1492,7 @@ async fn graceful_shutdown_finishes_and_reports_every_running_task() -> anyhow::
 
     runtime.shutdown_handle.shut_down_gracefully();
     runtime.push_task(SESSION_ID, 4, execution_context("always_fail", vec![]));
-    tokio::time::sleep(TIGHT_WAIT).await;
+    runtime.assert_heartbeats_continue().await;
     assert!(!runtime.join_handle.is_finished());
 
     signals.raise("release");
@@ -1478,6 +1502,31 @@ async fn graceful_shutdown_finishes_and_reports_every_running_task() -> anyhow::
     assert_eq!(runtime.storage.success_reports().len(), NAMES.len());
     assert!(runtime.storage.failure_reports().is_empty());
     runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn heartbeat_in_flight_at_shutdown_does_not_register_the_em_again() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+
+    let mut runtime = RunningRuntime::start(1, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    runtime
+        .scheduler
+        .set_heartbeat_delay(HEARTBEAT_INTERVAL / 2);
+    let num_heartbeats = runtime.scheduler.heartbeat_count();
+    assert!(
+        wait_until(
+            || runtime.scheduler.heartbeat_count() > num_heartbeats + 1,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert!(runtime.scheduler.is_em_registered());
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    assert!(!runtime.scheduler.is_em_registered());
     Ok(())
 }
 
@@ -1503,6 +1552,7 @@ async fn fatal_error_in_one_main_loop_stops_the_runtime_after_the_running_tasks(
     tokio::time::timeout(BOUNDED_WAIT, runtime.shutdown_handle.cancelled())
         .await
         .context("the fatal error did not cancel the runtime")?;
+    runtime.assert_heartbeats_continue().await;
     assert!(!runtime.join_handle.is_finished());
 
     signals.raise("release");
@@ -1544,6 +1594,7 @@ async fn panic_in_one_main_loop_stops_the_runtime_fatally() -> anyhow::Result<()
         .await
         .context("the panic did not cancel the runtime")?;
     assert!(runtime.shutdown_handle.is_fatal());
+    runtime.assert_heartbeats_continue().await;
     assert!(!runtime.join_handle.is_finished());
 
     signals.raise("release");

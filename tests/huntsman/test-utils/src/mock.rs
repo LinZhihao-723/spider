@@ -67,6 +67,8 @@ impl MockScheduler {
                 open_requests: AtomicUsize::new(0),
                 max_open_requests: AtomicUsize::new(0),
                 heartbeat_count: AtomicU64::new(0),
+                heartbeat_delay: Mutex::new(Duration::ZERO),
+                em_registered: AtomicBool::new(false),
             }),
         }
     }
@@ -75,6 +77,11 @@ impl MockScheduler {
     pub fn push(&self, response: Result<SchedulerResponse, SchedulerError>) {
         lock(&self.inner.responses).push_back(response);
         self.inner.notify.notify_waiters();
+    }
+
+    /// Makes every subsequent `heartbeat` call take `delay` to register the execution manager.
+    pub fn set_heartbeat_delay(&self, delay: Duration) {
+        *lock(&self.inner.heartbeat_delay) = delay;
     }
 
     /// # Returns
@@ -144,6 +151,15 @@ impl MockScheduler {
     pub fn heartbeat_count(&self) -> u64 {
         self.inner.heartbeat_count.load(Ordering::Relaxed)
     }
+
+    /// # Returns
+    ///
+    /// Whether the execution manager is registered: a heartbeat registers it, and a shutdown
+    /// removes it.
+    #[must_use]
+    pub fn is_em_registered(&self) -> bool {
+        self.inner.em_registered.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for MockScheduler {
@@ -189,6 +205,9 @@ impl SchedulerClient for MockScheduler {
     async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
         self.inner.em_ids.insert(em_id);
         self.inner.heartbeat_count.fetch_add(1, Ordering::Relaxed);
+        let delay = *lock(&self.inner.heartbeat_delay);
+        tokio::time::sleep(delay).await;
+        self.inner.em_registered.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -201,6 +220,7 @@ impl SchedulerClient for MockScheduler {
         for record in prev_assignments {
             self.inner.acknowledge(record);
         }
+        self.inner.em_registered.store(false, Ordering::SeqCst);
     }
 }
 
@@ -600,6 +620,8 @@ struct SchedulerInner {
     open_requests: AtomicUsize,
     max_open_requests: AtomicUsize,
     heartbeat_count: AtomicU64,
+    heartbeat_delay: Mutex<Duration>,
+    em_registered: AtomicBool,
 }
 
 impl SchedulerInner {
