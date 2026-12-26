@@ -291,7 +291,7 @@ General requests wait on the hint semaphore, pinned ones on their group's reserv
 - The heartbeat does not name the resource group. An EM counts as general until its first `NextTask`.
 - A crashed EM is counted until it is declared dead, 30 s by default. The queue is only deeper during that time.
 
-**Nothing sends `num_executors` on the prototype branch.** An execution manager that runs several executors is developed separately on branch [`em-process-pool`](https://github.com/LinZhihao-723/spider/tree/em-process-pool). Branch [`em-process-pool-adaptive`](https://github.com/LinZhihao-723/spider/tree/em-process-pool-adaptive) merges it with a slightly older state of this prototype (`1bfe850a`) and sends the field (`fb6237ea`). There are no benchmark results for that combination.
+**Nothing sends `num_executors` on the prototype branch.** An execution manager that runs several executors is developed separately on branch `em-process-pool`, which is not published yet. It was tested together with a slightly older state of this prototype (`1bfe850a`) and one more commit that sends the field: the scheduler counted the executors and sized the queue for them. There are no benchmark results for that combination.
 
 ### 5.6 Transport from storage
 
@@ -525,7 +525,7 @@ PRs 1 and 2 do not depend on any decision and can start now. The benchmark harne
 
 - 5a: `CoreSignal`, the executor count, and the dispatch queue with claims and hints, not yet used.
 - 5b: the core with levels, reserve, lane share, and promotion limits, as an opt-in policy.
-- 5c: the `num_executors` field, together with the EM change that sends it. Branch [`em-process-pool-adaptive`](https://github.com/LinZhihao-723/spider/tree/em-process-pool-adaptive) is a prototype.
+- 5c: the `num_executors` field, together with the EM change that sends it. A prototype exists (see [section 5.5](#55-counting-executors)).
 
 ### What to keep from the prototype
 
