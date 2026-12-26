@@ -781,22 +781,15 @@ impl Bench<'_> {
     }
 
     async fn burst(mut self, plan: BurstPlan) -> anyhow::Result<(Value, Trace)> {
-        let refill = if let Some(tasks_per_job) = plan.tasks_per_job {
-            let num_calls = plan.num_calls(plan.ems) + plan.num_calls(plan.pinned_ems);
-            let num_tasks = plan.depth + (num_calls * plan.rounds) as u64;
-            for _ in 0..num_tasks.div_ceil(tasks_per_job.get()) {
-                for rg in 1..=plan.groups {
-                    let job = self.storage.create_job(rg, None);
-                    self.storage.push_ready(&job, tasks_per_job.get());
-                }
-            }
-            None
-        } else {
-            let jobs = (1..=plan.groups)
-                .map(|rg| self.storage.create_job(rg, None))
-                .collect();
-            Some(self.keep_backlogs(jobs, plan.depth))
-        };
+        let refill = plan.tasks_per_job.map_or_else(
+            || {
+                let jobs = (1..=plan.groups)
+                    .map(|rg| self.storage.create_job(rg, None))
+                    .collect();
+                self.keep_backlogs(jobs, plan.depth)
+            },
+            |tasks_per_job| self.keep_small_jobs(plan.groups, plan.depth, tasks_per_job.get()),
+        );
         let general = self.fleet.enlist_manual(plan.ems, None);
         let pinned = self.fleet.enlist_manual(plan.pinned_ems, Some(1));
         let ems: Vec<_> = general.iter().chain(&pinned).cloned().collect();
@@ -1020,6 +1013,33 @@ impl Bench<'_> {
                         storage.push_ready(job, deficit);
                     }
                 }
+                sleep(REFILL_INTERVAL).await;
+            }
+        });
+        Refill { guard, handle }
+    }
+
+    fn keep_small_jobs(&self, num_groups: u64, depth: u64, tasks_per_job: u64) -> Refill {
+        let storage = self.storage.clone();
+        let mut jobs_by_group = vec![Vec::new(); usize::try_from(num_groups).expect("small value")];
+        let mut top_up = move || {
+            for (rg, jobs) in (1..).zip(&mut jobs_by_group) {
+                jobs.retain(|job: &Arc<Job>| job.num_outstanding() > 0);
+                let num_outstanding: u64 = jobs.iter().map(|job| job.num_outstanding()).sum();
+                let deficit = depth.saturating_sub(num_outstanding);
+                for _ in 0..deficit.div_ceil(tasks_per_job) {
+                    let job = storage.create_job(rg, None);
+                    storage.push_ready(&job, tasks_per_job);
+                    jobs.push(job);
+                }
+            }
+        };
+        top_up();
+        let token = CancellationToken::new();
+        let guard = token.clone().drop_guard();
+        let handle = tokio::spawn(async move {
+            while !token.is_cancelled() {
+                top_up();
                 sleep(REFILL_INTERVAL).await;
             }
         });
