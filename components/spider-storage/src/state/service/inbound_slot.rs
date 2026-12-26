@@ -28,15 +28,19 @@ impl InboundSlot {
 
     /// # Returns
     ///
-    /// The generation of the poll on success.
+    /// The begun poll on success.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
     /// * [`StorageServerError::SchedulerReplaced`] if the owner is newer than `scheduler_id`.
-    pub(super) fn begin_poll(&self, scheduler_id: SchedulerId) -> Result<u64, StorageServerError> {
+    pub(super) fn begin_poll(
+        &self,
+        scheduler_id: SchedulerId,
+    ) -> Result<InboundPoll, StorageServerError> {
         let mut state = self.lock();
+        let has_replaced_owner = state.owner.is_some_and(|owner| owner != scheduler_id);
         match state.owner {
             Some(owner) if scheduler_id.get() < owner.get() => {
                 return Err(StorageServerError::SchedulerReplaced {
@@ -49,7 +53,10 @@ impl InboundSlot {
         }
         state.generation += 1;
         state.has_consumer = true;
-        Ok(state.generation)
+        Ok(InboundPoll {
+            generation: state.generation,
+            has_replaced_owner,
+        })
     }
 
     /// # Returns
@@ -108,6 +115,14 @@ impl InboundSlot {
             .lock()
             .expect("the inbound slot's mutex should not be poisoned")
     }
+}
+
+pub(super) struct InboundPoll {
+    pub(super) generation: u64,
+
+    /// Whether the poll took the slot from an older scheduler, which may have received tasks that
+    /// the new owner does not know.
+    pub(super) has_replaced_owner: bool,
 }
 
 #[derive(Default)]

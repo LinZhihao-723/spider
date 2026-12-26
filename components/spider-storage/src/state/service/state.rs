@@ -51,6 +51,7 @@ use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
 use crate::state::StorageServerError;
 use crate::state::recovery::RecoveredJobTree;
+use crate::state::service::inbound_slot::InboundPoll;
 use crate::state::service::inbound_slot::InboundSlot;
 use crate::state::spawn_committer;
 use crate::state::tree_committer::spawn_recovered_committer;
@@ -845,6 +846,9 @@ impl<
 
     /// Polls all lanes of the inbound queue.
     ///
+    /// If this replaces an older scheduler, all ready tasks are re-enqueued as in
+    /// [`Self::register_scheduler`].
+    ///
     /// # Returns
     ///
     /// The next batch on success, or an empty one if:
@@ -869,8 +873,14 @@ impl<
     ) -> Result<Arc<InboundBatch>, StorageServerError> {
         let receiver = &self.inner.inbound_queue_receiver;
         let slot = &self.inner.inbound_slot;
-        let generation = slot.begin_poll(scheduler_id)?;
+        let InboundPoll {
+            generation,
+            has_replaced_owner,
+        } = slot.begin_poll(scheduler_id)?;
         receiver.arrival().notify_waiters();
+        if has_replaced_owner {
+            self.spawn_ready_task_resend();
+        }
         if session_id != self.inner.session_id {
             return Ok(Arc::default());
         }
@@ -987,22 +997,7 @@ impl<
         let has_consumer = self.inner.inbound_slot.register(scheduler_id);
         self.inner.inbound_queue_receiver.arrival().notify_waiters();
         if *has_previous_scheduler_connection || has_consumer {
-            tracing::info!(
-                "Previous scheduler connection has been invalidated. Resending all ready-tasks in \
-                 a background task."
-            );
-            let job_cache = self.inner.job_cache.clone();
-            let shutdown_handle = self.inner.shutdown_handle.clone();
-            tokio::spawn(async move {
-                if let Err(e) = job_cache.resend_ready_tasks().await {
-                    tracing::error!(
-                        error = % e,
-                        "Failed to resend ready-tasks after scheduler registration. Cancelling the \
-                         service."
-                    );
-                    shutdown_handle.shut_down_fatally();
-                }
-            });
+            self.spawn_ready_task_resend();
         }
         *has_previous_scheduler_connection = true;
         drop(has_previous_scheduler_connection);
@@ -1267,6 +1262,27 @@ impl<
             "Task instance failed for its rejected success report.",
         );
         Ok(state)
+    }
+
+    /// Re-enqueues all ready tasks in a background task, which shuts the service down fatally if it
+    /// fails.
+    fn spawn_ready_task_resend(&self) {
+        tracing::info!(
+            "Previous scheduler connection has been invalidated. Resending all ready-tasks in a \
+             background task."
+        );
+        let job_cache = self.inner.job_cache.clone();
+        let shutdown_handle = self.inner.shutdown_handle.clone();
+        tokio::spawn(async move {
+            if let Err(e) = job_cache.resend_ready_tasks().await {
+                tracing::error!(
+                    error = % e,
+                    "Failed to resend ready-tasks after a scheduler was replaced. Cancelling the \
+                     service."
+                );
+                shutdown_handle.shut_down_fatally();
+            }
+        });
     }
 
     /// # Returns

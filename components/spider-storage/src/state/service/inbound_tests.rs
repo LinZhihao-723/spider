@@ -386,6 +386,44 @@ async fn a_newer_scheduler_replaces_an_older_one() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_newer_scheduler_that_never_registered_here_receives_every_ready_task()
+-> anyhow::Result<()> {
+    const NUM_TASKS: usize = 100;
+
+    let newer_scheduler_id = SchedulerId::from(SCHEDULER_ID.get() + 1);
+    let (service, _sender) = create_service();
+    let job_id = service
+        .register_job(
+            RESOURCE_GROUP_ID,
+            compress_task_graph(&create_test_task_graph_with_independent_tasks(NUM_TASKS)),
+            compress_job_inputs(&create_test_task_graph_input_with_num_inputs(NUM_TASKS)),
+        )
+        .await?;
+    service.start_job(job_id).await?;
+    for scheduler_id in [SCHEDULER_ID, newer_scheduler_id] {
+        let batch = tokio::time::timeout(
+            TIMEOUT,
+            service.poll_inbound(scheduler_id, SESSION_ID, 0, NUM_TASKS, LONG_WAIT),
+        )
+        .await??;
+        assert_eq!(batch.seq, 1);
+        assert_eq!(task_indices(&batch), (0..NUM_TASKS).collect::<Vec<_>>());
+    }
+    // Neither the first scheduler nor a repeated poll makes the service send the tasks again.
+    let batch = service
+        .poll_inbound(
+            newer_scheduler_id,
+            SESSION_ID,
+            1,
+            NUM_TASKS,
+            Duration::from_millis(50),
+        )
+        .await?;
+    assert_eq!(*batch, InboundBatch::default());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_registration_during_a_parked_poll_hands_every_ready_task_to_the_new_scheduler()
 -> anyhow::Result<()> {
     const NUM_TASKS: usize = 100;
