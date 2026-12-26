@@ -46,7 +46,8 @@ pub struct AdaptiveRoundRobinConfig {
     /// are raised to 1.0.
     pub dispatch_queue_floor_factor: f64,
 
-    /// The number of jobs per resource group that take turns.
+    /// The number of jobs per resource group that take turns. More do if these have too few tasks
+    /// to fill the dispatch queue.
     pub active_job_list_capacity: NonZeroUsize,
 
     /// The number of regular tasks the scheduler buffers before it stops requesting more.

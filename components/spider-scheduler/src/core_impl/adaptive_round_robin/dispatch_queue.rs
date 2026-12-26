@@ -91,7 +91,10 @@ impl GroupQueue {
     }
 
     pub(super) fn set_lanes(&self, lanes: Vec<Arc<JobLane>>) {
-        *self.lanes.write().unwrap_or_else(PoisonError::into_inner) = lanes;
+        let mut guard = self.lanes.write().unwrap_or_else(PoisonError::into_inner);
+        let replaced = std::mem::replace(&mut *guard, lanes);
+        drop(guard);
+        drop(replaced);
     }
 }
 
@@ -196,6 +199,17 @@ impl DispatchQueue {
         num_taken
     }
 
+    /// Turns the claims reserved in the group into shared ones until at most `max_reserved` are left.
+    pub(super) fn share_reserved_above(&self, group: &GroupQueue, max_reserved: usize) {
+        let num_excess = group
+            .reserved
+            .available_permits()
+            .saturating_sub(max_reserved);
+        if num_excess > 0 {
+            self.add_shared(group, group.reserved.forget_permits(num_excess));
+        }
+    }
+
     /// Issues hints until there is at least one per shared claim.
     pub(super) fn cover_shared_with_hints(&self) {
         // The claims must be sampled before the hints: a hint spent in between is then replaced.
@@ -290,6 +304,9 @@ impl DispatchQueue {
                 self.inner.after_shared_take();
             } else {
                 let deadline = deadline?;
+                let mut unclaimed = UnclaimedGuard {
+                    signal: Some(&self.inner.signal),
+                };
                 let _guard = WaitGuard::new(&group.num_pinned_waiting);
                 self.inner.signal.raise_if_work();
                 tokio::time::timeout_at(deadline, group.reserved.acquire())
@@ -297,6 +314,7 @@ impl DispatchQueue {
                     .ok()?
                     .ok()?
                     .forget();
+                unclaimed.signal = None;
             }
 
             fence(Ordering::SeqCst);
@@ -478,6 +496,20 @@ impl<'counter> WaitGuard<'counter> {
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
         self.num_waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wakes the core if a pinned request ends without a claim, since a claim that it was already
+/// assigned returns to the reserve, where no general request finds it.
+struct UnclaimedGuard<'signal> {
+    signal: Option<&'signal CoreSignal>,
+}
+
+impl Drop for UnclaimedGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(signal) = self.signal {
+            signal.raise_if_work();
+        }
     }
 }
 

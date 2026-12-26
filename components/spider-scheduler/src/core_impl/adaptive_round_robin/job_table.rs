@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use slotmap::SlotMap;
 use slotmap::new_key_type;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
@@ -88,6 +89,10 @@ pub(super) struct Group {
     pub(super) pending: VecDeque<JobKey>,
     pub(super) num_buffered: usize,
     pub(super) is_listed: bool,
+
+    /// Whether the last refill filled the reserved part.
+    pub(super) is_floor_expected: bool,
+
     pub(super) lane_share: usize,
     pub(super) wanted_reserved: usize,
     pub(super) next_job: usize,
@@ -104,10 +109,28 @@ impl Group {
             pending: VecDeque::new(),
             num_buffered: 0,
             is_listed: false,
+            is_floor_expected: false,
             lane_share: 0,
             wanted_reserved: 0,
             next_job: 0,
         }
+    }
+
+    /// Makes the next pending job active, and removes the jobs before it, which were closed while
+    /// they were pending.
+    ///
+    /// # Returns
+    ///
+    /// The job made active, or `None` if no job with buffered tasks is pending.
+    pub(super) fn promote_next(&mut self, jobs: &mut SlotMap<JobKey, Job>) -> Option<JobKey> {
+        while let Some(key) = self.pending.pop_front() {
+            if jobs[key].num_buffered() > 0 {
+                self.active.push(key);
+                return Some(key);
+            }
+            jobs.remove(key);
+        }
+        None
     }
 
     /// # Returns

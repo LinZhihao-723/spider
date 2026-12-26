@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -13,6 +14,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Waker;
 use std::time::Duration;
 
 use rand::Rng;
@@ -644,6 +647,161 @@ async fn whole_fleet_is_served_at_once_from_the_queue() {
         }
         assert_eq!(core.num_reserved_in(rg_id), level(NUM_PINNED).floor);
     }
+}
+
+#[tokio::test]
+async fn small_job_is_not_held_for_busy_pinned_executors() {
+    const NUM_GENERAL: usize = 64;
+    const NUM_PINNED: usize = 64;
+    const NUM_TASKS: usize = 10;
+    let updates = [
+        (ready(RG_A, JOB_A, 0..NUM_TASKS), NUM_TASKS),
+        (finalizing(vec![make_entry(RG_A, JOB_A, TaskId::Commit)]), 1),
+    ];
+    for (update, num_entries) in updates {
+        let mut core = ManualCore::with_fleet(NUM_GENERAL, &[(RG_A, NUM_PINNED)]);
+        core.apply(ready(RG_B, JOB_B, 0..100_000));
+        core.apply(update);
+        let mut num_dispatched = 0;
+        for _ in 0..NUM_GENERAL {
+            let assignment = core.poll(None).await.expect("the queue should be filled");
+            num_dispatched += usize::from(assignment.job_id == JOB_A);
+        }
+        assert_eq!(num_dispatched, num_entries);
+    }
+}
+
+#[tokio::test]
+async fn whole_fleet_is_served_at_once_from_small_jobs() {
+    const NUM_EXECUTORS: usize = 1024;
+    const NUM_TASKS: usize = 40_000;
+    for num_groups in [1, 3] {
+        for num_tasks_per_job in [1, 2, 4, 8] {
+            let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[(RG_A, NUM_EXECUTORS)]);
+            let num_jobs = u64::try_from(NUM_TASKS / num_tasks_per_job).expect("small value");
+            core.apply(ready_jobs((0..num_jobs).map(|job_id| {
+                (
+                    ResourceGroupId::from(job_id % num_groups),
+                    JobId::from(job_id),
+                    0..num_tasks_per_job,
+                )
+            })));
+            for _ in 0..3 {
+                assert!(level(NUM_EXECUTORS).target <= core.queue.num_shared());
+                assert_eq!(core.num_reserved_in(RG_A), level(NUM_EXECUTORS).target);
+                for _ in 0..NUM_EXECUTORS {
+                    assert!(core.poll(None).await.is_some());
+                    assert!(core.poll(Some(RG_A)).await.is_some());
+                }
+                core.run_pass();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bursts_against_small_jobs_find_a_running_core_ready() -> anyhow::Result<()> {
+    const NUM_EXECUTORS: usize = 1024;
+    let core = ManualCore::with_fleet(NUM_EXECUTORS, &[]).start();
+    core.send(ready_jobs(
+        (0..40_000).map(|job_id| (RG_A, JobId::from(job_id), 0..1)),
+    ))
+    .await;
+    for _ in 0..12 {
+        wait_until(|| level(NUM_EXECUTORS).trigger <= core.queue.num_shared()).await?;
+        let requests: Vec<_> = (0..level(NUM_EXECUTORS).floor)
+            .map(|_| {
+                let queue = core.queue.clone();
+                tokio::spawn(async move { poll(&queue, None).await })
+            })
+            .collect();
+        for request in requests {
+            assert!(request.await?.is_some());
+        }
+    }
+    core.stop().await
+}
+
+#[tokio::test]
+async fn small_jobs_do_not_grow_a_full_queue() {
+    const NUM_EXECUTORS: usize = 64;
+    const NUM_JOBS: u64 = 10_000;
+    let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[]);
+    core.apply(ready_jobs(
+        (0..NUM_JOBS).map(|job_id| (RG_A, JobId::from(job_id), 0..1)),
+    ));
+    for _ in 0..3 {
+        core.run_pass();
+    }
+    let depth = core.queue.num_shared();
+    for _ in 0..20 {
+        core.run_pass();
+    }
+    assert_eq!(core.queue.num_shared(), depth);
+    assert!(
+        depth
+            <= 2 * AdaptiveRoundRobinConfig::default()
+                .active_job_list_capacity
+                .get()
+    );
+}
+
+#[tokio::test]
+async fn margin_shows_every_floor_that_is_broken() {
+    const NUM_GENERAL: usize = 960;
+    const NUM_PINNED: usize = 64;
+    let to_margin = |value: usize| -> i64 { i64::try_from(value).expect("small value") };
+    let create_core = || -> ManualCore {
+        let mut core = ManualCore::with_fleet(NUM_GENERAL, &[(RG_A, NUM_PINNED)]);
+        core.apply(ready(RG_A, JOB_A, 0..500_000));
+        core
+    };
+
+    let mut core = create_core();
+    core.run_pass();
+    let margin = &core.core.stats.margin;
+    assert_eq!(
+        margin.min_margin,
+        Some(to_margin(
+            level(NUM_PINNED).target - level(NUM_PINNED).floor
+        ))
+    );
+    assert_eq!((margin.num_samples, margin.num_skipped), (1, 1));
+
+    while core.num_reserved_in(RG_A) > 0 {
+        assert!(core.poll(Some(RG_A)).await.is_some());
+    }
+    core.run_pass();
+    assert_eq!(
+        core.core.stats.margin.min_margin,
+        Some(-to_margin(level(NUM_PINNED).floor))
+    );
+
+    let mut core = create_core();
+    while core.poll(None).await.is_some() {}
+    core.run_pass();
+    assert_eq!(
+        core.core.stats.margin.min_margin,
+        Some(-to_margin(level(NUM_GENERAL).floor))
+    );
+}
+
+#[tokio::test]
+async fn cancelled_pinned_request_leaves_its_task_to_a_general_one() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(8, &[(RG_A, 1)]).start();
+    let mut pinned_request = Box::pin(dequeue(&core.queue, Some(RG_A), SERVED_WAIT));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(pinned_request.as_mut().poll(&mut context).is_pending());
+    let queue = core.queue.clone();
+    let general_request = tokio::spawn(async move { dequeue(&queue, None, SERVED_WAIT).await });
+    wait_until(|| core.queue.num_general_waiting() == 1).await?;
+    core.send(ready(RG_A, JOB_A, 0..1)).await;
+    settle().await;
+    assert!(!general_request.is_finished());
+
+    drop(pinned_request);
+    assert!(general_request.await?.is_some());
+    core.stop().await
 }
 
 #[tokio::test]

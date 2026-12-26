@@ -6,26 +6,20 @@ use std::time::Instant;
 /// Tracks how far the queue depth stays above the floor.
 #[derive(Debug, Default)]
 pub(super) struct MarginTracker {
-    has_reached_floor: bool,
-    min_margin: Option<i64>,
+    pub(super) min_margin: Option<i64>,
+    pub(super) num_samples: u64,
+    pub(super) num_skipped: u64,
 }
 
 impl MarginTracker {
-    /// Records one sample, which only counts once the depth has reached the floor since the last
-    /// call to [`Self::restart`].
-    pub(super) fn sample(&mut self, depth: usize, floor: usize) {
-        self.has_reached_floor |= floor <= depth;
-        if self.has_reached_floor {
-            let margin = to_i64(depth) - to_i64(floor);
-            self.min_margin = Some(
-                self.min_margin
-                    .map_or(margin, |min_margin| min_margin.min(margin)),
-            );
+    /// Records one sample, which is skipped if there was no floor to keep.
+    pub(super) fn sample(&mut self, margin: Option<i64>) {
+        if margin.is_some() {
+            self.num_samples += 1;
+        } else {
+            self.num_skipped += 1;
         }
-    }
-
-    pub(super) const fn restart(&mut self) {
-        self.has_reached_floor = false;
+        self.min_margin = self.min_margin.into_iter().chain(margin).min();
     }
 }
 
@@ -76,11 +70,13 @@ impl Stats {
             floor = gauges.floor,
             depth = gauges.depth,
             min_margin = self.margin.min_margin,
+            margin_samples = self.margin.num_samples,
+            margin_skipped = self.margin.num_skipped,
             "Scheduler statistics."
         );
         self.num_passes = 0;
         self.num_published = 0;
-        self.margin.min_margin = None;
+        self.margin = MarginTracker::default();
         self.reported_at = Instant::now();
         self.reported_totals = totals;
     }
@@ -106,25 +102,19 @@ pub(super) struct Gauges {
 
 const STATS_TARGET: &str = "spider_scheduler::stats";
 
-fn to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn margin_counts_only_after_the_floor_was_reached() {
+    fn margin_reports_the_lowest_sample_and_counts_the_skipped_ones() {
         let mut margin = MarginTracker::default();
-        margin.sample(3, 10);
+        margin.sample(None);
         assert_eq!(margin.min_margin, None);
-        margin.sample(12, 10);
-        assert_eq!(margin.min_margin, Some(2));
-        margin.sample(9, 10);
+        for sample in [Some(2), Some(-1), None, Some(3)] {
+            margin.sample(sample);
+        }
         assert_eq!(margin.min_margin, Some(-1));
-        margin.restart();
-        margin.sample(0, 10);
-        assert_eq!(margin.min_margin, Some(-1));
+        assert_eq!((margin.num_samples, margin.num_skipped), (3, 2));
     }
 }
