@@ -10,6 +10,7 @@ use crate::core::SchedulerCore;
 use crate::core_impl::AdaptiveRoundRobinConfig;
 use crate::core_impl::ResourceGroupRoundRobinConfig;
 use crate::core_impl::RoundRobinConfig;
+use crate::core_impl::SingleLockRoundRobinConfig;
 use crate::runtime::RuntimeConfig;
 use crate::storage_client::SchedulerStorageClient;
 
@@ -51,6 +52,9 @@ pub enum SchedulerConfig {
 
     /// The adaptive round-robin scheduling algorithm.
     AdaptiveRoundRobin(AdaptiveRoundRobinConfig),
+
+    /// The single-lock round-robin scheduling algorithm.
+    SingleLockRoundRobin(SingleLockRoundRobinConfig),
 }
 
 impl SchedulerConfig {
@@ -73,6 +77,9 @@ impl SchedulerConfig {
                 Box::new(config.make_core::<SchedulerStorageClientType>())
             }
             Self::AdaptiveRoundRobin(config) => {
+                Box::new(config.make_core::<SchedulerStorageClientType>())
+            }
+            Self::SingleLockRoundRobin(config) => {
                 Box::new(config.make_core::<SchedulerStorageClientType>())
             }
         }

@@ -185,7 +185,7 @@ impl<ValueType> Default for JobMap<ValueType> {
 
 /// How far a job has gone past its regular tasks. Later phases compare greater.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Phase {
+pub(in crate::core_impl) enum Phase {
     CommitReady,
     CleanupReady,
     Terminated,
@@ -195,7 +195,7 @@ impl Phase {
     /// # Returns
     ///
     /// The phase a job is in once `task_id` is ready, or `None` for a regular task.
-    pub(super) const fn of_task(task_id: TaskId) -> Option<Self> {
+    pub(in crate::core_impl) const fn of_task(task_id: TaskId) -> Option<Self> {
         match task_id {
             TaskId::Index(_) => None,
             TaskId::Commit => Some(Self::CommitReady),
@@ -206,14 +206,14 @@ impl Phase {
 
 /// The phases of the jobs whose regular tasks must no longer be dispatched.
 #[derive(Debug, Default)]
-pub(super) struct Tombstones {
+pub(in crate::core_impl) struct Tombstones {
     phases: JobMap<(Phase, Instant)>,
     expiry_queue: VecDeque<(JobId, Instant)>,
 }
 
 impl Tombstones {
     /// Raises the phase of a job to at least `phase`.
-    pub(super) fn raise(&mut self, job_id: JobId, phase: Phase) {
+    pub(in crate::core_impl) fn raise(&mut self, job_id: JobId, phase: Phase) {
         let now = Instant::now();
         self.phases
             .shard_mut(job_id)
@@ -229,7 +229,7 @@ impl Tombstones {
     }
 
     /// Looks up the phase of a job, which postpones the expiry of its tombstone.
-    pub(super) fn hit(&mut self, job_id: JobId) -> Option<Phase> {
+    pub(in crate::core_impl) fn hit(&mut self, job_id: JobId) -> Option<Phase> {
         self.phases
             .shard_mut(job_id)
             .get_mut(&job_id)
@@ -239,7 +239,7 @@ impl Tombstones {
             })
     }
 
-    pub(super) fn expire(&mut self, timeout: Duration) {
+    pub(in crate::core_impl) fn expire(&mut self, timeout: Duration) {
         while let Some((job_id, checked_at)) = self.expiry_queue.front().copied()
             && timeout <= checked_at.elapsed()
         {
@@ -255,18 +255,16 @@ impl Tombstones {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(in crate::core_impl) fn clear(&mut self) {
         self.phases.clear();
         self.expiry_queue.clear();
     }
 }
 
-const NUM_JOB_MAP_SHARDS: usize = 64;
-
 /// A set of task indices stored as bitmap words, so that growing it moves few entries even if it
 /// holds a very large job.
 #[derive(Debug, Default)]
-struct TaskIndexSet {
+pub(in crate::core_impl) struct TaskIndexSet {
     words: HashMap<usize, u64>,
 }
 
@@ -276,7 +274,7 @@ impl TaskIndexSet {
     /// # Returns
     ///
     /// Whether the index was added, which is not the case if the set already contains it.
-    fn insert(&mut self, task_index: TaskIndex) -> bool {
+    pub(in crate::core_impl) fn insert(&mut self, task_index: TaskIndex) -> bool {
         let word = self
             .words
             .entry(task_index / Self::NUM_BITS_PER_WORD)
@@ -287,7 +285,7 @@ impl TaskIndexSet {
         is_new
     }
 
-    fn remove(&mut self, task_index: TaskIndex) {
+    pub(in crate::core_impl) fn remove(&mut self, task_index: TaskIndex) {
         if let Entry::Occupied(mut word) = self.words.entry(task_index / Self::NUM_BITS_PER_WORD) {
             *word.get_mut() &= !(1 << (task_index % Self::NUM_BITS_PER_WORD));
             if *word.get() == 0 {
@@ -296,6 +294,8 @@ impl TaskIndexSet {
         }
     }
 }
+
+const NUM_JOB_MAP_SHARDS: usize = 64;
 
 #[cfg(test)]
 mod tests {

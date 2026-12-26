@@ -105,6 +105,7 @@ VARIANTS = {
     "adaptive-no-headroom": adaptive({"adaptive_headroom": "false"}),
     "adaptive-legacy": adaptive(inbound_transport="legacy"),
     "adaptive-stream": adaptive(inbound_transport="stream"),
+    "single-lock": {"config": "single_lock.yaml"},
 }
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"

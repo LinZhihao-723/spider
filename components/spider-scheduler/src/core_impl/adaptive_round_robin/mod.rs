@@ -6,7 +6,7 @@
 
 mod core;
 mod dispatch_queue;
-mod job_table;
+pub(super) mod job_table;
 mod levels;
 mod stats;
 
