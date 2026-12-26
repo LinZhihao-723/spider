@@ -206,13 +206,14 @@ impl<
 
     /// Applies `transition`, which the round has written to the database, to its job's control
     /// block and to the structure. A job that `transition` makes terminal leaves the committer and
-    /// is enqueued for cache GC.
+    /// is enqueued for cache GC, and, unless it succeeded, is announced to the inbound queue.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`SharedJobControlBlock::apply_tree_state`]'s errors.
+    /// * [`InboundQueueSender::send_job_terminated`]'s errors.
     ///
     /// # Panics
     ///
@@ -224,6 +225,12 @@ impl<
         if to.is_terminal() {
             self.jcbs.remove(&job_id);
             self.env.job_cache_gc_handle.enqueue_terminated_job(job_id);
+            if to != JobState::Succeeded {
+                self.env
+                    .inbound_queue_sender
+                    .send_job_terminated(job_id)
+                    .await?;
+            }
         }
         Ok(())
     }
