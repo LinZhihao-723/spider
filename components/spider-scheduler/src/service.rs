@@ -93,6 +93,11 @@ impl SchedulerServiceState {
                 prev,
             ));
         }
+        let registry = &self.inner.registry;
+        if !registry.fleet_tracker().touch(em_id, rg_id) {
+            registry.update_heartbeat(em_id).await;
+            registry.fleet_tracker().track(em_id, rg_id);
+        }
         match self
             .inner
             .dispatch_queue_handle
@@ -116,13 +121,13 @@ impl SchedulerServiceState {
                     assignment_task_id = % assignment.task_id,
                     "Task dispatched to execution manager."
                 );
-                self.inner.registry.assign(em_id, assignment).await;
+                registry.assign(em_id, assignment).await;
                 Ok(Some(assignment))
             }
         }
     }
 
-    /// Refreshes the liveness of an execution manager.
+    /// Refreshes the liveness of an execution manager that runs `num_executors` executors.
     ///
     /// Registers the execution manager if this is its first heartbeat.
     ///
@@ -130,13 +135,21 @@ impl SchedulerServiceState {
     ///
     /// This method does not currently return an error. The [`Result`] return type is retained for a
     /// uniform service surface alongside [`Self::next_task`] and [`Self::shutdown`].
-    pub async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerServiceError> {
+    pub async fn heartbeat(
+        &self,
+        em_id: ExecutionManagerId,
+        num_executors: usize,
+    ) -> Result<(), SchedulerServiceError> {
         tracing::debug!(
             scheduler_id = % self.scheduler_id(),
             em_id = % em_id,
             "Execution manager heartbeat received."
         );
         self.inner.registry.update_heartbeat(em_id).await;
+        self.inner
+            .registry
+            .fleet_tracker()
+            .heartbeat(em_id, num_executors);
         Ok(())
     }
 
@@ -215,6 +228,7 @@ struct SchedulerServiceStateInner {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -242,6 +256,8 @@ mod tests {
     use crate::error::SchedulerServiceError;
     use crate::execution_manager_registry::ExecutionManagerRegistry;
     use crate::execution_manager_registry::ExecutionManagerRegistryConfig;
+    use crate::fleet::FleetSnapshot;
+    use crate::fleet::FleetTracker;
     use crate::types::TaskAssignment;
 
     /// The storage session the mock dispatch queue handle pairs with every assignment it returns.
@@ -356,6 +372,7 @@ mod tests {
             &config,
             cancellation_token.clone(),
             reschedule_queue_sender,
+            FleetTracker::default(),
         );
         (registry, reschedule_queue_receiver, cancellation_token)
     }
@@ -461,12 +478,45 @@ mod tests {
         let (service, mut reschedule_queue_receiver, _cancellation_token) = build_service(0);
         let em_id = ExecutionManagerId::from(EM_ID);
 
-        service.heartbeat(em_id).await?;
+        service.heartbeat(em_id, 1).await?;
 
         // `mark_as_dead` only succeeds for a registered execution manager, so a clean shutdown
         // confirms the heartbeat registered it.
         service.shutdown(em_id, Vec::new()).await?;
         assert!(reschedule_queue_receiver.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn executors_are_counted_until_their_manager_shuts_down() -> anyhow::Result<()> {
+        const RG_ID: ResourceGroupId = ResourceGroupId::from(3);
+        let (service, _reschedule_queue_receiver, _cancellation_token) = build_service(0);
+        let fleet_tracker = service.inner.registry.fleet_tracker().clone();
+        let pinned_em_id = ExecutionManagerId::from(EM_ID);
+        let general_em_id = ExecutionManagerId::from(EM_ID + 1);
+
+        service.heartbeat(general_em_id, 4).await?;
+        service
+            .next_task(pinned_em_id, Some(RG_ID), Duration::ZERO, None)
+            .await?;
+        assert_eq!(
+            fleet_tracker.snapshot(),
+            FleetSnapshot {
+                num_general: 4,
+                num_pinned: HashMap::from([(RG_ID, 1)]),
+            }
+        );
+
+        // Only a request registered the pinned execution manager, which must be enough for its
+        // removal.
+        service.shutdown(pinned_em_id, Vec::new()).await?;
+        service.shutdown(general_em_id, Vec::new()).await?;
+        timeout(RESCHEDULE_TIMEOUT, async {
+            while fleet_tracker.snapshot() != FleetSnapshot::default() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
         Ok(())
     }
 

@@ -17,6 +17,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::TaskAssignment;
+use crate::fleet::FleetTracker;
 
 #[derive(thiserror::Error, Debug)]
 pub enum ExecutionManagerRegistryError {
@@ -63,6 +64,7 @@ impl ExecutionManagerRegistry {
         config: &ExecutionManagerRegistryConfig,
         cancellation_token: CancellationToken,
         reschedule_queue_sender: UnboundedSender<TaskAssignment>,
+        fleet_tracker: FleetTracker,
     ) -> Self {
         let dead_em_cutoff = Duration::from_secs(config.dead_em_cutoff_sec.get());
         let liveness_tracking_interval =
@@ -74,8 +76,18 @@ impl ExecutionManagerRegistry {
                 dead_em_cutoff,
                 liveness_tracking_interval,
                 reschedule_queue_sender,
+                fleet_tracker,
             }),
         }
+    }
+
+    /// # Returns
+    ///
+    /// The tracker of the connected executors, from which the registry removes the execution
+    /// managers it finds dead.
+    #[must_use]
+    pub fn fleet_tracker(&self) -> &FleetTracker {
+        &self.inner.fleet_tracker
     }
 
     /// Assigns a task to an execution manager.
@@ -264,6 +276,7 @@ impl ExecutionManagerRegistry {
             self.inner.cancellation_token.cancel();
             return;
         };
+        self.inner.fleet_tracker.remove(em_id);
         tracing::info!(em_id = % em_id, "Execution manager removed from the registry.");
         for task_assignment in state.inner.lock().await.task_assignments.values() {
             if self
@@ -291,6 +304,7 @@ struct ExecutionManagerRegistryInner {
     dead_em_cutoff: Duration,
     liveness_tracking_interval: Duration,
     reschedule_queue_sender: UnboundedSender<TaskAssignment>,
+    fleet_tracker: FleetTracker,
 }
 
 /// The state of an execution manager tracked by the registry.
@@ -409,6 +423,7 @@ mod tests {
             &config,
             cancellation_token.clone(),
             reschedule_queue_sender,
+            FleetTracker::default(),
         );
         (registry, reschedule_queue_receiver, cancellation_token)
     }

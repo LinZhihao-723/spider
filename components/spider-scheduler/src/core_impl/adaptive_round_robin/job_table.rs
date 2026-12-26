@@ -1,0 +1,229 @@
+//! The jobs and resource groups buffered by the adaptive round-robin scheduler core.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+use slotmap::new_key_type;
+use spider_core::task::TaskIndex;
+use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::TaskId;
+
+use super::dispatch_queue::GroupQueue;
+use super::dispatch_queue::JobLane;
+use super::levels::Level;
+
+new_key_type! {
+    /// The key of a job in the job table.
+    pub(super) struct JobKey;
+}
+
+/// A job with buffered or queued tasks.
+#[derive(Debug)]
+pub(super) struct Job {
+    pub(super) id: JobId,
+    pub(super) group_index: usize,
+    pub(super) lane: Arc<JobLane>,
+    tasks: VecDeque<TaskIndex>,
+    buffered: HashSet<TaskIndex>,
+}
+
+impl Job {
+    pub(super) fn new(id: JobId, group_index: usize, lane: Arc<JobLane>) -> Self {
+        Self {
+            id,
+            group_index,
+            lane,
+            tasks: VecDeque::new(),
+            buffered: HashSet::new(),
+        }
+    }
+
+    pub(super) const fn num_buffered(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// # Returns
+    ///
+    /// The number of tasks added, which excludes those already buffered.
+    pub(super) fn buffer(&mut self, task_indices: &[TaskIndex]) -> usize {
+        let num_buffered = self.tasks.len();
+        self.buffered.reserve(task_indices.len());
+        for task_index in task_indices {
+            if self.buffered.insert(*task_index) {
+                self.tasks.push_back(*task_index);
+            }
+        }
+        self.tasks.len() - num_buffered
+    }
+
+    pub(super) fn pop_buffered(&mut self) -> Option<TaskIndex> {
+        let task_index = self.tasks.pop_front()?;
+        self.buffered.remove(&task_index);
+        Some(task_index)
+    }
+
+    /// # Returns
+    ///
+    /// The number of buffered tasks dropped.
+    pub(super) fn drop_buffered(&mut self) -> usize {
+        self.buffered = HashSet::new();
+        std::mem::take(&mut self.tasks).len()
+    }
+}
+
+/// A resource group and its jobs.
+#[derive(Debug)]
+pub(super) struct Group {
+    pub(super) rg_id: ResourceGroupId,
+    pub(super) queue: Arc<GroupQueue>,
+    pub(super) level: Level,
+    pub(super) active: Vec<JobKey>,
+    pub(super) pending: VecDeque<JobKey>,
+    pub(super) num_buffered: usize,
+    pub(super) is_listed: bool,
+    pub(super) lane_share: usize,
+    pub(super) wanted_reserved: usize,
+    pub(super) next_job: usize,
+}
+
+impl Group {
+    pub(super) const fn new(rg_id: ResourceGroupId, queue: Arc<GroupQueue>, level: Level) -> Self {
+        Self {
+            rg_id,
+            queue,
+            level,
+            active: Vec::new(),
+            pending: VecDeque::new(),
+            num_buffered: 0,
+            is_listed: false,
+            lane_share: 0,
+            wanted_reserved: 0,
+            next_job: 0,
+        }
+    }
+
+    pub(super) fn num_reserved(&self) -> usize {
+        self.queue.reserved.available_permits()
+    }
+
+    pub(super) fn num_shared(&self) -> usize {
+        self.queue.num_shared.load(Ordering::SeqCst)
+    }
+}
+
+/// How far a job has gone past its regular tasks. Later phases compare greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Phase {
+    CommitReady,
+    CleanupReady,
+    Terminated,
+}
+
+impl Phase {
+    /// # Returns
+    ///
+    /// The phase a job is in once `task_id` is ready, or `None` for a regular task.
+    pub(super) const fn of_task(task_id: TaskId) -> Option<Self> {
+        match task_id {
+            TaskId::Index(_) => None,
+            TaskId::Commit => Some(Self::CommitReady),
+            TaskId::Cleanup => Some(Self::CleanupReady),
+        }
+    }
+}
+
+/// The phases of the jobs whose regular tasks must no longer be dispatched.
+#[derive(Debug, Default)]
+pub(super) struct Tombstones {
+    phases: HashMap<JobId, (Phase, Instant)>,
+    expiry_queue: VecDeque<(JobId, Instant)>,
+}
+
+impl Tombstones {
+    /// Raises the phase of a job to at least `phase`.
+    pub(super) fn raise(&mut self, job_id: JobId, phase: Phase) {
+        let now = Instant::now();
+        self.phases
+            .entry(job_id)
+            .and_modify(|(current, last_hit)| {
+                *current = phase.max(*current);
+                *last_hit = now;
+            })
+            .or_insert_with(|| {
+                self.expiry_queue.push_back((job_id, now));
+                (phase, now)
+            });
+    }
+
+    /// Looks up the phase of a job, which postpones the expiry of its tombstone.
+    pub(super) fn hit(&mut self, job_id: JobId) -> Option<Phase> {
+        self.phases.get_mut(&job_id).map(|(phase, last_hit)| {
+            *last_hit = Instant::now();
+            *phase
+        })
+    }
+
+    pub(super) fn expire(&mut self, timeout: Duration) {
+        while let Some((job_id, checked_at)) = self.expiry_queue.front().copied()
+            && timeout <= checked_at.elapsed()
+        {
+            self.expiry_queue.pop_front();
+            let Some((_, last_hit)) = self.phases.get(&job_id).copied() else {
+                continue;
+            };
+            if timeout <= last_hit.elapsed() {
+                self.phases.remove(&job_id);
+            } else {
+                self.expiry_queue.push_back((job_id, last_hit));
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.phases.clear();
+        self.expiry_queue.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JOB_A: JobId = JobId::from(1);
+    const JOB_B: JobId = JobId::from(2);
+
+    #[test]
+    fn phase_only_rises() {
+        let mut tombstones = Tombstones::default();
+        assert_eq!(tombstones.hit(JOB_A), None);
+        tombstones.raise(JOB_A, Phase::CleanupReady);
+        tombstones.raise(JOB_A, Phase::CommitReady);
+        assert_eq!(tombstones.hit(JOB_A), Some(Phase::CleanupReady));
+        tombstones.raise(JOB_A, Phase::Terminated);
+        assert_eq!(tombstones.hit(JOB_A), Some(Phase::Terminated));
+    }
+
+    #[test]
+    fn hit_postpones_the_expiry() {
+        const TIMEOUT: Duration = Duration::from_millis(100);
+        let mut tombstones = Tombstones::default();
+        tombstones.raise(JOB_A, Phase::Terminated);
+        tombstones.raise(JOB_B, Phase::Terminated);
+        std::thread::sleep(TIMEOUT / 2);
+        assert_eq!(tombstones.hit(JOB_A), Some(Phase::Terminated));
+        std::thread::sleep(TIMEOUT * 6 / 10);
+        tombstones.expire(TIMEOUT);
+        assert!(tombstones.phases.contains_key(&JOB_A));
+        assert!(!tombstones.phases.contains_key(&JOB_B));
+        std::thread::sleep(TIMEOUT);
+        tombstones.expire(TIMEOUT);
+        assert!(tombstones.phases.is_empty());
+        assert!(tombstones.expiry_queue.is_empty());
+    }
+}

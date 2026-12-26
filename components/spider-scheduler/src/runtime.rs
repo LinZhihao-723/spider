@@ -126,12 +126,13 @@ pub async fn create_runtime<SchedulerStorageClientType: SchedulerStorageClient +
     let (reschedule_queue_sender, reschedule_queue_receiver) =
         tokio::sync::mpsc::unbounded_channel();
 
+    let core = scheduler_config.make_core::<SchedulerStorageClientType>();
     let registry = ExecutionManagerRegistry::new(
         &execution_manager_registry_config,
         cancellation_token.clone(),
         reschedule_queue_sender,
+        core.get_fleet_tracker(),
     );
-    let core = scheduler_config.make_core::<SchedulerStorageClientType>();
     let dispatch_queue_handle = core.get_dispatch_queue_handle();
     let service = SchedulerServiceState::new(dispatch_queue_handle, registry, scheduler_id);
 
@@ -186,6 +187,7 @@ mod tests {
     use spider_utils::config::Host;
 
     use super::*;
+    use crate::core_impl::AdaptiveRoundRobinConfig;
     use crate::core_impl::ResourceGroupRoundRobinConfig;
     use crate::core_impl::RoundRobinConfig;
     use crate::error::StorageClientError;
@@ -319,6 +321,26 @@ mod tests {
 
         // A core that exits on error cancels the runtime's token, so letting it tick first is what
         // shows the core is running rather than merely spawned.
+        tokio::time::sleep(CORE_RUN_TIME).await;
+        assert!(!cancellation_token.is_cancelled());
+
+        runtime.stop().await?;
+        assert!(cancellation_token.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_runtime_with_adaptive_round_robin_registers_and_stops() -> anyhow::Result<()> {
+        const CORE_RUN_TIME: Duration = Duration::from_millis(50);
+
+        let config = RuntimeConfig {
+            scheduler: SchedulerConfig::AdaptiveRoundRobin(AdaptiveRoundRobinConfig::default()),
+            ..make_runtime_config(30)
+        };
+        let (runtime, service, cancellation_token) =
+            create_runtime(config, MockStorageClient).await?;
+        assert_eq!(service.scheduler_id(), SchedulerId::from(SCHEDULER_ID));
+
         tokio::time::sleep(CORE_RUN_TIME).await;
         assert!(!cancellation_token.is_cancelled());
 

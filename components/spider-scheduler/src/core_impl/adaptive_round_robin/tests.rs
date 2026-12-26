@@ -1,0 +1,1119 @@
+//! Unit tests for the adaptive round-robin scheduler core.
+//!
+//! No test relies on the fallback tick of the core: a lost wakeup shows as a request that is never
+//! served.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::num::NonZeroU64;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use rand::Rng;
+use spider_core::session::SessionTracker;
+use spider_core::task::TaskIndex;
+use spider_core::types::id::ExecutionManagerId;
+use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SessionId;
+use spider_core::types::id::TaskId;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use super::AblationConfig;
+use super::AdaptiveRoundRobinConfig;
+use super::core::AdaptiveRoundRobin;
+use super::core::Event;
+use super::dispatch_queue::DispatchQueue;
+use super::job_table::Phase;
+use super::levels::Level;
+use crate::core::SchedulerCore;
+use crate::core::TaskAssignmentIdIssuer;
+use crate::core_impl::inbound_queue_reader::test_harness::DEFAULT_SESSION_ID;
+use crate::core_impl::inbound_queue_reader::test_harness::MockStorageClient;
+use crate::core_impl::inbound_queue_reader::test_harness::make_entry;
+use crate::dispatch_queue::DispatchQueueHandle;
+use crate::error::SchedulerError;
+use crate::fleet::CoreSignal;
+use crate::fleet::FleetTracker;
+use crate::types::InboundEntry;
+use crate::types::InboundUpdate;
+use crate::types::ReadyJobBatch;
+use crate::types::TaskAssignment;
+
+const RG_A: ResourceGroupId = ResourceGroupId::from(0);
+const RG_B: ResourceGroupId = ResourceGroupId::from(1);
+
+const JOB_A: JobId = JobId::from(100);
+const JOB_B: JobId = JobId::from(101);
+const JOB_C: JobId = JobId::from(102);
+
+/// How long a request waits that is expected to be served.
+const SERVED_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a state is awaited.
+const STATE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The number of seconds the stress test runs unless [`STRESS_DURATION_ENV`] names another one.
+const DEFAULT_STRESS_DURATION_SEC: u64 = 5;
+
+const STRESS_DURATION_ENV: &str = "SPIDER_SCHEDULER_STRESS_SEC";
+
+/// A core that only runs when a test calls [`AdaptiveRoundRobin::pass`].
+struct ManualCore {
+    core: AdaptiveRoundRobin,
+    queue: DispatchQueue,
+    fleet: FleetTracker,
+    session_tracker: SessionTracker,
+}
+
+impl ManualCore {
+    fn new(config: AdaptiveRoundRobinConfig) -> Self {
+        let session_tracker = SessionTracker::new(DEFAULT_SESSION_ID);
+        let signal = CoreSignal::default();
+        let queue = DispatchQueue::new(session_tracker.clone(), signal.clone());
+        let fleet = FleetTracker::new(signal);
+        Self {
+            core: AdaptiveRoundRobin::new(
+                config,
+                queue.clone(),
+                fleet.clone(),
+                session_tracker.clone(),
+                TaskAssignmentIdIssuer::new(),
+            ),
+            queue,
+            fleet,
+            session_tracker,
+        }
+    }
+
+    fn with_fleet(num_general: usize, num_pinned: &[(ResourceGroupId, usize)]) -> Self {
+        let core = Self::new(AdaptiveRoundRobinConfig::default());
+        set_fleet(&core.fleet, num_general, num_pinned);
+        core
+    }
+
+    fn run_pass(&mut self) {
+        self.core
+            .pass(Vec::new())
+            .expect("a pass without events should not fail");
+    }
+
+    fn apply(&mut self, update: InboundUpdate) {
+        self.core
+            .pass(vec![Event::Inbound(update)])
+            .expect("the update should be applied");
+    }
+
+    async fn poll(&self, rg_id: Option<ResourceGroupId>) -> Option<TaskAssignment> {
+        poll(&self.queue, rg_id).await
+    }
+
+    fn num_shared_in(&self, rg_id: ResourceGroupId) -> usize {
+        self.queue.group(rg_id).num_shared.load(Ordering::SeqCst)
+    }
+
+    fn num_reserved_in(&self, rg_id: ResourceGroupId) -> usize {
+        self.queue.group(rg_id).reserved.available_permits()
+    }
+
+    /// Starts the core loop without a fallback tick.
+    fn start(self) -> RunningCore {
+        let (inbound_sender, inbound_receiver) = mpsc::channel(2);
+        let (reschedule_queue_sender, reschedule_queue_reader) = mpsc::unbounded_channel();
+        let cancellation_token = CancellationToken::new();
+        RunningCore {
+            queue: self.queue,
+            fleet: self.fleet,
+            inbound_sender,
+            reschedule_queue_sender,
+            cancellation_token: cancellation_token.clone(),
+            join_handle: tokio::spawn(self.core.run(
+                inbound_receiver,
+                reschedule_queue_reader,
+                cancellation_token,
+                None,
+            )),
+        }
+    }
+}
+
+struct RunningCore {
+    queue: DispatchQueue,
+    fleet: FleetTracker,
+    inbound_sender: mpsc::Sender<Result<InboundUpdate, SchedulerError>>,
+    reschedule_queue_sender: mpsc::UnboundedSender<TaskAssignment>,
+    cancellation_token: CancellationToken,
+    join_handle: JoinHandle<Result<(), SchedulerError>>,
+}
+
+impl RunningCore {
+    async fn send(&self, update: InboundUpdate) {
+        self.inbound_sender
+            .send(Ok(update))
+            .await
+            .expect("the core should be running");
+    }
+
+    async fn stop(self) -> anyhow::Result<()> {
+        self.cancellation_token.cancel();
+        self.join_handle.await??;
+        Ok(())
+    }
+}
+
+/// Makes the fleet consist of the given number of executors, with one execution manager per kind.
+fn set_fleet(fleet: &FleetTracker, num_general: usize, num_pinned: &[(ResourceGroupId, usize)]) {
+    let general_em_id = ExecutionManagerId::from(1);
+    if num_general > 0 {
+        fleet.heartbeat(general_em_id, num_general);
+    } else {
+        fleet.remove(general_em_id);
+    }
+    for (rg_id, num_executors) in num_pinned {
+        let em_id = ExecutionManagerId::from(1000 + rg_id.get());
+        if *num_executors > 0 {
+            fleet.track(em_id, Some(*rg_id));
+            fleet.heartbeat(em_id, *num_executors);
+        } else {
+            fleet.remove(em_id);
+        }
+    }
+}
+
+fn ready(rg_id: ResourceGroupId, job_id: JobId, task_indices: Range<TaskIndex>) -> InboundUpdate {
+    ready_jobs([(rg_id, job_id, task_indices)])
+}
+
+fn ready_jobs<Jobs: IntoIterator<Item = (ResourceGroupId, JobId, Range<TaskIndex>)>>(
+    jobs: Jobs,
+) -> InboundUpdate {
+    InboundUpdate {
+        ready: jobs
+            .into_iter()
+            .map(|(resource_group_id, job_id, task_indices)| ReadyJobBatch {
+                resource_group_id,
+                job_id,
+                task_indices: task_indices.collect(),
+            })
+            .collect(),
+        ..InboundUpdate::default()
+    }
+}
+
+fn terminated(job_id: JobId) -> InboundUpdate {
+    InboundUpdate {
+        terminated_job_ids: vec![job_id],
+        ..InboundUpdate::default()
+    }
+}
+
+fn finalizing(entries: Vec<InboundEntry>) -> InboundUpdate {
+    InboundUpdate {
+        finalizations: entries,
+        ..InboundUpdate::default()
+    }
+}
+
+async fn dequeue(
+    queue: &DispatchQueue,
+    rg_id: Option<ResourceGroupId>,
+    wait: Duration,
+) -> Option<TaskAssignment> {
+    queue
+        .dequeue(rg_id, wait)
+        .await
+        .expect("a dequeue should not fail")
+}
+
+async fn poll(queue: &DispatchQueue, rg_id: Option<ResourceGroupId>) -> Option<TaskAssignment> {
+    dequeue(queue, rg_id, Duration::ZERO).await
+}
+
+async fn wait_until<Condition: Fn() -> bool + Send + Sync>(
+    condition: Condition,
+) -> anyhow::Result<()> {
+    timeout(STATE_TIMEOUT, async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// Waits until a running core has nothing left to do.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+const fn nonzero(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).expect("the value should be positive")
+}
+
+fn level(num_executors: usize) -> Level {
+    Level::new(num_executors, 1.5)
+}
+
+/// Asserts the invariants of a queue that neither the core nor any request is using.
+fn assert_idle_queue_is_consistent(queue: &DispatchQueue, rg_ids: &[ResourceGroupId]) {
+    let mut num_shared = 0;
+    for rg_id in rg_ids {
+        let group = queue.group(*rg_id);
+        assert_eq!(group.num_items(), group.num_claims(), "group {rg_id}");
+        assert_eq!(group.num_pinned_waiting.load(Ordering::SeqCst), 0);
+        num_shared += group.num_shared.load(Ordering::SeqCst);
+    }
+    assert_eq!(queue.num_shared(), num_shared);
+    assert_eq!(queue.num_general_waiting(), 0);
+    assert_eq!(queue.num_living_hints(), queue.num_available_hints());
+    assert!(num_shared <= queue.num_living_hints());
+}
+
+#[tokio::test]
+async fn parked_general_request_of_an_unknown_fleet_is_served() -> anyhow::Result<()> {
+    const NUM_TASKS: usize = 5;
+    for reorderable_queue in [true, false] {
+        let core = ManualCore::new(AdaptiveRoundRobinConfig {
+            ablation: AblationConfig {
+                reorderable_queue,
+                ..AblationConfig::default()
+            },
+            ..AdaptiveRoundRobinConfig::default()
+        })
+        .start();
+        core.send(ready(RG_A, JOB_A, 0..NUM_TASKS)).await;
+        settle().await;
+        for task_index in 0..NUM_TASKS {
+            let assignment = dequeue(&core.queue, None, SERVED_WAIT).await;
+            assert_eq!(
+                assignment.map(|assignment| assignment.task_id),
+                Some(TaskId::Index(task_index)),
+                "with reorderable_queue set to {reorderable_queue}"
+            );
+        }
+        core.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn general_request_gets_what_is_reserved_for_busy_pinned_executors() -> anyhow::Result<()> {
+    const NUM_TASKS: usize = 3;
+    let core = ManualCore::with_fleet(0, &[(RG_A, 4)]).start();
+    core.send(ready(RG_A, JOB_A, 0..NUM_TASKS)).await;
+    let group = core.queue.group(RG_A);
+    wait_until(|| group.reserved.available_permits() == NUM_TASKS).await?;
+    settle().await;
+    for _ in 0..NUM_TASKS {
+        assert!(dequeue(&core.queue, None, SERVED_WAIT).await.is_some());
+    }
+    core.stop().await
+}
+
+#[tokio::test]
+async fn parked_general_request_gets_a_single_arriving_task() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(8, &[]).start();
+    let queue = core.queue.clone();
+    let request = tokio::spawn(async move { dequeue(&queue, None, SERVED_WAIT).await });
+    wait_until(|| core.queue.num_general_waiting() == 1).await?;
+    settle().await;
+    core.send(ready(RG_A, JOB_A, 0..1)).await;
+    assert!(request.await?.is_some());
+    core.stop().await
+}
+
+#[tokio::test]
+async fn parked_pinned_request_gets_a_shared_assignment() -> anyhow::Result<()> {
+    const NUM_TASKS: usize = 2;
+    let core = ManualCore::with_fleet(8, &[]).start();
+    core.send(ready(RG_A, JOB_A, 0..NUM_TASKS)).await;
+    wait_until(|| core.queue.num_shared() == NUM_TASKS).await?;
+    settle().await;
+
+    // A pinned request that found the shared part empty just before the tasks were queued.
+    let group = core.queue.group(RG_A);
+    group.num_pinned_waiting.fetch_add(1, Ordering::SeqCst);
+    core.queue.signal().raise_if_work();
+    timeout(SERVED_WAIT, group.reserved.acquire())
+        .await??
+        .forget();
+    core.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn general_requests_never_starve_pinned_ones() -> anyhow::Result<()> {
+    const NUM_GENERAL: usize = 64;
+    const NUM_PINNED: usize = 16;
+    let core = ManualCore::with_fleet(NUM_GENERAL, &[(RG_A, NUM_PINNED)]).start();
+    core.send(ready(RG_A, JOB_A, 0..500_000)).await;
+    let group = core.queue.group(RG_A);
+    wait_until(|| group.reserved.available_permits() == level(NUM_PINNED).target).await?;
+
+    let is_stopped = Arc::new(AtomicBool::new(false));
+    let consumers: Vec<_> = (0..NUM_GENERAL)
+        .map(|_| {
+            let queue = core.queue.clone();
+            let is_stopped = Arc::clone(&is_stopped);
+            tokio::spawn(async move {
+                while !is_stopped.load(Ordering::Relaxed) {
+                    dequeue(&queue, None, Duration::from_millis(50)).await;
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    let mut num_unserved = 0;
+    for _ in 0..20 {
+        for _ in 0..level(NUM_PINNED).floor {
+            num_unserved += usize::from(poll(&core.queue, Some(RG_A)).await.is_none());
+        }
+        wait_until(|| level(NUM_PINNED).trigger <= group.reserved.available_permits()).await?;
+    }
+    is_stopped.store(true, Ordering::Relaxed);
+    for consumer in consumers {
+        consumer.await?;
+    }
+    assert_eq!(num_unserved, 0);
+    core.stop().await
+}
+
+#[tokio::test]
+async fn terminated_job_leaves_the_queue_which_is_refilled_at_once() {
+    const NUM_EXECUTORS: usize = 256;
+    let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..10_000));
+    core.apply(ready(RG_A, JOB_B, 0..10_000));
+    assert!(level(NUM_EXECUTORS).target <= core.queue.num_shared());
+
+    core.apply(terminated(JOB_A));
+    assert!(level(NUM_EXECUTORS).floor <= core.queue.num_shared());
+    assert_eq!(core.queue.group(RG_A).num_items(), core.queue.num_shared());
+    for _ in 0..level(NUM_EXECUTORS).floor {
+        assert_eq!(
+            core.poll(None).await.map(|assignment| assignment.job_id),
+            Some(JOB_B)
+        );
+    }
+    assert_eq!(core.queue.num_dead_skipped(), 0);
+
+    core.apply(ready(RG_A, JOB_A, 20_000..20_100));
+    while let Some(assignment) = core.poll(None).await {
+        assert_eq!(assignment.job_id, JOB_B);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignment_popped_while_its_job_closes_is_dropped() -> anyhow::Result<()> {
+    let mut core = ManualCore::with_fleet(1, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..10));
+
+    let (popped_sender, popped_receiver) = std::sync::mpsc::channel();
+    let (resume_sender, resume_receiver) = std::sync::mpsc::channel::<()>();
+    let resume_receiver = Mutex::new(Some(resume_receiver));
+    core.queue.set_after_pop_hook(Box::new(move || {
+        let resume_receiver = resume_receiver
+            .lock()
+            .expect("lock should not be poisoned")
+            .take();
+        if let Some(resume_receiver) = resume_receiver {
+            popped_sender.send(()).expect("the test should be running");
+            resume_receiver.recv().expect("the test should be running");
+        }
+    }));
+    let queue = core.queue.clone();
+    let request = tokio::spawn(async move { dequeue(&queue, None, SERVED_WAIT).await });
+    popped_receiver.recv_timeout(STATE_TIMEOUT)?;
+    core.core.close_job(JOB_A, Phase::Terminated);
+    resume_sender.send(())?;
+
+    wait_until(|| core.queue.num_general_waiting() == 1).await?;
+    assert_eq!(core.queue.num_dead_skipped(), 1);
+    core.apply(ready(RG_A, JOB_B, 0..1));
+    assert_eq!(
+        request.await?.map(|assignment| assignment.job_id),
+        Some(JOB_B)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_lane_gives_no_turn_to_its_neighbour() {
+    let mut core = ManualCore::with_fleet(8, &[]);
+    core.apply(ready_jobs([
+        (RG_A, JOB_A, 0..100),
+        (RG_A, JOB_B, 0..2),
+        (RG_A, JOB_C, 0..100),
+    ]));
+    let mut job_ids = Vec::new();
+    for _ in 0..16 {
+        let assignment = core.poll(None).await.expect("the queue should be filled");
+        job_ids.push(assignment.job_id);
+    }
+    assert_eq!(&job_ids[..6], [JOB_A, JOB_B, JOB_C, JOB_A, JOB_B, JOB_C]);
+    for (job_id, next_job_id) in job_ids[5..].iter().zip(&job_ids[6..]) {
+        assert_ne!(job_id, next_job_id, "in {job_ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn late_job_is_served_within_one_rotation_of_a_full_queue() {
+    const LATE_JOB: JobId = JobId::from(999);
+    for (late_rg_id, max_dispatches) in
+        [(RG_A, 2 * 3), (RG_B, 2 * 3), (ResourceGroupId::from(9), 3)]
+    {
+        let mut core = ManualCore::with_fleet(64, &[]);
+        for (rg_id, first_job_id) in [(RG_A, 10), (RG_B, 20)] {
+            for job_id in first_job_id..first_job_id + 2 {
+                core.apply(ready(rg_id, JobId::from(job_id), 0..1_000));
+            }
+        }
+        assert!(level(64).target <= core.queue.num_shared());
+
+        core.apply(ready(late_rg_id, LATE_JOB, 0..1_000));
+        let mut num_dispatches = 0;
+        loop {
+            num_dispatches += 1;
+            let assignment = core.poll(None).await.expect("the queue should be filled");
+            if assignment.job_id == LATE_JOB {
+                break;
+            }
+        }
+        assert!(
+            num_dispatches <= max_dispatches,
+            "{num_dispatches} dispatches in group {late_rg_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn queue_follows_the_fleet() {
+    let mut core = ManualCore::with_fleet(16, &[(RG_A, 16)]);
+    core.apply(ready(RG_A, JOB_A, 0..100_000));
+    assert_eq!(core.num_reserved_in(RG_A), level(16).target);
+    assert_eq!(core.num_shared_in(RG_A), level(16).target);
+
+    set_fleet(&core.fleet, 16, &[(RG_A, 4)]);
+    core.run_pass();
+    assert_eq!(core.num_reserved_in(RG_A), level(4).target);
+    assert_eq!(
+        core.num_shared_in(RG_A),
+        2 * level(16).target - level(4).target
+    );
+
+    set_fleet(&core.fleet, 1024, &[(RG_A, 64)]);
+    core.run_pass();
+    assert_eq!(core.num_reserved_in(RG_A), level(64).target);
+    assert_eq!(core.num_shared_in(RG_A), level(1024).target);
+    assert_eq!(
+        core.queue.group(RG_A).num_items(),
+        level(64).target + level(1024).target
+    );
+}
+
+#[tokio::test]
+async fn fleet_growth_alone_wakes_the_core() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(1, &[]).start();
+    core.send(ready(RG_A, JOB_A, 0..10_000)).await;
+    wait_until(|| core.queue.num_shared() == level(1).target).await?;
+    settle().await;
+    set_fleet(&core.fleet, 1024, &[]);
+    wait_until(|| core.queue.num_shared() == level(1024).target).await?;
+    core.stop().await
+}
+
+#[tokio::test]
+async fn dequeues_alone_wake_the_core_below_the_trigger() -> anyhow::Result<()> {
+    const NUM_EXECUTORS: usize = 64;
+    // A single lane has no level of its own that could wake the core instead.
+    let core = ManualCore::new(AdaptiveRoundRobinConfig {
+        ablation: AblationConfig {
+            reorderable_queue: false,
+            ..AblationConfig::default()
+        },
+        ..AdaptiveRoundRobinConfig::default()
+    });
+    set_fleet(&core.fleet, NUM_EXECUTORS, &[(RG_A, NUM_EXECUTORS)]);
+    let core = core.start();
+    core.send(ready(RG_A, JOB_A, 0..10_000)).await;
+    let level = level(NUM_EXECUTORS);
+    let group = core.queue.group(RG_A);
+    let is_full = || {
+        core.queue.num_shared() == level.target
+            && group.reserved.available_permits() == level.target
+    };
+    wait_until(is_full).await?;
+    settle().await;
+
+    let num_wakeups = core.queue.signal().num_wakeups();
+    for rg_id in [None, Some(RG_A)] {
+        for _ in 0..level.target - level.trigger {
+            assert!(poll(&core.queue, rg_id).await.is_some());
+        }
+        settle().await;
+        assert!(!is_full(), "the core should not run above the trigger");
+        assert!(poll(&core.queue, rg_id).await.is_some());
+        wait_until(is_full).await?;
+        settle().await;
+    }
+    assert_eq!(core.queue.signal().num_wakeups(), num_wakeups + 2);
+    core.stop().await
+}
+
+#[tokio::test]
+async fn a_lane_running_low_wakes_the_core() -> anyhow::Result<()> {
+    const NUM_EXECUTORS: usize = 64;
+    let core = ManualCore::with_fleet(NUM_EXECUTORS, &[]).start();
+    core.send(ready(RG_A, JOB_A, 0..10_000)).await;
+    core.send(ready(RG_B, JOB_B, 0..10_000)).await;
+    let group = core.queue.group(RG_B);
+    let lane_share = level(NUM_EXECUTORS).target / 2;
+    wait_until(|| group.num_items() == lane_share).await?;
+    settle().await;
+    // The older job still holds more than its share, so that the depth stays above the trigger.
+    let num_polls = lane_share.div_ceil(2) + 1;
+    assert!(level(NUM_EXECUTORS).trigger <= core.queue.num_shared() - num_polls);
+    for _ in 0..num_polls {
+        assert!(poll(&core.queue, Some(RG_B)).await.is_some());
+    }
+    wait_until(|| group.num_items() == lane_share).await?;
+    core.stop().await
+}
+
+#[tokio::test]
+async fn unfilled_reserve_is_queued_for_general_executors() {
+    const NUM_GENERAL: usize = 1;
+    const NUM_PINNED: usize = 64;
+    let floor = level(NUM_GENERAL).floor + level(NUM_PINNED).floor;
+    let mut core = ManualCore::with_fleet(NUM_GENERAL, &[(RG_A, NUM_PINNED)]);
+    core.apply(ready(RG_A, JOB_A, 0..3));
+    core.apply(ready(RG_B, JOB_B, 0..10_000));
+    for _ in 0..1_000 {
+        let depth = core.queue.num_shared() + core.num_reserved_in(RG_A);
+        assert!(floor <= depth, "depth {depth} is below {floor}");
+        assert!(core.poll(None).await.is_some());
+        if core.queue.num_shared() + core.num_reserved_in(RG_A) < floor + NUM_PINNED {
+            core.run_pass();
+        }
+    }
+
+    let num_wakeups = core.queue.signal().num_wakeups();
+    while floor + NUM_PINNED <= core.queue.num_shared() + core.num_reserved_in(RG_A) {
+        assert!(core.poll(None).await.is_some());
+    }
+    assert_eq!(core.queue.signal().num_wakeups(), num_wakeups + 1);
+}
+
+#[tokio::test]
+async fn whole_fleet_is_served_at_once_from_the_queue() {
+    const NUM_GENERAL: usize = 96;
+    const NUM_PINNED: usize = 32;
+    let mut core = ManualCore::with_fleet(NUM_GENERAL, &[(RG_A, NUM_PINNED), (RG_B, NUM_PINNED)]);
+    core.apply(ready_jobs([
+        (RG_A, JOB_A, 0..10_000),
+        (RG_B, JOB_B, 0..10_000),
+    ]));
+    // Lowers every level to where the next poll would start a refill.
+    for _ in 0..level(NUM_GENERAL).target - level(NUM_GENERAL).trigger {
+        assert!(core.poll(None).await.is_some());
+    }
+    for rg_id in [RG_A, RG_B] {
+        for _ in 0..level(NUM_PINNED).target - level(NUM_PINNED).trigger {
+            assert!(core.poll(Some(rg_id)).await.is_some());
+        }
+    }
+    for _ in 0..NUM_GENERAL {
+        assert!(core.poll(None).await.is_some());
+    }
+    assert_eq!(core.queue.num_shared(), level(NUM_GENERAL).floor);
+    for rg_id in [RG_A, RG_B] {
+        for _ in 0..NUM_PINNED {
+            assert!(core.poll(Some(rg_id)).await.is_some());
+        }
+        assert_eq!(core.num_reserved_in(rg_id), level(NUM_PINNED).floor);
+    }
+}
+
+#[tokio::test]
+async fn session_bump_discards_the_queue_but_not_general_requests() -> anyhow::Result<()> {
+    const NEXT_SESSION_ID: SessionId = DEFAULT_SESSION_ID + 1;
+    let mut core = ManualCore::with_fleet(8, &[(RG_A, 4)]);
+    core.apply(ready(RG_A, JOB_A, 0..1_000));
+    assert_eq!(core.num_reserved_in(RG_A), level(4).target);
+    assert_eq!(core.queue.num_shared(), level(8).target);
+    let old_group = core.queue.group(RG_A);
+
+    core.apply(InboundUpdate {
+        session_id: NEXT_SESSION_ID,
+        ..InboundUpdate::default()
+    });
+    assert!(old_group.reserved.is_closed());
+    assert_eq!(old_group.num_shared.load(Ordering::SeqCst), 0);
+    assert_eq!(core.queue.num_shared(), 0);
+    assert_eq!(core.queue.num_living_hints(), 0);
+    assert_eq!(core.poll(None).await, None);
+    assert_eq!(core.poll(Some(RG_A)).await, None);
+    assert_idle_queue_is_consistent(&core.queue, &[RG_A]);
+
+    let requests = [None, Some(RG_B)].map(|rg_id| {
+        let queue = core.queue.clone();
+        tokio::spawn(async move { dequeue(&queue, rg_id, SERVED_WAIT).await })
+    });
+    let group = core.queue.group(RG_B);
+    wait_until(|| {
+        core.queue.num_general_waiting() == 1
+            && group.num_pinned_waiting.load(Ordering::SeqCst) == 1
+    })
+    .await?;
+    let bumped_at = Instant::now();
+    core.apply(InboundUpdate {
+        session_id: NEXT_SESSION_ID + 1,
+        ..InboundUpdate::default()
+    });
+    let [general_request, pinned_request] = requests;
+    assert_eq!(pinned_request.await?, None);
+    assert!(bumped_at.elapsed() < SERVED_WAIT / 2);
+    assert_eq!(core.queue.num_general_waiting(), 1);
+    core.apply(InboundUpdate {
+        session_id: NEXT_SESSION_ID + 1,
+        ..ready(RG_B, JOB_B, 0..1)
+    });
+    let assignment = general_request
+        .await?
+        .expect("the general request should be served");
+    assert_eq!(
+        (assignment.job_id, assignment.session_id),
+        (JOB_B, NEXT_SESSION_ID + 1)
+    );
+
+    core.apply(ready(RG_B, JOB_C, 0..1));
+    assert_eq!(core.poll(None).await, None);
+    assert_idle_queue_is_consistent(&core.queue, &[RG_A, RG_B]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn assignments_of_an_older_session_are_skipped() {
+    let mut core = ManualCore::with_fleet(2, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..3));
+    assert!(core.poll(Some(RG_A)).await.is_some());
+    assert!(core.session_tracker.try_advance(DEFAULT_SESSION_ID + 1));
+    assert_eq!(core.poll(None).await, None);
+    assert_eq!(core.queue.num_dead_skipped(), 2);
+}
+
+#[tokio::test]
+async fn last_of_257_jobs_is_promoted_once_another_runs_dry() {
+    const NUM_JOBS: u64 = 257;
+    const LAST_JOB: JobId = JobId::from(NUM_JOBS - 1);
+    let mut core = ManualCore::with_fleet(1, &[]);
+    core.apply(ready_jobs(
+        (0..NUM_JOBS).map(|job_id| (RG_A, JobId::from(job_id), 0..3)),
+    ));
+    core.run_pass();
+    let is_active = |core: &ManualCore| {
+        core.core.groups[0]
+            .active
+            .iter()
+            .any(|key| core.core.jobs[*key].id == LAST_JOB)
+    };
+    assert!(!is_active(&core));
+
+    assert_eq!(
+        core.poll(None).await.map(|assignment| assignment.job_id),
+        Some(JobId::from(0))
+    );
+    core.run_pass();
+    core.run_pass();
+    assert!(is_active(&core));
+    let mut job_ids = HashSet::new();
+    for _ in 0..NUM_JOBS {
+        job_ids.insert(core.poll(None).await.map(|assignment| assignment.job_id));
+    }
+    assert!(job_ids.contains(&Some(LAST_JOB)));
+}
+
+#[tokio::test]
+async fn finalization_closes_the_job_and_goes_first() {
+    let commit = make_entry(RG_A, JOB_A, TaskId::Commit);
+    let cleanup = make_entry(RG_A, JOB_A, TaskId::Cleanup);
+    let mut core = ManualCore::with_fleet(4, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..100));
+    core.apply(ready(RG_A, JOB_B, 0..100));
+    core.apply(finalizing(vec![cleanup, commit, commit]));
+    for task_id in [TaskId::Commit, TaskId::Cleanup] {
+        assert_eq!(
+            core.poll(None)
+                .await
+                .map(|assignment| (assignment.job_id, assignment.task_id)),
+            Some((JOB_A, task_id))
+        );
+    }
+
+    core.apply(finalizing(vec![commit]));
+    core.apply(ready(RG_A, JOB_A, 0..100));
+    while let Some(assignment) = core.poll(None).await {
+        assert_eq!(assignment.job_id, JOB_B);
+        core.run_pass();
+    }
+    assert_idle_queue_is_consistent(&core.queue, &[RG_A]);
+}
+
+#[tokio::test]
+async fn rescheduled_assignments_are_dispatched_again() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(1, &[]).start();
+    core.send(ready(RG_A, JOB_A, 0..1)).await;
+    let assignment = dequeue(&core.queue, None, SERVED_WAIT)
+        .await
+        .expect("the task should be dispatched");
+    settle().await;
+
+    core.reschedule_queue_sender.send(TaskAssignment {
+        session_id: DEFAULT_SESSION_ID + 1,
+        ..assignment
+    })?;
+    core.reschedule_queue_sender.send(assignment)?;
+    let rescheduled = dequeue(&core.queue, None, SERVED_WAIT)
+        .await
+        .expect("the task should be dispatched again");
+    assert_ne!(rescheduled.id, assignment.id);
+    assert_eq!(
+        TaskAssignment {
+            id: assignment.id,
+            ..rescheduled
+        },
+        assignment
+    );
+    settle().await;
+    assert_eq!(poll(&core.queue, None).await, None);
+
+    core.send(terminated(JOB_A)).await;
+    core.reschedule_queue_sender.send(rescheduled)?;
+    settle().await;
+    assert_eq!(poll(&core.queue, None).await, None);
+    core.stop().await
+}
+
+#[tokio::test]
+async fn buffered_duplicates_are_ignored() {
+    let mut core = ManualCore::with_fleet(0, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..10));
+    // The first two tasks are already queued, and thus no longer known to the core.
+    core.apply(ready(RG_A, JOB_A, 2..12));
+    set_fleet(&core.fleet, 64, &[]);
+    core.run_pass();
+    assert_eq!(core.queue.num_shared(), 12);
+}
+
+#[tokio::test]
+async fn fixed_capacity_ignores_the_fleet() {
+    const CAPACITY: usize = 32;
+    let mut core = ManualCore::new(AdaptiveRoundRobinConfig {
+        ablation: AblationConfig {
+            fixed_queue_capacity: Some(nonzero(CAPACITY)),
+            ..AblationConfig::default()
+        },
+        ..AdaptiveRoundRobinConfig::default()
+    });
+    set_fleet(&core.fleet, 1024, &[(RG_A, 64)]);
+    core.apply(ready(RG_A, JOB_A, 0..10_000));
+    assert_eq!(core.queue.num_shared(), CAPACITY);
+    assert_eq!(core.num_reserved_in(RG_A), 0);
+}
+
+#[tokio::test]
+async fn ticking_core_serves_parked_requests() -> anyhow::Result<()> {
+    let core = ManualCore::new(AdaptiveRoundRobinConfig {
+        ablation: AblationConfig {
+            event_driven_refill: false,
+            tick_interval_ms: NonZeroU64::new(2).expect("2 is positive"),
+            reserve_for_pinned: false,
+            ..AblationConfig::default()
+        },
+        ..AdaptiveRoundRobinConfig::default()
+    });
+    set_fleet(&core.fleet, 0, &[(RG_A, 1)]);
+    let core = core.start();
+    core.send(ready(RG_A, JOB_A, 0..10)).await;
+    for rg_id in [None, Some(RG_A)] {
+        for _ in 0..5 {
+            assert!(dequeue(&core.queue, rg_id, SERVED_WAIT).await.is_some());
+        }
+    }
+    core.stop().await
+}
+
+#[tokio::test]
+async fn storage_without_long_polls_is_served_by_legacy_polls() -> anyhow::Result<()> {
+    let storage_client = MockStorageClient::new();
+    storage_client.push_ready_batch(
+        DEFAULT_SESSION_ID,
+        vec![make_entry(RG_A, JOB_A, TaskId::Index(7))],
+    );
+    let core = Box::new(AdaptiveRoundRobinConfig::default().make_core::<MockStorageClient>());
+    let queue = core.get_dispatch_queue_handle();
+    let (_reschedule_queue_sender, reschedule_queue_reader) = mpsc::unbounded_channel();
+    let cancellation_token = CancellationToken::new();
+    let join_handle = tokio::spawn(core.run(
+        storage_client.clone(),
+        reschedule_queue_reader,
+        TaskAssignmentIdIssuer::new(),
+        cancellation_token.clone(),
+    ));
+    let mut task_ids = vec![
+        queue
+            .dequeue(None, SERVED_WAIT)
+            .await?
+            .map(|assignment| assignment.task_id),
+    ];
+    storage_client.push_commit_ready_batch(
+        DEFAULT_SESSION_ID,
+        vec![make_entry(RG_A, JOB_A, TaskId::Commit)],
+    );
+    task_ids.push(
+        queue
+            .dequeue(Some(RG_A), SERVED_WAIT)
+            .await?
+            .map(|assignment| assignment.task_id),
+    );
+    assert_eq!(task_ids, [Some(TaskId::Index(7)), Some(TaskId::Commit)]);
+    cancellation_token.cancel();
+    join_handle.await??;
+    Ok(())
+}
+
+/// A task as the stress test tracks it.
+type StressTask = (SessionId, JobId, TaskIndex);
+
+/// One random run of a core against random requests.
+struct StressRound {
+    num_general: usize,
+    num_pinned: Vec<usize>,
+    is_cancelling: bool,
+}
+
+impl StressRound {
+    const NUM_JOBS: u64 = 40;
+
+    async fn run(&self) -> anyhow::Result<()> {
+        let rg_ids: Vec<ResourceGroupId> = (0..self.num_pinned.len())
+            .map(|group| ResourceGroupId::from(u64::try_from(group).expect("small value")))
+            .collect();
+        let core = ManualCore::new(AdaptiveRoundRobinConfig::default());
+        self.set_random_fleet(&core.fleet, &rg_ids);
+        let core = core.start();
+        let delivered: Arc<Mutex<HashMap<StressTask, usize>>> = Arc::default();
+        let is_stopped = Arc::new(AtomicBool::new(false));
+        let num_misrouted = Arc::new(AtomicUsize::new(0));
+        let consumers: Vec<_> = std::iter::repeat_n(None, self.num_general)
+            .chain(
+                rg_ids
+                    .iter()
+                    .zip(&self.num_pinned)
+                    .flat_map(|(rg_id, num_pinned)| std::iter::repeat_n(Some(*rg_id), *num_pinned)),
+            )
+            .map(|rg_id| {
+                let consumer = StressConsumer {
+                    queue: core.queue.clone(),
+                    rg_id,
+                    is_cancelling: self.is_cancelling,
+                    delivered: Arc::clone(&delivered),
+                    num_misrouted: Arc::clone(&num_misrouted),
+                    is_stopped: Arc::clone(&is_stopped),
+                };
+                tokio::spawn(consumer.run())
+            })
+            .collect();
+
+        let expected = self.produce(&core, &rg_ids).await;
+        let is_complete = || {
+            let delivered = delivered.lock().expect("lock should not be poisoned");
+            expected.iter().all(|task| delivered.contains_key(task))
+        };
+        let deadline = Instant::now() + STATE_TIMEOUT;
+        while !is_complete() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        is_stopped.store(true, Ordering::Relaxed);
+        for consumer in consumers {
+            consumer.await?;
+        }
+        let queue = core.queue.clone();
+        core.stop().await?;
+
+        let delivered = delivered.lock().expect("lock should not be poisoned");
+        let num_missing = expected
+            .iter()
+            .filter(|task| !delivered.contains_key(task))
+            .count();
+        assert_eq!(num_missing, 0, "of {} live tasks", expected.len());
+        assert!(delivered.values().all(|count| *count == 1));
+        drop(delivered);
+        assert_eq!(num_misrouted.load(Ordering::Relaxed), 0);
+        assert_idle_queue_is_consistent(&queue, &rg_ids);
+        Ok(())
+    }
+
+    fn set_random_fleet(&self, fleet: &FleetTracker, rg_ids: &[ResourceGroupId]) {
+        let num_pinned: Vec<_> = rg_ids
+            .iter()
+            .zip(&self.num_pinned)
+            .map(|(rg_id, num_pinned)| (*rg_id, rand::rng().random_range(0..=*num_pinned)))
+            .collect();
+        let num_general = rand::rng().random_range(0..=self.num_general);
+        set_fleet(fleet, num_general, &num_pinned);
+    }
+
+    /// # Returns
+    ///
+    /// The tasks that have to be delivered: those of the last session whose job was not
+    /// terminated.
+    async fn produce(&self, core: &RunningCore, rg_ids: &[ResourceGroupId]) -> Vec<StressTask> {
+        let mut session_id = DEFAULT_SESSION_ID;
+        let mut expected = Vec::new();
+        for job_id in (0..Self::NUM_JOBS).map(JobId::from) {
+            let group = loop {
+                let group = rand::rng().random_range(0..rg_ids.len());
+                if self.num_general > 0 || self.num_pinned[group] > 0 {
+                    break group;
+                }
+            };
+            let num_tasks = if rand::rng().random_bool(0.1) {
+                3_000
+            } else {
+                rand::rng().random_range(1..40)
+            };
+            core.send(InboundUpdate {
+                session_id,
+                ..ready(rg_ids[group], job_id, 0..num_tasks)
+            })
+            .await;
+            if rand::rng().random_bool(0.1) {
+                self.random_pause().await;
+                core.send(InboundUpdate {
+                    session_id,
+                    ..terminated(job_id)
+                })
+                .await;
+            } else {
+                expected.extend((0..num_tasks).map(|task_index| (session_id, job_id, task_index)));
+            }
+            if rand::rng().random_bool(0.1) {
+                self.set_random_fleet(&core.fleet, rg_ids);
+            }
+            if rand::rng().random_bool(0.02) {
+                session_id += 1;
+                expected.clear();
+            }
+            if rand::rng().random_bool(0.3) {
+                self.random_pause().await;
+            }
+        }
+        expected
+    }
+
+    async fn random_pause(&self) {
+        let pause = rand::rng().random_range(0..1_500);
+        tokio::time::sleep(Duration::from_micros(pause)).await;
+    }
+}
+
+struct StressConsumer {
+    queue: DispatchQueue,
+    rg_id: Option<ResourceGroupId>,
+    is_cancelling: bool,
+    delivered: Arc<Mutex<HashMap<StressTask, usize>>>,
+    num_misrouted: Arc<AtomicUsize>,
+    is_stopped: Arc<AtomicBool>,
+}
+
+impl StressConsumer {
+    async fn run(self) {
+        /// Longer than a round, so that a stranded assignment is not found by a new request.
+        const WAIT: Duration = Duration::from_secs(60);
+        while !self.is_stopped.load(Ordering::Relaxed) {
+            let request = dequeue(&self.queue, self.rg_id, WAIT);
+            let assignment = if self.is_cancelling && rand::rng().random_bool(0.5) {
+                let cancelled_after = Duration::from_micros(rand::rng().random_range(0..3_000));
+                timeout(cancelled_after, request).await.ok().flatten()
+            } else {
+                tokio::select! {
+                    assignment = request => assignment,
+                    () = self.stopped() => None,
+                }
+            };
+            let Some(assignment) = assignment else {
+                tokio::task::yield_now().await;
+                continue;
+            };
+            if self
+                .rg_id
+                .is_some_and(|rg_id| rg_id != assignment.resource_group_id)
+            {
+                self.num_misrouted.fetch_add(1, Ordering::Relaxed);
+            }
+            let TaskId::Index(task_index) = assignment.task_id else {
+                panic!("only regular tasks are sent");
+            };
+            *self
+                .delivered
+                .lock()
+                .expect("lock should not be poisoned")
+                .entry((assignment.session_id, assignment.job_id, task_index))
+                .or_default() += 1;
+            if rand::rng().random_bool(0.1) {
+                let busy_for = rand::rng().random_range(0..500);
+                tokio::time::sleep(Duration::from_micros(busy_for)).await;
+            }
+        }
+    }
+
+    async fn stopped(&self) {
+        while !self.is_stopped.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_live_task_is_delivered_exactly_once_under_stress() -> anyhow::Result<()> {
+    let duration_sec = std::env::var(STRESS_DURATION_ENV)
+        .ok()
+        .map_or(Ok(DEFAULT_STRESS_DURATION_SEC), |value| value.parse())?;
+    let shapes = [
+        (16, vec![0, 0]),
+        (8, vec![8, 0, 3]),
+        (0, vec![4, 4]),
+        (1, vec![1]),
+        (2, vec![60, 0]),
+        (200, vec![20, 1, 0, 5]),
+        (900, vec![60, 60]),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(duration_sec);
+    let mut num_rounds = 0;
+    while Instant::now() < deadline {
+        for (num_general, num_pinned) in &shapes {
+            for is_cancelling in [false, true] {
+                StressRound {
+                    num_general: *num_general,
+                    num_pinned: num_pinned.clone(),
+                    is_cancelling,
+                }
+                .run()
+                .await?;
+                num_rounds += 1;
+            }
+        }
+    }
+    println!("{num_rounds} stress rounds passed");
+    Ok(())
+}

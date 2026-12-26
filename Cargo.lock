@@ -2041,6 +2041,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "clap",
+ "crossbeam-queue",
  "dashmap",
  "rand 0.9.5",
  "serde",
