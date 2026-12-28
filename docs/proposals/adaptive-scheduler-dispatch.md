@@ -247,7 +247,7 @@ With a large backlog, the delay hardly matters, because the scheduler already ho
 
 The core is the only part that decides what is queued. It is a single loop, so its own data needs no locks. It keeps two kinds of records:
 
-- **Job:** the list of its buffered task numbers, and a set of the same numbers, so that a task that arrives again while it is still buffered is ignored. Each job also points to its lane.
+- **Job:** the list of its buffered task numbers, and a set of the same numbers. If a task arrives that is already in the set, it is ignored. Each job also points to its lane.
 - **Group:** the jobs that take turns now (*active*), and the jobs that wait for a place (*pending*).
 
 A new job starts as pending. The next refill makes it active, normally in the same run of the core that received it. Up to 256 jobs per group are active, instead of 16 today. The limit exists because a refill looks at every active job. If 256 older jobs of a group all have enough tasks, the 257th waits until one of them runs out ([decision 3](#decision-3-a-job-limit-of-256)). If the active jobs have too few tasks to fill the queue, more are added beyond the limit.
@@ -345,11 +345,11 @@ A pinned request skips steps 1 and 2 and takes a claim of its own group. In step
 
 The two counters are what makes jobs and groups take turns. There is no lock around the whole operation, so a request that takes a task does not keep the others from taking theirs. (Requests that have to wait share the short internal lock of the semaphore.) The lists `groups` and `lanes` are behind read locks, which the core locks for writing only for the moment in which it swaps in a new list.
 
-Some details:
+**Why a new ticket instead of the next neighbor?** If requests moved from an empty lane to its neighbor, that neighbor would always get two turns. With a new ticket, the turns are spread over all lanes. After one full round without success, the request looks at every group (or lane) once in order, so the search always ends.
 
-- *Why a new ticket instead of the next neighbor?* If requests moved from an empty lane to its neighbor, that neighbor would always get two turns. With a new ticket, the turns are spread over all lanes. After one full round without success, the request looks at every group (or lane) once in order, so it always ends.
-- *Can step 2 fail?* Yes, if a pinned request has taken the claim. The hint is then used up, and the request goes back to step 1.
-- *Can step 4 fail?* No. The claim guarantees that a task is there. If another request takes the task that this one was about to take, then the task meant for the other one is still in a lane, and searching again finds it.
+**Can step 2 fail?** Yes. A hint only allows a request to look for a claim. The claim may be gone, usually because a pinned request has taken it, since pinned requests need no hint. The hint is then used up, and the request goes back to step 1. It keeps its original wait time, so it does not return without a task before that time is over.
+
+**Can step 4 fail?** No. The claim guarantees that there is a task for this request, but not which one. Assume that two requests hold a claim, and two tasks are queued, one in lane A and one in lane B. Both requests choose lane A. One of them gets its task, and the other one finds the lane empty. But then the task in lane B is still there, because nobody else has a claim for it. The second request searches on and finds it.
 
 **Example: job B arrives while job A keeps everyone busy.** The lane of A has 11 tasks ([section 6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target) shows why 11). B's 3 tasks get a lane of their own. The next requests take, for example:
 
@@ -513,7 +513,30 @@ The core then [closes the job](https://github.com/LinZhihao-723/spider/blob/2c57
 | **Storage restarts** | The next answer has a new session number. The core discards everything that is buffered or queued, since storage sends all ready tasks again. A request that has just taken an old task drops it. Waiting general requests stay, waiting pinned ones return without a task, as today |
 | **The scheduler restarts** | It registers again, and storage sends all ready tasks. Some may have been handed out just before, so they can be handed out twice. Storage tolerates such duplicates, as today |
 
-### 6.12 Overview: what is global, per group, and per job
+### 6.12 Duplicates
+
+The same task can reach the scheduler more than once:
+
+| Reason | Is the second copy wanted? |
+|---|---|
+| A new scheduler takes over, and storage sends all ready tasks again. Some of them may still be in the inbound queue as well | No |
+| An EM dies. The scheduler queues its unfinished tasks again, and storage also sends those that had started | One of the two is wanted |
+| A task runs longer than its soft timeout. Storage sends it again, so that a second EM can try it | **Yes** |
+
+The last row is the reason why the scheduler must not simply ignore every task that it has seen before. It only removes the duplicates that are certainly useless, and leaves the rest to storage:
+
+1. **Transport.** Batches have sequence numbers. A batch that is sent again after a lost answer is the *same* batch, and the scheduler has not seen it before ([6.1](#61-receiving-tasks-from-storage)). So the transport does not create duplicates.
+2. **Buffer.** While a task is buffered, a second copy is ignored. This is what the set in each job is for ([6.2](#62-buffering-tasks-in-the-core)). When the core moves the task to a lane, its number leaves the set.
+3. **Ended jobs.** Regular tasks of a job with a tombstone are ignored, however often they arrive ([6.10](#610-when-a-job-ends)).
+4. **Storage decides.** Before an EM runs a task, it registers it at storage. Storage refuses if the task has already finished, or if as many copies run as the task allows (`max_num_instances`). If two copies do run, the first one that succeeds counts, and the result of the other one is rejected.
+
+**What gets through?** A copy that arrives after the first one was moved to a lane is queued a second time. In most cases, this costs one dispatch that storage refuses. The result of the job is always correct, because of point 4.
+
+For commit and cleanup tasks, there is no set. Two copies in the same batch are reduced to one. Copies in different batches are both dispatched, and point 4 applies.
+
+Today's scheduler works the same way: it has one set for all jobs, and also removes a task from it when it is queued.
+
+### 6.13 Overview: what is global, per group, and per job
 
 This table collects the parts of sections 6.2 to 6.10 by their scope:
 
