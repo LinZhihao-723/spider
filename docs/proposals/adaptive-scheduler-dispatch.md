@@ -283,28 +283,14 @@ Commit and cleanup tasks are not in a lane. Each group has one extra queue for t
 
 A pinned request does not need hints. It knows its group, and waits there.
 
-| | Says | Used by |
-|---|---|---|
-| Lane | These are the next tasks of this job | Requests that hold a claim |
-| Claim | One queued task of this group is yours | All requests |
-| Hint | It is worth looking for a claim | General requests |
+| | Scope | Says | Used by |
+|---|---|---|---|
+| Lane | One per active job | These are the next tasks of this job | Requests that hold a claim |
+| Claim | One counter per group | One queued task of this group is yours | All requests |
+| Depth | Global: the sum of the claims of all groups | This many tasks can still be taken | The core, to decide when to refill |
+| Hint | Global: one semaphore | It is worth looking for a claim | General requests |
 
 Claims come in two kinds, *shared* and *reserved*. Until [section 6.8](#68-pinned-executors), all claims are shared.
-
-**What is global, and what belongs to a group or a job?** This table also lists the parts that the next sections introduce:
-
-| | Global | Per group | Per job |
-|---|---|---|---|
-| Tasks | Limit of about 1M buffered tasks | Queue of commit and cleanup tasks | Buffered tasks; lane with the queued tasks |
-| Claims and depth | Shared depth: sum of the shared claims of all groups | Shared claims; reserved claims, whose number is the reserved depth | - |
-| Hints | One semaphore for all | - | - |
-| Turns ([6.4](#64-answering-a-request)) | Counter that selects the group | Counter that selects the job | - |
-| Levels ([6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target), [6.8](#68-pinned-executors)) | Floor, trigger, and target of the shared depth | Floor, trigger, and target of the reserved depth | Lane trigger: half of the lane share |
-| Refill ([6.6](#66-the-refill)) | One core and one refill for everything | An equal part of the shared target; the lane share; active and pending jobs, at most 256 active | - |
-| Waiting requests | General requests | Pinned requests | - |
-| Executors ([6.9](#69-counting-executors)) | Number of general executors | Number of pinned executors | - |
-| Wakeup signal ([6.7](#67-waking-the-core)) | One signal for the core | - | - |
-| End of a job ([6.10](#610-when-a-job-ends)) | - | - | Closed mark of the lane; tombstone |
 
 ### 6.4 Answering a request
 
@@ -500,6 +486,23 @@ The core then [closes the job](https://github.com/LinZhihao-723/spider/blob/2c57
 | **An answer of storage is lost** | Storage sends the batch again ([6.1](#61-receiving-tasks-from-storage)) |
 | **Storage restarts** | The next answer has a new session number. The core discards everything that is buffered or queued, since storage sends all ready tasks again. A request that has just taken an old task drops it. Waiting general requests stay, waiting pinned ones return without a task, as today |
 | **The scheduler restarts** | It registers again, and storage sends all ready tasks. Some may have been handed out just before, so they can be handed out twice. Storage tolerates such duplicates, as today |
+
+### 6.12 Overview: what is global, per group, and per job
+
+This table collects the parts of sections 6.2 to 6.10 by their scope:
+
+| | Global | Per group | Per job |
+|---|---|---|---|
+| Tasks | Limit of about 1M buffered tasks | Queue of commit and cleanup tasks | Buffered tasks; lane with the queued tasks |
+| Claims and depth | Shared depth: sum of the shared claims of all groups | Shared claims; reserved claims, whose number is the reserved depth | - |
+| Hints | One semaphore for all | - | - |
+| Turns ([6.4](#64-answering-a-request)) | Counter that selects the group | Counter that selects the job | - |
+| Levels ([6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target), [6.8](#68-pinned-executors)) | Floor, trigger, and target of the shared depth | Floor, trigger, and target of the reserved depth | Lane trigger: half of the lane share |
+| Refill ([6.6](#66-the-refill)) | One core and one refill for everything | An equal part of the shared target; the lane share; active and pending jobs, at most 256 active | - |
+| Waiting requests | General requests | Pinned requests | - |
+| Executors ([6.9](#69-counting-executors)) | Number of general executors | Number of pinned executors | - |
+| Wakeup signal ([6.7](#67-waking-the-core)) | One signal for the core | - | - |
+| End of a job ([6.10](#610-when-a-job-ends)) | - | - | Closed mark of the lane; tombstone |
 
 ## 7. Complete examples
 
