@@ -248,7 +248,7 @@ With a large backlog, the delay hardly matters, because the scheduler already ho
 The core is the only part that decides what is queued. It is a single loop, so its own data needs no locks. It keeps two kinds of records:
 
 - **Job:** the list of its buffered task numbers, and a set of the same numbers. If a task arrives that is already in the set, it is ignored. Each job also points to its lane.
-- **Group:** the jobs that take turns now (*active*), and the jobs that wait for a place (*pending*).
+- **Group:** the jobs that take turns now (*active*), and the jobs that wait for a place (*pending*). An active job that has run out of tasks, but has not ended, is *idle*. It keeps its place, but does not take turns ([section 6.6](#66-the-refill)).
 
 A new job starts as pending. The next refill makes it active, normally in the same run of the core that received it. Up to 256 jobs per group are active, instead of 16 today. The limit exists because a refill looks at every active job. If 256 older jobs of a group all have enough tasks, the 257th waits until one of them runs out ([decision 3](#decision-3-a-job-limit-of-256)). If the active jobs have too few tasks to fill the queue, more are added beyond the limit.
 
@@ -413,9 +413,22 @@ Each run of the core is called a *pass*: it applies what has arrived, and then r
 4. **Divide the target.** Every group with buffered tasks gets an equal part of the global target. Within a group, every active job gets an equal *lane share*, but at least 2 tasks.
 5. **Fill the lanes.** Every lane is filled up to its lane share. If the group's part is not used up, its jobs add one task each in turn until it is. If a group has too few tasks, the other groups fill the gap.
 6. **Publish.** Add the claims for the new tasks, and then the hints for the claims. From this moment, requests can take the tasks.
-7. **Clean up.** Remove the jobs that have no task left, neither buffered nor queued.
+7. **Set jobs idle.** A job that has no task left, neither buffered nor queued, leaves the rotation, but keeps its place (see below).
 
 *Example:* job B arrives with 3 tasks while 11 tasks of A are queued. There are now 2 jobs, so the lane share is 11 / 2, rounded up to 6. The lane of A has more than that and gets nothing. The lane of B gets all of B's 3 tasks. The queue now holds 14 tasks, more than the target of 11. That is intended: **a new job gets its share at once**, and the core does not take queued tasks of A back. The next refills only add what is missing. With many jobs, the minimum of 2 tasks per lane can also push the queue far above the target: 256 active jobs keep up to 512 tasks queued, even for 16 executors. This does not delay a new job, because it does not wait for the queue.
+
+**Idle jobs.** Many jobs run out of ready tasks for a while, for example a job whose next step needs the result of the previous one. Such a job must leave the rotation, or requests would search its empty lane again and again. But it should not have to wait for a place among the active jobs after every step, behind all pending jobs. So it becomes *idle*:
+
+| Event | What happens to the job |
+|---|---|
+| It has no buffered and no queued task left | Its lane leaves the rotation. The core keeps its record. It does not count towards the 256 active jobs, so a pending job can take turns meanwhile |
+| A new task arrives | Its lane joins the rotation again in the same pass, even if 256 jobs are active by then |
+| It ends ([6.10](#610-when-a-job-ends)) | Its record is removed |
+| It has been idle for 300 s | Its record is removed. If a task arrives later, the job starts again as pending |
+
+The last row is a safety net for the case that the message about the end of the job was lost. It can only cost the job its place, never a task. Refills do not visit idle jobs, so many of them cost memory, but no time.
+
+*This is not in the prototype.* The prototype removes a job as soon as it has no task left, and a job that comes back joins the end of the pending jobs. Nothing is lost by this, but with more than 256 busy jobs in a group, a job with many small steps waits behind the others after each step.
 
 **Lanes have their own trigger.** The queue as a whole can be full while the lane of one job is empty, which would cost that job its turns. So a request also wakes the core when it leaves a lane below half its share, if that job has more tasks buffered.
 
@@ -485,12 +498,13 @@ The prototype branch has the field, but its EM does not send it yet. An EM that 
 
 ### 6.10 When a job ends
 
-The core learns in two ways that a job no longer needs its regular tasks, and handles both with the same steps.
+The core learns in three ways that a job no longer needs its regular tasks.
 
 - **Its commit or cleanup task becomes ready.** Storage sends that task like any other. Regular tasks of the job that are still in the scheduler are then obsolete: duplicates in the case of a commit task, and tasks that nobody needs any more in the case of a cleanup task.
 - **It has failed or was cancelled.** This is new: storage [announces](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-storage/src/state/tree_committer/round.rs#L221-L236) the job in the next batch, once the job has reached its final state. A job that failed is announced at once. A cancelled job that has a cleanup task reaches its final state only *after* that task is done, so the announcement never overtakes the cleanup task.
+- **It has succeeded and has no commit task.** Storage announces this as well, so that the core can remove the record of the idle job ([6.6](#66-the-refill)). *This is not in the prototype*, which does not keep idle jobs.
 
-The core then [closes the job](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L219-L253):
+In the third case, the core only removes the record. No task of the job is left, and a tombstone for every successful job would need much memory. In the first two cases, it [closes the job](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L219-L253):
 
 1. It leaves a *tombstone*, a note that this job has ended.
 2. It drops the buffered tasks of the job.
@@ -843,7 +857,17 @@ At most `active_job_list_capacity` jobs with buffered tasks take turns in each g
 - With 512, it starts after 12.6 ms [3.65, 14.6] behind 256 older jobs. We measured nothing else at 512.
 - A higher limit changes behavior: 17 to 256 jobs of a group now share the fleet. Each starts sooner, but may finish later. If 16 was chosen to finish jobs early, keep it.
 
-**Recommendation:** 256 for lanes, configurable and documented. With the single lock, all jobs of a group always take turns, and there is no setting to finish a few jobs first. If that is wanted, a limit would have to be added.
+- Idle jobs ([section 6.6](#66-the-refill)) keep their place, but this only helps jobs that have been active before. A *new* job still waits until fewer than 256 jobs are active, and jobs that return from idle go first.
+
+**If more than 256 busy jobs in one group are normal, 256 is too low.** There are three ways out:
+
+| Way | Effect | Open |
+|---|---|---|
+| A higher limit | New jobs start sooner. Every refill visits more lanes | Only 512 was measured, in one case |
+| Refills that visit only the lanes that need tasks | The main reason for the limit goes away | Not built. Adding and removing lanes must also become cheap, since the list of lanes is replaced as a whole today |
+| The single lock | No limit. The 257th job starts after 23.1 ms in our test | See decision 1 |
+
+**Recommendation:** 256 for lanes if fewer busy jobs are expected, configurable and documented. With the single lock, all jobs of a group always take turns, and there is no setting to finish a few jobs first. If that is wanted, a limit would have to be added.
 
 ### Decision 4: drop the legacy fallback
 
@@ -903,8 +927,8 @@ Each PR is useful, or at least harmless, on its own. The current policies stay t
 | 2 | refactor(spider-scheduler): Log per-request events at the debug level. | Five log calls | Existing suite | 47,137 to 316,522 tasks/s at `info`, once the queue is deep enough. Operators lose per-request lines at `info` |
 | 3 | feat(spider-storage): Add `PollInbound`, an acknowledged long poll over all inbound lanes. | RPC, `InboundSlot`, resend when the owner changes. No stream. Field 3 of `InboundBatch` stays reserved until PR 6 | [`inbound_tests.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-storage/src/state/service/inbound_tests.rs) without the termination cases, and the gRPC test | Additive; no effect until PR 5 |
 | 4 | feat(spider-scheduler): Add the inbound link over `PollInbound`. | Client method, own connection, retries. No legacy fallback: a missing RPC is a fatal error | Tests in [`inbound_link.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/inbound_link.rs) and [`storage_client/grpc.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/storage_client/grpc.rs), plus one against the real storage service | Error handling is reviewed by itself |
-| 5 | feat(spider-scheduler): Add the `adaptive_round_robin` policy. | Opt-in. Includes tombstones and `close_job`, driven by commit and cleanup tasks. The rest depends on decision 1, see below | [Appendix D](#appendix-d-tests-to-carry-over), except what is marked PR 6 | No tuning, late jobs and lone tasks served in milliseconds. Switching and rollback need the [whole configuration block](#switching-and-rollback) |
-| 6 | feat(spider-scheduler,spider-storage): Stop dispatching tasks of failed and cancelled jobs. | Termination queue, announcement in the committer, `terminated_job_ids`, and the call of `close_job` for each of them | The parts of appendix D marked PR 6. Only `Failed` and `Cancelled` announce, once; a full termination queue does not block; a full buffer still receives terminations | 4,954 to 1 wasted dispatches in our test |
+| 5 | feat(spider-scheduler): Add the `adaptive_round_robin` policy. | Opt-in. Includes tombstones and `close_job`, driven by commit and cleanup tasks. With lanes, also idle jobs with their timeout ([section 6.6](#66-the-refill)), which need new tests. The rest depends on decision 1, see below | [Appendix D](#appendix-d-tests-to-carry-over), except what is marked PR 6 | No tuning, late jobs and lone tasks served in milliseconds. Switching and rollback need the [whole configuration block](#switching-and-rollback) |
+| 6 | feat(spider-scheduler,spider-storage): Stop dispatching tasks of failed and cancelled jobs. | Termination queue, announcement in the committer, `terminated_job_ids`, and the call of `close_job` for each of them. With lanes, also announcements of jobs that succeed without a commit task, in a list of their own | The parts of appendix D marked PR 6. Only `Failed` and `Cancelled` announce, once; a full termination queue does not block; a full buffer still receives terminations | 4,954 to 1 wasted dispatches in our test |
 | 7 | feat(deployment)!: Make `adaptive_round_robin` the default scheduler policy. | Helm, Compose, and configuration docs ([appendix B](#switching-and-rollback)), after a trial with real workloads | End-to-end jobs on the new default, including a restart of storage and of the scheduler | Everyone gets it; old policies stay selectable |
 | 8 | refactor(spider-scheduler,spider-storage)!: Remove the old policies and the three polls. | One release later | Remaining suites | One inbound path to maintain |
 
@@ -1192,7 +1216,7 @@ On the branch of the single lock, the policy is in `spider-scheduler/src/core_im
 | Levels | Shared: global. Reserved: group | The three depths that control refills. *Floor*: the depth should not fall below it (1.5 x executors). *Trigger*: a refill starts below it (2.5x). *Target*: a refill stops there (2.75x). |
 | Pass | Global | One run of the core loop: apply what arrived, then refill the queue. |
 | Late job | Job | A job that arrives while older work keeps every executor busy. |
-| Pending, active | Job, limit per group | A pending job is buffered but does not take turns yet. An active job has a lane |
+| Pending, active, idle | Job, limit per group | A pending job is buffered but does not take turns yet. An active job has a lane in the rotation. An idle job has no task at the moment, but keeps its place |
 | Tombstone | Job | The note that a job has ended, so that late tasks of it are ignored |
 | Signal, armed | Global | The way in which requests wake the core. It only works while it is armed, so that many requests cause one wakeup |
 | Lane share | Group, applies to each job | The number of tasks that a refill keeps queued for each active job |
