@@ -177,13 +177,38 @@ This section describes the version with lanes. Receiving tasks from storage ([6.
 
 ### 6.1 Receiving tasks from storage
 
-**One poll for everything.** A new RPC, `PollInbound`, replaces the three polls. It covers regular, commit, and cleanup tasks, and terminated jobs ([6.10](#610-when-a-job-ends)). Storage [answers as soon as there is any entry](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-storage/src/state/service/state.rs#L866-L904). If nothing arrives for 1 s, it sends an empty answer, and the scheduler polls again. This is a *long poll*: a waiting poll costs nothing, and a ready task does not wait.
+**One poll for everything.** A new RPC, `PollInbound`, replaces the three polls. It covers regular, commit, and cleanup tasks, and terminated jobs ([6.10](#610-when-a-job-ends)). Storage [answers as soon as there is any entry](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-storage/src/state/service/state.rs#L866-L904). This is a *long poll*: a waiting poll costs nothing, and a ready task does not wait for a timer. Only if nothing at all becomes ready for 1 s does storage send an empty answer, and the scheduler polls again.
 
 *Example:* the poll is already open when the 100 tasks of job A become ready. Storage answers at once with whatever is there. If the first answer has only 30 of the tasks, the next one brings the others.
 
 One answer holds at most 8,192 tasks and 4,096 terminated jobs, far below the gRPC limit that stops the scheduler today. The scheduler also says how many regular tasks it has room for, so its buffer stays bounded. Commit tasks, cleanup tasks, and terminated jobs always get through.
 
-**No task is lost with a lost answer.** Once storage has taken tasks out of its queue and sent them, a broken connection must not lose them. Therefore each non-empty batch has a sequence number, and storage keeps the last batch until the scheduler acknowledges it. The acknowledgement is part of the next poll, so it costs no extra call:
+**What is in a batch?** Everything that became ready since storage put together the last one. Storage never waits to fill a batch:
+
+- If something is ready when a poll arrives, storage answers at once with all of it.
+- If nothing is ready, the poll waits, and the first entry answers it.
+
+Only one poll is open at a time. So while a batch is on its way to the scheduler and the next poll is on its way back, new entries collect in storage's queue, and the next batch takes all of them. The busier the system is, the larger the batches get, and there is never more than about one poll per round trip.
+
+**No task is lost with a lost answer.** Once storage has taken tasks out of its queue and sent them, a broken connection must not lose them. So storage works with two buffers:
+
+| Buffer | Content | Size |
+|---|---|---|
+| Inbound queue | Entries that became ready and have not been sent | Not limited, as today |
+| Unacknowledged batch | The last batch that was sent, kept in case it must be sent again | One batch |
+
+Each non-empty batch has a sequence number. The scheduler acknowledges it with its next poll, which it sends **as soon as it has received the batch** and handed it to the core. So the acknowledgement costs no extra call, and storage normally keeps a batch for about one round trip, not for the 1 s of an idle poll:
+
+| Time (example) | What happens |
+|---|---|
+| 0 ms | The scheduler polls. Nothing is ready, so the poll waits in storage |
+| 300 ms | 30 tasks become ready. Storage answers at once with batch 7 and keeps a copy |
+| 300.5 ms | The scheduler receives batch 7, hands it to the core, and polls again with `acked_seq=7` |
+| 301 ms | Storage receives this poll, drops its copy of batch 7, and waits for the next entry |
+
+The acknowledgement means that the scheduler has *received* the batch, not that it has dispatched the tasks. If the scheduler crashes afterwards, the tasks are not lost either: storage knows the state of every job, and sends all ready tasks to the next scheduler. If the core is busy, up to two batches wait for it. Then the scheduler polls again only when there is room, so storage cannot send faster than the scheduler can work.
+
+If an answer is lost, the scheduler repeats its poll with the old number, and storage sends the same batch again:
 
 ```mermaid
 sequenceDiagram
@@ -206,6 +231,16 @@ sequenceDiagram
 
 **On the scheduler side**, the [`InboundLink`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/inbound_link.rs#L106-L149) runs in its own task and passes each batch to the core. If the connection fails, it retries after 10 ms, then after longer pauses of up to 1 s. After 30 s without an answer, the scheduler exits. The poll has its own connection with keepalive messages, so a connection that has gone silent is noticed and replaced.
 
+**What if storage and the scheduler are far apart?** The network delay itself remains: storage has to tell the scheduler about a new task. The design only avoids adding timers to it. When the system is idle, the poll already waits in storage, so a new task needs one trip, half a round trip. In a steady stream, a task may just miss a poll and wait for the next one. We added an artificial delay between the scheduler and storage to measure this (medians from ready to dispatched, n=3):
+
+| | Round trip | Today, queue of 4096 | Long poll |
+|---|---|---|---|
+| A lone task | 0 / 1 / 5 ms | 11.1 / 14.8 / 13.3 ms | 0.37 / 1.04 / 3.06 ms |
+| 20,000 single tasks/s | 0 / 1 / 5 ms | 13.8 / 15.9 / 16.8 ms | 0.41 / 1.94 / 6.47 ms |
+| Chain of 5 ms tasks, relative to ideal | 0 / 1 / 5 ms | 2.54x / 2.98x / 3.11x | 1.07x / 1.17x / 1.50x |
+
+With a large backlog, the delay hardly matters, because the scheduler already holds the next tasks. It matters most for chains of short tasks, since each step has to go through storage. A stream instead of polls would only help in the second row ([decision 2](#decision-2-long-poll-or-stream)). A real network between several machines was not tested.
+
 [Appendix A](#appendix-a-protocol-messages) has the messages and all error codes.
 
 ### 6.2 Buffering tasks in the core
@@ -223,6 +258,8 @@ A new job starts as pending. The next refill makes it active, normally in the sa
 
 This is the central data structure. It has three parts, and each one solves a problem of the previous one.
 
+Two of the ideas exist today: tasks are queued separately for each group, and general requests find a group with the help of hints. What is new is that each *job* has its own queue, and that taking a task has two steps: first a claim, then the choice of the job.
+
 **Lanes: who is next.** Each active job has a [lane](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/dispatch_queue.rs#L30-L34), a lock-free FIFO queue with its next tasks. A request takes its task from the lane whose turn it is.
 
 ```text
@@ -234,25 +271,40 @@ This is the central data structure. It has three parts, and each one solves a pr
                         is 12th                    B's first task is 1st or 2nd
 ```
 
-**Claims: may I take one?** With several lanes, a request needs to know whether there is a task at all, without searching every lane. So each group has a counter of its queued tasks that nobody has asked for yet. Lowering that counter by one is called *taking a claim*. A claim means: "one of the tasks in this group's lanes is mine". It does not say which one.
+**Claims: may I take one?** With several lanes, a request needs to know whether there is a task at all, without searching every lane. So each *group* has a counter of its queued tasks that nobody has asked for yet. Lowering that counter by one is called *taking a claim*. A claim means: "one of the tasks in this group's lanes is mine". It does not say which one.
 
 The rule that makes this safe is simple: the core first puts the task into a lane and *then* raises the counter. So whoever holds a claim will always find a task.
 
-The number of claims that nobody has taken yet, over all groups, is called the *depth* of the queue. The core uses it to decide when to refill.
+The number of claims that nobody has taken yet is called the *depth*. **For shared claims, the depth is one global number: the sum over all groups.** The core compares it with one global trigger to decide when to refill. It is global because a general request can use a task of any group. It does not matter to such a request which group has the tasks, as long as there are enough in total. (Pinned requests do care. [Section 6.8](#68-pinned-executors) adds a separate depth for each group for them.)
 
 Commit and cleanup tasks are not in a lane. Each group has one extra queue for them. They need a claim like all other tasks.
 
-**Hints: where do I wait?** A general request can take a task of any group. If there is none, it has to wait, but it cannot wait on many group counters at once. So there is one shared place to wait: a semaphore, whose permits are called *hints*. A hint means: "some group probably has a free claim". A request first takes a hint, and then looks for the group. After it adds claims, the core makes sure that there is at least one hint for each claim. There can be more hints than claims, because pinned requests take claims without a hint. So a hint is only a reason to look, not a promise.
+**Hints: where do I wait?** A general request can take a task of any group. If there is none, it has to wait, but it cannot wait on many group counters at once. So there is one *global* place to wait: a semaphore, whose permits are called *hints*. A hint means: "some group probably has a free claim". A request first takes a hint, and then looks for the group. After it adds claims, the core makes sure that there is at least one hint for each claim. There can be more hints than claims, because pinned requests take claims without a hint. So a hint is only a reason to look, not a promise.
 
 A pinned request does not need hints. It knows its group, and waits there.
 
-| | Says | Kept for | Used by |
-|---|---|---|---|
-| Lane | These are the next tasks of this job | Each active job | Requests that hold a claim |
-| Claim | One queued task of this group is yours | Each group | All requests |
-| Hint | It is worth looking for a claim | All groups together | General requests |
+| | Says | Used by |
+|---|---|---|
+| Lane | These are the next tasks of this job | Requests that hold a claim |
+| Claim | One queued task of this group is yours | All requests |
+| Hint | It is worth looking for a claim | General requests |
 
 Claims come in two kinds, *shared* and *reserved*. Until [section 6.8](#68-pinned-executors), all claims are shared.
+
+**What is global, and what belongs to a group or a job?** This table also lists the parts that the next sections introduce:
+
+| | Global | Per group | Per job |
+|---|---|---|---|
+| Tasks | Limit of about 1M buffered tasks | Queue of commit and cleanup tasks | Buffered tasks; lane with the queued tasks |
+| Claims and depth | Shared depth: sum of the shared claims of all groups | Shared claims; reserved claims, whose number is the reserved depth | - |
+| Hints | One semaphore for all | - | - |
+| Turns ([6.4](#64-answering-a-request)) | Counter that selects the group | Counter that selects the job | - |
+| Levels ([6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target), [6.8](#68-pinned-executors)) | Floor, trigger, and target of the shared depth | Floor, trigger, and target of the reserved depth | Lane trigger: half of the lane share |
+| Refill ([6.6](#66-the-refill)) | One core and one refill for everything | An equal part of the shared target; the lane share; active and pending jobs, at most 256 active | - |
+| Waiting requests | General requests | Pinned requests | - |
+| Executors ([6.9](#69-counting-executors)) | Number of general executors | Number of pinned executors | - |
+| Wakeup signal ([6.7](#67-waking-the-core)) | One signal for the core | - | - |
+| End of a job ([6.10](#610-when-a-job-ends)) | - | - | Closed mark of the lane; tombstone |
 
 ### 6.4 Answering a request
 
@@ -265,7 +317,7 @@ A general request does this ([code](https://github.com/LinZhihao-723/spider/blob
      group  = groups[ticket % number of groups]
      Take a claim of that group. If it has none, draw a new ticket and try again.
      If no group has one, go to step 1.
-3. If the depth is now below the trigger, wake the core.          # sections 6.5 and 6.7
+3. If the shared depth is now below its trigger, wake the core.   # both are global, sections 6.5 and 6.7
 4. Choose the task:
      If the group has a commit or cleanup task, take it.
      Otherwise:
@@ -277,7 +329,7 @@ A general request does this ([code](https://github.com/LinZhihao-723/spider/blob
 6. Return the task.
 ```
 
-A pinned request skips steps 1 and 2 and takes a claim of its own group.
+A pinned request skips steps 1 and 2 and takes a claim of its own group. In step 3, it checks the reserved depth of its group, and also the shared depth if it took a shared claim ([section 6.8](#68-pinned-executors)).
 
 The two counters are what makes jobs and groups take turns. There is no lock around the whole operation, so a request that takes a task does not keep the others from taking theirs. (Requests that have to wait share the short internal lock of the semaphore.) The lists `groups` and `lanes` are behind read locks, which the core locks for writing only for the moment in which it swaps in a new list.
 
@@ -310,12 +362,12 @@ The rotation is exact while the set of lanes stays the same. Adding or removing 
 
 ### 6.5 How many tasks to queue: floor, trigger, and target
 
-The queue must be deep enough that every executor finds a task, even if all ask at the same moment. The core works with three depths, which it computes from the number of executors ([`levels.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/levels.rs#L24-L32)):
+The queue must be deep enough that every executor finds a task, even if all ask at the same moment. The core works with three levels for the shared depth. They are global, like the shared depth itself. The core computes them from the number of general executors. Without pinned executors, that is `E` ([`levels.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/levels.rs#L24-L32)):
 
 | Level | Formula, rounded up | Meaning | `E` = 4 | `E` = 16 | `E` = 1024 |
 |---|---|---|---|---|---|
 | **Floor** | 1.5 `E` | The queue should not fall below this | 6 | 24 | 1,536 |
-| **Trigger** | Floor + `E` | A refill starts when the depth is below this | 10 | 40 | 2,560 |
+| **Trigger** | Floor + `E` | A refill starts when the shared depth is below this | 10 | 40 | 2,560 |
 | **Target** | Trigger + `E` / 4 | A refill stops here | 11 | 44 | 2,816 |
 
 ```mermaid
@@ -326,6 +378,8 @@ flowchart TB
 ```
 
 *The levels for the 4 executors of the example.*
+
+**What if one group is empty while the others have enough?** The global depth does not show that. But each lane also has its own trigger ([section 6.6](#66-the-refill)). A request that leaves a lane short wakes the core, so a group with buffered tasks gets new ones although the total is still high enough.
 
 **Why start above the floor?** A refill takes a moment, and requests keep coming meanwhile. An executor has at most one request open, so one round of the whole fleet removes at most `E` tasks. If the refill starts at floor + `E`, the floor is still intact after such a round. With tasks that take almost no time, an executor can ask again before the refill has finished, and the queue can fall below the floor. [Section 9.3](#93-targets-that-were-missed) shows how often that happened.
 
@@ -344,7 +398,7 @@ Each run of the core is called a *pass*: it applies what has arrived, and then r
 1. **Add new jobs.** Move pending jobs to the active ones, while there is room.
 2. **Compute the levels** from the current number of executors, and switch on the wakeup signal for the next refill ([6.7](#67-waking-the-core)).
 3. **Count the waiting requests.** They are added to the target, because each of them takes a task at once.
-4. **Divide the target.** Every group with buffered tasks gets an equal part of it. Within a group, every active job gets an equal *lane share*, but at least 2 tasks.
+4. **Divide the target.** Every group with buffered tasks gets an equal part of the global target. Within a group, every active job gets an equal *lane share*, but at least 2 tasks.
 5. **Fill the lanes.** Every lane is filled up to its lane share. If the group's part is not used up, its jobs add one task each in turn until it is. If a group has too few tasks, the other groups fill the gap.
 6. **Publish.** Add the claims for the new tasks, and then the hints for the claims. From this moment, requests can take the tasks.
 7. **Clean up.** Remove the jobs that have no task left, neither buffered nor queued.
@@ -363,7 +417,7 @@ The core sleeps until something happens ([code](https://github.com/LinZhihao-723
 |---|---|
 | New tasks, terminated jobs, or a new session | The inbound link |
 | A task has to be scheduled again, because its EM died | The EM registry of the scheduler |
-| The depth is below the trigger, or a lane is below half its share | The request that took the task |
+| The shared depth, or the reserved depth of a group, is below its trigger, or a lane is below half its share | The request that took the task |
 | A request has to wait although the core has work | That request |
 | The number of executors has changed | The service that receives requests and heartbeats, or the EM registry when an EM leaves |
 
@@ -386,10 +440,10 @@ As a safety net, the core also runs after 100 ms without any event.
 
 A pinned executor can only use tasks of its own group. General executors can use them too, and could take all of them. So the core computes the levels of [section 6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target) separately for the general executors and for the pinned executors of each group, and a part of the claims is *reserved*:
 
-| Claims | Who can take them | How many are kept |
-|---|---|---|
-| Reserved, for each group | Executors pinned to that group | The levels for these executors |
-| Shared | Everyone | The levels for the general executors, divided over the groups with work |
+| Claims | Who can take them | Depth and levels | How many are kept |
+|---|---|---|---|
+| Reserved | Executors pinned to the group | One depth and one set of levels *per group* | The levels for the pinned executors of this group |
+| Shared | Everyone | One *global* depth and one set of levels | The levels for the general executors, divided over the groups with work |
 
 A pinned request takes a reserved claim if there is one, and otherwise a shared one. A general request only takes shared ones.
 
@@ -1071,28 +1125,28 @@ On the branch of the single lock, the policy is in `spider-scheduler/src/core_im
 
 ## Appendix G: Glossary
 
-| Term | Meaning |
-|---|---|
-| Executor | One task slot. An EM has one today, and may have several later. An executor has at most one request open. `E` is the number of connected executors. |
-| General, pinned | A general EM takes tasks of any resource group. A pinned EM takes only tasks of its own group. |
-| Core | The one task of the scheduler that applies updates from storage and, with lanes, fills the queue. |
-| Session | Storage's restart counter. A new session invalidates all older assignments. |
-| Buffered, queued | A buffered task is held by the scheduler but not yet published to a lane. A queued task is in a lane. With the single lock there are no lanes, and requests take buffered tasks directly. |
-| Lane | The queued tasks of one job. |
-| Claim | The right to take one queued task of a group, but not a particular one. It is either *shared* (any executor may use it) or *reserved*. |
-| Reserve | The claims of a group that only executors pinned to that group may use. |
-| Hint | A token that wakes one general request. It says that some group probably has a shared claim, but not which. |
-| Depth | The number of claims that no request holds yet. |
-| Levels | The three depths that control refills. *Floor*: the depth should not fall below it (1.5 x executors). *Trigger*: a refill starts below it (2.5x). *Target*: a refill stops there (2.75x). |
-| Pass | One run of the core loop: apply what arrived, then refill the queue. |
-| Late job | A job that arrives while older work keeps every executor busy. |
-| Pending, active | A pending job is buffered but does not take turns yet. An active job has a lane |
-| Tombstone | The note that a job has ended, so that late tasks of it are ignored |
-| Signal, armed | The way in which requests wake the core. It only works while it is armed, so that many requests cause one wakeup |
-| Lane share | The number of tasks that a refill keeps queued for each active job |
-| Inbound link | The part of the scheduler that polls storage |
-| Long poll | A poll that storage answers as soon as it has something, or after a maximum time |
-| Ring | Single lock only: a list whose first entry is next, and goes to the back after its turn |
-| Termination queue | The queue in which storage keeps the announcements of failed and cancelled jobs |
-| Phase | How far a job has come: open, commit, cleanup, or terminated |
-| Adaptive headroom | A temporary increase of trigger and target if refills come too late |
+| Term | Scope | Meaning |
+|---|---|---|
+| Executor | - | One task slot. An EM has one today, and may have several later. An executor has at most one request open. `E` is the number of connected executors. |
+| General, pinned | EM | A general EM takes tasks of any resource group. A pinned EM takes only tasks of its own group. |
+| Core | Global | The one task of the scheduler that applies updates from storage and, with lanes, fills the queue. |
+| Session | Global | Storage's restart counter. A new session invalidates all older assignments. |
+| Buffered, queued | Task | A buffered task is held by the scheduler but not yet published to a lane. A queued task is in a lane. With the single lock there are no lanes, and requests take buffered tasks directly. |
+| Lane | Job | The queued tasks of one job. |
+| Claim | Group | The right to take one queued task of a group, but not a particular one. It is either *shared* (any executor may use it) or *reserved*. |
+| Reserve | Group | The claims of a group that only executors pinned to that group may use. |
+| Hint | Global | A token that wakes one general request. It says that some group probably has a shared claim, but not which. |
+| Depth | Shared: global. Reserved: group | The number of claims that no request holds yet. The *shared depth* is the sum over all groups, the *reserved depth* belongs to one group. |
+| Levels | Shared: global. Reserved: group | The three depths that control refills. *Floor*: the depth should not fall below it (1.5 x executors). *Trigger*: a refill starts below it (2.5x). *Target*: a refill stops there (2.75x). |
+| Pass | Global | One run of the core loop: apply what arrived, then refill the queue. |
+| Late job | Job | A job that arrives while older work keeps every executor busy. |
+| Pending, active | Job, limit per group | A pending job is buffered but does not take turns yet. An active job has a lane |
+| Tombstone | Job | The note that a job has ended, so that late tasks of it are ignored |
+| Signal, armed | Global | The way in which requests wake the core. It only works while it is armed, so that many requests cause one wakeup |
+| Lane share | Group, applies to each job | The number of tasks that a refill keeps queued for each active job |
+| Inbound link | Global | The part of the scheduler that polls storage |
+| Long poll | Global | A poll that storage answers as soon as it has something, or after a maximum time |
+| Ring | One global (groups), one per group (jobs) | Single lock only: a list whose first entry is next, and goes to the back after its turn |
+| Termination queue | Global, in storage | The queue in which storage keeps the announcements of failed and cancelled jobs |
+| Phase | Job | How far a job has come: open, commit, cleanup, or terminated |
+| Adaptive headroom | Shared: global. Reserved: group | A temporary increase of trigger and target if refills come too late |
