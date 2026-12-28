@@ -283,6 +283,32 @@ Commit and cleanup tasks are not in a lane. Each group has one extra queue for t
 
 A pinned request does not need hints. It knows its group, and waits there.
 
+**How the semaphore of the hints works.** A semaphore is a counter of permits with a waiting line. Here, one permit is one hint. If a permit is there, a request takes it at once. If not, the request joins the line and sleeps. When permits are added, the requests that have waited longest get them first and wake up. Permits that nobody waits for stay for later requests. A hint is used only once: the request does not give it back.
+
+Next to the semaphore, there is a counter of *living hints*: those that were issued, and whose request has not started to look for a claim yet. Both sides follow a fixed order:
+
+| Core, after it has queued tasks | General request |
+|---|---|
+| 1. Add the claims | 1. Take a hint, or wait for one |
+| 2. Read the depth, then the living hints | 2. Lower the living hints by one |
+| 3. If there are fewer living hints than claims, issue the missing ones | 3. Look for a claim |
+
+*Example:* 4 requests wait, and the core queues 6 tasks.
+
+| Step | Free claims | Living hints | Hints left in the semaphore |
+|---|---|---|---|
+| Nothing is queued | 0 | 0 | 0 |
+| The core adds 6 claims and issues 6 hints. The 4 waiting requests get 4 of them | 6 | 6 | 2 |
+| The 4 requests wake up, and each takes a claim | 2 | 2 | 2 |
+| A pinned request takes a claim, without a hint | 1 | 2 | 2 |
+| The core queues 3 more tasks. It needs 4 hints and has 2, so it issues 2 | 4 | 4 | 4 |
+
+The fourth step leaves one hint too many. The core corrects this by issuing one less in the next step. If a request takes such a hint before that and finds no claim, it has looked once for nothing, and waits again.
+
+*Why does a request lower the counter before it looks, and not after?* Otherwise a task could be forgotten. Assume that a request looks, finds nothing, and has not lowered the counter yet. At this moment, the core adds one claim. It still sees one living hint, and issues none. Then the request lowers the counter and waits. Now there is a task and no hint, and everybody sleeps. In the right order, the core sees the lower counter and issues a new hint, or the request sees the new claim.
+
+If a waiting request is cancelled or its wait time ends just when it gets a hint, the semaphore takes the hint back and gives it to the next one.
+
 | | Scope | Says | Used by |
 |---|---|---|---|
 | Lane | One per active job | These are the next tasks of this job | Requests that hold a claim |
