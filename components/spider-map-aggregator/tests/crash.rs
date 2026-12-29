@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
-use spider_map_aggregator::config::Broken;
+use spider_map_aggregator::config::{Broken, Database};
 use spider_map_aggregator::testkit::{
     ALL, Rng, Trouble, check, database, life, mix, random_job, tight,
 };
 use spider_map_aggregator::{db, proxy};
+use sqlx::Executor;
 
 fn env(n: &str, d: u64) -> u64 {
     std::env::var(n).ok().and_then(|s| s.parse().ok()).unwrap_or(d)
@@ -96,6 +97,13 @@ async fn killed_at_random_steps() {
     println!("{kills} kills");
 }
 
+async fn has_jobs(d: &Database) -> bool {
+    let Ok(mut c) = db::connect(d, d.port, false).await else {
+        return false;
+    };
+    c.fetch_optional("SELECT 1 FROM jobs LIMIT 1").await.is_ok_and(|r| r.is_some())
+}
+
 /// Two services after each other in one process, the first cut off. The first one can still have a
 /// transaction under way when the second one starts.
 async fn cut_off(name: &str, seed: u64, broken: Option<Broken>, late: bool) -> Result<(), String> {
@@ -124,8 +132,13 @@ async fn cut_off(name: &str, seed: u64, broken: Option<Broken>, late: bool) -> R
             })
         }));
         let jobs = jobs.clone();
-        old = Some(tokio::spawn(life(first, jobs, calm, seed, Some(4000))));
-        tokio::time::sleep(Duration::from_millis(ms + 200)).await;
+        let running = tokio::spawn(life(first, jobs, calm, seed, Some(4000)));
+        // The old service has to be the first one, however long its start takes.
+        while !running.is_finished() && !has_jobs(&d).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        old = Some(running);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
     } else {
         life(first, jobs, calm, seed, Some(ms)).await?;
     }
