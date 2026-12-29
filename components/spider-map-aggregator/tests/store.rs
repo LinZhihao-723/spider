@@ -562,42 +562,65 @@ async fn the_cleaner_looks_only_at_the_tree_that_ended() {
     s.stop().await;
 }
 
-/// What large reports occupy while they wait for memory is limited too.
+/// What large reports occupy while they wait for memory is limited too, for each job and in all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
 async fn only_some_large_reports_wait() {
-    const N: u64 = 40;
+    const N: usize = 12;
     let (c, mut k) = config("store_waiting", 32 << 20).await;
     let (s, mut e) = start(&c, &mut k, 0).await;
-    let id = insert_job(&mut k, "Running", 1, None).await;
-    let j = s.job(id, vec![(id, 0)], N + 1);
     let f = Arc::new(unique(0, 30_000));
     let most = c.waiting_report_bytes / f.len();
-    assert!((2..N as usize / 2).contains(&most));
-    // A job with new keys has memory for one at a time.
-    let held = s.prepare(&j, &f).await.unwrap();
-    let mut all = Vec::new();
-    for _ in 0..N {
-        let (s, j, f) = (s.clone(), j.clone(), f.clone());
-        all.push(tokio::spawn(async move { s.prepare(&j, &f).await.map(|p| p.raise().unwrap().apply()) }));
+    let most_of_job = c.waiting_report_bytes / 4 / f.len();
+    let num_jobs = most.div_ceil(most_of_job);
+    assert!((2..N / 2).contains(&most_of_job) && most < num_jobs * most_of_job);
+    for num_jobs in [1, num_jobs] {
+        let mut jobs = Vec::new();
+        for _ in 0..num_jobs {
+            let id = insert_job(&mut k, "Running", 1, None).await;
+            jobs.push(s.job(id, vec![(id, 0)], N as u64 + 1));
+        }
+        // Jobs with new keys have memory for one at a time.
+        let held = s.prepare(&jobs[0], &f).await.unwrap();
+        let mut all = Vec::new();
+        for n in 0..N * num_jobs {
+            let (s, j, f) = (s.clone(), jobs[n % num_jobs].clone(), f.clone());
+            let of = n % num_jobs;
+            all.push((of, tokio::spawn(async move {
+                let p = s.prepare(&j, &f).await?;
+                p.raise().unwrap().apply().await;
+                Ok::<_, Refusal>(())
+            })));
+        }
+        sleep(Duration::from_millis(300)).await;
+        let (waiting, refused): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| !w.1.is_finished());
+        assert_eq!(waiting.len(), most.min(num_jobs * most_of_job));
+        let mut applied = vec![0; jobs.len()];
+        for (of, _) in &waiting {
+            applied[*of] += 1;
+        }
+        assert!(applied.iter().all(|n| *n <= most_of_job), "{applied:?}");
+        for (_, r) in refused {
+            assert_eq!(r.await.unwrap().err(), Some(Refusal::Busy));
+        }
+        drop(held);
+        for (_, w) in waiting {
+            timeout(SOON, w).await.expect("still waits").unwrap().unwrap();
+        }
+        for (j, applied) in jobs.iter().zip(applied) {
+            for _ in applied..=N {
+                report(&s, j, &f).await;
+            }
+        }
+        for _ in &jobs {
+            stored(&mut e).await;
+        }
+        let r = rows(&c.database, "unique_counts").await.unwrap();
+        assert_eq!(r.len(), 30_000 * jobs.len());
+        assert!(r.values().all(|n| *n == N as i64 + 1));
+        is_free(&s).await;
+        k.execute("DELETE FROM unique_counts").await.unwrap();
     }
-    sleep(Duration::from_millis(300)).await;
-    let (waiting, refused): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| !w.is_finished());
-    assert_eq!(waiting.len(), most);
-    for r in refused {
-        assert_eq!(r.await.unwrap().err(), Some(Refusal::Busy));
-    }
-    drop(held);
-    for w in waiting {
-        timeout(SOON, w).await.expect("still waits").unwrap().unwrap().await;
-    }
-    for _ in most as u64..N + 1 {
-        report(&s, &j, &f).await;
-    }
-    assert_eq!(stored(&mut e).await, id);
-    let r = rows(&c.database, "unique_counts").await.unwrap();
-    assert!(r.len() == 30_000 && r.values().all(|n| *n == N as i64 + 1));
-    is_free(&s).await;
     s.stop().await;
 }
 
