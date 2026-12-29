@@ -217,7 +217,7 @@ impl StoppedEnv {
     /// # Panics
     ///
     /// Panics if the start succeeds.
-    async fn start_failing(&self) -> StorageServerError {
+    pub async fn start_failing(&self) -> StorageServerError {
         create_runtime_with_hooks(&self.config, TestHooks::default())
             .await
             .err()

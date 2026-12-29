@@ -82,12 +82,41 @@ impl AggregatorCells {
 
     /// # Returns
     ///
+    /// A tuple containing:
+    ///
+    /// * The operation of the aggregator at `slot`, without its parameters.
+    /// * The value type of the aggregator at `slot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of bounds.
+    pub(super) fn kind(&self, slot: usize) -> (OperationKind, AggregatorValueType) {
+        let header = &self.headers[slot];
+        (header.operation, header.value_type)
+    }
+
+    /// # Returns
+    ///
+    /// The descriptor of the aggregator at `slot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of bounds.
+    pub(super) fn descriptor(&self, slot: usize) -> AggregatorDescriptor {
+        AggregatorDescriptor {
+            operation: self.operation(slot),
+            value_type: self.headers[slot].value_type,
+        }
+    }
+
+    /// # Returns
+    ///
     /// The operation of the aggregator at `slot`.
     ///
     /// # Panics
     ///
     /// Panics if `slot` is out of bounds.
-    pub(super) fn operation(&self, slot: usize) -> AggregatorOperation {
+    fn operation(&self, slot: usize) -> AggregatorOperation {
         match self.headers[slot].operation {
             OperationKind::Sum => AggregatorOperation::Sum,
             OperationKind::Ave => AggregatorOperation::Ave,
@@ -1552,7 +1581,6 @@ mod tests {
         AggregatorDescriptor {
             operation,
             value_type,
-            inherited_from: None,
         }
     }
 

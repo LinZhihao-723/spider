@@ -3,6 +3,7 @@
 //! [`TdlError`] crosses the C-FFI boundary as a msgpack-encoded payload inside
 //! [`ExecutionResult::Error`], so it derives both [`serde::Serialize`] and [`serde::Deserialize`].
 
+use spider_core::task::AggregatorId;
 use spider_utils::wire::WireError;
 
 /// All possible errors produced while executing a user-defined task inside the task executor. This
@@ -32,6 +33,15 @@ pub enum TdlError {
          compressed bytes"
     )]
     ChildJobSubmissionLimitExceeded { count_limit: usize, size_limit: u64 },
+
+    #[error(
+        "aggregator {} is unknown: the task can use {num_aggregators} aggregators",
+        aggregator.get()
+    )]
+    UnknownAggregator {
+        aggregator: AggregatorId,
+        num_aggregators: u32,
+    },
 }
 
 /// Failure to decode a successful task result.
@@ -55,6 +65,8 @@ impl ExecutionSuccessDecodeError {
 
 #[cfg(test)]
 mod tests {
+    use spider_core::task::AggregatorId;
+
     use super::TdlError;
 
     #[test]
@@ -69,6 +81,10 @@ mod tests {
             TdlError::ChildJobSubmissionLimitExceeded {
                 count_limit: 1024,
                 size_limit: 16 * 1024 * 1024,
+            },
+            TdlError::UnknownAggregator {
+                aggregator: AggregatorId::new(3),
+                num_aggregators: 3,
             },
         ];
         for error in errors_to_test {

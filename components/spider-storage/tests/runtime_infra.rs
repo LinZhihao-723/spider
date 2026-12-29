@@ -433,6 +433,7 @@ impl TestEnv {
                 task_index,
                 serialized_outputs,
                 children,
+                Vec::new(),
             ))
             .await
         }

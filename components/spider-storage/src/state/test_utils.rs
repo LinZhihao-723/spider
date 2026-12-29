@@ -16,6 +16,7 @@ use rand::Rng;
 use rand::SeedableRng;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorDescriptor;
+use spider_core::task::AggregatorId;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
 use spider_core::task::TaskDescriptor;
@@ -36,8 +37,8 @@ use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
 use spider_utils::shutdown::ShutdownHandle;
 
-use crate::aggregator::InheritedAggregatorState;
 use crate::aggregator::JobAggregatorState;
+use crate::aggregator::StoredContribution;
 use crate::cache::CheckedSuccessReport;
 use crate::cache::error::InternalError;
 use crate::cache::job::SharedJobControlBlock;
@@ -380,7 +381,7 @@ impl InternalJobOrchestration for MockDbConnector {
     async fn get_succeeded_descendant_contributions(
         &self,
         ancestor_ids: &[JobId],
-    ) -> Result<Vec<InheritedAggregatorState>, DbError> {
+    ) -> Result<Vec<StoredContribution>, DbError> {
         let mut contributions = Vec::new();
         let mut parent_ids = ancestor_ids.to_vec();
         while let Some(parent_id) = parent_ids.pop() {
@@ -388,10 +389,14 @@ impl InternalJobOrchestration for MockDbConnector {
                 if self.get_state(child_id).await? != JobState::Succeeded {
                     continue;
                 }
-                if let Some(state) = self.aggregator_states.get(&child_id) {
-                    contributions.extend_from_slice(&state.inherited);
-                    parent_ids.push(child_id);
-                }
+                let state = self.aggregator_states.get(&child_id).ok_or_else(|| {
+                    DbError::CorruptedDbState(format!(
+                        "job `{child_id}` has succeeded without an aggregator state"
+                    ))
+                })?;
+                contributions.extend_from_slice(&state.contributions);
+                drop(state);
+                parent_ids.push(child_id);
             }
         }
         Ok(contributions)
@@ -629,8 +634,8 @@ pub fn create_test_task_graph_with_termination_tasks(
 
 /// # Returns
 ///
-/// A task graph of one task with `aggregators`, whose only input is byte-typed and whose outputs
-/// are the contributions to `aggregators`.
+/// A task graph of one task that defines `aggregators`, whose only input is byte-typed and whose
+/// outputs are the contributions to `aggregators`.
 ///
 /// # Panics
 ///
@@ -638,17 +643,33 @@ pub fn create_test_task_graph_with_termination_tasks(
 pub fn create_test_task_graph_with_aggregators(
     aggregators: &[AggregatorDescriptor],
 ) -> SubmittedTaskGraph {
-    let mut task_graph =
-        SubmittedTaskGraph::new(None, None).expect("task graph creation should succeed");
-    let outputs = aggregators
-        .iter()
-        .map(|descriptor| {
-            DataTypeDescriptor::Aggregator(
-                task_graph
-                    .insert_aggregator(*descriptor)
-                    .expect("aggregator insertion should succeed"),
-            )
-        })
+    create_test_child_task_graph(0, aggregators)
+}
+
+/// # Returns
+///
+/// A task graph like [`create_test_task_graph_with_aggregators`]'s, for a job whose ancestors
+/// define `num_ancestor_aggregators` aggregators, to which its task contributes too.
+///
+/// # Panics
+///
+/// Panics if the graph fails to build.
+pub fn create_test_child_task_graph(
+    num_ancestor_aggregators: u32,
+    aggregators: &[AggregatorDescriptor],
+) -> SubmittedTaskGraph {
+    let first_aggregator_id = AggregatorId::new(num_ancestor_aggregators);
+    let mut task_graph = SubmittedTaskGraph::new_child(first_aggregator_id, None, None)
+        .expect("task graph creation should succeed");
+    let own_ids = aggregators.iter().map(|descriptor| {
+        task_graph
+            .insert_aggregator(*descriptor)
+            .expect("aggregator insertion should succeed")
+    });
+    let outputs = (0..num_ancestor_aggregators)
+        .map(AggregatorId::new)
+        .chain(own_ids)
+        .map(DataTypeDescriptor::Aggregator)
         .collect();
     task_graph
         .insert_task(TaskDescriptor {
@@ -703,7 +724,7 @@ pub fn create_test_checked_success_report(
     task_outputs: Vec<TaskOutput>,
     children: Vec<CompressedJobSubmission>,
 ) -> CheckedSuccessReport {
-    CheckedSuccessReport::create(task_outputs, children, u64::MAX)
+    CheckedSuccessReport::create(task_outputs, children, Vec::new(), u64::MAX)
         .expect("the report should be within the limits of one report")
 }
 

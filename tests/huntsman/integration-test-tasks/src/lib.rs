@@ -19,8 +19,15 @@
 //!   aggregators.
 //! * [`task_decl::report_largest_values`] — ranges of sorted values, as for an aggregator of the
 //!   Nth largest value.
+//! * [`task_decl::count_aggregators`] — returns the number of aggregators that its
+//!   [`TaskContext`](spider_tdl::TaskContext) carries.
 //! * [`task_decl::echo_aggregator_values`] — commit task: returns the aggregator values that its
 //!   [`TaskContext`](spider_tdl::TaskContext) carries.
+//! * [`task_decl::update_aggregators`] — run-time aggregator updates, for each way a task can end.
+//! * [`task_decl::update_aggregators_on_retry`] — updates of an instance that panics, then of one
+//!   that succeeds.
+//! * [`task_decl::update_aggregators_along_a_chain`] — updates by a map that the task passes on to
+//!   the child that it submits.
 //! * [`task_decl::assert_initialized`] — confirms the package's init hook ran on load.
 //!
 //! The package also registers an init hook ([`task_decl::package_init`]) that runs once when the
@@ -34,6 +41,7 @@ pub const INSTRUMENT_SLEEP_US: u64 = 50;
 
 mod task_decl {
     use std::cmp::Reverse;
+    use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -41,7 +49,15 @@ mod task_decl {
     use std::time::Duration;
 
     use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorUpdateValue;
     use spider_core::task::AggregatorValue;
+    use spider_core::task::DataTypeDescriptor;
+    use spider_core::task::TaskDescriptor;
+    use spider_core::task::TaskGraph;
+    use spider_core::task::TdlContext;
+    use spider_core::task::ValueTypeDescriptor;
+    use spider_core::types::io::TaskGraphInput;
+    use spider_core::types::io::TaskGraphInputBuilder;
     use spider_tdl::TaskContext;
     use spider_tdl::TdlError;
     use spider_tdl::r#std::List;
@@ -246,6 +262,12 @@ mod task_decl {
             .then(|| RankedRange::split_sorted(&largest_values, MAX_NUM_RANGES)))
     }
 
+    /// Returns the number of aggregators that the task can use.
+    #[task(name = "count_aggregators")]
+    pub fn count_aggregators(ctx: TaskContext) -> Result<int64, TdlError> {
+        Ok(ctx.num_aggregators().into())
+    }
+
     /// Commit task that returns the final values of the aggregators that the job defines.
     ///
     /// # Errors
@@ -264,6 +286,123 @@ mod task_decl {
         ctx.get_aggregator_values()?.ok_or_else(|| {
             TdlError::ExecutionError("echo_aggregator_values must run as a commit task".to_owned())
         })
+    }
+
+    /// Updates aggregators, then ends as `ending` states: "success", "failure", "panic" or "hang".
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::ExecutionError`] if `ending` is "failure" or unknown.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskContext::set_aggregator_update`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ending` is "panic".
+    #[task(name = "update_aggregators")]
+    pub fn update_aggregators(
+        ctx: TaskContext,
+        updates: Vec<(AggregatorId, AggregatorUpdateValue)>,
+        ending: String,
+    ) -> Result<(), TdlError> {
+        for (aggregator, value) in updates {
+            ctx.set_aggregator_update(aggregator, value)?;
+        }
+        match ending.as_str() {
+            "success" => Ok(()),
+            "panic" => panic!("intentional panic after aggregator updates"),
+            "hang" => {
+                sleep(Duration::from_secs(60));
+                Ok(())
+            }
+            _ => Err(TdlError::ExecutionError(
+                "intentional failure after aggregator updates".to_owned(),
+            )),
+        }
+    }
+
+    /// Updates aggregators, then panics unless the file `marker` exists, which it creates.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskContext::set_aggregator_update`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `marker` doesn't exist.
+    #[task(name = "update_aggregators_on_retry")]
+    pub fn update_aggregators_on_retry(
+        ctx: TaskContext,
+        updates: Vec<(AggregatorId, AggregatorUpdateValue)>,
+        marker: String,
+    ) -> Result<(), TdlError> {
+        for (aggregator, value) in updates {
+            ctx.set_aggregator_update(aggregator, value)?;
+        }
+        assert!(
+            std::fs::File::create_new(marker).is_err(),
+            "intentional panic of the first instance"
+        );
+        Ok(())
+    }
+
+    /// Updates the aggregators "sum", "min", "max" and "count" of `aggregators` with `value`, and
+    /// submits a child that does the same with ten times the value, down to `depth` levels below.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::ExecutionError`] if `aggregators` has another key.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskContext::set_aggregator_update`]'s errors.
+    /// * [`submit_task`]'s errors.
+    #[task(name = "update_aggregators_along_a_chain")]
+    pub fn update_aggregators_along_a_chain(
+        ctx: TaskContext,
+        aggregators: BTreeMap<String, AggregatorId>,
+        value: int64,
+        depth: int64,
+    ) -> Result<(), TdlError> {
+        for (key, aggregator) in &aggregators {
+            ctx.set_aggregator_update(*aggregator, AggregatorUpdateValue::Null)?;
+            let update: AggregatorUpdateValue = match key.as_str() {
+                "sum" => value.into(),
+                "min" => (-value).into(),
+                "max" => f64::from(i32::try_from(value).unwrap_or(i32::MAX)).into(),
+                "count" => 1_i64.into(),
+                _ => return Err(TdlError::ExecutionError(format!("unknown key {key}"))),
+            };
+            ctx.set_aggregator_update(*aggregator, update)?;
+        }
+        if depth == 0 {
+            return Ok(());
+        }
+        let mut inputs = TaskGraphInputBuilder::new();
+        inputs
+            .append_task_input(&aggregators)
+            .and_then(|()| inputs.append_task_input(&(value * 10)))
+            .and_then(|()| inputs.append_task_input(&(depth - 1)))
+            .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
+        submit_task(
+            &ctx,
+            "update_aggregators_along_a_chain",
+            vec![
+                DataTypeDescriptor::Value(ValueTypeDescriptor::bytes()),
+                DataTypeDescriptor::Value(ValueTypeDescriptor::int64()),
+                DataTypeDescriptor::Value(ValueTypeDescriptor::int64()),
+            ],
+            Vec::new(),
+            &inputs.build(),
+        )
     }
 
     /// Succeeds only if the package's init hook set the [`INITIALIZED`] flag on load.
@@ -301,38 +440,53 @@ mod task_decl {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`TaskContext::create_child_job_submission`]'s errors.
-    /// * [`spider_core::task::TaskGraph::insert_task`]'s errors, as [`TdlError::ExecutionError`].
-    /// * [`spider_core::types::io::TaskGraphInputBuilder::append_task_input`]'s errors, as
-    ///   [`TdlError::ExecutionError`].
+    /// * [`TaskGraphInputBuilder::append_task_input`]'s errors, as [`TdlError::ExecutionError`].
+    /// * [`submit_task`]'s errors.
     fn submit_child(ctx: &TaskContext, index: u64) -> Result<(), TdlError> {
-        use spider_core::task::DataTypeDescriptor;
-        use spider_core::task::TaskDescriptor;
-        use spider_core::task::TaskGraph;
-        use spider_core::task::TdlContext;
-        use spider_core::task::ValueTypeDescriptor;
-        use spider_core::types::io::TaskGraphInputBuilder;
-
         let integer = DataTypeDescriptor::Value(ValueTypeDescriptor::int64());
+        let mut inputs = TaskGraphInputBuilder::new();
+        inputs
+            .append_task_input(&index)
+            .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
+        submit_task(
+            ctx,
+            "fibonacci",
+            vec![integer.clone()],
+            vec![integer],
+            &inputs.build(),
+        )
+    }
+
+    /// Submits a child graph of the single task `task_func` of this package.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskContext::create_child_job_submission`]'s errors.
+    /// * [`TaskGraph::insert_task`]'s errors, as [`TdlError::ExecutionError`].
+    fn submit_task(
+        ctx: &TaskContext,
+        task_func: &str,
+        inputs: Vec<DataTypeDescriptor>,
+        outputs: Vec<DataTypeDescriptor>,
+        graph_input: &TaskGraphInput,
+    ) -> Result<(), TdlError> {
         let mut graph = TaskGraph::default();
         graph
             .insert_task(TaskDescriptor {
                 tdl_context: TdlContext {
                     package: "integration_test_tasks".to_owned(),
-                    task_func: "fibonacci".to_owned(),
+                    task_func: task_func.to_owned(),
                 },
                 execution_policy: None,
-                inputs: vec![integer.clone()],
-                outputs: vec![integer],
+                inputs,
+                outputs,
                 input_sources: None,
                 wait_for: Vec::new(),
             })
             .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
-        let mut inputs = TaskGraphInputBuilder::new();
-        inputs
-            .append_task_input(&index)
-            .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
-        ctx.create_child_job_submission(&graph, &inputs.build())
+        ctx.create_child_job_submission(&graph, graph_input)
     }
 }
 
@@ -352,7 +506,11 @@ spider_tdl::register_tdl_package! {
         task_decl::assert_outputs_sum_zero,
         task_decl::echo_nullable,
         task_decl::report_largest_values,
+        task_decl::count_aggregators,
         task_decl::echo_aggregator_values,
+        task_decl::update_aggregators,
+        task_decl::update_aggregators_on_retry,
+        task_decl::update_aggregators_along_a_chain,
         task_decl::assert_initialized,
     ],
 }

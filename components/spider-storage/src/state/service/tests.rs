@@ -80,7 +80,6 @@ use crate::test_hooks::TestHooks;
 const SUM: AggregatorDescriptor = AggregatorDescriptor {
     operation: AggregatorOperation::Sum,
     value_type: AggregatorValueType::Int64,
-    inherited_from: None,
 };
 
 type TestServiceStateWithInboundQueue =
@@ -589,6 +588,7 @@ async fn get_job_outputs_returns_outputs_from_cache_when_jcb_present() -> anyhow
             0,
             serialized_outputs,
             Vec::new(),
+            Vec::new(),
         )
         .await?;
 
@@ -712,6 +712,7 @@ async fn job_rpcs_reject_a_cached_child_except_for_its_state_and_error() -> anyh
             0,
             create_test_serialized_outputs(),
             vec![create_test_child_submission(1)],
+            Vec::new(),
         )
         .await?;
     assert_eq!(state, JobState::BlockingOnChildren);
@@ -851,6 +852,7 @@ async fn succeed_task_instance_transitions_job_to_succeeded() -> anyhow::Result<
             0,
             serialized_outputs,
             Vec::new(),
+            Vec::new(),
         )
         .await?;
     assert_eq!(state, JobState::Succeeded);
@@ -905,6 +907,7 @@ async fn succeed_task_instance_with_outputs_too_large_for_the_database_fails_the
             context.task_instance_id,
             0,
             serialized_outputs,
+            Vec::new(),
             Vec::new(),
         )
         .await?;
@@ -979,6 +982,7 @@ async fn a_task_reads_the_aggregators_of_its_inputs_and_updates_those_of_its_out
                 task_index,
                 TaskOutputsSerializer::from_tuple(&(contribution,))?,
                 Vec::new(),
+                Vec::new(),
             )
             .await?;
     }
@@ -1044,6 +1048,7 @@ async fn outputs_too_large_for_the_database_fail_a_job_with_aggregators_without_
                     0,
                     TaskOutputsSerializer::from_tuple(&(vec![0u8; output_size], 5))?,
                     Vec::new(),
+                    Vec::new(),
                 )
                 .await?,
             expected_state
@@ -1084,6 +1089,7 @@ async fn succeed_task_instance_returns_job_not_found_when_not_in_cache() -> anyh
             0,
             create_test_serialized_outputs(),
             Vec::new(),
+            Vec::new(),
         )
         .await;
     assert!(
@@ -1123,6 +1129,7 @@ async fn a_report_with_the_wrong_output_count_fails_the_task_instance() -> anyho
             0,
             TaskOutputsSerializer::from_tuple(&(1, 2))
                 .expect("output serialization should succeed"),
+            Vec::new(),
             Vec::new(),
         )
         .await?;
@@ -1199,6 +1206,7 @@ async fn a_report_with_outputs_over_the_limit_fails_the_task_instance() -> anyho
                     context.task_instance_id,
                     0,
                     serialized_outputs.clone(),
+                    Vec::new(),
                     Vec::new(),
                 )
                 .await?;
@@ -1349,6 +1357,7 @@ async fn succeed_task_instance_enqueues_terminal_job_for_cache_gc() -> anyhow::R
             0,
             create_test_serialized_outputs(),
             Vec::new(),
+            Vec::new(),
         )
         .await?;
 
@@ -1458,6 +1467,7 @@ async fn task_instance_orchestration_return_stale_session_on_mismatch() -> anyho
                 TASK_INSTANCE_ID,
                 TASK_INDEX,
                 create_test_serialized_outputs(),
+                Vec::new(),
                 Vec::new(),
             )
             .await;

@@ -15,6 +15,7 @@ use spider_core::job::submission::MAX_RANGES_PER_CONTRIBUTION;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorOperation;
+use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorValue;
 use spider_core::task::AggregatorValueType;
 use spider_core::types::id::JobId;
@@ -57,6 +58,23 @@ impl PartialAggregate {
                 .map(|value| AggregateTotal::Float64(canonicalize_nan(value))),
         };
         Ok(total.map(|total| Self { total, count: 1 }))
+    }
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The contribution of a task that updates an aggregator with `value`, or [`None`] if the value
+    /// is NULL.
+    pub(crate) fn from_update(value: AggregatorUpdateValue) -> Option<Self> {
+        let total = match value {
+            AggregatorUpdateValue::Null => return None,
+            AggregatorUpdateValue::Int64(value) => AggregateTotal::Int64(value.into()),
+            AggregatorUpdateValue::Float64(value) => {
+                AggregateTotal::Float64(canonicalize_nan(value))
+            }
+        };
+        Some(Self { total, count: 1 })
     }
 
     /// Factory function.
@@ -446,16 +464,19 @@ impl<'de> Deserialize<'de> for StoredAggregatorState {
     }
 }
 
-/// The aggregator states that a job stores once its regular tasks are done. The default is that of
-/// a job without aggregators.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// The aggregator states that a job stores once its regular tasks are done.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobAggregatorState {
+    /// The ID of the first aggregator that the job defines, which is the number of aggregators
+    /// that its ancestors define.
+    pub first_aggregator_id: AggregatorId,
+
     /// The states of the aggregators that the job defines, by slot.
     pub owned: Vec<StoredAggregatorState>,
 
-    /// What the job's own regular tasks contributed to each inherited aggregator, by
-    /// [`AggregatorId`].
-    pub inherited: Vec<InheritedAggregatorState>,
+    /// What the job's own regular tasks contributed to the aggregators of its ancestors. Those
+    /// without a contribution are left out.
+    pub contributions: Vec<StoredContribution>,
 }
 
 impl JobAggregatorState {
@@ -491,41 +512,31 @@ impl JobAggregatorState {
     /// The value of each aggregator that the job defines, in ascending order of the IDs.
     #[must_use]
     pub fn owned_values(&self) -> Vec<(AggregatorId, AggregatorValue)> {
-        self.owned
-            .iter()
-            .enumerate()
-            .map(|(slot, state)| {
-                (
-                    index_to_aggregator_id(self.inherited.len() + slot),
-                    state.value(),
-                )
-            })
+        (self.first_aggregator_id.get()..)
+            .map(AggregatorId::new)
+            .zip(self.owned.iter().map(StoredAggregatorState::value))
             .collect()
     }
 
     /// # Returns
     ///
-    /// Whether the state is one of a job whose task graph lists `descriptors`.
+    /// Whether the state is one of a job whose task graph defines `descriptors`.
     #[must_use]
     pub(crate) fn matches(&self, descriptors: &[AggregatorDescriptor]) -> bool {
-        let states = self
-            .inherited
-            .iter()
-            .map(|inherited| (&inherited.state, true))
-            .chain(self.owned.iter().map(|state| (state, false)));
-        self.inherited.len() + self.owned.len() == descriptors.len()
-            && states
+        self.owned.len() == descriptors.len()
+            && self
+                .owned
+                .iter()
                 .zip(descriptors)
-                .all(|((state, is_inherited), descriptor)| {
+                .all(|(state, descriptor)| {
                     state.matches(descriptor.operation, descriptor.value_type)
-                        && descriptor.inherited_from.is_some() == is_inherited
                 })
     }
 }
 
-/// What the regular tasks of one job contributed to an aggregator that the job inherits.
+/// What the regular tasks of one job contributed to an aggregator of one of its ancestors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InheritedAggregatorState {
+pub struct StoredContribution {
     /// The job that defines the aggregator.
     pub owner_id: JobId,
 
@@ -606,12 +617,12 @@ pub(crate) enum AggregateTotal {
 
 /// # Returns
 ///
-/// The ID of the aggregator at `index` in its task graph.
+/// The ID of the aggregator at `index` among all those that a job can use.
 ///
 /// # Panics
 ///
 /// Panics if `index` doesn't fit in an [`AggregatorId`], which the limit on the aggregators of a
-/// task graph rules out.
+/// job rules out.
 #[must_use]
 pub(crate) fn index_to_aggregator_id(index: usize) -> AggregatorId {
     AggregatorId::new(u32::try_from(index).expect("an aggregator index should fit in `u32`"))
@@ -1129,9 +1140,9 @@ mod tests {
     }
 
     #[test]
-    fn job_state_survives_serialization_and_numbers_owned_values_after_inherited_ones()
+    fn job_state_survives_serialization_and_numbers_owned_values_from_its_first_id()
     -> anyhow::Result<()> {
-        let inherited = InheritedAggregatorState {
+        let contribution = StoredContribution {
             owner_id: JobId::from(7),
             slot: 3,
             state: stored_state(
@@ -1140,6 +1151,7 @@ mod tests {
             ),
         };
         let state = JobAggregatorState {
+            first_aggregator_id: AggregatorId::new(7),
             owned: vec![
                 stored_state(
                     AggregatorOperation::Sum,
@@ -1148,16 +1160,16 @@ mod tests {
                 StoredAggregatorState::new(AggregatorOperation::Ave),
                 stored_state(AggregatorOperation::Max, AggregateTotal::Float64(-0.0)),
             ],
-            inherited: vec![inherited.clone(), inherited],
+            contributions: vec![contribution.clone(), contribution],
         };
 
         assert_eq!(JobAggregatorState::from_bytes(&state.to_bytes())?, state);
         assert_eq!(
             state.owned_values(),
             [
-                (AggregatorId::new(2), AggregatorValue::Overflow),
-                (AggregatorId::new(3), AggregatorValue::Null),
-                (AggregatorId::new(4), AggregatorValue::Float64(-0.0)),
+                (AggregatorId::new(7), AggregatorValue::Overflow),
+                (AggregatorId::new(8), AggregatorValue::Null),
+                (AggregatorId::new(9), AggregatorValue::Float64(-0.0)),
             ]
         );
         Ok(())
@@ -1165,46 +1177,45 @@ mod tests {
 
     #[test]
     fn job_state_matches_only_the_descriptors_that_it_was_created_for() {
-        let inherited = AggregatorDescriptor {
+        let min = AggregatorDescriptor {
             operation: AggregatorOperation::Min,
             value_type: AggregatorValueType::Int64,
-            inherited_from: Some(AggregatorId::new(0)),
         };
-        let owned = AggregatorDescriptor {
+        let sum = AggregatorDescriptor {
             operation: AggregatorOperation::Sum,
             value_type: AggregatorValueType::Float64,
-            inherited_from: None,
         };
         let state = JobAggregatorState {
-            owned: vec![stored_state(
-                AggregatorOperation::Sum,
-                AggregateTotal::Float64(1.0),
-            )],
-            inherited: vec![InheritedAggregatorState {
+            first_aggregator_id: AggregatorId::new(1),
+            owned: vec![
+                StoredAggregatorState::new(AggregatorOperation::Min),
+                stored_state(AggregatorOperation::Sum, AggregateTotal::Float64(1.0)),
+            ],
+            contributions: vec![StoredContribution {
                 owner_id: JobId::from(1),
                 slot: 0,
                 state: StoredAggregatorState::new(AggregatorOperation::Min),
             }],
         };
 
-        assert!(state.matches(&[inherited, owned]));
+        assert!(state.matches(&[min, sum]));
         for descriptors in [
             vec![],
-            vec![inherited],
-            vec![inherited, owned, owned],
-            vec![inherited, inherited],
+            vec![min],
+            vec![min, sum, sum],
+            vec![sum, min],
             vec![
-                inherited,
+                min,
                 AggregatorDescriptor {
                     operation: AggregatorOperation::Max,
-                    ..owned
+                    ..sum
                 },
             ],
             vec![
-                inherited,
+                min,
                 AggregatorDescriptor {
                     value_type: AggregatorValueType::Int64,
-                    ..owned
+                    ..sum
                 },
             ],
         ] {

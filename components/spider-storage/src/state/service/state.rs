@@ -186,8 +186,8 @@ impl<
     /// * [`SharedJobControlBlock::create`]'s errors.
     /// * [`Self::insert_tree`]'s errors.
     /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
-    /// * [`JobAggregators::check_inheritance`]'s errors, as [`StorageServerError::BadRequest`], if
-    ///   the job inherits aggregators.
+    /// * [`JobAggregators::check_child`]'s errors, as [`StorageServerError::BadRequest`], if the
+    ///   task graph doesn't number its aggregators from 0.
     /// * [`TestHooks::hit`]'s errors, as [`CacheError`].
     pub async fn register_job(
         &self,
@@ -200,8 +200,12 @@ impl<
             compressed_serialized_job_inputs: compressed_serialized_task_graph_input,
         })
         .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
+        let task_graph = job_submission.task_graph();
         JobAggregators::default()
-            .check_inheritance(job_submission.task_graph().get_aggregators())
+            .check_child(
+                task_graph.get_first_aggregator_id(),
+                task_graph.get_aggregators(),
+            )
             .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
 
         let this = self.clone();
@@ -520,7 +524,9 @@ impl<
         .await
     }
 
-    /// Marks a task instance as succeeded, with the child jobs that its report creates.
+    /// Marks a task instance as succeeded, with the child jobs that its report creates and its
+    /// serialized [`AggregatorUpdates`](spider_core::task::AggregatorUpdates), which are empty if
+    /// there are none.
     ///
     /// A job's reports with children are serialized once they reach the job's child job quota lock,
     /// in the order they reach it (see [`SharedJobControlBlock::succeed_task_instance`]).
@@ -528,7 +534,8 @@ impl<
     /// A report may be rejected instead:
     ///
     /// * A report is rejected if it breaks a limit of [`crate::limits`], if a child fails to
-    ///   decode, or if its number of outputs doesn't match its task's.
+    ///   decode, if its number of outputs doesn't match its task's, or if its contributions to
+    ///   aggregators are invalid (see [`ReportRejection`]).
     /// * A rejected report fails its task instance (see [`Self::fail_task_instance`]).
     /// * The call still succeeds, with the job state after the failure, so the caller isn't told
     ///   that the report was rejected.
@@ -552,6 +559,10 @@ impl<
     /// * [`Self::fail_rejected_report`]'s errors, if the report is rejected.
     /// * [`spider_core::types::io::TaskOutputsSerializer::deserialize`]'s errors, as
     ///   [`StorageServerError::Tdl`], with their message in a [`TdlError::DeserializationError`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a report has three payloads and four identifiers"
+    )]
     pub async fn succeed_task_instance(
         &self,
         session_id: SessionId,
@@ -560,6 +571,7 @@ impl<
         task_index: TaskIndex,
         serialized_outputs: Vec<u8>,
         children: Vec<CompressedJobSubmission>,
+        serialized_aggregator_updates: Vec<u8>,
     ) -> Result<JobState, StorageServerError> {
         self.validate_session(session_id)?;
         let task_outputs = TaskOutputsSerializer::deserialize(&serialized_outputs)
@@ -575,6 +587,7 @@ impl<
             let report = match CheckedSuccessReport::create(
                 task_outputs,
                 children,
+                serialized_aggregator_updates,
                 this.inner.db.max_statement_payload(),
             ) {
                 Ok(report) => report,

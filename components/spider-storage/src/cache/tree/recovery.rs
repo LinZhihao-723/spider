@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 
-use crate::aggregator::InheritedAggregatorState;
+use crate::aggregator::StoredContribution;
 use crate::cache::tree::TreeStructure;
 use crate::cache::tree::Violation;
 use crate::db::ChildStateCount;
@@ -57,7 +57,7 @@ pub struct LoadedTree {
 
     /// What succeeded jobs of the tree contributed to the aggregators of the tree's
     /// [`JobState::BlockingOnChildren`] jobs.
-    descendant_contributions: Vec<InheritedAggregatorState>,
+    descendant_contributions: Vec<StoredContribution>,
 
     /// The ID of the first job, of this tree or another, whose parent or root is loaded in the
     /// other tree, if any.
@@ -66,7 +66,7 @@ pub struct LoadedTree {
 
 impl LoadedTree {
     /// Loads every recoverable job from `db`, counts the child rows of exactly those jobs by state,
-    /// gets what their succeeded descendants contributed to the aggregators that they inherit, and
+    /// gets what their succeeded descendants contributed to the aggregators of their ancestors, and
     /// groups the jobs into trees by their roots, each job with its child rows.
     ///
     /// This is the only way to build loaded trees, so that the child row counts and the
@@ -95,16 +95,7 @@ impl LoadedTree {
         let child_state_counts = db.count_children_by_state(&job_ids).await?;
         let ids_of_jobs_with_aggregators: Vec<JobId> = contexts
             .iter()
-            .filter(|context| {
-                matches!(
-                    context.state().job_state(),
-                    JobState::BlockingOnChildren | JobState::CommitReady
-                ) && !context
-                    .submission()
-                    .task_graph()
-                    .get_aggregators()
-                    .is_empty()
-            })
+            .filter(|context| context.state().aggregator_state().is_some())
             .map(RecoverableJobContext::id)
             .collect();
         let descendant_contributions = if ids_of_jobs_with_aggregators.is_empty() {
@@ -202,13 +193,7 @@ impl LoadedTree {
     /// * What succeeded jobs of the tree contributed to the aggregators of the tree's
     ///   [`JobState::BlockingOnChildren`] jobs.
     #[must_use]
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        JobId,
-        Vec<RecoverableJobContext>,
-        Vec<InheritedAggregatorState>,
-    ) {
+    pub(crate) fn into_parts(self) -> (JobId, Vec<RecoverableJobContext>, Vec<StoredContribution>) {
         (
             self.root_id,
             self.jobs.into_iter().map(|job| job.context).collect(),
@@ -293,7 +278,7 @@ impl LoadedTree {
     fn group(
         mut contexts: Vec<RecoverableJobContext>,
         mut child_state_counts: HashMap<JobId, Vec<ChildStateCount>>,
-        descendant_contributions: Vec<InheritedAggregatorState>,
+        descendant_contributions: Vec<StoredContribution>,
     ) -> Vec<Self> {
         contexts.sort_unstable_by_key(|context| context.id().get());
         let root_ids: HashMap<JobId, JobId> = contexts
@@ -319,8 +304,7 @@ impl LoadedTree {
             .filter(|context| context.state().job_state() == JobState::BlockingOnChildren)
             .map(RecoverableJobContext::id)
             .collect();
-        let mut contributions_by_root: HashMap<JobId, Vec<InheritedAggregatorState>> =
-            HashMap::new();
+        let mut contributions_by_root: HashMap<JobId, Vec<StoredContribution>> = HashMap::new();
         for contribution in descendant_contributions {
             let owner_id = contribution.owner_id;
             if blocking_job_ids.contains(&owner_id) {

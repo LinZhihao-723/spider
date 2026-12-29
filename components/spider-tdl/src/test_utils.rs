@@ -2,6 +2,7 @@
 
 use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorValue;
 use spider_core::task::TaskContext as CoreTaskContext;
 use spider_core::task::TaskIndex;
@@ -13,8 +14,8 @@ use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::io::TaskOutputsError;
 
-use crate::task_context::ChildJobSubmissionReceiver;
 use crate::task_context::TaskContext;
+use crate::task_context::TaskSubmissionReceiver;
 
 /// Builds [`TaskContext`]s for tests only. Available with the `test-utils` feature.
 ///
@@ -23,6 +24,7 @@ use crate::task_context::TaskContext;
 /// * A random job ID.
 /// * Task instance ID 0.
 /// * A random resource group ID.
+/// * No aggregators that the task can use.
 #[derive(Debug)]
 pub struct TaskContextBuilder {
     job_id: JobId,
@@ -31,6 +33,7 @@ pub struct TaskContextBuilder {
     resource_group_id: ResourceGroupId,
     task_graph_outputs: Option<Vec<TaskOutput>>,
     aggregator_values: Vec<(AggregatorId, AggregatorValue)>,
+    num_aggregators: u32,
 }
 
 impl TaskContextBuilder {
@@ -114,6 +117,18 @@ impl TaskContextBuilder {
         self
     }
 
+    /// Sets the number of aggregators that the task can use, which must be 0 for a commit or
+    /// cleanup task.
+    ///
+    /// # Returns
+    ///
+    /// The builder with `num_aggregators` set.
+    #[must_use]
+    pub const fn num_aggregators(mut self, num_aggregators: u32) -> Self {
+        self.num_aggregators = num_aggregators;
+        self
+    }
+
     /// Builds the task context.
     ///
     /// # Returns
@@ -121,7 +136,7 @@ impl TaskContextBuilder {
     /// A tuple on success, containing:
     ///
     /// * The task context.
-    /// * The handle to the context's child job submissions.
+    /// * The handle to the context's child job submissions and aggregator updates.
     ///
     /// # Errors
     ///
@@ -131,8 +146,8 @@ impl TaskContextBuilder {
     ///
     /// # Panics
     ///
-    /// Never: each constructor pairs its task with the task-graph outputs that
-    /// [`CoreTaskContext::new`] accepts for it.
+    /// Panics if a commit or cleanup task could use aggregators. Each constructor pairs its task
+    /// with the task-graph outputs that [`CoreTaskContext::new`] accepts for it.
     pub fn build(self) -> Result<(TaskContext, ChildJobSubmissionHandle), TaskOutputsError> {
         let serialized_task_graph_outputs = match self.task_graph_outputs {
             Some(task_graph_outputs) => Some(
@@ -151,12 +166,13 @@ impl TaskContextBuilder {
             self.resource_group_id,
             serialized_task_graph_outputs,
         )
-        .expect("the builder must pair the task with the task-graph outputs it accepts");
-        let (task_context, child_job_submission_receiver) = TaskContext::from_raw(raw);
+        .and_then(|raw| raw.with_num_aggregators(self.num_aggregators))
+        .expect("the builder must pair the task with the outputs and aggregators it accepts");
+        let (task_context, submission_receiver) = TaskContext::from_raw(raw);
         Ok((
             task_context,
             ChildJobSubmissionHandle {
-                child_job_submission_receiver,
+                submission_receiver,
             },
         ))
     }
@@ -174,29 +190,42 @@ impl TaskContextBuilder {
             resource_group_id: ResourceGroupId::random(),
             task_graph_outputs,
             aggregator_values: Vec::new(),
+            num_aggregators: 0,
         }
     }
 }
 
-/// Collects the child job submissions of a [`TaskContext`] built by [`TaskContextBuilder`], for
-/// tests only. Available with the `test-utils` feature.
+/// Collects the child job submissions and the aggregator updates of a [`TaskContext`] built by
+/// [`TaskContextBuilder`], for tests only. Available with the `test-utils` feature.
 ///
-/// Dropping the handle discards any uncollected submissions and rejects later ones.
+/// Dropping the handle discards what is uncollected and rejects later submissions and updates.
 #[derive(Debug)]
-#[must_use = "dropping the handle closes child job submissions"]
+#[must_use = "dropping the handle closes child job submissions and aggregator updates"]
 pub struct ChildJobSubmissionHandle {
-    child_job_submission_receiver: ChildJobSubmissionReceiver,
+    submission_receiver: TaskSubmissionReceiver,
 }
 
 impl ChildJobSubmissionHandle {
-    /// Closes child job submissions and takes the collected ones.
+    /// # Returns
+    ///
+    /// The ID and the latest value of each aggregator that the task has set so far, in ascending
+    /// order of the IDs.
+    #[must_use]
+    pub fn aggregator_updates(&self) -> Vec<(AggregatorId, AggregatorUpdateValue)> {
+        self.submission_receiver
+            .aggregator_updates()
+            .as_slice()
+            .to_vec()
+    }
+
+    /// Closes child job submissions and aggregator updates, and takes the collected submissions.
     ///
     /// # Returns
     ///
     /// The child job submissions in submission order.
     #[must_use]
     pub fn take(self) -> Vec<CompressedJobSubmission> {
-        self.child_job_submission_receiver.take()
+        self.submission_receiver.take().0
     }
 }
 

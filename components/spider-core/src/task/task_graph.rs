@@ -495,6 +495,10 @@ pub struct TerminationTaskDescriptor {
 /// An in-memory representation of a directed acyclic graph (DAG) of tasks and their dependencies.
 #[derive(Debug, PartialEq, Eq, Default)]
 pub struct TaskGraph {
+    /// The number of aggregators that the job's ancestors define.
+    num_ancestor_aggregators: usize,
+
+    /// The aggregators that the job defines.
     aggregators: Vec<AggregatorDescriptor>,
     dataflow_deps: Vec<DataflowDependency>,
     tasks: Vec<Task>,
@@ -590,6 +594,7 @@ impl TaskGraph {
             policy.validate()?;
         }
         Ok(Self {
+            num_ancestor_aggregators: 0,
             aggregators: Vec::new(),
             dataflow_deps: Vec::new(),
             tasks: Vec::new(),
@@ -645,10 +650,44 @@ impl TaskGraph {
         rmp_serde::to_vec_named(&self).map_err(Into::into)
     }
 
-    /// Inserts a new aggregator into the graph.
+    /// Factory function.
     ///
-    /// The aggregators inherited from the parent job must be inserted before the ones that this job
-    /// defines, in ascending order of the parent job's IDs, without duplicates.
+    /// Creates the graph of a child job. The aggregators that it defines are numbered from
+    /// `first_aggregator_id`, which must be the number of aggregators that the parent job can use.
+    /// Tasks can be connected to the aggregators below it, which the job's ancestors define.
+    ///
+    /// # Returns
+    ///
+    /// An empty task graph with optional termination tasks on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`Error::InvalidAggregator`] if `first_aggregator_id` exceeds [`MAX_AGGREGATORS_PER_JOB`].
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::new`]'s errors.
+    pub fn new_child(
+        first_aggregator_id: AggregatorId,
+        commit_task: Option<TerminationTaskDescriptor>,
+        cleanup_task: Option<TerminationTaskDescriptor>,
+    ) -> Result<Self, Error> {
+        let num_ancestor_aggregators = first_aggregator_id.get() as usize;
+        if num_ancestor_aggregators > MAX_AGGREGATORS_PER_JOB {
+            return Err(Error::InvalidAggregator(format!(
+                "a job can't use more than {MAX_AGGREGATORS_PER_JOB} aggregators, but its \
+                 ancestors define {num_ancestor_aggregators}"
+            )));
+        }
+        Ok(Self {
+            num_ancestor_aggregators,
+            ..Self::new(commit_task, cleanup_task)?
+        })
+    }
+
+    /// Inserts a new aggregator into the graph.
     ///
     /// # Returns
     ///
@@ -659,10 +698,8 @@ impl TaskGraph {
     /// ## Returned directly
     ///
     /// * [`Error::InvalidAggregator`] if:
-    ///   * The graph already has [`MAX_AGGREGATORS_PER_JOB`] aggregators.
-    ///   * `descriptor` is inherited, but the previous aggregator is defined by this job.
-    ///   * `descriptor` is inherited, but its ID in the parent job isn't greater than the previous
-    ///     aggregator's.
+    ///   * The job can already use [`MAX_AGGREGATORS_PER_JOB`] aggregators, including those of its
+    ///     ancestors.
     ///   * `descriptor` is an [`AggregatorOperation::NthLargest`] or an
     ///     [`AggregatorOperation::NthSmallest`] whose `n` exceeds [`MAX_NTH`].
     ///
@@ -673,29 +710,12 @@ impl TaskGraph {
         &mut self,
         descriptor: AggregatorDescriptor,
     ) -> Result<AggregatorId, Error> {
-        if self.aggregators.len() >= MAX_AGGREGATORS_PER_JOB {
+        let num_aggregators = self.get_num_aggregators();
+        if num_aggregators >= MAX_AGGREGATORS_PER_JOB {
             return Err(Error::InvalidAggregator(format!(
-                "a task graph can't have more than {MAX_AGGREGATORS_PER_JOB} aggregators"
+                "a job can't use more than {MAX_AGGREGATORS_PER_JOB} aggregators, its own and \
+                 those of its ancestors"
             )));
-        }
-        if let Some(inherited_from) = descriptor.inherited_from
-            && let Some(previous) = self.aggregators.last()
-        {
-            let Some(previous_inherited_from) = previous.inherited_from else {
-                return Err(Error::InvalidAggregator(format!(
-                    "the aggregator inherited from the parent job's aggregator {} must be \
-                     inserted before the aggregators that the job defines",
-                    inherited_from.get()
-                )));
-            };
-            if inherited_from <= previous_inherited_from {
-                return Err(Error::InvalidAggregator(format!(
-                    "inherited aggregators must be in ascending order of the parent job's IDs \
-                     without duplicates, but {} follows {}",
-                    inherited_from.get(),
-                    previous_inherited_from.get()
-                )));
-            }
         }
 
         if let AggregatorOperation::NthLargest { n } | AggregatorOperation::NthSmallest { n } =
@@ -707,10 +727,8 @@ impl TaskGraph {
             )));
         }
 
-        let raw_id = u32::try_from(self.aggregators.len())
-            .expect("the number of aggregators should be bounded by `MAX_AGGREGATORS_PER_JOB`");
         self.aggregators.push(descriptor);
-        Ok(AggregatorId::new(raw_id))
+        Ok(num_aggregators_to_next_id(num_aggregators))
     }
 
     /// Inserts a new task into the graph with the given details.
@@ -822,10 +840,24 @@ impl TaskGraph {
 
     /// # Returns
     ///
-    /// The aggregators of the task graph, by [`AggregatorId`].
+    /// The aggregators that the task graph defines, in ascending order of their IDs, which start at
+    /// [`Self::get_first_aggregator_id`].
     #[must_use]
     pub const fn get_aggregators(&self) -> &[AggregatorDescriptor] {
         self.aggregators.as_slice()
+    }
+
+    /// # Returns
+    ///
+    /// The ID of the first aggregator that the task graph defines, or would define if it defines
+    /// none.
+    ///
+    /// # Panics
+    ///
+    /// Never: [`MAX_AGGREGATORS_PER_JOB`] fits in an [`AggregatorId`].
+    #[must_use]
+    pub fn get_first_aggregator_id(&self) -> AggregatorId {
+        num_aggregators_to_next_id(self.num_ancestor_aggregators)
     }
 
     /// Retrieves a reference to task from the given task index.
@@ -917,6 +949,14 @@ impl TaskGraph {
         self.cleanup_task.as_ref()
     }
 
+    /// # Returns
+    ///
+    /// The number of aggregators that tasks of the graph can be connected to: those of the job's
+    /// ancestors and those that the graph defines so far.
+    const fn get_num_aggregators(&self) -> usize {
+        self.num_ancestor_aggregators + self.aggregators.len()
+    }
+
     /// Validates the aggregator connections of the task to be inserted, and removes them from
     /// `inputs` and `outputs`.
     ///
@@ -976,7 +1016,7 @@ impl TaskGraph {
     ///
     /// * [`Error::InvalidAggregatorConnection`] if:
     ///   * A position that isn't connected to an aggregator follows one that is.
-    ///   * A connected aggregator doesn't exist in the graph.
+    ///   * A connected aggregator is defined neither by the graph nor by an ancestor of the job.
     ///   * The connected aggregators aren't in ascending order without duplicates.
     fn validate_connected_positions(
         &self,
@@ -992,7 +1032,7 @@ impl TaskGraph {
                      that is"
                 )));
             };
-            if id.get() as usize >= self.aggregators.len() {
+            if id.get() as usize >= self.get_num_aggregators() {
                 return Err(Error::InvalidAggregatorConnection(format!(
                     "position {position} is connected to aggregator {}, which doesn't exist",
                     id.get()
@@ -1274,12 +1314,21 @@ impl Serialize for TaskGraph {
         &self,
         serializer: SerializerImpl,
     ) -> Result<SerializerImpl::Ok, SerializerImpl::Error> {
-        let num_omitted_fields = usize::from(self.aggregators.is_empty());
+        let num_omitted_fields = usize::from(self.num_ancestor_aggregators == 0)
+            + usize::from(self.aggregators.is_empty());
         let mut map = serializer
             .serialize_map(Some(SerializableTaskGraphField::COUNT - num_omitted_fields))?;
         // Iterate the field enum to ensure all fields are serialized and only once.
         for field in SerializableTaskGraphField::iter() {
             match field {
+                SerializableTaskGraphField::FirstAggregatorId => {
+                    if self.num_ancestor_aggregators != 0 {
+                        map.serialize_entry(
+                            SerializableTaskGraphField::FirstAggregatorId.as_ref(),
+                            &self.get_first_aggregator_id(),
+                        )?;
+                    }
+                }
                 SerializableTaskGraphField::Aggregators => {
                     if !self.aggregators.is_empty() {
                         map.serialize_entry(
@@ -1375,10 +1424,45 @@ enum ParentSource {
 #[strum(serialize_all = "snake_case")]
 enum SerializableTaskGraphField {
     SchemaVersion,
+    FirstAggregatorId,
     Aggregators,
     Tasks,
     CommitTask,
     CleanupTask,
+}
+
+/// # Returns
+///
+/// The ID after those of the first `num_aggregators` aggregators.
+///
+/// # Panics
+///
+/// Panics if `num_aggregators` doesn't fit in an [`AggregatorId`], which
+/// [`MAX_AGGREGATORS_PER_JOB`] rules out.
+fn num_aggregators_to_next_id(num_aggregators: usize) -> AggregatorId {
+    AggregatorId::new(
+        u32::try_from(num_aggregators)
+            .expect("the number of aggregators should be bounded by `MAX_AGGREGATORS_PER_JOB`"),
+    )
+}
+
+/// Checks that `schema_version`, that of a serialized task graph, is compatible.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * A message if `schema_version` isn't a version, or is an incompatible one.
+fn check_schema_version(schema_version: &str) -> Result<(), String> {
+    let version = Version::parse(schema_version)
+        .map_err(|error| format!("invalid schema version string '{schema_version}': {error}"))?;
+    if !TASK_GRAPH_SCHEMA_COMPATIBLE_VERSION_REQUIREMENT.matches(&version) {
+        return Err(format!(
+            "incompatible task graph schema version: found {schema_version}, compatible \
+             requirement: {TASK_GRAPH_SCHEMA_COMPATIBLE_VERSION}"
+        ));
+    }
+    Ok(())
 }
 
 /// Visitor for deserializing a task graph from a map.
@@ -1399,6 +1483,7 @@ impl<'deserializer_lifetime> Visitor<'deserializer_lifetime> for TaskGraphVisito
         mut map: MapAccessImpl,
     ) -> Result<TaskGraph, MapAccessImpl::Error> {
         let mut schema_version_raw: Option<String> = None;
+        let mut first_aggregator_id_result: Option<Result<AggregatorId, _>> = None;
         let mut aggregators_result: Option<Result<Vec<AggregatorDescriptor>, _>> = None;
         let mut tasks_result: Option<Result<Vec<TaskDescriptor>, _>> = None;
         let mut commit_task_result: Option<Result<Option<TerminationTaskDescriptor>, _>> = None;
@@ -1413,6 +1498,14 @@ impl<'deserializer_lifetime> Visitor<'deserializer_lifetime> for TaskGraphVisito
                         ));
                     }
                     schema_version_raw = Some(map.next_value()?);
+                }
+                SerializableTaskGraphField::FirstAggregatorId => {
+                    if first_aggregator_id_result.is_some() {
+                        return Err(de::Error::duplicate_field(
+                            SerializableTaskGraphField::FirstAggregatorId.as_ref(),
+                        ));
+                    }
+                    first_aggregator_id_result = Some(map.next_value());
                 }
                 SerializableTaskGraphField::Aggregators => {
                     if aggregators_result.is_some() {
@@ -1457,18 +1550,7 @@ impl<'deserializer_lifetime> Visitor<'deserializer_lifetime> for TaskGraphVisito
         let tasks_result = tasks_result
             .ok_or_else(|| de::Error::missing_field(SerializableTaskGraphField::Tasks.as_ref()))?;
 
-        let schema_version = Version::parse(&schema_version_raw).map_err(|error| {
-            de::Error::custom(format!(
-                "invalid schema version string '{schema_version_raw}': {error}"
-            ))
-        })?;
-
-        if !TASK_GRAPH_SCHEMA_COMPATIBLE_VERSION_REQUIREMENT.matches(&schema_version) {
-            return Err(de::Error::custom(format!(
-                "incompatible task graph schema version: found {schema_version_raw}, compatible \
-                 requirement: {TASK_GRAPH_SCHEMA_COMPATIBLE_VERSION}"
-            )));
-        }
+        check_schema_version(&schema_version_raw).map_err(de::Error::custom)?;
 
         let commit_task = commit_task_result.ok_or_else(|| {
             de::Error::missing_field(SerializableTaskGraphField::CommitTask.as_ref())
@@ -1476,11 +1558,15 @@ impl<'deserializer_lifetime> Visitor<'deserializer_lifetime> for TaskGraphVisito
         let cleanup_task = cleanup_task_result.ok_or_else(|| {
             de::Error::missing_field(SerializableTaskGraphField::CleanupTask.as_ref())
         })??;
-        let mut graph = TaskGraph::new(commit_task, cleanup_task).map_err(|error| {
-            de::Error::custom(format!(
-                "failed to create task graph during deserialization: {error}"
-            ))
-        })?;
+        let first_aggregator_id = first_aggregator_id_result
+            .transpose()?
+            .unwrap_or(AggregatorId::new(0));
+        let mut graph = TaskGraph::new_child(first_aggregator_id, commit_task, cleanup_task)
+            .map_err(|error| {
+                de::Error::custom(format!(
+                    "failed to create task graph during deserialization: {error}"
+                ))
+            })?;
         let aggregators = aggregators_result.transpose()?.unwrap_or_default();
         for (idx, descriptor) in aggregators.into_iter().enumerate() {
             graph.insert_aggregator(descriptor).map_err(|error| {
@@ -1545,7 +1631,6 @@ mod tests {
     const DEFINED_AGGREGATOR: AggregatorDescriptor = AggregatorDescriptor {
         operation: AggregatorOperation::Sum,
         value_type: AggregatorValueType::Int64,
-        inherited_from: None,
     };
 
     /// Creates a complex task graph with the following structure:
@@ -3310,54 +3395,45 @@ mod tests {
     }
 
     #[test]
-    fn aggregator_ids_follow_the_insertion_order() -> anyhow::Result<()> {
-        let mut graph = TaskGraph::default();
-        let descriptors = [
-            inherited_aggregator(1),
-            inherited_aggregator(4),
-            DEFINED_AGGREGATOR,
-            DEFINED_AGGREGATOR,
-        ];
-        for (raw_id, descriptor) in (0..).zip(descriptors) {
+    fn aggregator_ids_continue_after_those_of_the_ancestors() -> anyhow::Result<()> {
+        for first_raw_id in [0, 3] {
+            let first_id = AggregatorId::new(first_raw_id);
+            let mut graph = TaskGraph::new_child(first_id, None, None)?;
+            assert_eq!(graph.get_first_aggregator_id(), first_id);
+            for raw_id in (first_raw_id..).take(2) {
+                assert_eq!(
+                    graph.insert_aggregator(DEFINED_AGGREGATOR)?,
+                    AggregatorId::new(raw_id)
+                );
+            }
+            assert_eq!(graph.get_first_aggregator_id(), first_id);
+            assert_eq!(graph.get_aggregators(), [DEFINED_AGGREGATOR; 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregators_over_the_limit_are_rejected_with_those_of_the_ancestors() -> anyhow::Result<()> {
+        let max_raw_id = u32::try_from(MAX_AGGREGATORS_PER_JOB)?;
+        for num_ancestor_aggregators in [0, 1000, max_raw_id] {
+            let mut graph =
+                TaskGraph::new_child(AggregatorId::new(num_ancestor_aggregators), None, None)?;
+            for _ in num_ancestor_aggregators..max_raw_id {
+                graph.insert_aggregator(DEFINED_AGGREGATOR)?;
+            }
+            assert!(matches!(
+                graph.insert_aggregator(DEFINED_AGGREGATOR),
+                Err(Error::InvalidAggregator(_))
+            ));
             assert_eq!(
-                graph.insert_aggregator(descriptor)?,
-                AggregatorId::new(raw_id)
+                graph.get_aggregators().len(),
+                usize::try_from(max_raw_id - num_ancestor_aggregators)?
             );
-        }
-        assert_eq!(graph.get_aggregators(), descriptors);
-        Ok(())
-    }
-
-    #[test]
-    fn insert_aggregator_rejects_out_of_order_inherited_aggregators() -> anyhow::Result<()> {
-        for (previous, descriptor) in [
-            (DEFINED_AGGREGATOR, inherited_aggregator(0)),
-            (inherited_aggregator(1), inherited_aggregator(1)),
-            (inherited_aggregator(1), inherited_aggregator(0)),
-        ] {
-            let mut graph = TaskGraph::default();
-            graph.insert_aggregator(previous)?;
-            let result = graph.insert_aggregator(descriptor);
-            assert!(
-                matches!(result, Err(Error::InvalidAggregator(_))),
-                "unexpected result for {descriptor:?} after {previous:?}: {result:?}"
-            );
-            assert_eq!(graph.get_aggregators(), [previous]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn insert_aggregator_rejects_aggregators_over_the_limit() -> anyhow::Result<()> {
-        let mut graph = TaskGraph::default();
-        for _ in 0..MAX_AGGREGATORS_PER_JOB {
-            graph.insert_aggregator(DEFINED_AGGREGATOR)?;
         }
         assert!(matches!(
-            graph.insert_aggregator(DEFINED_AGGREGATOR),
+            TaskGraph::new_child(AggregatorId::new(max_raw_id + 1), None, None),
             Err(Error::InvalidAggregator(_))
         ));
-        assert_eq!(graph.get_aggregators().len(), MAX_AGGREGATORS_PER_JOB);
         Ok(())
     }
 
@@ -3581,16 +3657,6 @@ mod tests {
             }
         }
         assert_eq!(graph, build_connected_graph());
-    }
-
-    /// # Returns
-    ///
-    /// [`DEFINED_AGGREGATOR`] inherited from the parent job's aggregator `raw_parent_id` instead.
-    const fn inherited_aggregator(raw_parent_id: u32) -> AggregatorDescriptor {
-        AggregatorDescriptor {
-            inherited_from: Some(AggregatorId::new(raw_parent_id)),
-            ..DEFINED_AGGREGATOR
-        }
     }
 
     /// Builds a task graph with two aggregators and one input task, which has an `Int32` output

@@ -165,8 +165,12 @@ async fn main() -> Result<()> {
                     &raw_inputs,
                 ) {
                     Ok(outcome) => {
-                        let (outputs, children) = outcome.into_parts();
-                        ExecutorOutcome::Success { outputs, children }
+                        let (outputs, children, aggregator_updates) = outcome.into_parts();
+                        ExecutorOutcome::Success {
+                            outputs,
+                            children,
+                            aggregator_updates,
+                        }
                     }
                     Err(e) => ExecutorOutcome::Failure {
                         error: rmp_serde::to_vec(&e).inspect_err(

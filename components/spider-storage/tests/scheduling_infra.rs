@@ -93,7 +93,7 @@ use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
-use spider_storage::aggregator::InheritedAggregatorState;
+use spider_storage::aggregator::StoredContribution;
 use spider_storage::cache::CheckedSuccessReport;
 use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::InternalError;
@@ -203,7 +203,7 @@ impl InternalJobOrchestration for NoopDbConnector {
     async fn get_succeeded_descendant_contributions(
         &self,
         _ancestor_ids: &[JobId],
-    ) -> Result<Vec<InheritedAggregatorState>, DbError> {
+    ) -> Result<Vec<StoredContribution>, DbError> {
         Ok(Vec::new())
     }
 }
@@ -690,7 +690,7 @@ impl InstrumentedJcb {
         task_index: TaskIndex,
         task_outputs: Vec<TaskOutput>,
     ) -> Result<JobState, CacheError> {
-        let report = CheckedSuccessReport::create(task_outputs, Vec::new(), u64::MAX)
+        let report = CheckedSuccessReport::create(task_outputs, Vec::new(), Vec::new(), u64::MAX)
             .expect("the report should be within the limits of one report");
         if let Some(sender) = &self.instrument_sender {
             let start = Instant::now();

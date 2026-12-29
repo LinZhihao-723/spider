@@ -15,6 +15,8 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorUpdateValue;
+use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorValue;
 use spider_core::task::TdlContext;
 use spider_core::task::TimeoutPolicy;
@@ -108,6 +110,7 @@ fn make_request(task_func: &str, inputs: Vec<TaskInput>) -> ExecuteRequest {
                 hard_timeout_ms: 1000,
             },
             serialized_task_io: serializer.release(),
+            num_aggregators: 0,
         },
     }
 }
@@ -389,6 +392,25 @@ async fn ranges_of_the_largest_values_reach_the_parent() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn task_reads_the_number_of_aggregators() -> anyhow::Result<()> {
+    let pool = build_pool();
+    for num_aggregators in [0, 1024] {
+        let mut request = make_request("count_aggregators", Vec::new());
+        request.ctx.num_aggregators = num_aggregators;
+        let outcome = pool.execute(request, NORMAL_TIMEOUT).await?;
+        let Outcome::Success { outputs, .. } = outcome else {
+            panic!("expected Success, got {outcome:?}");
+        };
+        assert_eq!(
+            decode_single_output::<i64>(&outputs),
+            i64::from(num_aggregators)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn commit_task_reads_aggregator_values() -> anyhow::Result<()> {
     let aggregator_values = vec![
         (AggregatorId::new(1), AggregatorValue::Int64(-7)),
@@ -410,6 +432,80 @@ async fn commit_task_reads_aggregator_values() -> anyhow::Result<()> {
     assert_eq!(
         decode_single_output::<Vec<(AggregatorId, AggregatorValue)>>(&outputs),
         aggregator_values
+    );
+    Ok(())
+}
+
+/// Each instance that updates aggregators is followed by one that updates none.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn only_a_successful_task_updates_aggregators() -> anyhow::Result<()> {
+    let updates = [
+        (AggregatorId::new(5), AggregatorUpdateValue::Float64(0.5)),
+        (AggregatorId::new(0), AggregatorUpdateValue::Int64(1)),
+        (AggregatorId::new(3), AggregatorUpdateValue::Int64(3)),
+        (AggregatorId::new(0), AggregatorUpdateValue::Int64(-2)),
+        (AggregatorId::new(3), AggregatorUpdateValue::Null),
+    ];
+    let make_updating_request = |updates: &[(AggregatorId, AggregatorUpdateValue)],
+                                 ending: &str| {
+        let mut inputs = single_input(&updates);
+        inputs.extend(single_input(&ending));
+        let mut request = make_request("update_aggregators", inputs);
+        request.ctx.num_aggregators = 6;
+        request
+    };
+
+    let pool = build_pool();
+    for ending in ["failure", "panic", "hang", "success"] {
+        let hard_timeout = if ending == "hang" {
+            SHORT_TIMEOUT
+        } else {
+            NORMAL_TIMEOUT
+        };
+        let outcome = pool
+            .execute(make_updating_request(&updates, ending), hard_timeout)
+            .await?;
+        match (ending, outcome) {
+            ("failure", Outcome::InTaskFailure { .. })
+            | ("panic", Outcome::ExecutorCrash { .. })
+            | ("hang", Outcome::Timeout { .. }) => {}
+            (
+                "success",
+                Outcome::Success {
+                    aggregator_updates, ..
+                },
+            ) => {
+                assert_eq!(
+                    AggregatorUpdates::from_bytes(&aggregator_updates)?.as_slice(),
+                    [
+                        (AggregatorId::new(0), AggregatorUpdateValue::Int64(-2)),
+                        (AggregatorId::new(3), AggregatorUpdateValue::Null),
+                        (AggregatorId::new(5), AggregatorUpdateValue::Float64(0.5)),
+                    ]
+                );
+            }
+            (_, outcome) => panic!("unexpected outcome of {ending}: {outcome:?}"),
+        }
+        let outcome = pool
+            .execute(make_updating_request(&[], "success"), NORMAL_TIMEOUT)
+            .await?;
+        let Outcome::Success {
+            aggregator_updates, ..
+        } = outcome
+        else {
+            panic!("expected Success after {ending}, got {outcome:?}");
+        };
+        assert_eq!(aggregator_updates, Vec::<u8>::new());
+    }
+
+    let unknown = [(AggregatorId::new(6), AggregatorUpdateValue::Null)];
+    let outcome = pool
+        .execute(make_updating_request(&unknown, "success"), NORMAL_TIMEOUT)
+        .await?;
+    assert!(
+        matches!(outcome, Outcome::InTaskFailure { .. }),
+        "expected a rejected update, got {outcome:?}"
     );
     Ok(())
 }

@@ -99,6 +99,7 @@ fn execution_context(task_func: &str, inputs: Vec<TaskInput>) -> ExecutionContex
             hard_timeout_ms: 5_000,
         },
         serialized_task_io: serializer.release(),
+        num_aggregators: 0,
     }
 }
 

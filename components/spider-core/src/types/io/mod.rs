@@ -564,6 +564,10 @@ pub struct ExecutionContext {
     ///   defines, as a raw [`SerializedTaskOutputs`].
     /// * For a cleanup task, nothing.
     pub serialized_task_io: Vec<u8>,
+
+    /// The number of aggregators that a task of the task graph can use, and 0 for a commit or
+    /// cleanup task.
+    pub num_aggregators: u32,
 }
 
 #[cfg(test)]

@@ -13,8 +13,8 @@ use sqlx::QueryBuilder;
 use sqlx::mysql::MySqlArguments;
 use sqlx::query::Query;
 
-use crate::aggregator::InheritedAggregatorState;
 use crate::aggregator::JobAggregatorState;
+use crate::aggregator::StoredContribution;
 use crate::db::ChildStateCount;
 use crate::db::DbError;
 use crate::db::ExternalJobOrchestration;
@@ -419,11 +419,10 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
     async fn get_succeeded_descendant_contributions(
         &self,
         ancestor_ids: &[JobId],
-    ) -> Result<Vec<InheritedAggregatorState>, DbError> {
+    ) -> Result<Vec<StoredContribution>, DbError> {
         const QUERY_PREFIX: &str = formatcp!(
             "SELECT `id`, `serialized_aggregator_state` FROM `{table}` WHERE `state` = \
-             '{succeeded_state}' AND `serialized_aggregator_state` IS NOT NULL AND `parent_id` IN \
-             (",
+             '{succeeded_state}' AND `parent_id` IN (",
             table = JOBS_TABLE_NAME,
             succeeded_state = JobState::Succeeded.as_str(),
         );
@@ -440,14 +439,20 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
                 }
                 query_builder.push(");");
                 let rows = query_builder
-                    .build_query_as::<(JobId, Vec<u8>)>()
+                    .build_query_as::<(JobId, Option<Vec<u8>>)>()
                     .persistent(false)
                     .fetch_all(&self.pool)
                     .await?;
                 for (child_id, serialized_aggregator_state) in rows {
+                    let serialized_aggregator_state =
+                        serialized_aggregator_state.ok_or_else(|| {
+                            DbError::CorruptedDbState(format!(
+                                "job `{child_id}` has succeeded without an aggregator state"
+                            ))
+                        })?;
                     child_ids.push(child_id);
                     contributions.extend(
-                        deserialize_aggregator_state(&serialized_aggregator_state)?.inherited,
+                        deserialize_aggregator_state(&serialized_aggregator_state)?.contributions,
                     );
                 }
             }
@@ -598,7 +603,6 @@ mod tests {
     use spider_core::types::io::TaskOutput;
 
     use super::RecoverableJobRowProjection;
-    use crate::aggregator::JobAggregatorState;
     use crate::db::DbError;
     use crate::db::JobLineage;
     use crate::db::RecoverableJobContext;
@@ -695,7 +699,7 @@ mod tests {
                 2,
                 RecoverableJobState::BlockingOnChildren {
                     outputs: outputs(),
-                    aggregator_state: JobAggregatorState::default(),
+                    aggregator_state: None,
                 },
             ),
             (
@@ -709,7 +713,7 @@ mod tests {
                 RecoverableJobState::CommitReady {
                     commit_task: termination_task("commit"),
                     outputs: outputs(),
-                    aggregator_state: JobAggregatorState::default(),
+                    aggregator_state: None,
                 },
             ),
         ] {

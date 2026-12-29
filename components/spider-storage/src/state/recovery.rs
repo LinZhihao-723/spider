@@ -370,15 +370,16 @@ mod tests {
     use spider_core::task::AggregatorId;
     use spider_core::task::AggregatorOperation;
     use spider_core::task::AggregatorValueType;
+    use spider_core::task::TaskGraph as SubmittedTaskGraph;
     use spider_core::types::id::ResourceGroupId;
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::aggregator::InheritedAggregatorState;
     use crate::aggregator::JobAggregatorState;
     use crate::aggregator::OperationKind;
     use crate::aggregator::PartialState;
     use crate::aggregator::StoredAggregatorState;
+    use crate::aggregator::StoredContribution;
     use crate::db::JobLineage;
     use crate::db::RecoverableJobContext;
     use crate::db::StoredJobResults;
@@ -386,6 +387,7 @@ mod tests {
     use crate::state::test_utils::MockDbConnector;
     use crate::state::test_utils::MockInboundQueueSender;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
+    use crate::state::test_utils::create_test_child_task_graph;
     use crate::state::test_utils::create_test_task_graph;
     use crate::state::test_utils::create_test_task_graph_input;
     use crate::state::test_utils::create_test_task_graph_with_aggregators;
@@ -523,7 +525,7 @@ mod tests {
                 (true, AggregatorValueType::Float64) => rmp_serde::to_vec(&[(1.0, 1)])?,
                 (false, _) => rmp_serde::to_vec(&1)?,
             };
-            let contribution = InheritedAggregatorState {
+            let contribution = StoredContribution {
                 owner_id: OWNER_ID,
                 slot,
                 state: StoredAggregatorState::from_partial(
@@ -561,6 +563,85 @@ mod tests {
                 ),
                 "{contribution:?} gave {source:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_aggregator_state_that_is_missing_or_does_not_match_the_tree_fails_the_recovery()
+    -> anyhow::Result<()> {
+        const SUM: AggregatorOperation = AggregatorOperation::Sum;
+        const CHILD_ID: JobId = JobId::from(2);
+        const SUCCEEDED_GRANDCHILD_ID: JobId = JobId::from(3);
+        const RUNNING_GRANDCHILD_ID: JobId = JobId::from(4);
+
+        let descriptor = AggregatorDescriptor {
+            operation: SUM,
+            value_type: AggregatorValueType::Int64,
+        };
+        let state = |first_raw_id: u32| aggregator_state(first_raw_id, &[], Vec::new());
+        for (what, child_state, grandchild_state, running_first_raw_id, is_valid) in [
+            ("a valid tree", Some(state(1)), Some(state(1)), 1, true),
+            ("no state of a job", None, Some(state(1)), 1, false),
+            ("another first ID", Some(state(0)), Some(state(1)), 1, false),
+            ("no state of a descendant", Some(state(1)), None, 1, false),
+            (
+                "a wrong task graph",
+                Some(state(1)),
+                Some(state(1)),
+                2,
+                false,
+            ),
+        ] {
+            let db = MockDbConnector::default();
+            load_with_aggregators(
+                &db,
+                OWNER_ID,
+                JobState::BlockingOnChildren,
+                create_test_task_graph_with_aggregators(&[descriptor]),
+                Some(aggregator_state(0, &[SUM], Vec::new())),
+                None,
+            );
+            load_with_aggregators(
+                &db,
+                CHILD_ID,
+                JobState::BlockingOnChildren,
+                create_test_child_task_graph(1, &[]),
+                child_state,
+                Some(OWNER_ID),
+            );
+            load_with_aggregators(
+                &db,
+                RUNNING_GRANDCHILD_ID,
+                JobState::Running,
+                create_test_child_task_graph(running_first_raw_id, &[]),
+                None,
+                Some(CHILD_ID),
+            );
+            db.states
+                .insert(SUCCEEDED_GRANDCHILD_ID, JobState::Succeeded);
+            db.parents.insert(SUCCEEDED_GRANDCHILD_ID, CHILD_ID);
+            if let Some(grandchild_state) = grandchild_state {
+                db.aggregator_states
+                    .insert(SUCCEEDED_GRANDCHILD_ID, grandchild_state);
+            }
+            let error = recover_trees(
+                &db,
+                &ShutdownHandle::new(),
+                &MockInboundQueueSender,
+                &MockTaskInstancePoolConnector,
+                &TestHooks::default(),
+            )
+            .await
+            .err();
+            if is_valid {
+                assert!(error.is_none(), "{what} gave {error:?}");
+            } else {
+                assert!(
+                    format!("{error:?}").contains("CorruptedDbState"),
+                    "{what} gave {error:?}"
+                );
+            }
         }
         Ok(())
     }
@@ -668,11 +749,11 @@ mod tests {
     /// # Returns
     ///
     /// A database with the tree of [`OWNER_ID`], a job that defines an aggregator of integers with
-    /// `operation` and blocks on two children: a running one that inherits the aggregator, and a
-    /// succeeded one that stored `contribution`.
+    /// `operation` and blocks on two children: a running one that contributes to the aggregator,
+    /// and a succeeded one that stored `contribution`.
     fn create_db_with_contribution(
         operation: AggregatorOperation,
-        contribution: InheritedAggregatorState,
+        contribution: StoredContribution,
     ) -> MockDbConnector {
         const RUNNING_CHILD_ID: JobId = JobId::from(2);
         const SUCCEEDED_CHILD_ID: JobId = JobId::from(3);
@@ -680,28 +761,21 @@ mod tests {
         let descriptor = AggregatorDescriptor {
             operation,
             value_type: AggregatorValueType::Int64,
-            inherited_from: None,
         };
         let db = MockDbConnector::default();
         load_with_aggregators(
             &db,
             OWNER_ID,
             JobState::BlockingOnChildren,
-            &[descriptor],
-            Some(JobAggregatorState {
-                owned: vec![StoredAggregatorState::new(operation)],
-                inherited: Vec::new(),
-            }),
+            create_test_task_graph_with_aggregators(&[descriptor]),
+            Some(aggregator_state(0, &[operation], Vec::new())),
             None,
         );
         load_with_aggregators(
             &db,
             RUNNING_CHILD_ID,
             JobState::Running,
-            &[AggregatorDescriptor {
-                inherited_from: Some(AggregatorId::new(0)),
-                ..descriptor
-            }],
+            create_test_child_task_graph(1, &[]),
             None,
             Some(OWNER_ID),
         );
@@ -709,12 +783,29 @@ mod tests {
         db.parents.insert(SUCCEEDED_CHILD_ID, OWNER_ID);
         db.aggregator_states.insert(
             SUCCEEDED_CHILD_ID,
-            JobAggregatorState {
-                owned: Vec::new(),
-                inherited: vec![contribution],
-            },
+            aggregator_state(1, &[], vec![contribution]),
         );
         db
+    }
+
+    /// # Returns
+    ///
+    /// The stored state of a job whose ancestors define `first_raw_id` aggregators, and which
+    /// defines one for each of `operations`, without values.
+    fn aggregator_state(
+        first_raw_id: u32,
+        operations: &[AggregatorOperation],
+        contributions: Vec<StoredContribution>,
+    ) -> JobAggregatorState {
+        JobAggregatorState {
+            first_aggregator_id: AggregatorId::new(first_raw_id),
+            owned: operations
+                .iter()
+                .copied()
+                .map(StoredAggregatorState::new)
+                .collect(),
+            contributions,
+        }
     }
 
     /// Loads the job `id` as a recoverable job in `state`, as a child of `parent_id` if any, with
@@ -724,14 +815,13 @@ mod tests {
             db,
             JobId::from(id),
             state,
-            &[],
+            create_test_task_graph(),
             None,
             parent_id.map(JobId::from),
         );
     }
 
-    /// Loads a job like [`load`], with `aggregators` in its task graph and with the stored
-    /// `aggregator_state`.
+    /// Loads a job like [`load`], with `task_graph` and with the stored `aggregator_state`.
     ///
     /// # Panics
     ///
@@ -740,22 +830,23 @@ mod tests {
         db: &MockDbConnector,
         job_id: JobId,
         state: JobState,
-        aggregators: &[AggregatorDescriptor],
+        task_graph: SubmittedTaskGraph,
         aggregator_state: Option<JobAggregatorState>,
         parent_id: Option<JobId>,
     ) {
-        let lineage = parent_id.map(|parent_id| JobLineage {
-            parent_id,
-            root_id: parent_id,
+        let root_id = parent_id.map(|parent_id| {
+            db.parents
+                .get(&parent_id)
+                .map_or(parent_id, |grandparent_id| *grandparent_id)
         });
+        let lineage = parent_id
+            .zip(root_id)
+            .map(|(parent_id, root_id)| JobLineage { parent_id, root_id });
         let context = RecoverableJobContext::create(
             job_id,
             ResourceGroupId::random(),
             state,
-            create_validated_submission(
-                create_test_task_graph_with_aggregators(aggregators),
-                create_test_task_graph_input(),
-            ),
+            create_validated_submission(task_graph, create_test_task_graph_input()),
             StoredJobResults {
                 outputs: Some(Vec::new()),
                 aggregator_state,

@@ -88,8 +88,8 @@ impl RequestUnpack for RegisterTaskInstanceRequest {
 /// * The job ID.
 /// * The task ID.
 /// * The task instance ID.
-/// * The successful task outcome. Regular tasks preserve outputs and child submission order; commit
-///   and cleanup tasks must carry neither outputs nor children.
+/// * The successful task outcome. Regular tasks preserve outputs, child submission order, and
+///   aggregator updates; commit and cleanup tasks must carry none of them.
 impl RequestUnpack for ReportTaskSuccessRequest {
     type Unpacked = (SessionId, JobId, TaskId, TaskInstanceId, TaskSuccessOutcome);
 
@@ -108,15 +108,19 @@ impl RequestUnpack for ReportTaskSuccessRequest {
             TaskId::Index(_) => TaskSuccessOutcome::Regular {
                 serialized_outputs: self.serialized_outputs,
                 children: self.children.into_iter().map(Into::into).collect(),
+                serialized_aggregator_updates: self.serialized_aggregator_updates,
             },
             TaskId::Commit | TaskId::Cleanup
-                if self.serialized_outputs.is_empty() && self.children.is_empty() =>
+                if self.serialized_outputs.is_empty()
+                    && self.children.is_empty()
+                    && self.serialized_aggregator_updates.is_empty() =>
             {
                 TaskSuccessOutcome::Finalizing
             }
             TaskId::Commit | TaskId::Cleanup => {
                 return Err(invalid_argument(
-                    "termination tasks cannot report outputs or child jobs".to_owned(),
+                    "termination tasks cannot report outputs, child jobs, or aggregator updates"
+                        .to_owned(),
                 ));
             }
         };
@@ -272,6 +276,7 @@ mod tests {
         task_id: TaskId,
         serialized_outputs: Vec<u8>,
         children: Vec<storage::CompressedJobSubmission>,
+        serialized_aggregator_updates: Vec<u8>,
     ) -> ReportTaskSuccessRequest {
         ReportTaskSuccessRequest {
             session_id: 11,
@@ -281,11 +286,12 @@ mod tests {
             execution_manager_id: 19,
             serialized_outputs,
             children,
+            serialized_aggregator_updates,
         }
     }
 
     #[test]
-    fn regular_success_unpacks_outputs_children_and_identifiers() -> Result<(), Status> {
+    fn regular_success_unpacks_payloads_and_identifiers() -> Result<(), Status> {
         let children = vec![
             CompressedJobSubmission {
                 compressed_serialized_task_graph: vec![1, 2],
@@ -296,11 +302,15 @@ mod tests {
                 compressed_serialized_job_inputs: vec![5, 6],
             },
         ];
-        for (outputs, children) in [(Vec::new(), Vec::new()), (vec![7, 8], children)] {
+        for (outputs, children, updates) in [
+            (Vec::new(), Vec::new(), Vec::new()),
+            (vec![7, 8], children, vec![9]),
+        ] {
             let request = success_request(
                 TaskId::Index(23),
                 outputs.clone(),
                 children.clone().into_iter().map(Into::into).collect(),
+                updates.clone(),
             );
             assert_eq!(
                 request.unpack()?,
@@ -312,6 +322,7 @@ mod tests {
                     TaskSuccessOutcome::Regular {
                         serialized_outputs: outputs,
                         children,
+                        serialized_aggregator_updates: updates,
                     },
                 )
             );
@@ -323,7 +334,7 @@ mod tests {
     fn finalizing_success_unpacks_empty_report() -> Result<(), Status> {
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
             assert_eq!(
-                success_request(task_id, Vec::new(), Vec::new()).unpack()?,
+                success_request(task_id, Vec::new(), Vec::new(), Vec::new()).unpack()?,
                 (
                     11,
                     JobId::from(13),
@@ -337,20 +348,21 @@ mod tests {
     }
 
     #[test]
-    fn finalizing_success_rejects_outputs_and_children() {
+    fn finalizing_success_rejects_payloads() {
         let child = storage::CompressedJobSubmission {
             compressed_serialized_task_graph: vec![1],
             compressed_serialized_task_graph_input: vec![2],
         };
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
-            for (outputs, children) in [
-                (vec![3], Vec::new()),
-                (Vec::new(), vec![child.clone()]),
-                (vec![3], vec![child.clone()]),
+            for (outputs, children, updates) in [
+                (vec![3], Vec::new(), Vec::new()),
+                (Vec::new(), vec![child.clone()], Vec::new()),
+                (Vec::new(), Vec::new(), vec![4]),
+                (vec![3], vec![child.clone()], vec![4]),
             ] {
-                let error = success_request(task_id, outputs, children)
+                let error = success_request(task_id, outputs, children, updates)
                     .unpack()
-                    .expect_err("finalizing reports must carry neither outputs nor children");
+                    .expect_err("finalizing reports must carry no payloads");
                 assert_eq!(Status::from(error).code(), Code::InvalidArgument);
             }
         }

@@ -13,8 +13,8 @@ use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
 
-use crate::aggregator::InheritedAggregatorState;
 use crate::aggregator::JobAggregatorState;
+use crate::aggregator::StoredContribution;
 use crate::db::error::DbError;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
@@ -56,8 +56,8 @@ impl RecoverableJobContext {
     ///
     /// * [`DbError::CorruptedDbState`] if:
     ///   * `state` is not recoverable.
-    ///   * The job has no outputs, or no aggregator state that matches its task graph, while it
-    ///     blocks on its children or is commit-ready.
+    ///   * The job has no outputs, or no states of the aggregators that its task graph defines,
+    ///     while it blocks on its children or is commit-ready.
     ///   * The job is commit-ready without a commit task, or cleanup-ready without a cleanup task.
     pub fn create(
         id: JobId,
@@ -75,9 +75,17 @@ impl RecoverableJobContext {
         let corrupted = |what: &str| DbError::CorruptedDbState(format!("job `{id}` {what}"));
         let task_graph = submission.task_graph();
         let matching_aggregator_state = || {
-            Some(aggregator_state.unwrap_or_default())
-                .filter(|aggregator_state| aggregator_state.matches(task_graph.get_aggregators()))
-                .ok_or_else(|| corrupted("has no aggregator state that matches its task graph"))
+            let descriptors = task_graph.get_aggregators();
+            if aggregator_state
+                .as_ref()
+                .map_or(descriptors.is_empty(), |state| state.matches(descriptors))
+            {
+                Ok(aggregator_state)
+            } else {
+                Err(corrupted(
+                    "has no aggregator state that matches its task graph",
+                ))
+            }
         };
         let state = match state {
             JobState::Ready => RecoverableJobState::Ready,
@@ -193,12 +201,12 @@ pub enum RecoverableJobState {
     Running,
     BlockingOnChildren {
         outputs: Vec<TaskOutput>,
-        aggregator_state: JobAggregatorState,
+        aggregator_state: Option<JobAggregatorState>,
     },
     CommitReady {
         commit_task: TerminationTaskDescriptor,
         outputs: Vec<TaskOutput>,
-        aggregator_state: JobAggregatorState,
+        aggregator_state: Option<JobAggregatorState>,
     },
     CleanupReady {
         cleanup_task: TerminationTaskDescriptor,
@@ -217,6 +225,22 @@ impl RecoverableJobState {
             Self::BlockingOnChildren { .. } => JobState::BlockingOnChildren,
             Self::CommitReady { .. } => JobState::CommitReady,
             Self::CleanupReady { .. } => JobState::CleanupReady,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// What the job stored about its aggregators once its regular tasks were done, if anything.
+    #[must_use]
+    pub const fn aggregator_state(&self) -> Option<&JobAggregatorState> {
+        match self {
+            Self::BlockingOnChildren {
+                aggregator_state, ..
+            }
+            | Self::CommitReady {
+                aggregator_state, ..
+            } => aggregator_state.as_ref(),
+            Self::Ready | Self::Running | Self::CleanupReady { .. } => None,
         }
     }
 }
@@ -605,8 +629,8 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     ///   * It has only one of a parent and a root.
     ///   * It has no outputs while it blocks on its children or is commit-ready.
     ///   * It is commit-ready without a commit task, or cleanup-ready without a cleanup task.
-    ///   * It has aggregators, but no aggregator state that matches them, while it blocks on its
-    ///     children or is commit-ready.
+    ///   * It defines aggregators, but has no aggregator state that matches them, while it blocks
+    ///     on its children or is commit-ready.
     /// * [`DbError::ValueDeserializationFailure`] if persisted outputs or aggregator states are
     ///   invalid.
     /// * [`DbError::Sql`] if a DB operation fails.
@@ -641,8 +665,8 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     ) -> Result<HashMap<JobId, Vec<ChildStateCount>>, DbError>;
 
     /// Gets what the succeeded descendants of the jobs `ancestor_ids` contributed to the
-    /// aggregators that they inherit. A descendant counts if every job between it and its ancestor
-    /// has succeeded too.
+    /// aggregators of their ancestors. A descendant counts if every job between it and one of
+    /// `ancestor_ids` has succeeded too.
     ///
     /// This method doesn't guarantee atomicity. It's meant for recovery at startup, before serving
     /// starts and while the fence keeps a previous instance from writing, so no job changes while
@@ -651,7 +675,7 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     /// # Parameters
     ///
     /// * `ancestor_ids` - The IDs of the jobs whose succeeded descendants to visit. None of them
-    ///   may have succeeded.
+    ///   may have succeeded, and the tasks of each must be able to use aggregators.
     ///
     /// # Returns
     ///
@@ -661,12 +685,13 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     ///
     /// ## Returned directly
     ///
+    /// * [`DbError::CorruptedDbState`] if a visited descendant has no aggregator state.
     /// * [`DbError::ValueDeserializationFailure`] if a persisted aggregator state is invalid.
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn get_succeeded_descendant_contributions(
         &self,
         ancestor_ids: &[JobId],
-    ) -> Result<Vec<InheritedAggregatorState>, DbError>;
+    ) -> Result<Vec<StoredContribution>, DbError>;
 }
 
 /// Defines the storage interface for resource group management in the database.
@@ -921,6 +946,7 @@ pub trait SessionManagement {
 mod tests {
     use spider_core::job::JobState;
     use spider_core::task::AggregatorDescriptor;
+    use spider_core::task::AggregatorId;
     use spider_core::task::AggregatorOperation;
     use spider_core::task::AggregatorValueType;
     use spider_core::task::TdlContext;
@@ -989,7 +1015,7 @@ mod tests {
                 JobState::BlockingOnChildren,
                 RecoverableJobState::BlockingOnChildren {
                     outputs: outputs(),
-                    aggregator_state: JobAggregatorState::default(),
+                    aggregator_state: None,
                 },
             ),
             (
@@ -997,7 +1023,7 @@ mod tests {
                 RecoverableJobState::CommitReady {
                     commit_task: termination_task("commit"),
                     outputs: outputs(),
-                    aggregator_state: JobAggregatorState::default(),
+                    aggregator_state: None,
                 },
             ),
             (
@@ -1100,7 +1126,6 @@ mod tests {
         const SUM: AggregatorDescriptor = AggregatorDescriptor {
             operation: AggregatorOperation::Sum,
             value_type: AggregatorValueType::Int64,
-            inherited_from: None,
         };
 
         let create_state =
@@ -1125,27 +1150,33 @@ mod tests {
                 .map(|context| context.into_parts().state)
             };
         let state_of = |num_aggregators: usize| JobAggregatorState {
+            first_aggregator_id: AggregatorId::new(0),
             owned: vec![StoredAggregatorState::new(AggregatorOperation::Sum); num_aggregators],
-            inherited: Vec::new(),
+            contributions: Vec::new(),
         };
 
         assert_eq!(
             create_state(JobState::Running, &[SUM], None)?,
             RecoverableJobState::Running
         );
-        for (descriptors, stored_state, expected_state) in [
-            ([].as_slice(), None, JobAggregatorState::default()),
-            (&[SUM], Some(state_of(1)), state_of(1)),
+        for (descriptors, stored_state) in [
+            ([].as_slice(), None),
+            (&[], Some(state_of(0))),
+            (&[SUM], Some(state_of(1))),
         ] {
             assert_eq!(
-                create_state(JobState::BlockingOnChildren, descriptors, stored_state)?,
+                create_state(
+                    JobState::BlockingOnChildren,
+                    descriptors,
+                    stored_state.clone()
+                )?,
                 RecoverableJobState::BlockingOnChildren {
                     outputs: outputs(),
-                    aggregator_state: expected_state,
+                    aggregator_state: stored_state,
                 }
             );
         }
-        for stored_state in [None, Some(state_of(2))] {
+        for stored_state in [None, Some(state_of(0)), Some(state_of(2))] {
             let result = create_state(JobState::BlockingOnChildren, &[SUM], stored_state.clone());
             assert!(
                 matches!(
@@ -1167,7 +1198,7 @@ mod tests {
             (
                 RecoverableJobState::BlockingOnChildren {
                     outputs: outputs(),
-                    aggregator_state: JobAggregatorState::default(),
+                    aggregator_state: None,
                 },
                 JobState::BlockingOnChildren,
             ),
@@ -1175,7 +1206,7 @@ mod tests {
                 RecoverableJobState::CommitReady {
                     commit_task: termination_task("commit"),
                     outputs: outputs(),
-                    aggregator_state: JobAggregatorState::default(),
+                    aggregator_state: None,
                 },
                 JobState::CommitReady,
             ),

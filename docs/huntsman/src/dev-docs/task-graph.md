@@ -47,20 +47,34 @@ Each task defines a finite, ordered list of task outputs.
 A task graph may define aggregators: values that tasks update and read while the job runs.
 
 * Each aggregator has an operation (sum, average, minimum, maximum, or a bound for the Nth largest
-  or Nth smallest value), a value type (`int64` or `double`), and an ID, which is its position in
-  the task graph's list of aggregators. Its value is NULL until a task provides one that isn't NULL,
-  or, for a bound, until tasks have reported N values.
-* An aggregator is either defined by the job, or inherited from the parent job's task graph. An
-  inherited aggregator is the same value holder as the parent's. Inherited aggregators precede the
-  defined ones, in ascending order of the parent's IDs.
+  or Nth smallest value), a value type (`int64` or `double`), and an ID. Its value is NULL until a
+  task provides one that isn't NULL, or, for a bound, until tasks have reported N values.
+* A job's tasks can use the aggregators that the job and all of its ancestors define, at most 1024
+  in total. They can't use those of its siblings, its descendants, or any other job.
+* The IDs are numbered along the path from the root. A root's start at 0, and a child's continue
+  after all aggregators that its parent can use. So an aggregator has the same ID in every job that
+  can use it, but siblings use the same IDs for different aggregators.
+* A task graph states the ID of its first aggregator, `first_aggregator_id`, which is 0 if it's left
+  out. The storage service rejects a task graph with another number than the one above, except that a
+  child's can be 0 if it neither defines aggregators nor connects tasks to them.
+  `TaskContext::new_child_task_graph` creates a task graph with the right number, and
+  `TaskContext::num_aggregators` gives the number of aggregators that a task can use.
 * A task input or output may be connected to an aggregator. An output is applied to the aggregator
   when the task succeeds, and an input is the aggregator's value when the task instance is created.
+* A task can also update an aggregator whose ID it only learns at run time, for example from an
+  input, with `TaskContext::set_aggregator_update`. The task graph doesn't show such an update. The
+  value is applied to the aggregator when the task succeeds.
+  * If a task sets an aggregator several times, only the latest value counts, even if it is NULL.
+  * A value has exactly the aggregator's value type or is NULL. Commit and cleanup tasks can't
+    update aggregators.
+  * A task can't set an aggregator that one of its outputs is connected to.
+  * A report that breaks these rules fails its task instance.
 * Within the inputs and within the outputs of a task, the connected positions come last, in ascending
   order of the aggregators' IDs, without duplicates.
-* A task's outputs are applied in ascending order of the IDs, and its inputs are read in descending
-  order. So if the value read from one aggregator includes the output of another task, then the
-  values read from all aggregators with lower IDs include that task's outputs too. Nothing else is
-  guaranteed across aggregators.
+* A task's outputs and the values that it sets are applied together in ascending order of the IDs,
+  and its inputs are read in descending order. So if the value read from one aggregator includes a
+  value of another task, then the values read from all aggregators with lower IDs include that
+  task's values too. Nothing else is guaranteed across aggregators.
 * Aggregators of integers can overflow: a sum outside the range of `int64`, and an average of
   2^32 - 1 or more integers. A task input is then the nearest bound of `int64` for the sum, and NaN
   for the average.
@@ -71,6 +85,7 @@ An aggregator can give a bound for the Nth largest or the Nth smallest of all va
 have, for example to skip data that can't be among the N newest results. N is a part of the
 operation, and is at most 2^32.
 
+* A task can only report to such an aggregator with a connected output, not at run time.
 * A task doesn't report its values, but ranges of them: a list of pairs of a bound and a count,
   where each pair states that `count` values rank at `bound` or better. A larger value ranks better
   for the Nth largest value, and a smaller one for the Nth smallest. `RankedRange::split_sorted` in

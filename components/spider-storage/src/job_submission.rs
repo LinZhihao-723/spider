@@ -31,17 +31,16 @@ pub enum JobSubmissionError {
     #[error("task graph input size mismatch: expected {expected}, got {actual}")]
     TaskGraphInputSizeMismatch { expected: usize, actual: usize },
 
-    /// An aggregator refers to an aggregator that the parent job doesn't have, or that differs from
-    /// it.
+    /// The aggregators of the task graph aren't numbered after those of the job's ancestors.
     #[error(
-        "aggregator {} refers to the parent job's aggregator {}, which doesn't exist or has \
-         another operation or value type",
-        aggregator.get(),
-        inherited_from.get()
+        "the first aggregator ID of the task graph is {}, but the job's ancestors define {} \
+         aggregators",
+        actual.get(),
+        expected.get()
     )]
-    InvalidInheritedAggregator {
-        aggregator: AggregatorId,
-        inherited_from: AggregatorId,
+    InvalidFirstAggregatorId {
+        expected: AggregatorId,
+        actual: AggregatorId,
     },
 }
 

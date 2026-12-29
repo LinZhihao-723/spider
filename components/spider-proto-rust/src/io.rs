@@ -28,6 +28,7 @@ impl TryFrom<storage::ExecutionContext> for ExecutionContext {
                 hard_timeout_ms: timeout_policy.hard_timeout_ms,
             },
             serialized_task_io: execution_context.serialized_task_io,
+            num_aggregators: execution_context.num_aggregators,
         })
     }
 }
@@ -49,6 +50,7 @@ mod tests {
                 hard_timeout_ms: 200,
             }),
             serialized_task_io: vec![1, 2, 3],
+            num_aggregators: 4,
         };
 
         let execution_context =
@@ -60,6 +62,7 @@ mod tests {
         assert_eq!(execution_context.timeout_policy.soft_timeout_ms, 100);
         assert_eq!(execution_context.timeout_policy.hard_timeout_ms, 200);
         assert_eq!(execution_context.serialized_task_io, vec![1, 2, 3]);
+        assert_eq!(execution_context.num_aggregators, 4);
     }
 
     #[test]
@@ -72,6 +75,7 @@ mod tests {
                 hard_timeout_ms: 200,
             }),
             serialized_task_io: Vec::new(),
+            num_aggregators: 0,
         };
 
         assert!(matches!(

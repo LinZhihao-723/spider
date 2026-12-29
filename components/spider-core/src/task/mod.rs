@@ -1,4 +1,5 @@
 mod aggregator;
+mod aggregator_updates;
 mod task_context;
 mod task_graph;
 mod type_descriptor;
@@ -6,8 +7,11 @@ mod type_descriptor;
 pub use aggregator::AggregatorDescriptor;
 pub use aggregator::AggregatorId;
 pub use aggregator::AggregatorOperation;
+pub use aggregator::AggregatorUpdateValue;
 pub use aggregator::AggregatorValue;
 pub use aggregator::AggregatorValueType;
+pub use aggregator_updates::AggregatorUpdates;
+pub use aggregator_updates::AggregatorUpdatesError;
 pub use task_context::TaskContext;
 pub use task_graph::*;
 use thiserror::Error;

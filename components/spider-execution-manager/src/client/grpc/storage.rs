@@ -103,16 +103,18 @@ impl StorageClient for GrpcStorageClient {
         session_id: SessionId,
         outcome: TaskSuccessOutcome,
     ) -> Result<(), StorageResponseError> {
-        let (serialized_outputs, children) = match (task_id, outcome) {
+        let (serialized_outputs, children, serialized_aggregator_updates) = match (task_id, outcome)
+        {
             (
                 TaskId::Index(_),
                 TaskSuccessOutcome::Regular {
                     serialized_outputs,
                     children,
+                    serialized_aggregator_updates,
                 },
-            ) => (serialized_outputs, children),
+            ) => (serialized_outputs, children, serialized_aggregator_updates),
             (TaskId::Commit | TaskId::Cleanup, TaskSuccessOutcome::Finalizing) => {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             }
             _ => {
                 return Err(StorageResponseError::InvalidInput(
@@ -127,6 +129,7 @@ impl StorageClient for GrpcStorageClient {
             session_id,
             serialized_outputs,
             children: children.into_iter().map(Into::into).collect(),
+            serialized_aggregator_updates,
             task_instance_id,
         };
         let size = request.encoded_len();
@@ -279,6 +282,7 @@ mod tests {
             },
         ];
         let outputs = vec![0, 0xff, 7];
+        let aggregator_updates = vec![0xfc, 0, 9];
         let expected = storage::ReportTaskSuccessRequest {
             job_id: 11,
             task_id: Some(common::TaskId::from(TaskId::Index(7))),
@@ -287,6 +291,7 @@ mod tests {
             session_id: 19,
             serialized_outputs: outputs.clone(),
             children: children.clone().into_iter().map(Into::into).collect(),
+            serialized_aggregator_updates: aggregator_updates.clone(),
         };
         client
             .report_task_success(
@@ -298,6 +303,7 @@ mod tests {
                 TaskSuccessOutcome::Regular {
                     serialized_outputs: outputs.clone(),
                     children: children.clone(),
+                    serialized_aggregator_updates: aggregator_updates.clone(),
                 },
             )
             .await?;
@@ -309,6 +315,7 @@ mod tests {
                 TaskSuccessOutcome::Regular {
                     serialized_outputs: outputs.clone(),
                     children: Vec::new(),
+                    serialized_aggregator_updates: Vec::new(),
                 },
             ),
             (
@@ -316,6 +323,7 @@ mod tests {
                 TaskSuccessOutcome::Regular {
                     serialized_outputs: Vec::new(),
                     children: children.clone(),
+                    serialized_aggregator_updates: Vec::new(),
                 },
             ),
             (TaskId::Index(7), TaskSuccessOutcome::Finalizing),
@@ -357,6 +365,7 @@ mod tests {
                 TaskSuccessOutcome::Regular {
                     serialized_outputs: vec![0; MAX_TASK_INSTANCE_MESSAGE_SIZE],
                     children: Vec::new(),
+                    serialized_aggregator_updates: Vec::new(),
                 },
             )
             .await

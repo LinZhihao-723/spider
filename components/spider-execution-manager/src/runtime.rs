@@ -551,9 +551,15 @@ impl Report {
             Outcome::Success {
                 outputs,
                 children,
+                aggregator_updates,
                 elapsed_us,
             } => {
-                let outcome = match TaskSuccessOutcome::new(target.task, outputs, children) {
+                let outcome = match TaskSuccessOutcome::new(
+                    target.task,
+                    outputs,
+                    children,
+                    aggregator_updates,
+                ) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         tracing::warn!(

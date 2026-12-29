@@ -1,4 +1,4 @@
-//! Task execution metadata and child job submission handles.
+//! Task execution metadata, and what a task submits besides its outputs.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -7,9 +7,12 @@ use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::job::submission::MAX_CHILDREN_PER_JOB;
 use spider_core::job::submission::MAX_TASK_CHILDREN_SIZE;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorUpdateValue;
+use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorValue;
 use spider_core::task::TaskContext as CoreTaskContext;
 use spider_core::task::TaskGraph;
+use spider_core::task::TerminationTaskDescriptor;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
@@ -20,11 +23,11 @@ use spider_core::types::io::TaskOutput;
 
 use crate::error::TdlError;
 
-/// Runtime context for a task execution. Clones share child job submissions.
+/// Runtime context for a task execution. Clones share child job submissions and aggregator updates.
 #[derive(Debug, Clone)]
 pub struct TaskContext {
     raw: CoreTaskContext,
-    child_job_submission_sender: ChildJobSubmissionSender,
+    submission_sender: TaskSubmissionSender,
 }
 
 impl TaskContext {
@@ -48,6 +51,49 @@ impl TaskContext {
         self.raw.resource_group_id()
     }
 
+    /// # Returns
+    ///
+    /// The number of aggregators that this task can use. Their IDs start at 0. It is 0 for commit
+    /// and cleanup tasks.
+    #[must_use]
+    pub const fn num_aggregators(&self) -> u32 {
+        self.raw.num_aggregators()
+    }
+
+    /// Creates an empty task graph for a child of this job, whose own aggregators are numbered
+    /// after those that this job can use.
+    ///
+    /// # Returns
+    ///
+    /// The task graph with optional termination tasks on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::InvalidTaskContext`] if this is a commit or cleanup task.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskGraph::new_child`]'s errors, as [`TdlError::ExecutionError`].
+    pub fn new_child_task_graph(
+        &self,
+        commit_task: Option<TerminationTaskDescriptor>,
+        cleanup_task: Option<TerminationTaskDescriptor>,
+    ) -> Result<TaskGraph, TdlError> {
+        if !matches!(self.task_id(), TaskId::Index(_)) {
+            return Err(TdlError::InvalidTaskContext(
+                "termination tasks cannot submit child jobs".to_owned(),
+            ));
+        }
+        TaskGraph::new_child(
+            AggregatorId::new(self.num_aggregators()),
+            commit_task,
+            cleanup_task,
+        )
+        .map_err(|e| TdlError::ExecutionError(e.to_string()))
+    }
+
     /// Creates a child job submission to be processed if this task succeeds.
     ///
     /// A submission that would exceed the child count or size limit is rejected with an error and
@@ -61,7 +107,7 @@ impl TaskContext {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`ChildJobSubmissionSender::send`]'s errors.
+    /// * [`TaskSubmissionSender::send_child_job`]'s errors.
     pub fn create_child_job_submission(
         &self,
         task_graph: &TaskGraph,
@@ -72,8 +118,42 @@ impl TaskContext {
                 "termination tasks cannot submit child jobs".to_owned(),
             ));
         }
-        self.child_job_submission_sender
-            .send(task_graph, task_graph_input)
+        self.submission_sender
+            .send_child_job(task_graph, task_graph_input)
+    }
+
+    /// Sets the value that this task contributes to `aggregator` if it succeeds. It replaces the
+    /// value of an earlier call for the same aggregator. The two are never combined.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::InvalidTaskContext`] if this is a commit or cleanup task.
+    /// * [`TdlError::UnknownAggregator`] if the task can't use `aggregator`.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskSubmissionSender::set_aggregator_update`]'s errors.
+    pub fn set_aggregator_update(
+        &self,
+        aggregator: AggregatorId,
+        value: impl Into<AggregatorUpdateValue>,
+    ) -> Result<(), TdlError> {
+        if !matches!(self.task_id(), TaskId::Index(_)) {
+            return Err(TdlError::InvalidTaskContext(
+                "termination tasks cannot update aggregators".to_owned(),
+            ));
+        }
+        let num_aggregators = self.num_aggregators();
+        if aggregator.get() >= num_aggregators {
+            return Err(TdlError::UnknownAggregator {
+                aggregator,
+                num_aggregators,
+            });
+        }
+        self.submission_sender
+            .set_aggregator_update(aggregator, value.into())
     }
 
     /// Deserializes the job's task-graph outputs carried by this context.
@@ -100,7 +180,7 @@ impl TaskContext {
     }
 
     /// Deserializes the final values of the aggregators that the job defines, carried by this
-    /// context. The aggregators that the job inherits aren't final yet, and are left out.
+    /// context. The aggregators of the job's ancestors aren't final yet, and are left out.
     ///
     /// # Returns
     ///
@@ -127,89 +207,121 @@ impl TaskContext {
         }
     }
 
-    /// Pairs task metadata with a new child job submission sender and receiver.
+    /// Pairs task metadata with a new submission sender and receiver.
     ///
     /// # Returns
     ///
     /// A tuple containing:
     ///
     /// * The task context.
-    /// * The receiver for the context's child job submissions.
-    pub(crate) fn from_raw(raw: CoreTaskContext) -> (Self, ChildJobSubmissionReceiver) {
-        let submissions = Arc::new(Mutex::new(ChildJobSubmissions::Collecting {
+    /// * The receiver for the context's child job submissions and aggregator updates.
+    pub(crate) fn from_raw(raw: CoreTaskContext) -> (Self, TaskSubmissionReceiver) {
+        let submissions = Arc::new(Mutex::new(TaskSubmissions::Collecting {
             children: Vec::new(),
             compressed_size: 0,
+            aggregator_updates: AggregatorUpdates::default(),
         }));
         let context = Self {
             raw,
-            child_job_submission_sender: ChildJobSubmissionSender {
+            submission_sender: TaskSubmissionSender {
                 submissions: Arc::clone(&submissions),
             },
         };
-        (context, ChildJobSubmissionReceiver { submissions })
+        (context, TaskSubmissionReceiver { submissions })
     }
 }
 
-/// Receives the child job submissions for one task context and its clones.
+/// Receives the child job submissions and the aggregator updates of one task context and its
+/// clones.
 ///
-/// Dropping the receiver discards any uncollected submissions and closes the sender.
+/// Dropping the receiver discards what is uncollected and closes the sender.
 #[derive(Debug)]
-#[must_use = "dropping the receiver closes child job submissions"]
-pub(crate) struct ChildJobSubmissionReceiver {
-    submissions: Arc<Mutex<ChildJobSubmissions>>,
+#[must_use = "dropping the receiver closes child job submissions and aggregator updates"]
+pub(crate) struct TaskSubmissionReceiver {
+    submissions: Arc<Mutex<TaskSubmissions>>,
 }
 
-impl ChildJobSubmissionReceiver {
-    /// Closes the sender and takes the collected submissions.
+impl TaskSubmissionReceiver {
+    /// Closes the sender and takes what was collected.
     ///
     /// # Returns
     ///
-    /// The child job submissions in submission order.
+    /// A tuple containing:
+    ///
+    /// * The child job submissions in submission order.
+    /// * The aggregator updates.
     #[must_use]
-    pub(crate) fn take(self) -> Vec<CompressedJobSubmission> {
+    pub(crate) fn take(self) -> (Vec<CompressedJobSubmission>, AggregatorUpdates) {
         match self.close() {
-            ChildJobSubmissions::Collecting { children, .. } => children,
-            ChildJobSubmissions::Closed => Vec::new(),
+            TaskSubmissions::Collecting {
+                children,
+                aggregator_updates,
+                ..
+            } => (children, aggregator_updates),
+            TaskSubmissions::Closed => (Vec::new(), AggregatorUpdates::default()),
         }
     }
 
-    /// Closes the sender and removes any pending submissions under the same lock.
+    /// # Returns
+    ///
+    /// The aggregator updates collected so far.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the submission lock is poisoned.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub(crate) fn aggregator_updates(&self) -> AggregatorUpdates {
+        match &*self
+            .submissions
+            .lock()
+            .expect("submission lock must not be poisoned")
+        {
+            TaskSubmissions::Collecting {
+                aggregator_updates, ..
+            } => aggregator_updates.clone(),
+            TaskSubmissions::Closed => AggregatorUpdates::default(),
+        }
+    }
+
+    /// Closes the sender and removes what is pending under the same lock.
     ///
     /// # Returns
     ///
     /// The submission state before closing.
-    fn close(&self) -> ChildJobSubmissions {
+    fn close(&self) -> TaskSubmissions {
         let mut submissions = self
             .submissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::replace(&mut *submissions, ChildJobSubmissions::Closed)
+        std::mem::replace(&mut *submissions, TaskSubmissions::Closed)
     }
 }
 
-impl Drop for ChildJobSubmissionReceiver {
+impl Drop for TaskSubmissionReceiver {
     fn drop(&mut self) {
         drop(self.close());
     }
 }
 
-/// Submissions buffered for a task and the state of their collection.
+/// What is buffered for a task besides its outputs, and the state of the collection.
 #[derive(Debug)]
-enum ChildJobSubmissions {
+enum TaskSubmissions {
     Collecting {
         children: Vec<CompressedJobSubmission>,
         compressed_size: u64,
+        aggregator_updates: AggregatorUpdates,
     },
     Closed,
 }
 
-/// Sends child job submissions to the paired receiver.
+/// Sends child job submissions and aggregator updates to the paired receiver.
 #[derive(Debug, Clone)]
-struct ChildJobSubmissionSender {
-    submissions: Arc<Mutex<ChildJobSubmissions>>,
+struct TaskSubmissionSender {
+    submissions: Arc<Mutex<TaskSubmissions>>,
 }
 
-impl ChildJobSubmissionSender {
+impl TaskSubmissionSender {
     /// Compresses and appends a child job submission.
     ///
     /// # Errors
@@ -229,7 +341,7 @@ impl ChildJobSubmissionSender {
     /// # Panics
     ///
     /// Panics if the submission lock is poisoned.
-    fn send(
+    fn send_child_job(
         &self,
         task_graph: &TaskGraph,
         task_graph_input: &TaskGraphInput,
@@ -245,10 +357,11 @@ impl ChildJobSubmissionSender {
         let mut submissions = self
             .submissions
             .lock()
-            .expect("child submission lock must not be poisoned");
-        let ChildJobSubmissions::Collecting {
+            .expect("submission lock must not be poisoned");
+        let TaskSubmissions::Collecting {
             children,
             compressed_size,
+            ..
         } = &mut *submissions
         else {
             return Err(TdlError::InvalidTaskContext(
@@ -267,12 +380,50 @@ impl ChildJobSubmissionSender {
         drop(submissions);
         Ok(())
     }
+
+    /// Sets the update of `aggregator` to `value`, in place of an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::InvalidTaskContext`] if the receiver has closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the submission lock is poisoned.
+    fn set_aggregator_update(
+        &self,
+        aggregator: AggregatorId,
+        value: AggregatorUpdateValue,
+    ) -> Result<(), TdlError> {
+        let mut submissions = self
+            .submissions
+            .lock()
+            .expect("submission lock must not be poisoned");
+        let TaskSubmissions::Collecting {
+            aggregator_updates, ..
+        } = &mut *submissions
+        else {
+            return Err(TdlError::InvalidTaskContext(
+                "aggregator updates are closed".to_owned(),
+            ));
+        };
+        aggregator_updates.set(aggregator, value);
+        drop(submissions);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use spider_core::job::submission::MAX_CHILDREN_PER_JOB;
     use spider_core::job::submission::MAX_TASK_CHILDREN_SIZE;
+    use spider_core::task::AggregatorDescriptor;
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorUpdateValue;
+    use spider_core::task::AggregatorValueType;
     use spider_core::task::TaskContext as CoreTaskContext;
     use spider_core::task::TaskGraph;
     use spider_core::types::id::JobId;
@@ -282,10 +433,11 @@ mod tests {
     use spider_core::types::io::TaskGraphInputBuilder;
     use spider_core::types::io::TaskOutput;
 
-    use super::ChildJobSubmissionReceiver;
-    use super::ChildJobSubmissions;
     use super::TaskContext;
+    use super::TaskSubmissionReceiver;
+    use super::TaskSubmissions;
     use crate::error::TdlError;
+    use crate::test_utils::TaskContextBuilder;
 
     /// Serializes the given task outputs into their raw wire buffer for constructing a
     /// [`TaskContext`].
@@ -308,12 +460,12 @@ mod tests {
     /// A tuple containing:
     ///
     /// * A context with valid metadata for the given task kind.
-    /// * The receiver for its child job submissions.
+    /// * The receiver for its child job submissions and aggregator updates.
     ///
     /// # Panics
     ///
     /// Panics if the task context cannot be constructed.
-    fn create_context(task_id: TaskId) -> (TaskContext, ChildJobSubmissionReceiver) {
+    fn create_context(task_id: TaskId) -> (TaskContext, TaskSubmissionReceiver) {
         let raw = CoreTaskContext::new(
             JobId::random(),
             task_id,
@@ -356,6 +508,151 @@ mod tests {
     }
 
     #[test]
+    fn a_child_task_graph_continues_the_aggregator_ids_of_its_parent() -> anyhow::Result<()> {
+        for num_aggregators in [0, 3] {
+            let (ctx, _handle) = TaskContextBuilder::index(0)
+                .num_aggregators(num_aggregators)
+                .build()?;
+            assert_eq!(ctx.num_aggregators(), num_aggregators);
+            let mut graph = ctx.new_child_task_graph(None, None)?;
+            assert_eq!(
+                graph.get_first_aggregator_id(),
+                AggregatorId::new(num_aggregators)
+            );
+            assert_eq!(
+                graph.insert_aggregator(AggregatorDescriptor {
+                    operation: AggregatorOperation::Sum,
+                    value_type: AggregatorValueType::Int64,
+                })?,
+                AggregatorId::new(num_aggregators)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_termination_task_cannot_create_a_child_task_graph() {
+        for task_id in [TaskId::Commit, TaskId::Cleanup] {
+            let (ctx, _receiver) = create_context(task_id);
+            assert_eq!(ctx.num_aggregators(), 0);
+            assert!(matches!(
+                ctx.new_child_task_graph(None, None),
+                Err(TdlError::InvalidTaskContext(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn the_latest_update_of_an_aggregator_wins_whatever_its_value() -> anyhow::Result<()> {
+        let (ctx, handle) = TaskContextBuilder::index(0).num_aggregators(5).build()?;
+        let clone = ctx.clone();
+        assert_eq!(handle.aggregator_updates(), []);
+        ctx.set_aggregator_update(AggregatorId::new(4), 7)?;
+        ctx.set_aggregator_update(AggregatorId::new(4), 3)?;
+        clone.set_aggregator_update(AggregatorId::new(4), 5)?;
+        ctx.set_aggregator_update(AggregatorId::new(2), 1.5)?;
+        ctx.set_aggregator_update(AggregatorId::new(2), None::<f64>)?;
+        ctx.set_aggregator_update(AggregatorId::new(0), None::<i64>)?;
+        ctx.set_aggregator_update(AggregatorId::new(0), Some(i64::MIN))?;
+        assert_eq!(
+            handle.aggregator_updates(),
+            [
+                (AggregatorId::new(0), AggregatorUpdateValue::Int64(i64::MIN)),
+                (AggregatorId::new(2), AggregatorUpdateValue::Null),
+                (AggregatorId::new(4), AggregatorUpdateValue::Int64(5)),
+            ]
+        );
+        assert_eq!(handle.take(), Vec::new());
+        assert_eq!(
+            clone.set_aggregator_update(AggregatorId::new(4), 1),
+            Err(TdlError::InvalidTaskContext(
+                "aggregator updates are closed".to_owned()
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clones_of_a_context_in_several_threads_share_the_updates() -> anyhow::Result<()> {
+        const NUM_THREADS: u32 = 8;
+        const NUM_ROUNDS: i64 = 2000;
+        const SHARED: AggregatorId = AggregatorId::new(NUM_THREADS);
+
+        let (ctx, handle) = TaskContextBuilder::index(0)
+            .num_aggregators(NUM_THREADS + 1)
+            .build()?;
+        std::thread::scope(|scope| {
+            for thread in 0..NUM_THREADS {
+                let ctx = ctx.clone();
+                scope.spawn(move || {
+                    for round in 1..=NUM_ROUNDS {
+                        ctx.set_aggregator_update(AggregatorId::new(thread), round)
+                            .expect("the update should be accepted");
+                        ctx.set_aggregator_update(SHARED, i64::from(thread) * NUM_ROUNDS + round)
+                            .expect("the update should be accepted");
+                    }
+                });
+            }
+        });
+        let updates = handle.aggregator_updates();
+        let (last, own) = updates
+            .split_last()
+            .expect("the threads should have set updates");
+        let expected: Vec<_> = (0..NUM_THREADS)
+            .map(|thread| {
+                (
+                    AggregatorId::new(thread),
+                    AggregatorUpdateValue::Int64(NUM_ROUNDS),
+                )
+            })
+            .collect();
+        assert_eq!(own, expected);
+        // The last call is the last one of some thread.
+        let (SHARED, AggregatorUpdateValue::Int64(value)) = *last else {
+            panic!("unexpected update {last:?}");
+        };
+        assert_eq!(value % NUM_ROUNDS, 0);
+
+        ctx.set_aggregator_update(SHARED, None::<i64>)?;
+        assert_eq!(
+            handle.aggregator_updates().last(),
+            Some(&(SHARED, AggregatorUpdateValue::Null))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn updates_that_the_task_cannot_make_fail_in_the_call() -> anyhow::Result<()> {
+        for num_aggregators in [0, 3] {
+            let (ctx, handle) = TaskContextBuilder::index(0)
+                .num_aggregators(num_aggregators)
+                .build()?;
+            for raw_id in [num_aggregators, u32::MAX] {
+                let aggregator = AggregatorId::new(raw_id);
+                assert_eq!(
+                    ctx.set_aggregator_update(aggregator, 1),
+                    Err(TdlError::UnknownAggregator {
+                        aggregator,
+                        num_aggregators,
+                    })
+                );
+            }
+            assert_eq!(handle.aggregator_updates(), []);
+        }
+        for task_id in [TaskId::Commit, TaskId::Cleanup] {
+            let (ctx, receiver) = create_context(task_id);
+            assert_eq!(
+                ctx.set_aggregator_update(AggregatorId::new(0), 1),
+                Err(TdlError::InvalidTaskContext(
+                    "termination tasks cannot update aggregators".to_owned()
+                ))
+            );
+            assert!(receiver.take().1.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn child_jobs_preserve_storage_encoding_and_order() -> anyhow::Result<()> {
         use spider_core::types::io::TaskGraphInput;
 
@@ -369,7 +666,7 @@ mod tests {
             ctx.create_child_job_submission(&graph, &input)?;
             expected_inputs.push(input);
         }
-        let children = receiver.take();
+        let (children, _) = receiver.take();
         assert_eq!(children.len(), expected_inputs.len());
         for (child, expected_input) in children.iter().zip(expected_inputs) {
             assert_eq!(
@@ -396,7 +693,7 @@ mod tests {
         let input = builder.build();
         ctx.create_child_job_submission(&graph, &input)?;
         cloned.create_child_job_submission(&graph, &input)?;
-        assert_eq!(receiver.take().len(), 2);
+        assert_eq!(receiver.take().0.len(), 2);
         assert_eq!(
             cloned.create_child_job_submission(&graph, &input),
             Err(TdlError::InvalidTaskContext(
@@ -418,7 +715,7 @@ mod tests {
             graph.to_zstd_compressed_json()?.len() + input.to_zstd_compressed_bytes()?.len(),
         )?;
         let mut submissions = receiver.submissions.lock().expect("lock poisoned");
-        let ChildJobSubmissions::Collecting {
+        let TaskSubmissions::Collecting {
             compressed_size, ..
         } = &mut *submissions
         else {
@@ -438,7 +735,7 @@ mod tests {
         );
         ctx.create_child_job_submission(&graph, &input)?;
         assert_eq!(ctx.create_child_job_submission(&graph, &input), limit_error);
-        assert_eq!(receiver.take().len(), 2);
+        assert_eq!(receiver.take().0.len(), 2);
         Ok(())
     }
 
@@ -474,7 +771,7 @@ mod tests {
                     "termination tasks cannot submit child jobs".to_owned()
                 ))
             );
-            assert_eq!(receiver.take(), Vec::new());
+            assert_eq!(receiver.take().0, Vec::new());
         }
         Ok(())
     }

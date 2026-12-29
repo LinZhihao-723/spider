@@ -24,6 +24,9 @@ use crate::limits::MAX_TASK_CHILDREN_SIZE;
 pub struct CheckedSuccessReport {
     task_outputs: Vec<TaskOutput>,
     reported_children: ReportedChildren,
+
+    /// Not checked yet, because the checks depend on the report's job. Empty if there are none.
+    serialized_aggregator_updates: Vec<u8>,
 }
 
 impl CheckedSuccessReport {
@@ -50,6 +53,7 @@ impl CheckedSuccessReport {
     pub fn create(
         task_outputs: Vec<TaskOutput>,
         children: Vec<CompressedJobSubmission>,
+        serialized_aggregator_updates: Vec<u8>,
         max_child_size: u64,
     ) -> Result<Self, ReportRejection> {
         let outputs_size: u64 = task_outputs
@@ -89,10 +93,11 @@ impl CheckedSuccessReport {
                 },
                 children,
             },
+            serialized_aggregator_updates,
         })
     }
 
-    /// Consumes the report and returns its outputs and its children.
+    /// Consumes the report and returns its contents.
     ///
     /// # Returns
     ///
@@ -100,8 +105,13 @@ impl CheckedSuccessReport {
     ///
     /// * The report's task outputs.
     /// * The report's children.
-    pub(super) fn into_parts(self) -> (Vec<TaskOutput>, ReportedChildren) {
-        (self.task_outputs, self.reported_children)
+    /// * The report's serialized aggregator updates.
+    pub(super) fn into_parts(self) -> (Vec<TaskOutput>, ReportedChildren, Vec<u8>) {
+        (
+            self.task_outputs,
+            self.reported_children,
+            self.serialized_aggregator_updates,
+        )
     }
 }
 
@@ -219,9 +229,10 @@ impl ChildJobQuota {
         if children.is_empty() {
             return None;
         }
-        let (_, reported_children) = CheckedSuccessReport::create(Vec::new(), children, u64::MAX)
-            .expect("the report should be within the limits of one report")
-            .into_parts();
+        let (_, reported_children, _) =
+            CheckedSuccessReport::create(Vec::new(), children, Vec::new(), u64::MAX)
+                .expect("the report should be within the limits of one report")
+                .into_parts();
         Some(
             self.lock()
                 .await
@@ -318,22 +329,22 @@ pub(super) struct PreparedChildren<'quota> {
 }
 
 impl PreparedChildren<'_> {
-    /// Checks the aggregators that the children inherit against `aggregators`, those of the
-    /// children's job, in report order.
+    /// Checks the aggregator IDs of the children against `aggregators`, those of the job that
+    /// submits them, in report order.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`JobAggregators::check_inheritance`]'s errors, as [`ReportRejection::InvalidChild`], for
-    ///   the first child that inherits an aggregator that the job doesn't have.
-    pub(super) fn check_aggregator_inheritance(
+    /// * [`JobAggregators::check_child`]'s errors, as [`ReportRejection::InvalidChild`], for the
+    ///   first child whose aggregators aren't numbered after those of the job.
+    pub(super) fn check_aggregator_ids(
         &self,
         aggregators: &JobAggregators,
     ) -> Result<(), ReportRejection> {
         for (index, child) in self.children.iter().enumerate() {
             aggregators
-                .check_inheritance(child.aggregators())
+                .check_child(child.first_aggregator_id(), child.aggregators())
                 .map_err(|source| ReportRejection::InvalidChild { index, source })?;
         }
         Ok(())
@@ -372,10 +383,6 @@ mod tests {
 
     use spider_core::compression::decode_zstd_bytes;
     use spider_core::compression::encode_zstd_bytes;
-    use spider_core::task::AggregatorDescriptor;
-    use spider_core::task::AggregatorId;
-    use spider_core::task::AggregatorOperation;
-    use spider_core::task::AggregatorValueType;
     use spider_core::types::io::TaskGraphInputBuilder;
 
     use super::*;
@@ -383,8 +390,8 @@ mod tests {
     use crate::job_submission::compress_task_graph;
     use crate::state::test_utils::create_test_child_submission;
     use crate::state::test_utils::create_test_child_submissions;
+    use crate::state::test_utils::create_test_child_task_graph;
     use crate::state::test_utils::create_test_task_graph;
-    use crate::state::test_utils::create_test_task_graph_with_aggregators;
 
     /// # Returns
     ///
@@ -417,6 +424,7 @@ mod tests {
                     compressed_serialized_job_inputs: Vec::new(),
                 })
                 .collect(),
+            Vec::new(),
             max_child_size,
         )
     }
@@ -435,7 +443,7 @@ mod tests {
             (Vec::new(), vec![1, MAX_CHILD_SIZE], MAX_CHILD_SIZE),
             (Vec::new(), vec![MAX_TASK_CHILDREN_SIZE - 1, 1], u64::MAX),
         ] {
-            let (task_outputs, reported_children) =
+            let (task_outputs, reported_children, _) =
                 checked_report(&output_sizes, &child_sizes, max_child_size)?.into_parts();
             assert_eq!(
                 task_outputs
@@ -509,9 +517,10 @@ mod tests {
     ///
     /// Panics if the report is over a limit of one report.
     fn reported_children(children: Vec<CompressedJobSubmission>) -> ReportedChildren {
-        let (_, reported_children) = CheckedSuccessReport::create(Vec::new(), children, u64::MAX)
-            .expect("the report should be within the limits of one report")
-            .into_parts();
+        let (_, reported_children, _) =
+            CheckedSuccessReport::create(Vec::new(), children, Vec::new(), u64::MAX)
+                .expect("the report should be within the limits of one report")
+                .into_parts();
         reported_children
     }
 
@@ -550,16 +559,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_child_that_inherits_an_unknown_aggregator_is_reported_by_its_index()
-    -> anyhow::Result<()> {
-        let inheriting_child = CompressedJobSubmission {
-            compressed_serialized_task_graph: compress_task_graph(
-                &create_test_task_graph_with_aggregators(&[AggregatorDescriptor {
-                    operation: AggregatorOperation::Sum,
-                    value_type: AggregatorValueType::Int64,
-                    inherited_from: Some(AggregatorId::new(0)),
-                }]),
-            ),
+    async fn a_child_with_wrong_aggregator_ids_is_reported_by_its_index() -> anyhow::Result<()> {
+        let invalid_child = CompressedJobSubmission {
+            compressed_serialized_task_graph: compress_task_graph(&create_test_child_task_graph(
+                1,
+                &[],
+            )),
             ..create_test_child_submission(0)
         };
         let quota = ChildJobQuota::default();
@@ -568,16 +573,16 @@ mod tests {
             .await
             .prepare_children(reported_children(vec![
                 create_test_child_submission(0),
-                inheriting_child,
+                invalid_child,
             ]))
             .await?
-            .check_aggregator_inheritance(&JobAggregators::default());
+            .check_aggregator_ids(&JobAggregators::default());
         assert!(
             matches!(
                 result,
                 Err(ReportRejection::InvalidChild {
                     index: 1,
-                    source: JobSubmissionError::InvalidInheritedAggregator { .. },
+                    source: JobSubmissionError::InvalidFirstAggregatorId { .. },
                 })
             ),
             "unexpected result {result:?}"

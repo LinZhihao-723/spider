@@ -72,7 +72,7 @@ message JobOutputsResponse {
 }
 
 message JobAggregatorValuesResponse {
-  // The index of the first value. The job inherits all aggregators below it.
+  // The ID of the first value. The job's ancestors define all aggregators below it.
   uint32 first_aggregator_id = 1;
   repeated AggregatorValue values = 2;
 }
@@ -130,6 +130,8 @@ message ExecutionContext {
   TdlContext tdl_context = 2;
   TimeoutPolicy timeout_policy = 3;
   bytes serialized_task_io = 4;
+  // The number of aggregators that the task can use. It is 0 for commit and cleanup tasks.
+  uint32 num_aggregators = 5;
 }
 
 message TdlContext {
@@ -155,6 +157,9 @@ message ReportTaskSuccessRequest {
   uint64 session_id = 5;
   bytes serialized_outputs = 6;
   repeated CompressedJobSubmission children = 7;
+  // The values that a regular task sets for aggregators while it runs. It is empty if there are
+  // none.
+  bytes serialized_aggregator_updates = 8;
 }
 
 message ReportTaskFailureRequest {

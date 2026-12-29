@@ -1,5 +1,8 @@
 use spider_core::job::JobState;
+use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorUpdatesError;
+use spider_core::task::AggregatorValueType;
 use spider_core::task::TaskState;
 use spider_core::types::id::JobId;
 use spider_utils::wire::WireError;
@@ -242,6 +245,47 @@ pub enum ReportRejection {
         #[source]
         source: rmp_serde::decode::Error,
     },
+
+    #[error("the aggregator updates are malformed: {0}")]
+    MalformedAggregatorUpdates(#[source] AggregatorUpdatesError),
+
+    #[error(
+        "the aggregator updates are not in ascending order: aggregator {} follows aggregator {}",
+        aggregator.get(),
+        previous.get()
+    )]
+    UnorderedAggregatorUpdates {
+        previous: AggregatorId,
+        aggregator: AggregatorId,
+    },
+
+    #[error(
+        "the task updates aggregator {}, but its job can only use {num_aggregators} aggregators",
+        aggregator.get()
+    )]
+    UnknownAggregator {
+        aggregator: AggregatorId,
+        num_aggregators: u32,
+    },
+
+    #[error(
+        "the task updates aggregator {} with a value of type {actual:?}, but the aggregator is \
+         {:?} over {:?}",
+        aggregator.get(),
+        descriptor.operation,
+        descriptor.value_type
+    )]
+    AggregatorTypeMismatch {
+        aggregator: AggregatorId,
+        descriptor: AggregatorDescriptor,
+        actual: AggregatorValueType,
+    },
+
+    #[error(
+        "the task updates aggregator {}, which is also connected to one of its outputs",
+        aggregator.get()
+    )]
+    AggregatorUpdatedTwice { aggregator: AggregatorId },
 
     #[error("task outputs of {size} bytes exceed the limit of {limit} bytes")]
     OutputsTooLarge { size: u64, limit: u64 },

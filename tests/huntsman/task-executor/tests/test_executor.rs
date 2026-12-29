@@ -3,11 +3,14 @@
 //! Tests spawn fresh executor subprocesses via [`ExecutorHandle::spawn`], exchange framed bincode
 //! requests and responses over the binary's stdin/stdout, and assert on the results.
 
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::TaskContext;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::SerializedTaskOutputs;
+use spider_core::types::io::TaskInputsSerializer;
 use spider_task_executor::ExecutorError;
 use spider_task_executor::protocol::ExecutorOutcome;
 use spider_task_executor::protocol::Request;
@@ -19,6 +22,7 @@ use test_utils::decode_single_output;
 use test_utils::encode_no_inputs;
 use test_utils::encode_single_input;
 use test_utils::execute_request;
+use test_utils::single_input;
 
 /// Asserts that `outcome` is a task [`TdlError::ExecutionError`] whose message contains `needle`.
 fn assert_task_execution_error(outcome: ExecutorOutcome, needle: &str) {
@@ -62,7 +66,9 @@ async fn fibonacci_returns_correct_value() {
         .await;
     let Response::Result { outcome, .. } = handle.recv().await;
     match outcome {
-        ExecutorOutcome::Success { outputs, children } => {
+        ExecutorOutcome::Success {
+            outputs, children, ..
+        } => {
             assert_eq!(
                 children,
                 [] as [spider_core::job::submission::CompressedJobSubmission; 0]
@@ -231,7 +237,10 @@ async fn response_larger_than_eight_mib_preserves_outputs() {
         ))
         .await;
     let Response::Result { outcome, .. } = handle.recv().await;
-    let ExecutorOutcome::Success { outputs, children } = outcome else {
+    let ExecutorOutcome::Success {
+        outputs, children, ..
+    } = outcome
+    else {
         panic!("expected Success, got {outcome:?}");
     };
     assert!(outputs.len() > 8 * 1024 * 1024);
@@ -272,7 +281,10 @@ async fn oversized_response_returns_failure_and_executor_remains_available() -> 
         .send(&execute_request("fibonacci", encode_single_input(&7_u64)))
         .await;
     let Response::Result { outcome, .. } = handle.recv().await;
-    let ExecutorOutcome::Success { outputs, children } = outcome else {
+    let ExecutorOutcome::Success {
+        outputs, children, ..
+    } = outcome
+    else {
         panic!("expected success after oversized response, got {outcome:?}");
     };
     assert_eq!(decode_single_output::<u64>(&outputs), 13);
@@ -318,7 +330,10 @@ async fn child_count_overflow_fails_and_executor_remains_available() -> anyhow::
         ))
         .await;
     let Response::Result { outcome, .. } = handle.recv().await;
-    let ExecutorOutcome::Success { outputs, children } = outcome else {
+    let ExecutorOutcome::Success {
+        outputs, children, ..
+    } = outcome
+    else {
         panic!("expected success at the child submission limit, got {outcome:?}");
     };
     assert_eq!(decode_single_output::<u64>(&outputs), count_limit);
@@ -342,7 +357,10 @@ async fn child_submissions_preserve_storage_encoding_and_submission_order() -> a
             ))
             .await;
         let Response::Result { outcome, .. } = handle.recv().await;
-        let ExecutorOutcome::Success { outputs, children } = outcome else {
+        let ExecutorOutcome::Success {
+            outputs, children, ..
+        } = outcome
+        else {
             panic!("expected child-producing success, got {outcome:?}");
         };
         assert_eq!(decode_single_output::<u64>(&outputs), count);
@@ -389,7 +407,10 @@ async fn failed_execution_discards_child_submissions() -> anyhow::Result<()> {
         .send(&execute_request("fibonacci", encode_single_input(&7_u64)))
         .await;
     let Response::Result { outcome, .. } = handle.recv().await;
-    let ExecutorOutcome::Success { outputs, children } = outcome else {
+    let ExecutorOutcome::Success {
+        outputs, children, ..
+    } = outcome
+    else {
         panic!("expected success after failed execution, got {outcome:?}");
     };
     assert_eq!(decode_single_output::<u64>(&outputs), 13);
@@ -482,11 +503,60 @@ async fn termination_task_outputs_survive_the_subprocess_protocol() -> anyhow::R
         *raw_ctx = rmp_serde::to_vec(&context)?;
         handle.send(&request).await;
         let Response::Result { outcome, .. } = handle.recv().await;
-        let ExecutorOutcome::Success { outputs, children } = outcome else {
+        let ExecutorOutcome::Success {
+            outputs, children, ..
+        } = outcome
+        else {
             panic!("expected termination task success, got {outcome:?}");
         };
         assert_eq!(decode_single_output::<u64>(&outputs), 13);
         assert_eq!(children, []);
+    }
+    handle.shutdown_clean().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn termination_tasks_reject_aggregator_updates() -> anyhow::Result<()> {
+    let mut handle = ExecutorHandle::spawn();
+    let mut inputs = TaskInputsSerializer::new();
+    let updates = [(AggregatorId::new(0), AggregatorUpdateValue::Int64(1))];
+    for input in single_input(&updates)
+        .into_iter()
+        .chain(single_input(&"success"))
+    {
+        inputs.append(input)?;
+    }
+    let raw_inputs = inputs.release();
+    for task_id in [TaskId::Commit, TaskId::Cleanup] {
+        let outputs = if task_id == TaskId::Commit {
+            Some(SerializedTaskOutputs::serialize_with_size_hint(&[])?.to_raw())
+        } else {
+            None
+        };
+        let context = TaskContext::new(
+            JobId::random(),
+            task_id,
+            1,
+            ResourceGroupId::random(),
+            outputs,
+        )?;
+        let mut request = execute_request("update_aggregators", raw_inputs.clone());
+        let Request::Execute { raw_ctx, .. } = &mut request else {
+            panic!("expected execute request");
+        };
+        *raw_ctx = rmp_serde::to_vec(&context)?;
+        handle.send(&request).await;
+        let Response::Result { outcome, .. } = handle.recv().await;
+        let ExecutorOutcome::Failure { error } = outcome else {
+            panic!("expected a rejected update, got {outcome:?}");
+        };
+        let error: ExecutorError = rmp_serde::from_slice(&error)?;
+        let ExecutorError::TaskError(TdlError::InvalidTaskContext(message)) = error else {
+            panic!("expected invalid task context, got {error:?}");
+        };
+        assert_eq!(message, "termination tasks cannot update aggregators");
     }
     handle.shutdown_clean().await;
     Ok(())

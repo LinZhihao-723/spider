@@ -71,10 +71,13 @@ pub enum Outcome {
     /// Task ran to completion. `outputs` is the wire-format
     /// [`spider_core::types::io::TaskOutputsSerializer`] buffer ready to forward to storage as
     /// `serialized_outputs`. `children` retains compressed job submissions in submission order.
+    /// `aggregator_updates` is the serialized [`spider_core::task::AggregatorUpdates`], ready to
+    /// forward to storage as `serialized_aggregator_updates`, and is empty if there are none.
     /// `elapsed_us` is the in-FFI duration measured by the executor.
     Success {
         outputs: Vec<u8>,
         children: Vec<CompressedJobSubmission>,
+        aggregator_updates: Vec<u8>,
         elapsed_us: u64,
     },
 
@@ -109,9 +112,14 @@ impl Outcome {
                 outcome,
                 elapsed_us,
             }) => match outcome {
-                ExecutorOutcome::Success { outputs, children } => Self::Success {
+                ExecutorOutcome::Success {
                     outputs,
                     children,
+                    aggregator_updates,
+                } => Self::Success {
+                    outputs,
+                    children,
+                    aggregator_updates,
                     elapsed_us,
                 },
                 ExecutorOutcome::Failure { error } => Self::InTaskFailure { error, elapsed_us },
@@ -436,6 +444,7 @@ impl ExecutorHandle {
 /// ## Forwarded from calls
 ///
 /// * [`TaskContext::new`]'s errors.
+/// * [`TaskContext::with_num_aggregators`]'s errors.
 /// * [`rmp_serde::to_vec`]'s errors.
 fn build_request(request: ExecuteRequest) -> Result<Request, InternalError> {
     let ExecuteRequest {
@@ -449,6 +458,7 @@ fn build_request(request: ExecuteRequest) -> Result<Request, InternalError> {
         tdl_context,
         timeout_policy: _,
         serialized_task_io,
+        num_aggregators,
     } = ctx;
     let (raw_inputs, serialized_task_graph_outputs) = if task_id == TaskId::Commit {
         // A commit task takes no value-params, but the executor still unframes `raw_inputs` as a
@@ -461,13 +471,15 @@ fn build_request(request: ExecuteRequest) -> Result<Request, InternalError> {
     } else {
         (serialized_task_io, None)
     };
-    let raw_ctx = rmp_serde::to_vec(&TaskContext::new(
+    let ctx = TaskContext::new(
         job_id,
         task_id,
         task_instance_id,
         resource_group_id,
         serialized_task_graph_outputs,
-    )?)?;
+    )?
+    .with_num_aggregators(num_aggregators)?;
+    let raw_ctx = rmp_serde::to_vec(&ctx)?;
     Ok(Request::Execute {
         tdl_context,
         raw_ctx,
@@ -598,11 +610,12 @@ mod tests {
                 hard_timeout_ms: 2_000,
             },
             serialized_task_io,
+            num_aggregators: 0,
         }
     }
 
     #[test]
-    fn decode_response_preserves_outputs_children_and_elapsed_time() -> anyhow::Result<()> {
+    fn decode_response_preserves_payloads_and_elapsed_time() -> anyhow::Result<()> {
         let outputs = vec![0, 255, 128, 7];
         let children = vec![
             CompressedJobSubmission {
@@ -614,17 +627,21 @@ mod tests {
                 compressed_serialized_job_inputs: vec![255, 5, 6],
             },
         ];
-        for children in [Vec::new(), children] {
+        for (children, aggregator_updates) in
+            [(Vec::new(), Vec::new()), (children, vec![0x90, 0, 255])]
+        {
             let response = Response::Result {
                 outcome: ExecutorOutcome::Success {
                     outputs: outputs.clone(),
                     children: children.clone(),
+                    aggregator_updates: aggregator_updates.clone(),
                 },
                 elapsed_us: 91,
             };
             let Outcome::Success {
                 outputs: actual_outputs,
                 children: actual_children,
+                aggregator_updates: actual_aggregator_updates,
                 elapsed_us,
             } = Outcome::decode_response(&bincode::serialize(&response)?)
             else {
@@ -632,6 +649,7 @@ mod tests {
             };
             assert_eq!(actual_outputs, outputs);
             assert_eq!(actual_children, children);
+            assert_eq!(actual_aggregator_updates, aggregator_updates);
             assert_eq!(elapsed_us, 91);
         }
         Ok(())
@@ -664,6 +682,7 @@ mod tests {
             outcome: ExecutorOutcome::Success {
                 outputs: vec![1, 2, 3],
                 children: Vec::new(),
+                aggregator_updates: vec![4, 5],
             },
             elapsed_us: 5,
         };
@@ -752,6 +771,27 @@ mod tests {
             SerializedTaskOutputs::deserialize_from_raw(serialized_outputs)?,
             outputs
         );
+        Ok(())
+    }
+
+    #[test]
+    fn build_request_routes_the_number_of_aggregators_into_context() -> anyhow::Result<()> {
+        let create_request = |task_id: TaskId| ExecuteRequest {
+            job_id: JobId::random(),
+            task_id,
+            resource_group_id: ResourceGroupId::random(),
+            ctx: ExecutionContext {
+                num_aggregators: 5,
+                ..make_execution_context(Vec::new())
+            },
+        };
+        let Request::Execute { raw_ctx, .. } = build_request(create_request(TaskId::Index(0)))?
+        else {
+            panic!("build_request must produce a Request::Execute");
+        };
+        let ctx: TaskContext = rmp_serde::from_slice(&raw_ctx)?;
+        assert_eq!(ctx.num_aggregators(), 5);
+        assert!(build_request(create_request(TaskId::Cleanup)).is_err());
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+use spider_core::task::AggregatorId;
 use spider_core::task::TaskGraph;
 
 const TASK_GRAPH_IN_JSON: &str = r#"{
@@ -394,9 +395,8 @@ const TASK_GRAPH_WITH_AGGREGATORS_IN_JSON: &str = r#"{
       "input_sources": [{"task_idx": 0, "position": 0}]
     }
   ],
+  "first_aggregator_id": 2,
   "aggregators": [
-    {"operation": "Min", "value_type": "Int64", "inherited_from": 0},
-    {"operation": "Sum", "value_type": "Int64", "inherited_from": 3},
     {"operation": "Ave", "value_type": "Float64"},
     {"operation": "Max", "value_type": "Float64"},
     {"operation": {"NthLargest": {"n": 1000}}, "value_type": "Int64"},
@@ -605,7 +605,8 @@ fn control_flow_dependencies_round_trip_in_normalized_form() -> anyhow::Result<(
 #[test]
 fn aggregators_and_connections_round_trip() -> anyhow::Result<()> {
     let task_graph = TaskGraph::from_json(TASK_GRAPH_WITH_AGGREGATORS_IN_JSON)?;
-    assert_eq!(task_graph.get_aggregators().len(), 6);
+    assert_eq!(task_graph.get_first_aggregator_id(), AggregatorId::new(2));
+    assert_eq!(task_graph.get_aggregators().len(), 4);
 
     let serialized_task_graph = task_graph.to_json()?;
     assert_eq!(
@@ -624,15 +625,17 @@ fn aggregators_and_connections_round_trip() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A decoder that doesn't know `aggregators` stops at the first unknown name. If a connected task
+/// A decoder that doesn't know aggregators stops at the first unknown name. If a connected task
 /// came first, it would report a syntax error inside the tasks instead of naming the field.
 #[test]
 fn aggregators_are_serialized_before_tasks() -> anyhow::Result<()> {
     let serialized_task_graph =
         TaskGraph::from_json(TASK_GRAPH_WITH_AGGREGATORS_IN_JSON)?.to_json()?;
-    let aggregators_offset = serialized_task_graph.find("\"aggregators\":");
-    assert!(aggregators_offset.is_some());
-    assert!(aggregators_offset < serialized_task_graph.find("\"tasks\":"));
+    for field in ["\"first_aggregator_id\":", "\"aggregators\":"] {
+        let offset = serialized_task_graph.find(field);
+        assert!(offset.is_some());
+        assert!(offset < serialized_task_graph.find("\"tasks\":"));
+    }
     Ok(())
 }
 
@@ -656,27 +659,34 @@ fn task_graph_without_aggregators_keeps_its_serialized_form() -> anyhow::Result<
 }
 
 #[test]
+fn an_aggregator_with_an_unknown_field_is_rejected() -> anyhow::Result<()> {
+    let mut task_graph: serde_json::Value =
+        serde_json::from_str(TASK_GRAPH_WITH_AGGREGATORS_IN_JSON)?;
+    task_graph["aggregators"][1]["inherited_from"] = 0.into();
+    assert!(TaskGraph::from_json(&task_graph.to_string()).is_err());
+    Ok(())
+}
+
+#[test]
 fn decoding_rejects_invalid_aggregators_and_connections() -> anyhow::Result<()> {
     const INVALID_CONNECTION: &str =
         "failed to insert task (index=0) during deserialization: invalid aggregator connection: ";
 
-    let out_of_order_aggregator =
-        serde_json::json!({"operation": "Max", "value_type": "Float64", "inherited_from": 4});
     for (pointer, invalid_value, expected_error) in [
         (
-            "/aggregators/1/inherited_from",
-            0.into(),
-            "failed to insert aggregator (index=1) during deserialization: invalid aggregator: ",
-        ),
-        (
-            "/aggregators/3",
-            out_of_order_aggregator,
+            "/first_aggregator_id",
+            1021.into(),
             "failed to insert aggregator (index=3) during deserialization: invalid aggregator: ",
         ),
         (
-            "/aggregators/5/operation/NthSmallest/n",
+            "/first_aggregator_id",
+            1025.into(),
+            "failed to create task graph during deserialization: invalid aggregator: ",
+        ),
+        (
+            "/aggregators/3/operation/NthSmallest/n",
             4_294_967_297_u64.into(),
-            "failed to insert aggregator (index=5) during deserialization: invalid aggregator: ",
+            "failed to insert aggregator (index=3) during deserialization: invalid aggregator: ",
         ),
         ("/tasks/0/inputs/2/Aggregator", 6.into(), INVALID_CONNECTION),
         (

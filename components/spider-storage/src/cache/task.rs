@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use spider_core::task::AggregatorConnections;
 use spider_core::task::AggregatorDescriptor;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorUpdates;
 use spider_core::task::Task;
 use spider_core::task::TaskGraph as SubmittedTaskGraph;
 use spider_core::task::TaskIndex;
@@ -21,6 +23,7 @@ use tokio::sync::RwLock;
 
 use crate::cache::aggregator::Contribution;
 use crate::cache::aggregator::JobAggregators;
+use crate::cache::aggregator::merge_updates;
 use crate::cache::child_job_quota::PreparedChildren;
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
@@ -333,6 +336,7 @@ impl TaskGraph {
 /// after the report is admitted, while it holds the lock of its job's child job quota.
 pub struct PreparedChild {
     graph: TaskGraph,
+    first_aggregator_id: AggregatorId,
     aggregators: Vec<AggregatorDescriptor>,
     num_tasks: usize,
     submission: ValidatedCompressedJobSubmission,
@@ -358,10 +362,12 @@ impl PreparedChild {
         let num_tasks = validated_submission.task_graph().get_num_tasks();
         let (submitted_task_graph, task_graph_input, submission) =
             validated_submission.into_parts();
+        let first_aggregator_id = submitted_task_graph.get_first_aggregator_id();
         let aggregators = submitted_task_graph.get_aggregators().to_vec();
         let graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
         Ok(Self {
             graph,
+            first_aggregator_id,
             aggregators,
             num_tasks,
             submission,
@@ -378,7 +384,15 @@ impl PreparedChild {
 
     /// # Returns
     ///
-    /// The aggregators of the child's task graph.
+    /// The ID from which the child's task graph numbers its aggregators.
+    #[must_use]
+    pub const fn first_aggregator_id(&self) -> AggregatorId {
+        self.first_aggregator_id
+    }
+
+    /// # Returns
+    ///
+    /// The aggregators that the child's task graph defines.
     #[must_use]
     pub fn aggregators(&self) -> &[AggregatorDescriptor] {
         &self.aggregators
@@ -436,6 +450,7 @@ impl SharedTaskControlBlock {
             tdl_context: tcb.base.tdl_context.clone(),
             timeout_policy: tcb.base.timeout_policy.clone(),
             serialized_task_io,
+            num_aggregators: aggregators.num_visible(),
         })
     }
 
@@ -530,9 +545,9 @@ impl SharedTaskControlBlock {
     }
 
     /// Marks a task instance as succeeded, applies the outputs of `report` that are connected to
-    /// aggregators to `aggregators`, those of the task's job, stores the children that `report`
-    /// prepared, if any, and counts them against the job's per-job child limits. A rejected report
-    /// applies, stores and counts none.
+    /// aggregators and its aggregator updates to `aggregators`, those of the task's job, stores the
+    /// children that `report` prepared, if any, and counts them against the job's per-job child
+    /// limits. A rejected report applies, stores and counts none.
     ///
     /// `new_partial_mutation_guard` creates the guard over the mutation once the task has
     /// succeeded. `hooks` fire at [`HookPoint::TaskSuccessBeforeSuccessorLock`] with the context
@@ -562,6 +577,7 @@ impl SharedTaskControlBlock {
     /// ## Forwarded from calls
     ///
     /// * [`TaskControlBlock::decode_contributions`]'s errors.
+    /// * [`merge_updates`]'s errors.
     /// * [`TaskControlBlockBase::succeed_task_instance`]'s errors.
     /// * [`TaskControlBlock::write_outputs`]'s errors.
     /// * [`TestHooks::hit`]'s errors.
@@ -577,9 +593,14 @@ impl SharedTaskControlBlock {
         let PreparedSuccessReport {
             task_outputs,
             prepared_children,
+            aggregator_updates,
         } = report;
         let mut tcb = self.inner.lock().await;
-        let contributions = tcb.decode_contributions(&task_outputs, aggregators)?;
+        let contributions = merge_updates(
+            tcb.aggregator_connections.get_outputs(),
+            tcb.decode_contributions(&task_outputs, aggregators)?,
+            &aggregator_updates,
+        )?;
         tcb.base.succeed_task_instance(instance_id)?;
 
         let partial_mutation_guard = new_partial_mutation_guard();
@@ -887,6 +908,7 @@ impl SharedTerminationTaskControlBlock {
 pub(super) struct PreparedSuccessReport<'quota> {
     pub(super) task_outputs: Vec<TaskOutput>,
     pub(super) prepared_children: Option<PreparedChildren<'quota>>,
+    pub(super) aggregator_updates: AggregatorUpdates,
 }
 
 /// A pool of task instances that are currently running the same task.
@@ -1388,6 +1410,7 @@ mod tests {
                 PreparedSuccessReport {
                     task_outputs,
                     prepared_children: child_job_quota.prepare_test_children(children).await,
+                    aggregator_updates: AggregatorUpdates::default(),
                 },
                 &JobAggregators::default(),
                 || PartialMutationGuard::new(&shutdown_handle, JobId::random()),

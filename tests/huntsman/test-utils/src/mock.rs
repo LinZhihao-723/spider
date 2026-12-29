@@ -180,6 +180,7 @@ pub struct SuccessReport {
     pub session_id: SessionId,
     pub serialized_outputs: Option<Vec<u8>>,
     pub children: Vec<CompressedJobSubmission>,
+    pub serialized_aggregator_updates: Vec<u8>,
 }
 
 /// Captured arguments of one `report_task_failure` call.
@@ -330,12 +331,17 @@ impl StorageClient for MockStorage {
         session_id: SessionId,
         outcome: TaskSuccessOutcome,
     ) -> Result<(), StorageResponseError> {
-        let (serialized_outputs, children) = match outcome {
+        let (serialized_outputs, children, serialized_aggregator_updates) = match outcome {
             TaskSuccessOutcome::Regular {
                 serialized_outputs,
                 children,
-            } => (Some(serialized_outputs), children),
-            TaskSuccessOutcome::Finalizing => (None, Vec::new()),
+                serialized_aggregator_updates,
+            } => (
+                Some(serialized_outputs),
+                children,
+                serialized_aggregator_updates,
+            ),
+            TaskSuccessOutcome::Finalizing => (None, Vec::new(), Vec::new()),
         };
         lock(&self.inner.success_reports).push(SuccessReport {
             job_id,
@@ -345,6 +351,7 @@ impl StorageClient for MockStorage {
             session_id,
             serialized_outputs,
             children,
+            serialized_aggregator_updates,
         });
         self.inner.notify.notify_waiters();
         lock(&self.inner.success_responses)

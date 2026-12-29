@@ -1,37 +1,49 @@
 //! The aggregators that the tasks of a job update and read.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
-use spider_core::task::AggregatorOperation;
+use spider_core::task::AggregatorUpdateValue;
+use spider_core::task::AggregatorUpdates;
+use spider_core::task::AggregatorUpdatesError;
 use spider_core::task::AggregatorValue;
 use spider_core::task::AggregatorValueType;
 use spider_core::types::id::JobId;
 use spider_core::types::io::TaskOutput;
 
 use crate::aggregator::AggregatorState;
-use crate::aggregator::InheritedAggregatorState;
 use crate::aggregator::JobAggregatorState;
 use crate::aggregator::OperationKind;
+use crate::aggregator::PartialAggregate;
 use crate::aggregator::PartialState;
+use crate::aggregator::StoredContribution;
 use crate::aggregator::index_to_aggregator_id;
 use crate::cache::aggregator_cell::AggregatorCells;
 use crate::cache::error::ReportRejection;
 use crate::db::DbError;
 use crate::job_submission::JobSubmissionError;
 
-/// The aggregators that the tasks of one job can use, by [`AggregatorId`].
+/// The aggregators that the tasks of one job can use, by [`AggregatorId`]: those that its ancestors
+/// define, from the root down, then those that the job defines.
 ///
-/// A job shares the aggregators that it inherits with the job that defines them.
+/// A job shares the aggregators of its ancestors with the jobs that define them.
 #[derive(Default)]
 pub struct JobAggregators {
-    /// The inherited aggregators, then those that the job defines.
-    entries: Vec<AggregatorEntry>,
+    /// The aggregators of each job that defines any, in ascending order of the IDs.
+    groups: Vec<AggregatorGroup>,
 
-    /// What the job's own tasks contributed to each inherited aggregator. The shared value has no
-    /// effect on it, because that can rest on jobs that start over after a restart.
-    own_contributions: AggregatorCells,
+    /// The number of aggregators that the job's ancestors define.
+    num_inherited: usize,
+
+    /// The number of aggregators that the job's tasks can use.
+    num_visible: usize,
+
+    /// What the job's own tasks contributed to each aggregator of its ancestors, once there is
+    /// such a contribution. The shared value has no effect on it, because that can rest on jobs
+    /// that start over after a restart.
+    own_contributions: OnceLock<AggregatorCells>,
 }
 
 impl JobAggregators {
@@ -39,76 +51,56 @@ impl JobAggregators {
     ///
     /// # Returns
     ///
-    /// The aggregators that the task graph of the job `job_id` lists as `descriptors`. Those that
-    /// the job defines have no contributions.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`Self::check_inheritance`] of `parent`, the aggregators of the job's parent,
-    /// rejects `descriptors`.
+    /// The aggregators of the job `job_id`, whose task graph defines `descriptors`, and those that
+    /// `parent`, the aggregators of the job's parent, has. Those that the job defines have no
+    /// contributions.
     #[must_use]
     pub fn create(
         job_id: JobId,
         descriptors: &[AggregatorDescriptor],
         parent: Option<&Self>,
     ) -> Self {
-        let num_inherited =
-            descriptors.partition_point(|descriptor| descriptor.inherited_from.is_some());
-        let (inherited, owned) = descriptors.split_at(num_inherited);
-        let mut entries = Vec::with_capacity(descriptors.len());
-        for descriptor in inherited {
-            entries.push(
-                parent
-                    .and_then(|parent| parent.find_inherited(descriptor))
-                    .expect("an inherited aggregator should exist in the parent job")
-                    .clone(),
-            );
-        }
-        if !owned.is_empty() {
-            let cells = Arc::new(AggregatorCells::new(owned));
-            entries.extend(
-                owned
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, descriptor)| AggregatorEntry {
-                        owner_id: job_id,
-                        operation: descriptor.operation.into(),
-                        value_type: descriptor.value_type,
-                        cells: cells.clone(),
-                        slot,
-                    }),
-            );
+        let mut groups = parent.map_or_else(Vec::new, |parent| parent.groups.clone());
+        let num_inherited = parent.map_or(0, |parent| parent.num_visible);
+        if !descriptors.is_empty() {
+            groups.push(AggregatorGroup {
+                owner_id: job_id,
+                first_index: num_inherited,
+                cells: Arc::new(AggregatorCells::new(descriptors)),
+            });
         }
         Self {
-            entries,
-            own_contributions: AggregatorCells::new(inherited),
+            groups,
+            num_inherited,
+            num_visible: num_inherited + descriptors.len(),
+            own_contributions: OnceLock::new(),
         }
     }
 
-    /// Checks that a child of the job can list `descriptors`: every inherited aggregator must be
-    /// one of the job's, with the same operation and value type.
+    /// Checks that a child of the job can have a task graph that defines `descriptors` from
+    /// `first_aggregator_id` on: the IDs must start after those of the job's aggregators. They can
+    /// also start at 0 if the task graph defines none, because it can't connect any then.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`JobSubmissionError::InvalidInheritedAggregator`] if an inherited aggregator is not one
-    ///   of the job's, or has another operation or value type.
-    pub fn check_inheritance(
+    /// * [`JobSubmissionError::InvalidFirstAggregatorId`] if the IDs start elsewhere.
+    pub fn check_child(
         &self,
+        first_aggregator_id: AggregatorId,
         descriptors: &[AggregatorDescriptor],
     ) -> Result<(), JobSubmissionError> {
-        for (index, descriptor) in descriptors.iter().enumerate() {
-            if let Some(inherited_from) = descriptor.inherited_from
-                && self.find_inherited(descriptor).is_none()
-            {
-                return Err(JobSubmissionError::InvalidInheritedAggregator {
-                    aggregator: index_to_aggregator_id(index),
-                    inherited_from,
-                });
-            }
+        let expected = index_to_aggregator_id(self.num_visible);
+        if first_aggregator_id == expected
+            || (first_aggregator_id == AggregatorId::new(0) && descriptors.is_empty())
+        {
+            return Ok(());
         }
-        Ok(())
+        Err(JobSubmissionError::InvalidFirstAggregatorId {
+            expected,
+            actual: first_aggregator_id,
+        })
     }
 
     /// Decodes the outputs of a task that are connected to the aggregators `connected`, which are
@@ -143,12 +135,15 @@ impl JobAggregators {
             .zip(&task_outputs[num_ordinary_outputs..])
             .enumerate()
         {
-            let entry = self.entry(*aggregator);
-            let partial = PartialState::decode(entry.operation, entry.value_type, payload)
-                .map_err(|source| ReportRejection::InvalidAggregatorContribution {
-                    position: num_ordinary_outputs + position,
-                    aggregator: *aggregator,
-                    source,
+            let (cells, slot) = self.locate(*aggregator);
+            let (operation, value_type) = cells.kind(slot);
+            let partial =
+                PartialState::decode(operation, value_type, payload).map_err(|source| {
+                    ReportRejection::InvalidAggregatorContribution {
+                        position: num_ordinary_outputs + position,
+                        aggregator: *aggregator,
+                        source,
+                    }
                 })?;
             if let Some(partial) = partial {
                 contributions.push(Contribution {
@@ -158,6 +153,71 @@ impl JobAggregators {
             }
         }
         Ok(contributions)
+    }
+
+    /// Decodes `serialized_updates`, the serialized [`AggregatorUpdates`] of a task, which are
+    /// empty if there are none, and checks them against the job's aggregators.
+    ///
+    /// # Returns
+    ///
+    /// The updates on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ReportRejection::UnknownAggregator`] if the job's tasks can't use an updated aggregator.
+    /// * [`ReportRejection::AggregatorTypeMismatch`] if a value is neither NULL nor of the type of
+    ///   its aggregator, or if it isn't NULL and its aggregator takes ranges.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`AggregatorUpdates::from_bytes`]'s errors, as
+    ///   [`ReportRejection::UnorderedAggregatorUpdates`] if the IDs aren't strictly ascending, and
+    ///   as [`ReportRejection::MalformedAggregatorUpdates`] otherwise.
+    pub fn decode_updates(
+        &self,
+        serialized_updates: &[u8],
+    ) -> Result<AggregatorUpdates, ReportRejection> {
+        if serialized_updates.is_empty() {
+            return Ok(AggregatorUpdates::default());
+        }
+        let updates =
+            AggregatorUpdates::from_bytes(serialized_updates).map_err(|error| match error {
+                AggregatorUpdatesError::Unordered {
+                    previous,
+                    aggregator,
+                } => ReportRejection::UnorderedAggregatorUpdates {
+                    previous,
+                    aggregator,
+                },
+                error => ReportRejection::MalformedAggregatorUpdates(error),
+            })?;
+        let num_aggregators = self.num_visible();
+        for (aggregator, value) in updates.as_slice() {
+            let aggregator = *aggregator;
+            if aggregator.get() >= num_aggregators {
+                return Err(ReportRejection::UnknownAggregator {
+                    aggregator,
+                    num_aggregators,
+                });
+            }
+            let actual = match value {
+                AggregatorUpdateValue::Null => continue,
+                AggregatorUpdateValue::Int64(_) => AggregatorValueType::Int64,
+                AggregatorUpdateValue::Float64(_) => AggregatorValueType::Float64,
+            };
+            let (cells, slot) = self.locate(aggregator);
+            let (operation, value_type) = cells.kind(slot);
+            if operation.has_ranges() || value_type != actual {
+                return Err(ReportRejection::AggregatorTypeMismatch {
+                    aggregator,
+                    descriptor: cells.descriptor(slot),
+                    actual,
+                });
+            }
+        }
+        Ok(updates)
     }
 
     /// Reads the states of the job's aggregators `connected`, which must be in ascending order,
@@ -181,7 +241,8 @@ impl JobAggregators {
         );
         let mut states = vec![AggregatorState::new(OperationKind::Sum); connected.len()];
         for (state, aggregator) in states.iter_mut().zip(connected).rev() {
-            *state = self.entry(*aggregator).read();
+            let (cells, slot) = self.locate(*aggregator);
+            *state = cells.read(slot);
         }
         states
     }
@@ -202,10 +263,11 @@ impl JobAggregators {
             partial,
         } in contributions
         {
-            let index = aggregator_id_to_index(*aggregator);
-            self.entries[index].apply(partial);
-            if index < self.own_contributions.len() {
-                self.own_contributions.apply_partial(index, partial);
+            let (cells, slot) = self.locate(*aggregator);
+            cells.apply_partial(slot, partial);
+            let index = slot_to_index(aggregator.get());
+            if index < self.num_inherited {
+                self.own_contributions().apply_partial(index, partial);
             }
         }
     }
@@ -219,54 +281,78 @@ impl JobAggregators {
     ///
     /// * [`DbError::CorruptedDbState`] if the job defines no such aggregator, or if it has another
     ///   operation or value type.
-    pub fn merge_descendant(&self, contribution: &InheritedAggregatorState) -> Result<(), DbError> {
-        let InheritedAggregatorState {
-            owner_id,
-            slot,
-            state,
-        } = contribution;
-        let entry = self.entries[self.own_contributions.len()..]
-            .get(slot_to_index(*slot))
-            .filter(|entry| state.matches(entry.full_operation(), entry.value_type))
-            .ok_or_else(|| {
-                DbError::CorruptedDbState(format!(
-                    "a succeeded job below job `{owner_id}` has a stored contribution that \
-                     doesn't match aggregator {slot} of those that job `{owner_id}` defines"
-                ))
-            })?;
-        if let Some(partial) = state.partial() {
-            entry.apply(partial);
+    pub fn merge_descendant(&self, contribution: &StoredContribution) -> Result<(), DbError> {
+        let owned = &self.groups[self.num_ancestor_groups()..];
+        let (group, slot) = find_target(owned, contribution)?;
+        if let Some(partial) = contribution.state.partial() {
+            group.cells.apply_partial(slot, partial);
         }
         Ok(())
     }
 
     /// Applies what the job itself stored once its regular tasks were done: the states of the
-    /// aggregators that it defines, and its contributions to those that it inherits.
+    /// aggregators that it defines, and its contributions to those of its ancestors.
     ///
-    /// `state` must match the aggregators of the job's task graph.
-    pub fn restore(&self, state: &JobAggregatorState) {
-        let contributions: Vec<Contribution> = state
-            .inherited
-            .iter()
-            .map(|inherited| &inherited.state)
-            .chain(&state.owned)
-            .enumerate()
-            .filter_map(|(index, state)| {
-                Some(Contribution {
-                    aggregator: index_to_aggregator_id(index),
-                    partial: state.partial()?.clone(),
-                })
-            })
-            .collect();
-        self.apply(&contributions);
+    /// The states of the aggregators that the job defines must match the job's task graph.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if the IDs of the job's aggregators don't start after those
+    ///   of its ancestors' aggregators.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`find_target`]'s errors, if a contribution doesn't match an aggregator of an ancestor.
+    pub fn restore(&self, state: &JobAggregatorState) -> Result<(), DbError> {
+        let first_id = index_to_aggregator_id(self.num_inherited);
+        if state.first_aggregator_id != first_id {
+            return Err(DbError::CorruptedDbState(format!(
+                "a stored aggregator state starts at aggregator {}, but the job's ancestors \
+                 define {} aggregators",
+                state.first_aggregator_id.get(),
+                first_id.get()
+            )));
+        }
+        let (ancestors, owned) = self.groups.split_at(self.num_ancestor_groups());
+        for contribution in &state.contributions {
+            let (group, slot) = find_target(ancestors, contribution)?;
+            if let Some(partial) = contribution.state.partial() {
+                group.cells.apply_partial(slot, partial);
+                self.own_contributions()
+                    .apply_partial(group.first_index + slot, partial);
+            }
+        }
+        for group in owned {
+            for (slot, state) in state.owned.iter().enumerate() {
+                if let Some(partial) = state.partial() {
+                    group.cells.apply_partial(slot, partial);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// # Returns
     ///
-    /// Whether the job has no aggregators.
+    /// The number of aggregators that the job's tasks can use.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number doesn't fit in `u32`, which the limit on the aggregators of a job rules
+    /// out.
+    #[must_use]
+    pub fn num_visible(&self) -> u32 {
+        index_to_aggregator_id(self.num_visible).get()
+    }
+
+    /// # Returns
+    ///
+    /// Whether the job's tasks can use no aggregators.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.num_visible == 0
     }
 
     /// # Returns
@@ -274,7 +360,7 @@ impl JobAggregators {
     /// Whether the job defines aggregators.
     #[must_use]
     pub const fn has_owned(&self) -> bool {
-        self.own_contributions.len() < self.entries.len()
+        self.num_inherited < self.num_visible
     }
 
     /// # Returns
@@ -282,15 +368,11 @@ impl JobAggregators {
     /// The value of each aggregator that the job defines, in ascending order of the IDs.
     #[must_use]
     pub fn owned_values(&self) -> Vec<(AggregatorId, AggregatorValue)> {
-        let num_inherited = self.own_contributions.len();
-        self.entries[num_inherited..]
-            .iter()
-            .enumerate()
-            .map(|(slot, entry)| {
-                (
-                    index_to_aggregator_id(num_inherited + slot),
-                    entry.read().value(),
-                )
+        (self.num_inherited..self.num_visible)
+            .map(index_to_aggregator_id)
+            .map(|aggregator| {
+                let (cells, slot) = self.locate(aggregator);
+                (aggregator, cells.read(slot).value())
             })
             .collect()
     }
@@ -298,55 +380,80 @@ impl JobAggregators {
     /// # Returns
     ///
     /// The states of the aggregators that the job defines, and what the job's own tasks contributed
-    /// to those that it inherits.
+    /// to those of its ancestors.
     ///
     /// # Panics
     ///
-    /// Panics if a slot doesn't fit in `u32`, which the limit on the aggregators of a task graph
-    /// rules out.
+    /// Panics if a slot doesn't fit in `u32`, which the limit on the aggregators of a job rules
+    /// out.
     #[must_use]
     pub fn to_job_state(&self) -> JobAggregatorState {
-        let (inherited, owned) = self.entries.split_at(self.own_contributions.len());
+        let (ancestors, owned) = self.groups.split_at(self.num_ancestor_groups());
+        let contributions = self
+            .own_contributions
+            .get()
+            .into_iter()
+            .flat_map(|cells| {
+                ancestors
+                    .iter()
+                    .flat_map(AggregatorGroup::slots)
+                    .map(|(group, slot)| StoredContribution {
+                        owner_id: group.owner_id,
+                        slot: u32::try_from(slot)
+                            .expect("the slot of an aggregator should fit in `u32`"),
+                        state: cells.to_stored_state(group.first_index + slot),
+                    })
+            })
+            .filter(|contribution| contribution.state.partial().is_some())
+            .collect();
         JobAggregatorState {
+            first_aggregator_id: index_to_aggregator_id(self.num_inherited),
             owned: owned
                 .iter()
-                .map(|entry| entry.cells.to_stored_state(entry.slot))
+                .flat_map(AggregatorGroup::slots)
+                .map(|(group, slot)| group.cells.to_stored_state(slot))
                 .collect(),
-            inherited: inherited
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| InheritedAggregatorState {
-                    owner_id: entry.owner_id,
-                    slot: u32::try_from(entry.slot)
-                        .expect("the slot of an aggregator should fit in `u32`"),
-                    state: self.own_contributions.to_stored_state(index),
-                })
-                .collect(),
+            contributions,
         }
     }
 
     /// # Returns
     ///
-    /// The job's aggregator that `descriptor`, an aggregator of a child, refers to, or [`None`] if
-    /// it refers to none or to one with another operation or value type.
-    fn find_inherited(&self, descriptor: &AggregatorDescriptor) -> Option<&AggregatorEntry> {
-        self.entries
-            .get(aggregator_id_to_index(descriptor.inherited_from?))
-            .filter(|entry| {
-                entry.full_operation() == descriptor.operation
-                    && entry.value_type == descriptor.value_type
-            })
+    /// The number of [`Self::groups`] whose aggregators the job's ancestors define.
+    fn num_ancestor_groups(&self) -> usize {
+        self.groups.len() - usize::from(self.has_owned())
     }
 
     /// # Returns
     ///
-    /// The entry of `aggregator`.
+    /// The cells with the state of `aggregator`, and its slot in them.
     ///
     /// # Panics
     ///
-    /// Panics if the job has no such aggregator.
-    fn entry(&self, aggregator: AggregatorId) -> &AggregatorEntry {
-        &self.entries[aggregator_id_to_index(aggregator)]
+    /// Panics if the job's tasks can't use `aggregator`.
+    #[inline]
+    fn locate(&self, aggregator: AggregatorId) -> (&AggregatorCells, usize) {
+        let index = slot_to_index(aggregator.get());
+        let group = self
+            .groups
+            .iter()
+            .rfind(|group| group.first_index <= index)
+            .expect("the job should have the aggregator");
+        (&group.cells, index - group.first_index)
+    }
+
+    /// # Returns
+    ///
+    /// [`Self::own_contributions`], without contributions if there are none yet.
+    fn own_contributions(&self) -> &AggregatorCells {
+        self.own_contributions.get_or_init(|| -> AggregatorCells {
+            let descriptors: Vec<_> = self.groups[..self.num_ancestor_groups()]
+                .iter()
+                .flat_map(AggregatorGroup::slots)
+                .map(|(group, slot)| group.cells.descriptor(slot))
+                .collect();
+            AggregatorCells::new(&descriptors)
+        })
     }
 }
 
@@ -357,49 +464,100 @@ pub struct Contribution {
     partial: PartialState,
 }
 
-/// An aggregator that the tasks of a job can use.
-#[derive(Clone)]
-struct AggregatorEntry {
-    /// The job that defines the aggregator.
-    owner_id: JobId,
-
-    operation: OperationKind,
-    value_type: AggregatorValueType,
-
-    /// The aggregators that the owner defines.
-    cells: Arc<AggregatorCells>,
-
-    /// The position of the aggregator in `cells`.
-    slot: usize,
+/// Adds `updates` to `contributions`, those of the outputs of the same task that are connected to
+/// the aggregators `connected`. `connected` and `contributions` must be in ascending order of the
+/// aggregators.
+///
+/// # Returns
+///
+/// All contributions that change anything, in ascending order of the aggregators, on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`ReportRejection::AggregatorUpdatedTwice`] if an updated aggregator is among `connected`,
+///   whatever the values are.
+pub fn merge_updates(
+    connected: &[AggregatorId],
+    mut contributions: Vec<Contribution>,
+    updates: &AggregatorUpdates,
+) -> Result<Vec<Contribution>, ReportRejection> {
+    if updates.is_empty() {
+        return Ok(contributions);
+    }
+    contributions.reserve_exact(updates.as_slice().len());
+    for (aggregator, value) in updates.as_slice() {
+        if connected.binary_search(aggregator).is_ok() {
+            return Err(ReportRejection::AggregatorUpdatedTwice {
+                aggregator: *aggregator,
+            });
+        }
+        if let Some(partial) = PartialAggregate::from_update(*value) {
+            contributions.push(Contribution {
+                aggregator: *aggregator,
+                partial: PartialState::Aggregate(partial),
+            });
+        }
+    }
+    contributions.sort_by_key(|contribution| contribution.aggregator);
+    Ok(contributions)
 }
 
-impl AggregatorEntry {
+/// The aggregators that one job defines.
+#[derive(Clone)]
+struct AggregatorGroup {
+    owner_id: JobId,
+
+    /// The index of the first aggregator among all those that the owner's tasks can use.
+    first_index: usize,
+
+    cells: Arc<AggregatorCells>,
+}
+
+impl AggregatorGroup {
     /// # Returns
     ///
-    /// The operation with its parameters.
-    fn full_operation(&self) -> AggregatorOperation {
-        self.cells.operation(self.slot)
-    }
-
-    fn apply(&self, partial: &PartialState) {
-        self.cells.apply_partial(self.slot, partial);
-    }
-
-    #[inline]
-    fn read(&self) -> AggregatorState {
-        self.cells.read(self.slot)
+    /// An iterator over the group's slots, each with the group itself.
+    fn slots(&self) -> impl Iterator<Item = (&Self, usize)> {
+        (0..self.cells.len()).map(move |slot| (self, slot))
     }
 }
 
 /// # Returns
 ///
-/// The index of `aggregator` in its task graph.
+/// The group and the slot of the aggregator that `contribution` names, on success.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the ID doesn't fit in `usize`.
-fn aggregator_id_to_index(aggregator: AggregatorId) -> usize {
-    slot_to_index(aggregator.get())
+/// ## Returned directly
+///
+/// * [`DbError::CorruptedDbState`] if `groups` has no such aggregator, or if it has another
+///   operation or value type.
+fn find_target<'group>(
+    groups: &'group [AggregatorGroup],
+    contribution: &StoredContribution,
+) -> Result<(&'group AggregatorGroup, usize), DbError> {
+    let StoredContribution {
+        owner_id,
+        slot,
+        state,
+    } = contribution;
+    let index = slot_to_index(*slot);
+    groups
+        .iter()
+        .find(|group| group.owner_id == *owner_id && index < group.cells.len())
+        .filter(|group| {
+            let descriptor = group.cells.descriptor(index);
+            state.matches(descriptor.operation, descriptor.value_type)
+        })
+        .map(|group| (group, index))
+        .ok_or_else(|| {
+            DbError::CorruptedDbState(format!(
+                "a job below job `{owner_id}` has a stored contribution that doesn't match \
+                 aggregator {slot} of those that job `{owner_id}` defines"
+            ))
+        })
 }
 
 /// # Returns
@@ -434,6 +592,8 @@ mod tests {
     use spider_core::job::submission::MAX_AGGREGATORS_PER_JOB;
     use spider_core::job::submission::MAX_NTH;
     use spider_core::job::submission::MAX_RANGES_PER_CONTRIBUTION;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorValueType;
     use spider_tdl::r#std::RankedRange;
 
     use super::*;
@@ -443,6 +603,7 @@ mod tests {
     const ROOT_ID: JobId = JobId::from(1);
     const CHILD_ID: JobId = JobId::from(2);
     const GRANDCHILD_ID: JobId = JobId::from(3);
+    const PLANNER_ID: JobId = JobId::from(4);
 
     /// An aggregator whose state tells how many reports of [`count_missed_reports`] it contains.
     #[derive(Debug, Clone, Copy)]
@@ -499,7 +660,6 @@ mod tests {
             AggregatorDescriptor {
                 operation,
                 value_type,
-                inherited_from: None,
             }
         }
 
@@ -522,7 +682,6 @@ mod tests {
             let AggregatorDescriptor {
                 operation,
                 value_type,
-                ..
             } = self.descriptor();
             PartialState::decode(operation.into(), value_type, &payload)
                 .expect("the contribution should decode")
@@ -672,91 +831,113 @@ mod tests {
     }
 
     #[test]
-    fn a_descendant_contributes_through_a_job_that_only_lists_the_aggregator() -> anyhow::Result<()>
-    {
+    fn every_job_uses_the_aggregators_of_all_its_ancestors_by_the_same_ids() -> anyhow::Result<()> {
         let root = JobAggregators::create(
             ROOT_ID,
             &[
-                owned(AggregatorOperation::Sum),
-                owned(AggregatorOperation::Min),
-                owned(AggregatorOperation::Max),
+                int64(AggregatorOperation::Sum),
+                int64(AggregatorOperation::Min),
+                int64(AggregatorOperation::Max),
             ],
             None,
         );
-        let child = JobAggregators::create(
-            CHILD_ID,
+        let planner = JobAggregators::create(PLANNER_ID, &[], Some(&root));
+        let child =
+            JobAggregators::create(CHILD_ID, &[int64(AggregatorOperation::Sum)], Some(&planner));
+        let grandchild = JobAggregators::create(
+            GRANDCHILD_ID,
             &[
-                inherited(AggregatorOperation::Min, 1),
-                inherited(AggregatorOperation::Max, 2),
-                owned(AggregatorOperation::Sum),
+                int64(AggregatorOperation::Min),
+                int64(AggregatorOperation::Max),
             ],
-            Some(&root),
+            Some(&child),
         );
-        let grandchild_descriptors = [
-            inherited(AggregatorOperation::Max, 1),
-            inherited(AggregatorOperation::Sum, 2),
-            owned(AggregatorOperation::Min),
+        for (aggregators, num_visible, has_owned) in [
+            (&root, 3, true),
+            (&planner, 3, false),
+            (&child, 4, true),
+            (&grandchild, 6, true),
+        ] {
+            assert_eq!(aggregators.num_visible(), num_visible);
+            assert_eq!(aggregators.has_owned(), has_owned);
+        }
+
+        report(
+            &grandchild,
+            &[
+                (0, None),
+                (2, Some(7)),
+                (3, Some(8)),
+                (4, Some(9)),
+                (5, Some(10)),
+            ],
+        )?;
+
+        let expected = [
+            AggregatorValue::Null,
+            AggregatorValue::Null,
+            AggregatorValue::Int64(7),
+            AggregatorValue::Int64(8),
+            AggregatorValue::Int64(9),
+            AggregatorValue::Int64(10),
         ];
-        child.check_inheritance(&grandchild_descriptors)?;
-        let grandchild =
-            JobAggregators::create(GRANDCHILD_ID, &grandchild_descriptors, Some(&child));
-
-        report(&grandchild, &[(0, Some(7)), (1, Some(8)), (2, Some(9))])?;
-
+        let all_ids = [0, 1, 2, 3, 4, 5];
+        for aggregators in [&root, &planner, &child, &grandchild] {
+            let num_visible = usize::try_from(aggregators.num_visible())?;
+            assert_eq!(
+                read_values(aggregators, &all_ids[..num_visible]),
+                expected[..num_visible]
+            );
+        }
+        let state = grandchild.to_job_state();
+        assert_eq!(state.first_aggregator_id, AggregatorId::new(4));
+        assert_eq!(state.owned.len(), 2);
         assert_eq!(
-            read_values(&root, &[0, 1, 2]),
-            [
-                AggregatorValue::Null,
-                AggregatorValue::Null,
-                AggregatorValue::Int64(7)
-            ]
-        );
-        assert_eq!(
-            read_values(&child, &[0, 1, 2]),
-            [
-                AggregatorValue::Null,
-                AggregatorValue::Int64(7),
-                AggregatorValue::Int64(8)
-            ]
-        );
-        assert_eq!(
-            read_values(&grandchild, &[0, 1, 2]),
-            [
-                AggregatorValue::Int64(7),
-                AggregatorValue::Int64(8),
-                AggregatorValue::Int64(9)
-            ]
-        );
-        assert_eq!(
-            grandchild
-                .to_job_state()
-                .inherited
+            state
+                .contributions
                 .iter()
-                .map(|inherited| (inherited.owner_id, inherited.slot, inherited.state.value()))
+                .map(|contribution| {
+                    (
+                        contribution.owner_id,
+                        contribution.slot,
+                        contribution.state.value(),
+                    )
+                })
                 .collect::<Vec<_>>(),
             [
                 (ROOT_ID, 2, AggregatorValue::Int64(7)),
                 (CHILD_ID, 0, AggregatorValue::Int64(8)),
             ]
         );
-        assert!(
-            child
-                .to_job_state()
-                .inherited
-                .iter()
-                .all(|inherited| inherited.state.partial().is_none()),
-            "a job should not store its descendants' contributions as its own"
-        );
+        for aggregators in [&planner, &child] {
+            assert_eq!(
+                aggregators.to_job_state().contributions,
+                [],
+                "a job should not store its descendants' contributions as its own"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn own_contributions_take_no_memory_before_the_first_one() -> anyhow::Result<()> {
+        let sum = int64(AggregatorOperation::Sum);
+        let root = JobAggregators::create(ROOT_ID, &[sum], None);
+        let child = JobAggregators::create(CHILD_ID, &[sum], Some(&root));
+        report(&root, &[(0, Some(1))])?;
+        report(&child, &[(0, None), (1, Some(1))])?;
+        assert!(root.own_contributions.get().is_none());
+        assert!(child.own_contributions.get().is_none());
+
+        report(&child, &[(0, Some(1))])?;
+        assert!(child.own_contributions.get().is_some());
         Ok(())
     }
 
     #[test]
     fn siblings_share_the_aggregators_of_their_parent_and_keep_their_own() -> anyhow::Result<()> {
-        let parent = JobAggregators::create(ROOT_ID, &[owned(AggregatorOperation::Sum)], None);
-        let descriptors = [
-            inherited(AggregatorOperation::Sum, 0),
-            owned(AggregatorOperation::Sum),
-        ];
+        let parent = JobAggregators::create(ROOT_ID, &[int64(AggregatorOperation::Sum)], None);
+        let descriptors = [int64(AggregatorOperation::Sum)];
         let siblings = [CHILD_ID, GRANDCHILD_ID]
             .map(|job_id| JobAggregators::create(job_id, &descriptors, Some(&parent)));
 
@@ -788,55 +969,41 @@ mod tests {
     }
 
     #[test]
-    fn an_inherited_aggregator_must_exist_with_the_same_operation_and_value_type() {
-        let parent = JobAggregators::create(
-            ROOT_ID,
-            &[
-                owned(AggregatorOperation::Sum),
-                owned(AggregatorOperation::Min),
-                owned(nth_largest(3)),
-            ],
-            None,
-        );
-        assert!(
-            parent
-                .check_inheritance(&[inherited(nth_largest(3), 2)])
-                .is_ok()
-        );
-        let valid = inherited(AggregatorOperation::Sum, 0);
-        for invalid in [
-            inherited(AggregatorOperation::Min, 3),
-            inherited(AggregatorOperation::Sum, 1),
-            inherited(nth_largest(2), 2),
-            inherited(nth_smallest(3), 2),
-            AggregatorDescriptor {
-                value_type: AggregatorValueType::Float64,
-                ..inherited(nth_largest(3), 2)
-            },
-            AggregatorDescriptor {
-                value_type: AggregatorValueType::Float64,
-                ..inherited(AggregatorOperation::Min, 1)
-            },
+    fn a_child_must_number_its_aggregators_after_those_of_the_job() {
+        let sum = int64(AggregatorOperation::Sum);
+        let root = JobAggregators::create(ROOT_ID, &[sum; 3], None);
+        let child = JobAggregators::create(CHILD_ID, &[sum], Some(&root));
+        for (aggregators, first_raw_id, descriptors, is_valid) in [
+            (&JobAggregators::default(), 0, [].as_slice(), true),
+            (&JobAggregators::default(), 0, &[sum], true),
+            (&JobAggregators::default(), 1, &[], false),
+            (&JobAggregators::default(), 1, &[sum], false),
+            (&root, 3, &[], true),
+            (&root, 3, &[sum], true),
+            (&root, 0, &[], true),
+            (&root, 0, &[sum], false),
+            (&root, 2, &[], false),
+            (&root, 4, &[sum], false),
+            (&child, 4, &[sum], true),
+            (&child, 3, &[sum], false),
+            (&child, 1, &[], false),
         ] {
-            let result = parent.check_inheritance(&[valid, invalid]);
+            let first_id = AggregatorId::new(first_raw_id);
+            let next_id = AggregatorId::new(aggregators.num_visible());
+            let result = aggregators.check_child(first_id, descriptors);
+            if is_valid {
+                assert!(result.is_ok(), "{first_raw_id} gave {result:?}");
+                continue;
+            }
             assert!(
                 matches!(
                     result,
-                    Err(JobSubmissionError::InvalidInheritedAggregator {
-                        aggregator,
-                        inherited_from,
-                    }) if aggregator == AggregatorId::new(1)
-                        && Some(inherited_from) == invalid.inherited_from
+                    Err(JobSubmissionError::InvalidFirstAggregatorId { expected, actual })
+                        if expected == next_id && actual == first_id
                 ),
-                "{invalid:?} gave {result:?}"
+                "{first_raw_id} gave {result:?}"
             );
         }
-        assert!(
-            JobAggregators::default()
-                .check_inheritance(&[valid])
-                .is_err(),
-            "a root should not inherit aggregators"
-        );
     }
 
     #[test]
@@ -844,8 +1011,8 @@ mod tests {
         let aggregators = JobAggregators::create(
             ROOT_ID,
             &[
-                owned(AggregatorOperation::Sum),
-                owned(AggregatorOperation::Max),
+                int64(AggregatorOperation::Sum),
+                int64(AggregatorOperation::Max),
             ],
             None,
         );
@@ -865,16 +1032,69 @@ mod tests {
     }
 
     #[test]
+    fn updates_and_connected_outputs_are_merged_in_ascending_order() -> anyhow::Result<()> {
+        let sum = int64(AggregatorOperation::Sum);
+        let aggregators = JobAggregators::create(ROOT_ID, &[sum; 40], None);
+        let connected = ids(&[3, 4, 20, 39]);
+        let contributions = aggregators.decode(
+            &connected,
+            &[
+                serialize(&3),
+                serialize(&4),
+                serialize(&None::<i64>),
+                serialize(&39),
+            ],
+        )?;
+        assert_eq!(
+            merge_updates(
+                &connected,
+                contributions.clone(),
+                &aggregators.decode_updates(&[])?
+            )?,
+            contributions
+        );
+
+        let mut updates = AggregatorUpdates::default();
+        let mut expected_ids = vec![3, 4, 39];
+        for raw_id in (0..40).filter(|raw_id| !connected.contains(&AggregatorId::new(*raw_id))) {
+            let value = (raw_id != 7).then_some(i64::from(raw_id));
+            updates.set(AggregatorId::new(raw_id), value.into());
+            if value.is_some() {
+                expected_ids.push(raw_id);
+            }
+        }
+        expected_ids.sort_unstable();
+        let updates = aggregators.decode_updates(&updates.to_bytes())?;
+        let merged = merge_updates(&connected, contributions, &updates)?;
+        assert_eq!(
+            merged
+                .iter()
+                .map(|contribution| contribution.aggregator.get())
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        aggregators.apply(&merged);
+        for (raw_id, (_, value)) in (0..).zip(aggregators.owned_values()) {
+            let expected = if expected_ids.contains(&raw_id) {
+                AggregatorValue::Int64(raw_id.into())
+            } else {
+                AggregatorValue::Null
+            };
+            assert_eq!(value, expected, "aggregator {raw_id}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restoring_a_job_state_restores_the_aggregators_that_the_job_contributed_to()
     -> anyhow::Result<()> {
         let root_descriptors = [
-            owned(AggregatorOperation::Sum),
-            owned(AggregatorOperation::Ave),
+            int64(AggregatorOperation::Sum),
+            int64(AggregatorOperation::Ave),
         ];
         let child_descriptors = [
-            inherited(AggregatorOperation::Ave, 1),
-            owned(AggregatorOperation::Sum),
-            owned(AggregatorOperation::Min),
+            int64(AggregatorOperation::Sum),
+            int64(AggregatorOperation::Min),
         ];
         let create = || {
             let root = JobAggregators::create(ROOT_ID, &root_descriptors, None);
@@ -884,17 +1104,17 @@ mod tests {
         let (root, child) = create();
         report(&root, &[(0, Some(3)), (1, Some(4))])?;
         let root_state = root.to_job_state();
-        report(&child, &[(0, Some(8)), (1, Some(5)), (2, None)])?;
+        report(&child, &[(1, Some(8)), (2, Some(5)), (3, None)])?;
         let child_state = child.to_job_state();
 
         let (recovered_root, recovered_child) = create();
-        recovered_root.restore(&root_state);
-        recovered_child.restore(&child_state);
+        recovered_root.restore(&root_state)?;
+        recovered_child.restore(&child_state)?;
 
         assert_eq!(recovered_root.to_job_state(), root.to_job_state());
         assert_eq!(recovered_child.to_job_state(), child_state);
         assert_eq!(
-            read_values(&recovered_child, &[0, 1, 2]),
+            read_values(&recovered_child, &[1, 2, 3]),
             [
                 AggregatorValue::Float64(6.0),
                 AggregatorValue::Int64(5),
@@ -903,12 +1123,82 @@ mod tests {
         );
 
         let (recovered_root, _) = create();
-        recovered_root.restore(&root_state);
-        for inherited in &child_state.inherited {
-            assert_eq!(inherited.owner_id, ROOT_ID);
-            recovered_root.merge_descendant(inherited)?;
+        recovered_root.restore(&root_state)?;
+        for contribution in &child_state.contributions {
+            assert_eq!(contribution.owner_id, ROOT_ID);
+            recovered_root.merge_descendant(contribution)?;
         }
         assert_eq!(recovered_root.to_job_state(), root.to_job_state());
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_state_that_does_not_match_the_ancestors_is_not_restored() -> anyhow::Result<()> {
+        let root = JobAggregators::create(
+            ROOT_ID,
+            &[
+                int64(AggregatorOperation::Sum),
+                int64(AggregatorOperation::Max),
+            ],
+            None,
+        );
+        let child =
+            JobAggregators::create(CHILD_ID, &[int64(AggregatorOperation::Min)], Some(&root));
+        report(&child, &[(1, Some(8)), (2, Some(5))])?;
+        let state = child.to_job_state();
+        let [contribution] = &state.contributions[..] else {
+            panic!("the child should have contributed to one aggregator");
+        };
+
+        let with_contribution = |contribution: StoredContribution| JobAggregatorState {
+            contributions: vec![contribution],
+            ..state.clone()
+        };
+        for (invalid, what) in [
+            (
+                JobAggregatorState {
+                    first_aggregator_id: AggregatorId::new(1),
+                    ..state.clone()
+                },
+                "another first ID",
+            ),
+            (
+                with_contribution(StoredContribution {
+                    slot: 0,
+                    ..contribution.clone()
+                }),
+                "a slot with another operation",
+            ),
+            (
+                with_contribution(StoredContribution {
+                    slot: 2,
+                    ..contribution.clone()
+                }),
+                "a slot that the owner doesn't have",
+            ),
+            (
+                with_contribution(StoredContribution {
+                    owner_id: GRANDCHILD_ID,
+                    ..contribution.clone()
+                }),
+                "an owner that isn't an ancestor",
+            ),
+            (
+                with_contribution(StoredContribution {
+                    owner_id: CHILD_ID,
+                    slot: 0,
+                    state: state.owned[0].clone(),
+                }),
+                "the job itself as the owner",
+            ),
+        ] {
+            let result = child.restore(&invalid);
+            assert!(
+                matches!(result, Err(DbError::CorruptedDbState(_))),
+                "{what} gave {result:?}"
+            );
+        }
+        child.restore(&state)?;
         Ok(())
     }
 
@@ -922,10 +1212,9 @@ mod tests {
     #[test]
     fn own_contributions_are_kept_whatever_the_shared_value_is() -> anyhow::Result<()> {
         let create = || {
-            let root = JobAggregators::create(ROOT_ID, &[owned(nth_largest(2))], None);
-            let children = [CHILD_ID, GRANDCHILD_ID].map(|job_id| {
-                JobAggregators::create(job_id, &[inherited(nth_largest(2), 0)], Some(&root))
-            });
+            let root = JobAggregators::create(ROOT_ID, &[int64(nth_largest(2))], None);
+            let children = [CHILD_ID, GRANDCHILD_ID]
+                .map(|job_id| JobAggregators::create(job_id, &[], Some(&root)));
             (root, children)
         };
         let (root, [running, done]) = create();
@@ -936,21 +1225,22 @@ mod tests {
         assert_eq!(read_values(&root, &[0]), [AggregatorValue::Int64(100)]);
         let done_state = done.to_job_state();
         assert_eq!(
-            done_state.inherited[0].state.value(),
+            done_state.contributions[0].state.value(),
             AggregatorValue::Int64(60)
         );
 
         for is_done_recovered_as_job in [true, false] {
             let (root, [running, done]) = create();
             root.restore(&JobAggregatorState {
+                first_aggregator_id: AggregatorId::new(0),
                 owned: vec![StoredAggregatorState::new(nth_largest(2))],
-                inherited: Vec::new(),
-            });
+                contributions: Vec::new(),
+            })?;
             if is_done_recovered_as_job {
-                done.restore(&done_state);
+                done.restore(&done_state)?;
                 assert_eq!(done.to_job_state(), done_state);
             } else {
-                root.merge_descendant(&done_state.inherited[0])?;
+                root.merge_descendant(&done_state.contributions[0])?;
             }
             assert_eq!(read_values(&running, &[0]), [AggregatorValue::Int64(60)]);
             report_ranges(&running, &[(100, 2)])?;
@@ -1013,7 +1303,7 @@ mod tests {
         const N: u64 = 10_000;
 
         for (operation, seed) in [(nth_largest(N), 1), (nth_smallest(N), 2)] {
-            let descriptors = vec![owned(operation); MAX_AGGREGATORS_PER_JOB];
+            let descriptors = vec![int64(operation); MAX_AGGREGATORS_PER_JOB];
             let limited = JobAggregators::create(ROOT_ID, &descriptors, None);
             let unlimited = JobAggregators::create(ROOT_ID, &descriptors[..1], None);
             let mut rng = StdRng::seed_from_u64(seed);
@@ -1058,15 +1348,9 @@ mod tests {
         const MAX_SIZE: usize = 5 * 1024 * 1024;
 
         let operation = nth_largest(MAX_NTH);
-        let num_inherited = MAX_AGGREGATORS_PER_JOB / 2;
-        let descriptors = vec![owned(operation); num_inherited];
+        let descriptors = vec![int64(operation); MAX_AGGREGATORS_PER_JOB / 2];
         let root = JobAggregators::create(ROOT_ID, &descriptors, None);
-        let mut child_descriptors: Vec<_> = (0..)
-            .take(num_inherited)
-            .map(|index| inherited(operation, index))
-            .collect();
-        child_descriptors.extend(&descriptors);
-        let child = JobAggregators::create(CHILD_ID, &child_descriptors, Some(&root));
+        let child = JobAggregators::create(CHILD_ID, &descriptors, Some(&root));
 
         // Both numbers have the longest form that so many ranges can have.
         let ranges = vec![(i64::MIN / 2, 1 << 20); MAX_RANGES_PER_CONTRIBUTION];
@@ -1103,15 +1387,11 @@ mod tests {
             for operation in [nth_largest(n), nth_smallest(n)] {
                 let descriptor = AggregatorDescriptor {
                     value_type,
-                    ..owned(operation)
-                };
-                let child_descriptor = AggregatorDescriptor {
-                    inherited_from: Some(AggregatorId::new(0)),
-                    ..descriptor
+                    ..int64(operation)
                 };
                 let root = JobAggregators::create(ROOT_ID, &[descriptor], None);
                 let children = [CHILD_ID, GRANDCHILD_ID]
-                    .map(|job_id| JobAggregators::create(job_id, &[child_descriptor], Some(&root)));
+                    .map(|job_id| JobAggregators::create(job_id, &[], Some(&root)));
                 let jobs = [&root, &children[0], &children[1]];
 
                 let reports = RangeReports::random(seed, operation);
@@ -1282,20 +1562,13 @@ mod tests {
             let root = JobAggregators::create(
                 ROOT_ID,
                 &[
-                    owned(AggregatorOperation::Sum),
-                    owned(AggregatorOperation::Ave),
+                    int64(AggregatorOperation::Sum),
+                    int64(AggregatorOperation::Ave),
                 ],
                 None,
             );
-            let child = JobAggregators::create(
-                CHILD_ID,
-                &[
-                    inherited(AggregatorOperation::Sum, 0),
-                    inherited(AggregatorOperation::Ave, 1),
-                    owned(AggregatorOperation::Sum),
-                ],
-                Some(&root),
-            );
+            let child =
+                JobAggregators::create(CHILD_ID, &[int64(AggregatorOperation::Sum)], Some(&root));
             (root, child)
         };
         let (root, child) = create();
@@ -1308,7 +1581,7 @@ mod tests {
 
         let (recovered_root, recovered_child) = create();
         report(&recovered_root, &[(0, Some(i64::MAX)), (1, Some(i64::MAX))])?;
-        recovered_child.restore(&child_state);
+        recovered_child.restore(&child_state)?;
         assert_eq!(recovered_root.to_job_state(), root.to_job_state());
         assert_eq!(recovered_child.to_job_state(), child_state);
         assert_eq!(
@@ -1337,23 +1610,14 @@ mod tests {
         let root = JobAggregators::create(
             ROOT_ID,
             &[
-                owned(AggregatorOperation::Sum),
-                owned(AggregatorOperation::Ave),
-                owned(AggregatorOperation::Min),
-                owned(AggregatorOperation::Max),
+                int64(AggregatorOperation::Sum),
+                int64(AggregatorOperation::Ave),
+                int64(AggregatorOperation::Min),
+                int64(AggregatorOperation::Max),
             ],
             None,
         );
-        let child = JobAggregators::create(
-            CHILD_ID,
-            &[
-                inherited(AggregatorOperation::Sum, 0),
-                inherited(AggregatorOperation::Ave, 1),
-                inherited(AggregatorOperation::Min, 2),
-                inherited(AggregatorOperation::Max, 3),
-            ],
-            Some(&root),
-        );
+        let child = JobAggregators::create(CHILD_ID, &[], Some(&root));
 
         std::thread::scope(|scope| {
             for thread_index in 0..NUM_THREADS {
@@ -1414,13 +1678,9 @@ mod tests {
         let connected = ids(&[0, 1]);
         let descriptors = counters.map(Counter::descriptor);
         let aggregators = if has_two_owners {
-            let inherited = AggregatorDescriptor {
-                inherited_from: Some(AggregatorId::new(0)),
-                ..descriptors[0]
-            };
             JobAggregators::create(
                 CHILD_ID,
-                &[inherited, descriptors[1]],
+                &descriptors[1..],
                 Some(&JobAggregators::create(ROOT_ID, &descriptors[..1], None)),
             )
         } else {
@@ -1475,9 +1735,9 @@ mod tests {
     /// description:
     ///
     /// * One job defines both.
-    /// * The other inherits the first one and defines the second one.
+    /// * The other defines the second one, and its parent defines the first one.
     fn ordered_aggregator_pairs() -> [(&'static str, JobAggregators); 2] {
-        let sum = owned(AggregatorOperation::Sum);
+        let sum = int64(AggregatorOperation::Sum);
         [
             (
                 "aggregators of one owner",
@@ -1487,7 +1747,7 @@ mod tests {
                 "aggregators of two owners",
                 JobAggregators::create(
                     CHILD_ID,
-                    &[inherited(AggregatorOperation::Sum, 0), sum],
+                    &[sum],
                     Some(&JobAggregators::create(ROOT_ID, &[sum], None)),
                 ),
             ),
@@ -1595,7 +1855,7 @@ mod tests {
         let raw_n = u64::try_from(n).expect("`n` should fit");
         let descriptor = AggregatorDescriptor {
             value_type,
-            ..owned(if is_largest {
+            ..int64(if is_largest {
                 nth_largest(raw_n)
             } else {
                 nth_smallest(raw_n)
@@ -1710,12 +1970,8 @@ mod tests {
 
         let root = JobAggregators::create(ROOT_ID, &[descriptor], None);
         let recovered_root = JobAggregators::create(ROOT_ID, &[descriptor], None);
-        let child_descriptor = AggregatorDescriptor {
-            inherited_from: Some(AggregatorId::new(0)),
-            ..descriptor
-        };
         let children: Vec<_> = (0..NUM_CHILDREN)
-            .map(|_| JobAggregators::create(CHILD_ID, &[child_descriptor], Some(&root)))
+            .map(|_| JobAggregators::create(CHILD_ID, &[], Some(&root)))
             .collect();
         for report in &reports {
             apply(&children[rng.random_range(0..NUM_CHILDREN)], report)?;
@@ -1723,7 +1979,9 @@ mod tests {
         final_values.push(read(&root));
         for child in &children {
             let state = JobAggregatorState::from_bytes(&child.to_job_state().to_bytes())?;
-            recovered_root.merge_descendant(&state.inherited[0])?;
+            for contribution in &state.contributions {
+                recovered_root.merge_descendant(contribution)?;
+            }
         }
         final_values.push(read(&recovered_root));
         Ok(final_values)
@@ -1837,26 +2095,11 @@ mod tests {
 
     /// # Returns
     ///
-    /// The descriptor of an integer aggregator that its job defines.
-    const fn owned(operation: AggregatorOperation) -> AggregatorDescriptor {
+    /// The descriptor of an integer aggregator.
+    const fn int64(operation: AggregatorOperation) -> AggregatorDescriptor {
         AggregatorDescriptor {
             operation,
             value_type: AggregatorValueType::Int64,
-            inherited_from: None,
-        }
-    }
-
-    /// # Returns
-    ///
-    /// The descriptor of an integer aggregator inherited from the parent's aggregator
-    /// `inherited_from`.
-    const fn inherited(
-        operation: AggregatorOperation,
-        inherited_from: u32,
-    ) -> AggregatorDescriptor {
-        AggregatorDescriptor {
-            inherited_from: Some(AggregatorId::new(inherited_from)),
-            ..owned(operation)
         }
     }
 

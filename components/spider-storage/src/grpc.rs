@@ -711,6 +711,7 @@ impl<
                     hard_timeout_ms: execution_context.timeout_policy.hard_timeout_ms,
                 }),
                 serialized_task_io: execution_context.serialized_task_io,
+                num_aggregators: execution_context.num_aggregators,
             }),
         }))
     }
@@ -745,6 +746,7 @@ impl<
                 TaskSuccessOutcome::Regular {
                     serialized_outputs,
                     children,
+                    serialized_aggregator_updates,
                 },
             ) => {
                 self.inner
@@ -755,6 +757,7 @@ impl<
                         task_index,
                         serialized_outputs,
                         children,
+                        serialized_aggregator_updates,
                     )
                     .await
             }
@@ -1067,11 +1070,12 @@ fn make_job_state_response(
 mod tests {
     use spider_core::job::JobState;
     use spider_core::task::AggregatorDescriptor;
-    use spider_core::task::AggregatorId;
     use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorUpdates;
     use spider_core::task::AggregatorValue;
     use spider_core::task::AggregatorValueType;
     use spider_core::task::ExecutionPolicy;
+    use spider_core::task::TaskGraph;
     use spider_core::task::TdlContext;
     use spider_core::task::TerminationTaskDescriptor;
     use spider_core::types::id::ExecutionManagerId;
@@ -1103,6 +1107,7 @@ mod tests {
     use crate::state::test_utils::MockDbConnector;
     use crate::state::test_utils::MockInboundQueueSender;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
+    use crate::state::test_utils::create_test_child_task_graph;
     use crate::state::test_utils::create_test_task_graph_input;
     use crate::state::test_utils::create_test_task_graph_with_aggregators;
     use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
@@ -1111,12 +1116,6 @@ mod tests {
     const SUM: AggregatorDescriptor = AggregatorDescriptor {
         operation: AggregatorOperation::Sum,
         value_type: AggregatorValueType::Int64,
-        inherited_from: None,
-    };
-
-    const INHERITED_SUM: AggregatorDescriptor = AggregatorDescriptor {
-        inherited_from: Some(AggregatorId::new(0)),
-        ..SUM
     };
 
     type TestGrpcServiceState =
@@ -1125,6 +1124,7 @@ mod tests {
     type ErrorHandler = fn(&TestGrpcServiceState, StorageServerError, &'static str) -> Status;
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn invalid_success_reports_do_not_complete_termination_tasks() -> anyhow::Result<()> {
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
             let grpc = create_test_grpc_service(ShutdownHandle::new());
@@ -1163,6 +1163,7 @@ mod tests {
                         0,
                         outputs.clone(),
                         Vec::new(),
+                        Vec::new(),
                     )
                     .await?;
                 JobState::CommitReady
@@ -1187,7 +1188,19 @@ mod tests {
                         &create_test_task_graph_input(),
                     ),
                 }],
+                serialized_aggregator_updates: AggregatorUpdates::default().to_bytes(),
             };
+            let mut updates_only = request.clone();
+            updates_only.serialized_outputs.clear();
+            updates_only.children.clear();
+            let status = grpc
+                .report_task_success(Request::new(updates_only))
+                .await
+                .expect_err("termination task aggregator updates must be rejected");
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(grpc.inner.get_job_state(job_id).await?, expected_state);
+
+            request.serialized_aggregator_updates.clear();
             let mut outputs_only = request.clone();
             outputs_only.children.clear();
             let status = grpc
@@ -1260,7 +1273,8 @@ mod tests {
     async fn aggregator_values_are_served_with_their_ids_once_a_job_has_succeeded()
     -> anyhow::Result<()> {
         let grpc = create_test_grpc_service(ShutdownHandle::new());
-        let root_id = start_aggregator_job(&grpc, &[SUM]).await?;
+        let root_id =
+            start_aggregator_job(&grpc, &create_test_task_graph_with_aggregators(&[SUM])).await?;
         assert_eq!(child_job_ids(&grpc, root_id).await?, []);
         run_only_task(
             &grpc,
@@ -1268,7 +1282,7 @@ mod tests {
             TaskOutputsSerializer::from_tuple(&(1,))?,
             vec![CompressedJobSubmission {
                 compressed_serialized_task_graph: compress_task_graph(
-                    &create_test_task_graph_with_aggregators(&[INHERITED_SUM, SUM, SUM]),
+                    &create_test_child_task_graph(1, &[SUM, SUM]),
                 ),
                 compressed_serialized_job_inputs: compress_job_inputs(
                     &create_test_task_graph_input(),
@@ -1318,9 +1332,9 @@ mod tests {
     #[tokio::test]
     async fn aggregator_requests_for_invalid_jobs_are_rejected() -> anyhow::Result<()> {
         let grpc = create_test_grpc_service(ShutdownHandle::new());
-        let inheriting_root = start_aggregator_job(&grpc, &[INHERITED_SUM]).await;
+        let invalid_root = start_aggregator_job(&grpc, &create_test_child_task_graph(1, &[])).await;
         assert_eq!(
-            inheriting_root.map_err(|status| status.code()),
+            invalid_root.map_err(|status| status.code()),
             Err(Code::InvalidArgument)
         );
 
@@ -1338,7 +1352,8 @@ mod tests {
             Err(Code::NotFound)
         );
 
-        let cancelled_id = start_aggregator_job(&grpc, &[SUM]).await?;
+        let cancelled_id =
+            start_aggregator_job(&grpc, &create_test_task_graph_with_aggregators(&[SUM])).await?;
         grpc.inner.cancel_job(cancelled_id).await?;
         assert_eq!(
             aggregator_values(&grpc, cancelled_id)
@@ -1350,8 +1365,8 @@ mod tests {
         Ok(())
     }
 
-    /// Registers and starts a root job with [`create_test_task_graph_with_aggregators`]'s task
-    /// graph for `aggregators`.
+    /// Registers and starts a root job with `task_graph` and
+    /// [`create_test_task_graph_input`]'s inputs.
     ///
     /// # Returns
     ///
@@ -1365,14 +1380,12 @@ mod tests {
     /// * [`JobOrchestrationService::start_job`]'s errors.
     async fn start_aggregator_job(
         grpc: &TestGrpcServiceState,
-        aggregators: &[AggregatorDescriptor],
+        task_graph: &TaskGraph,
     ) -> Result<JobId, Status> {
         let job_id = grpc
             .register_job(Request::new(storage::RegisterJobRequest {
                 resource_group_id: ResourceGroupId::random().get(),
-                compressed_serialized_task_graph: compress_task_graph(
-                    &create_test_task_graph_with_aggregators(aggregators),
-                ),
+                compressed_serialized_task_graph: compress_task_graph(task_graph),
                 compressed_serialized_task_graph_input: compress_job_inputs(
                     &create_test_task_graph_input(),
                 ),
@@ -1411,6 +1424,7 @@ mod tests {
                 0,
                 serialized_outputs,
                 children,
+                Vec::new(),
             )
             .await?;
         Ok(())

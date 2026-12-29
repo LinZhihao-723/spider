@@ -1,15 +1,22 @@
 //! Aggregators of job trees on `MariaDB`, including restarts and crashes of the storage service.
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use rand::Rng;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand::seq::IndexedRandom;
 use serde::Serialize;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorOperation;
+use spider_core::task::AggregatorUpdateValue;
+use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorValue;
 use spider_core::task::AggregatorValueType;
 use spider_core::task::DataTypeDescriptor;
@@ -52,23 +59,35 @@ use crate::task_graph_builder::SubmittedTaskGraph;
 use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
 
-const SUM: AggregatorDescriptor = owned(AggregatorOperation::Sum);
-const AVE: AggregatorDescriptor = owned(AggregatorOperation::Ave);
-const MIN: AggregatorDescriptor = owned(AggregatorOperation::Min);
-const MAX: AggregatorDescriptor = owned(AggregatorOperation::Max);
-const FIFTH_LARGEST: AggregatorDescriptor = owned(AggregatorOperation::NthLargest { n: FIVE });
-const FIFTH_SMALLEST: AggregatorDescriptor = owned(AggregatorOperation::NthSmallest { n: FIVE });
+const SUM: AggregatorDescriptor = int64(AggregatorOperation::Sum);
+const AVE: AggregatorDescriptor = int64(AggregatorOperation::Ave);
+const MIN: AggregatorDescriptor = int64(AggregatorOperation::Min);
+const MAX: AggregatorDescriptor = int64(AggregatorOperation::Max);
+const FIFTH_LARGEST: AggregatorDescriptor = int64(AggregatorOperation::NthLargest { n: FIVE });
+const FIFTH_SMALLEST: AggregatorDescriptor = int64(AggregatorOperation::NthSmallest { n: FIVE });
 
 const FIVE: NonZeroU64 = NonZeroU64::MIN.saturating_add(4);
 
 /// The value of a task's only output that no aggregator takes.
 const ORDINARY_OUTPUT: &[u8] = &[1, 2, 3, 4];
 
-/// A job of tasks that each take and return one byte-typed value, and also read and update every
-/// aggregator of the job.
+/// A job of tasks that each take and return one byte-typed value, and also read and update some of
+/// the aggregators that they can use.
 #[derive(Clone)]
 struct AggregatorJob {
+    /// The number of aggregators that the job's ancestors define.
+    num_ancestor_aggregators: u32,
+
+    /// The aggregators that the job defines.
     aggregators: Vec<AggregatorDescriptor>,
+
+    /// The raw IDs of the aggregators that every task reads and updates, in ascending order.
+    connected: Vec<u32>,
+
+    /// The raw IDs of the aggregators that every task of [`RandomTrees`] updates at run time, in
+    /// ascending order. The task graph doesn't contain them.
+    updated: Vec<u32>,
+
     num_tasks: usize,
 
     /// Whether the last task waits for the first one. All other tasks are independent.
@@ -84,16 +103,43 @@ impl AggregatorJob {
     ///
     /// # Returns
     ///
-    /// A job of `num_tasks` independent tasks with `aggregators`, without a commit or a cleanup
-    /// task, under the default execution policy.
+    /// A root of `num_tasks` independent tasks that defines `aggregators` and uses all of them,
+    /// without a commit or a cleanup task, under the default execution policy.
     fn new(num_tasks: usize, aggregators: &[AggregatorDescriptor]) -> Self {
+        Self::child_of(0, num_tasks, aggregators)
+    }
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A job like [`Self::new`]'s whose ancestors define `num_ancestor_aggregators` aggregators,
+    /// which its tasks use too.
+    fn child_of(
+        num_ancestor_aggregators: u32,
+        num_tasks: usize,
+        aggregators: &[AggregatorDescriptor],
+    ) -> Self {
         Self {
+            num_ancestor_aggregators,
             aggregators: aggregators.to_vec(),
+            connected: (0..num_ancestor_aggregators + to_u32(aggregators.len())).collect(),
+            updated: Vec::new(),
             num_tasks,
             is_last_task_dependent: false,
             with_commit: false,
             with_cleanup: false,
             execution_policy: ExecutionPolicy::default(),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The job, whose tasks use only the aggregators `connected`.
+    fn using(self, connected: &[u32]) -> Self {
+        Self {
+            connected: connected.to_vec(),
+            ..self
         }
     }
 
@@ -117,19 +163,25 @@ impl AggregatorJob {
             },
             execution_policy: Some(self.execution_policy.clone()),
         };
-        let mut graph = SubmittedTaskGraph::new(
+        let mut graph = SubmittedTaskGraph::new_child(
+            AggregatorId::new(self.num_ancestor_aggregators),
             self.with_commit.then(|| termination_task("commit")),
             self.with_cleanup.then(|| termination_task("cleanup")),
         )
         .expect("task graph creation should succeed");
-        let mut positions = vec![DataTypeDescriptor::Value(ValueTypeDescriptor::bytes())];
         for descriptor in &self.aggregators {
-            positions.push(DataTypeDescriptor::Aggregator(
-                graph
-                    .insert_aggregator(*descriptor)
-                    .expect("aggregator insertion should succeed"),
-            ));
+            graph
+                .insert_aggregator(*descriptor)
+                .expect("aggregator insertion should succeed");
         }
+        let mut positions = vec![DataTypeDescriptor::Value(ValueTypeDescriptor::bytes())];
+        positions.extend(
+            self.connected
+                .iter()
+                .copied()
+                .map(AggregatorId::new)
+                .map(DataTypeDescriptor::Aggregator),
+        );
         let mut inputs = TaskGraphInputBuilder::new();
         for task_index in 0..self.num_tasks {
             let is_dependent = self.is_last_task_dependent && task_index + 1 == self.num_tasks;
@@ -229,6 +281,39 @@ impl TestEnv {
         (execution_context.task_instance_id, aggregator_values)
     }
 
+    /// Creates an instance of the task `task_id` of `job_id`.
+    ///
+    /// # Returns
+    ///
+    /// A tuple containing:
+    ///
+    /// * The ID of the instance.
+    /// * The number of aggregators that the instance is told that it can use.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the instance creation fails.
+    async fn create_counting_instance(
+        &self,
+        job_id: JobId,
+        task_id: TaskId,
+    ) -> (TaskInstanceId, u32) {
+        let execution_context = self
+            .service
+            .create_task_instance(
+                self.service.session_id(),
+                job_id,
+                task_id,
+                self.execution_manager_id,
+            )
+            .await
+            .expect("the instance creation should succeed");
+        (
+            execution_context.task_instance_id,
+            execution_context.num_aggregators,
+        )
+    }
+
     /// Reports the success of the instance `task_instance_id` of the task `task_index` of `job_id`,
     /// an [`AggregatorJob`], with `contributions` to the job's aggregators and with `children`.
     ///
@@ -247,6 +332,31 @@ impl TestEnv {
         contributions: &[ContributionType],
         children: Vec<CompressedJobSubmission>,
     ) -> JobResult {
+        self.report_updates(
+            (job_id, task_index, task_instance_id),
+            contributions,
+            Vec::new(),
+            children,
+        )
+        .await
+    }
+
+    /// Like [`Self::report`], with `serialized_updates` as the aggregator updates of the instance.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ContributionType` - The type of a contribution.
+    ///
+    /// # Returns
+    ///
+    /// The result of the report.
+    async fn report_updates<ContributionType: Serialize + Sync>(
+        &self,
+        (job_id, task_index, task_instance_id): (JobId, TaskIndex, TaskInstanceId),
+        contributions: &[ContributionType],
+        serialized_updates: Vec<u8>,
+        children: Vec<CompressedJobSubmission>,
+    ) -> JobResult {
         self.service
             .succeed_task_instance(
                 self.service.session_id(),
@@ -255,8 +365,37 @@ impl TestEnv {
                 task_index,
                 serialized_outputs(contributions),
                 children,
+                serialized_updates,
             )
             .await
+    }
+
+    /// Runs a new instance of the task `task_index` of `job_id`, an [`AggregatorJob`] whose tasks
+    /// are connected to no aggregator, to success with `updates` and `children`.
+    ///
+    /// # Returns
+    ///
+    /// The job state that the report returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the report fails.
+    async fn run_updating_task(
+        &self,
+        job_id: JobId,
+        task_index: TaskIndex,
+        updates: &[(u32, AggregatorUpdateValue)],
+        children: Vec<CompressedJobSubmission>,
+    ) -> JobState {
+        let (task_instance_id, _) = self.create_reading_instance(job_id, task_index).await;
+        self.report_updates::<i64>(
+            (job_id, task_index, task_instance_id),
+            &[],
+            serialized_updates(updates),
+            children,
+        )
+        .await
+        .expect("the report should succeed")
     }
 
     /// Runs a new instance of the task `task_index` of `job_id`, an [`AggregatorJob`], to success
@@ -287,8 +426,8 @@ impl TestEnv {
         .expect("the report should succeed")
     }
 
-    /// Runs the first task of `job_id`, an [`AggregatorJob`] with one aggregator, to success with
-    /// `contribution` and `children`.
+    /// Runs the first task of `job_id`, an [`AggregatorJob`], to success with `contributions` and
+    /// `children`.
     ///
     /// # Returns
     ///
@@ -300,12 +439,12 @@ impl TestEnv {
     async fn run_submitting_task(
         &self,
         job_id: JobId,
-        contribution: i64,
+        contributions: &[i64],
         children: Vec<CompressedJobSubmission>,
     ) -> Vec<JobId> {
         let num_children = children.len();
         let (task_instance_id, _) = self.create_reading_instance(job_id, 0).await;
-        self.report(job_id, 0, task_instance_id, &[contribution], children)
+        self.report(job_id, 0, task_instance_id, contributions, children)
             .await
             .expect("the report should succeed");
         let child_ids = self.children_of(job_id).await;
@@ -531,50 +670,23 @@ impl Scenario {
             ),
             (
                 Some(Self::ROOT),
-                committing(AggregatorJob::new(
-                    1,
-                    &[
-                        inherited(SUM, 0),
-                        inherited(AVE, 1),
-                        inherited(FIFTH_LARGEST, 2),
-                        MAX,
-                        SUM,
-                        FIFTH_SMALLEST,
-                    ],
-                )),
+                committing(AggregatorJob::child_of(3, 1, &[MAX, SUM, FIFTH_SMALLEST])),
             ),
             (
                 Some(Self::ROOT),
-                AggregatorJob::new(1, &[inherited(AVE, 1), inherited(FIFTH_LARGEST, 2), SUM]),
+                AggregatorJob::child_of(3, 1, &[SUM]).using(&[1, 2, 3]),
             ),
             (
                 Some(Self::ROOT),
-                AggregatorJob::new(2, &[inherited(SUM, 0), inherited(FIFTH_LARGEST, 2)]),
+                AggregatorJob::child_of(3, 2, &[]).using(&[0, 2]),
             ),
             (
                 Some(Self::COMMITTING_CHILD),
-                AggregatorJob::new(
-                    1,
-                    &[
-                        inherited(AVE, 1),
-                        inherited(FIFTH_LARGEST, 2),
-                        inherited(MAX, 3),
-                        inherited(SUM, 4),
-                        inherited(FIFTH_SMALLEST, 5),
-                        MIN,
-                    ],
-                ),
+                AggregatorJob::child_of(6, 1, &[MIN]).using(&[1, 2, 3, 4, 5, 6]),
             ),
             (
                 Some(Self::COMMITTING_CHILD),
-                AggregatorJob::new(
-                    1,
-                    &[
-                        inherited(SUM, 0),
-                        inherited(SUM, 4),
-                        inherited(FIFTH_SMALLEST, 5),
-                    ],
-                ),
+                AggregatorJob::child_of(6, 1, &[]).using(&[0, 4, 5]),
             ),
         ];
         Self {
@@ -694,14 +806,17 @@ impl Scenario {
                 let contribution = contribution(job, task_index);
                 let contributions: Vec<_> = self.jobs[job]
                     .job
-                    .aggregators
+                    .connected
                     .iter()
-                    .map(|descriptor| match descriptor.operation {
-                        AggregatorOperation::NthLargest { .. }
-                        | AggregatorOperation::NthSmallest { .. } => {
-                            serde_json::json!([[contribution, 1], [contribution / 2, 2]])
+                    .map(|raw_id| {
+                        let (owner, index) = self.owner_of(job, *raw_id);
+                        match self.jobs[owner].job.aggregators[index].operation {
+                            AggregatorOperation::NthLargest { .. }
+                            | AggregatorOperation::NthSmallest { .. } => {
+                                serde_json::json!([[contribution, 1], [contribution / 2, 2]])
+                            }
+                            _ => serde_json::json!(contribution),
                         }
-                        _ => serde_json::json!(contribution),
                     })
                     .collect();
                 let children = children
@@ -860,45 +975,44 @@ impl Scenario {
     ///
     /// A tuple containing:
     ///
-    /// * The job that defines the aggregator `index` of `job`.
-    /// * The aggregator's index in that job.
+    /// * The job that defines the aggregator `raw_id` that `job` can use.
+    /// * The aggregator's index among those that this job defines.
     ///
     /// # Panics
     ///
-    /// Panics if a job without a parent inherits an aggregator.
-    fn owner_of(&self, job: usize, index: usize) -> (usize, usize) {
-        self.jobs[job].job.aggregators[index].inherited_from.map_or(
-            (job, index),
-            |inherited_from| {
-                self.owner_of(
-                    self.jobs[job]
-                        .parent
-                        .expect("a job that inherits should have a parent"),
-                    inherited_from.get() as usize,
-                )
-            },
-        )
+    /// Panics if a job without a parent uses an aggregator that it doesn't define.
+    fn owner_of(&self, job: usize, raw_id: u32) -> (usize, usize) {
+        let first_id = self.jobs[job].job.num_ancestor_aggregators;
+        if raw_id >= first_id {
+            return (job, (raw_id - first_id) as usize);
+        }
+        let parent = self.jobs[job]
+            .parent
+            .expect("a job with aggregators of its ancestors should have a parent");
+        self.owner_of(parent, raw_id)
     }
 
     /// # Returns
     ///
-    /// The value that the aggregator `index` of `job` should have: its operation over the
-    /// contributions of every succeeded task of a job with that aggregator.
-    fn expected_value(&self, job: usize, index: usize) -> AggregatorValue {
-        let owner = self.owner_of(job, index);
-        let mut contributions = Vec::new();
-        for (contributor, scenario_job) in self.jobs.iter().enumerate() {
-            for index in 0..scenario_job.job.aggregators.len() {
-                if self.owner_of(contributor, index) == owner {
-                    contributions.extend(
-                        scenario_job
-                            .succeeded_tasks
-                            .iter()
-                            .map(|task_index| contribution(contributor, *task_index)),
-                    );
-                }
-            }
-        }
+    /// The value that the aggregator `raw_id` of `job` should have: its operation over the
+    /// contributions of every succeeded task of a job that uses this aggregator.
+    fn expected_value(&self, job: usize, raw_id: u32) -> AggregatorValue {
+        let owner = self.owner_of(job, raw_id);
+        let contributions: Vec<i64> = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(contributor, scenario_job)| {
+                scenario_job.job.connected.contains(&raw_id)
+                    && self.owner_of(*contributor, raw_id) == owner
+            })
+            .flat_map(|(contributor, scenario_job)| {
+                scenario_job
+                    .succeeded_tasks
+                    .iter()
+                    .map(move |task_index| contribution(contributor, *task_index))
+            })
+            .collect();
         let (Some(min), Some(max)) = (contributions.iter().min(), contributions.iter().max())
         else {
             return AggregatorValue::Null;
@@ -915,7 +1029,7 @@ impl Scenario {
                 .copied()
                 .map_or(AggregatorValue::Null, AggregatorValue::Int64)
         };
-        match self.jobs[job].job.aggregators[index].operation {
+        match self.jobs[owner.0].job.aggregators[owner.1].operation {
             AggregatorOperation::Sum => AggregatorValue::Int64(sum),
             AggregatorOperation::Ave => {
                 AggregatorValue::Float64(to_f64(sum) / to_f64(contributions.len()))
@@ -938,8 +1052,11 @@ impl Scenario {
     ///
     /// Panics if a value overflows.
     fn values_to_read(&self, job: usize) -> Vec<Option<f64>> {
-        (0..self.jobs[job].job.aggregators.len())
-            .map(|index| match self.expected_value(job, index) {
+        self.jobs[job]
+            .job
+            .connected
+            .iter()
+            .map(|raw_id| match self.expected_value(job, *raw_id) {
                 AggregatorValue::Null => None,
                 AggregatorValue::Int64(value) => Some(to_f64(value)),
                 AggregatorValue::Float64(value) => Some(value),
@@ -952,18 +1069,14 @@ impl Scenario {
     ///
     /// The final values that `job` should have.
     fn expected_final_values(&self, job: usize) -> Vec<(AggregatorId, AggregatorValue)> {
-        self.jobs[job]
-            .job
-            .aggregators
-            .iter()
-            .enumerate()
-            .filter(|(_, descriptor)| descriptor.inherited_from.is_none())
-            .map(|(index, _)| {
-                (
-                    AggregatorId::new(to_u32(index)),
-                    self.expected_value(job, index),
-                )
-            })
+        let AggregatorJob {
+            num_ancestor_aggregators,
+            aggregators,
+            ..
+        } = &self.jobs[job].job;
+        (*num_ancestor_aggregators..)
+            .take(aggregators.len())
+            .map(|raw_id| (AggregatorId::new(raw_id), self.expected_value(job, raw_id)))
             .collect()
     }
 }
@@ -1095,10 +1208,7 @@ async fn concurrent_reports_of_a_job_and_its_children_are_each_counted_once() ->
         .start_aggregator_root(&AggregatorJob::new(1, &[SUM, AVE]))
         .await;
     let (root_instance_id, _) = env.create_reading_instance(root_id, 0).await;
-    let child = AggregatorJob::new(
-        NUM_TASKS_PER_CHILD,
-        &[inherited(SUM, 0), inherited(AVE, 1), SUM],
-    );
+    let child = AggregatorJob::child_of(2, NUM_TASKS_PER_CHILD, &[SUM]);
     env.report(
         root_id,
         0,
@@ -1131,6 +1241,7 @@ async fn concurrent_reports_of_a_job_and_its_children_are_each_counted_once() ->
                         instance.task_instance_id,
                         task_index,
                         serialized_outputs(&[value, 7, 1]),
+                        Vec::new(),
                         Vec::new(),
                     )
                     .await
@@ -1204,13 +1315,13 @@ async fn a_rejected_report_with_children_neither_contributes_nor_registers() -> 
     let env = TestEnv::start().await;
     let root_job = AggregatorJob {
         execution_policy: ExecutionPolicy {
-            max_num_retry: 3,
+            max_num_retry: 4,
             ..ExecutionPolicy::default()
         },
         ..AggregatorJob::new(1, &[SUM, MIN])
     };
     let job_id = env.start_aggregator_root(&root_job).await;
-    let valid_child = AggregatorJob::new(1, &[inherited(SUM, 0)]);
+    let valid_child = AggregatorJob::child_of(2, 1, &[]).using(&[0]);
     let children_build = env.observe(
         HookPoint::TaskSuccessBeforeChildrenBuild,
         HookFilter::job(job_id),
@@ -1223,16 +1334,22 @@ async fn a_rejected_report_with_children_neither_contributes_nor_registers() -> 
             &valid_child,
         ),
         (
-            "a child that inherits an unknown aggregator",
+            "a child that uses an unknown aggregator",
             1,
             [serde_json::json!(1), serde_json::json!(1)],
-            &AggregatorJob::new(1, &[inherited(SUM, 2)]),
+            &AggregatorJob::child_of(3, 1, &[]).using(&[2]),
         ),
         (
-            "a child that inherits another operation",
+            "a child that numbers its aggregators like a root",
             2,
             [serde_json::json!(1), serde_json::json!(1)],
-            &AggregatorJob::new(1, &[inherited(SUM, 1)]),
+            &AggregatorJob::new(1, &[SUM]),
+        ),
+        (
+            "a child that counts too few aggregators of its ancestors",
+            3,
+            [serde_json::json!(1), serde_json::json!(1)],
+            &AggregatorJob::child_of(1, 1, &[]),
         ),
     ] {
         let (task_instance_id, values) = env.create_reading_instance(job_id, 0).await;
@@ -1288,8 +1405,7 @@ async fn a_rejected_report_with_children_neither_contributes_nor_registers() -> 
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn ranges_are_accepted_only_as_a_whole_and_inherited_only_with_the_same_number()
--> anyhow::Result<()> {
+async fn ranges_are_accepted_only_as_a_whole() -> anyhow::Result<()> {
     let env = TestEnv::start().await;
     let root_job = AggregatorJob {
         execution_policy: ExecutionPolicy {
@@ -1299,34 +1415,12 @@ async fn ranges_are_accepted_only_as_a_whole_and_inherited_only_with_the_same_nu
         ..AggregatorJob::new(1, &[SUM, FIFTH_LARGEST])
     };
     let job_id = env.start_aggregator_root(&root_job).await;
-    let valid_child = AggregatorJob::new(1, &[inherited(FIFTH_LARGEST, 1)]);
-    let other_child = AggregatorJob::new(
-        1,
-        &[inherited(
-            owned(AggregatorOperation::NthLargest {
-                n: FIVE.saturating_add(1),
-            }),
-            1,
-        )],
-    );
+    let child = AggregatorJob::child_of(2, 1, &[]).using(&[1]);
     let valid_ranges = serde_json::json!([[7, 3], [9, 2]]);
-    for (what, ranges, child) in [
-        (
-            "a count of 0",
-            serde_json::json!([[7, 5], [6, 0]]),
-            &valid_child,
-        ),
-        ("a single value", serde_json::json!(7), &valid_child),
-        (
-            "too many ranges",
-            serde_json::json!(vec![(7, 1); 65]),
-            &valid_child,
-        ),
-        (
-            "a child with another number",
-            valid_ranges.clone(),
-            &other_child,
-        ),
+    for (what, ranges) in [
+        ("a count of 0", serde_json::json!([[7, 5], [6, 0]])),
+        ("a single value", serde_json::json!(7)),
+        ("too many ranges", serde_json::json!(vec![(7, 1); 65])),
     ] {
         let (task_instance_id, values) = env.create_reading_instance(job_id, 0).await;
         assert_eq!(values, [None, None], "before {what}");
@@ -1352,7 +1446,7 @@ async fn ranges_are_accepted_only_as_a_whole_and_inherited_only_with_the_same_nu
         0,
         task_instance_id,
         &[serde_json::json!(1), valid_ranges],
-        vec![valid_child.child()],
+        vec![child.child()],
     )
     .await?;
     let [child_id] = env.children_of(job_id).await[..] else {
@@ -1375,9 +1469,9 @@ async fn ranges_are_accepted_only_as_a_whole_and_inherited_only_with_the_same_nu
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn a_root_that_inherits_is_rejected_before_it_is_stored() -> anyhow::Result<()> {
+async fn a_root_that_does_not_start_at_0_is_rejected_before_it_is_stored() -> anyhow::Result<()> {
     let env = TestEnv::start().await;
-    let submission = AggregatorJob::new(1, &[inherited(SUM, 0)]).child();
+    let submission = AggregatorJob::child_of(1, 1, &[]).child();
     let result = env
         .service
         .register_job(
@@ -1410,12 +1504,7 @@ async fn a_client_finds_the_aggregators_of_a_child_that_a_planning_root_created(
             with_commit: true,
             ..AggregatorJob::new(1, &vec![SUM; num_aggregators])
         };
-        let scan_job = AggregatorJob::new(
-            2,
-            &(0..to_u32(num_aggregators))
-                .map(|id| inherited(SUM, id))
-                .collect::<Vec<_>>(),
-        );
+        let scan_job = AggregatorJob::child_of(to_u32(num_aggregators), 2, &[]);
         let root_instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
         let root_value = value(0, 0);
         env.task_success(
@@ -1505,8 +1594,8 @@ async fn cancelled_and_failed_trees_have_no_final_values() -> anyhow::Result<()>
             };
             let root_id = env.start_aggregator_root(&root_job).await;
             let (root_instance_id, _) = env.create_reading_instance(root_id, 0).await;
-            let done_child = AggregatorJob::new(1, &[inherited(SUM, 0), MAX]);
-            let running_child = AggregatorJob::new(2, &[inherited(SUM, 0)]);
+            let done_child = AggregatorJob::child_of(1, 1, &[MAX]);
+            let running_child = AggregatorJob::child_of(1, 2, &[]);
             env.report(
                 root_id,
                 0,
@@ -1639,6 +1728,7 @@ async fn a_report_contributes_before_its_successors_are_ready_and_its_task_count
                 0,
                 serialized_outputs(&[1]),
                 Vec::new(),
+                Vec::new(),
             )
             .await
     });
@@ -1676,9 +1766,9 @@ async fn a_root_without_a_commit_task_stores_the_contributions_of_its_children()
     let root_id = env
         .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
         .await;
-    let child = AggregatorJob::new(1, &[inherited(SUM, 0)]);
+    let child = AggregatorJob::child_of(1, 1, &[]);
     let child_ids = env
-        .run_submitting_task(root_id, 1, vec![child.child()])
+        .run_submitting_task(root_id, &[1], vec![child.child()])
         .await;
     env.run_aggregator_task(child_ids[0], 0, &[Some(2)]).await;
     env.assert_job_state(root_id, JobState::Succeeded).await;
@@ -1700,10 +1790,10 @@ async fn a_cleanup_ready_child_recovers_after_its_root_was_cancelled() -> anyhow
         .await;
     let child = AggregatorJob {
         with_cleanup: true,
-        ..AggregatorJob::new(1, &[inherited(SUM, 0)])
+        ..AggregatorJob::child_of(1, 1, &[])
     };
     let child_ids = env
-        .run_submitting_task(root_id, 1, vec![child.child()])
+        .run_submitting_task(root_id, &[1], vec![child.child()])
         .await;
     assert_eq!(env.cancel(root_id).await?, JobState::Cancelled);
 
@@ -1725,14 +1815,14 @@ async fn a_restart_keeps_the_contributions_of_succeeded_descendants_at_every_dep
     let root_id = env
         .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
         .await;
-    let child = AggregatorJob::new(1, &[inherited(SUM, 0)]);
+    let child = AggregatorJob::child_of(1, 1, &[]);
     let child_ids = env
-        .run_submitting_task(root_id, 1, vec![child.child(); 2])
+        .run_submitting_task(root_id, &[1], vec![child.child(); 2])
         .await;
     let mut descendant_id = child_ids[0];
     for depth in 1..MAX_DEPTH {
         descendant_id = env
-            .run_submitting_task(descendant_id, 1 << depth, vec![child.child()])
+            .run_submitting_task(descendant_id, &[1 << depth], vec![child.child()])
             .await[0];
     }
     env.run_aggregator_task(descendant_id, 0, &[Some(1 << MAX_DEPTH)])
@@ -1756,13 +1846,13 @@ async fn a_restart_keeps_the_contributions_below_more_parents_than_one_query_lis
     let root_id = env
         .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
         .await;
-    let child = AggregatorJob::new(1, &[inherited(SUM, 0)]);
+    let child = AggregatorJob::child_of(1, 1, &[]);
     let child_ids = env
-        .run_submitting_task(root_id, 0, vec![child.child(); NUM_PARENTS + 1])
+        .run_submitting_task(root_id, &[0], vec![child.child(); NUM_PARENTS + 1])
         .await;
     for parent_id in &child_ids[..NUM_PARENTS] {
         let grandchild_ids = env
-            .run_submitting_task(*parent_id, 1, vec![child.child()])
+            .run_submitting_task(*parent_id, &[1], vec![child.child()])
             .await;
         env.run_aggregator_task(grandchild_ids[0], 0, &[Some(1000)])
             .await;
@@ -1783,7 +1873,7 @@ async fn an_expired_job_is_kept_until_the_root_of_its_tree_is_terminal() -> anyh
         .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
         .await;
     let (root_instance_id, _) = env.create_reading_instance(root_id, 0).await;
-    let child = AggregatorJob::new(1, &[inherited(SUM, 0)]);
+    let child = AggregatorJob::child_of(1, 1, &[]);
     env.report(
         root_id,
         0,
@@ -1868,6 +1958,1157 @@ async fn a_start_adds_the_aggregator_state_to_the_table_of_an_older_storage_serv
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn only_tasks_of_the_task_graph_are_told_how_many_aggregators_they_can_use()
+-> anyhow::Result<()> {
+    let env = TestEnv::start().await;
+    let root_job = AggregatorJob {
+        with_commit: true,
+        with_cleanup: true,
+        ..AggregatorJob::new(1, &[SUM, MIN])
+    };
+    // The task graph starts at 0 because it doesn't use aggregators.
+    let planner_job = AggregatorJob::new(1, &[]);
+    let leaf_job = AggregatorJob::child_of(2, 1, &[SUM]);
+
+    let root_id = env.start_aggregator_root(&root_job).await;
+    let (instance_id, num_aggregators) = env
+        .create_counting_instance(root_id, TaskId::Index(0))
+        .await;
+    assert_eq!(num_aggregators, 2);
+    env.report(root_id, 0, instance_id, &[1, 1], vec![planner_job.child()])
+        .await?;
+    let planner_id = env.children_of(root_id).await[0];
+    let (instance_id, num_aggregators) = env
+        .create_counting_instance(planner_id, TaskId::Index(0))
+        .await;
+    assert_eq!(num_aggregators, 2);
+    env.report::<i64>(planner_id, 0, instance_id, &[], vec![leaf_job.child()])
+        .await?;
+    let env = env.restart().await;
+    let leaf_id = env.children_of(planner_id).await[0];
+    let (instance_id, num_aggregators) = env
+        .create_counting_instance(leaf_id, TaskId::Index(0))
+        .await;
+    assert_eq!(num_aggregators, 3);
+    env.report(leaf_id, 0, instance_id, &[1, 1, 1], Vec::new())
+        .await?;
+    assert_eq!(
+        env.create_counting_instance(root_id, TaskId::Commit)
+            .await
+            .1,
+        0
+    );
+    assert_eq!(env.cancel(root_id).await?, JobState::CleanupReady);
+    assert_eq!(
+        env.create_counting_instance(root_id, TaskId::Cleanup)
+            .await
+            .1,
+        0
+    );
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_restart_counts_the_contributions_below_a_job_without_contributions() {
+    let env = TestEnv::start().await;
+    let root_id = env
+        .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
+        .await;
+    let leaf = AggregatorJob::child_of(1, 1, &[]);
+    let planner = AggregatorJob::child_of(1, 1, &[]).using(&[]);
+    let child_ids = env
+        .run_submitting_task(root_id, &[1], vec![planner.child(), leaf.child()])
+        .await;
+    let grandchild_ids = env
+        .run_submitting_task(child_ids[0], &[], vec![leaf.child()])
+        .await;
+    env.run_aggregator_task(grandchild_ids[0], 0, &[Some(10)])
+        .await;
+    env.assert_job_state(child_ids[0], JobState::Succeeded)
+        .await;
+
+    let env = env.restart().await;
+    let (_, values) = env.create_reading_instance(child_ids[1], 0).await;
+    assert_eq!(values, [Some(11.0)]);
+    env.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_restart_counts_the_contributions_below_unfinished_jobs_that_define_no_aggregators()
+-> anyhow::Result<()> {
+    for (planner_state, num_leaves) in [
+        (JobState::BlockingOnChildren, 2),
+        (JobState::CommitReady, 1),
+    ] {
+        let env = TestEnv::start().await;
+        let root_id = env
+            .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
+            .await;
+        let leaf = AggregatorJob::child_of(1, 1, &[]);
+        let planner = AggregatorJob {
+            with_commit: true,
+            ..leaf.clone()
+        };
+        let [planner_id, other_id] = env
+            .run_submitting_task(root_id, &[1], vec![planner.child(), leaf.child()])
+            .await[..]
+        else {
+            panic!("the root should have two children");
+        };
+        let leaf_ids = env
+            .run_submitting_task(planner_id, &[2], vec![leaf.child(); num_leaves])
+            .await;
+        env.run_aggregator_task(leaf_ids[0], 0, &[Some(10)]).await;
+        env.assert_job_state(planner_id, planner_state).await;
+
+        let env = env.restart().await;
+        let (instance_id, values) = env.create_reading_instance(other_id, 0).await;
+        assert_eq!(values, [Some(13.0)], "a planner in {planner_state}");
+        env.report(other_id, 0, instance_id, &[100], Vec::new())
+            .await?;
+        for leaf_id in &leaf_ids[1..] {
+            env.run_aggregator_task(*leaf_id, 0, &[Some(1000)]).await;
+        }
+        let (commit_instance_id, _) = env.create_commit_instance(planner_id).await;
+        env.commit_success(planner_id, commit_instance_id).await?;
+        let expected_value = if num_leaves == 1 { 113 } else { 1113 };
+        assert_eq!(
+            env.final_values(root_id).await,
+            [(AggregatorId::new(0), AggregatorValue::Int64(expected_value))]
+        );
+        env.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_restart_gives_each_contribution_to_the_aggregator_that_it_was_made_to() {
+    let env = TestEnv::start().await;
+    let root_id = env
+        .start_aggregator_root(&AggregatorJob::new(1, &[SUM; 3]))
+        .await;
+    let child = AggregatorJob::child_of(3, 1, &[SUM; 3]).using(&[1, 5]);
+    let child_ids = env
+        .run_submitting_task(root_id, &[1, 2, 4], vec![child.child()])
+        .await;
+    let grandchildren = [
+        AggregatorJob::child_of(6, 1, &[SUM]).using(&[2, 4, 6]),
+        AggregatorJob::child_of(6, 1, &[]),
+    ];
+    let grandchild_ids = env
+        .run_submitting_task(
+            child_ids[0],
+            &[8, 16],
+            grandchildren.iter().map(AggregatorJob::child).collect(),
+        )
+        .await;
+    env.run_aggregator_task(grandchild_ids[0], 0, &[Some(32), Some(64), Some(128)])
+        .await;
+
+    let env = env.restart().await;
+    let (_, values) = env.create_reading_instance(grandchild_ids[1], 0).await;
+    assert_eq!(
+        values,
+        [
+            Some(1.0),
+            Some(10.0),
+            Some(36.0),
+            None,
+            Some(64.0),
+            Some(16.0)
+        ]
+    );
+    env.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_restart_counts_a_contribution_once_that_a_commit_ready_owner_has_stored()
+-> anyhow::Result<()> {
+    let env = TestEnv::start().await;
+    let root_id = env
+        .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
+        .await;
+    let child = AggregatorJob {
+        with_commit: true,
+        ..AggregatorJob::child_of(1, 1, &[SUM])
+    };
+    let child_ids = env
+        .run_submitting_task(root_id, &[1], vec![child.child()])
+        .await;
+    let grandchild_ids = env
+        .run_submitting_task(
+            child_ids[0],
+            &[2, 2],
+            vec![AggregatorJob::child_of(2, 1, &[]).child()],
+        )
+        .await;
+    env.run_aggregator_task(grandchild_ids[0], 0, &[Some(10), Some(10)])
+        .await;
+    env.assert_job_state(child_ids[0], JobState::CommitReady)
+        .await;
+
+    let env = env.restart().await;
+    let (commit_instance_id, _) = env.create_commit_instance(child_ids[0]).await;
+    env.commit_success(child_ids[0], commit_instance_id).await?;
+    assert_eq!(
+        env.final_values(child_ids[0]).await,
+        [(AggregatorId::new(1), AggregatorValue::Int64(12))]
+    );
+    assert_eq!(
+        env.final_values(root_id).await,
+        [(AggregatorId::new(0), AggregatorValue::Int64(13))]
+    );
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_missing_aggregator_state_that_a_restart_needs_fails_the_start() -> anyhow::Result<()> {
+    let env = TestEnv::start().await;
+    let root_id = env
+        .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
+        .await;
+    let leaf = AggregatorJob::child_of(1, 1, &[]);
+    let planner = AggregatorJob {
+        with_commit: true,
+        ..AggregatorJob::child_of(1, 1, &[]).using(&[])
+    };
+    let [blocking_id, commit_ready_id] = env
+        .run_submitting_task(root_id, &[1], vec![planner.child(); 2])
+        .await[..]
+    else {
+        panic!("the root should have two children");
+    };
+    let leaf_ids = env
+        .run_submitting_task(blocking_id, &[], vec![leaf.child(); 2])
+        .await;
+    env.run_aggregator_task(leaf_ids[0], 0, &[Some(10)]).await;
+    env.run_aggregator_task(commit_ready_id, 0, &[]).await;
+    for (job_id, state) in [
+        (root_id, JobState::BlockingOnChildren),
+        (blocking_id, JobState::BlockingOnChildren),
+        (commit_ready_id, JobState::CommitReady),
+        (leaf_ids[0], JobState::Succeeded),
+        (leaf_ids[1], JobState::Running),
+    ] {
+        env.assert_job_state(job_id, state).await;
+        assert_eq!(
+            env.has_aggregator_state(job_id).await,
+            state != JobState::Running
+        );
+    }
+
+    let stopped_env = env.stop().await;
+    for job_id in [root_id, blocking_id, commit_ready_id, leaf_ids[0]] {
+        let stored_state: Vec<u8> =
+            sqlx::query_scalar("SELECT `serialized_aggregator_state` FROM `jobs` WHERE `id` = ?;")
+                .bind(job_id)
+                .fetch_one(&stopped_env.pool)
+                .await?;
+        set_aggregator_state(&stopped_env.pool, job_id, None).await;
+        let error = stopped_env.start_failing().await;
+        assert!(
+            format!("{error:?}").contains("CorruptedDbState"),
+            "job {job_id}: {error:?}"
+        );
+        set_aggregator_state(&stopped_env.pool, job_id, Some(&stored_state)).await;
+    }
+
+    let env = stopped_env.start(TestHooks::default()).await;
+    let (_, values) = env.create_reading_instance(leaf_ids[1], 0).await;
+    assert_eq!(values, [Some(11.0)]);
+    env.finish().await;
+    Ok(())
+}
+
+/// Each invalid report has a valid child. The job is retried with a valid report, or has no retries
+/// left.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+#[allow(clippy::too_many_lines)]
+async fn an_invalid_aggregator_update_rejects_the_whole_report() -> anyhow::Result<()> {
+    const NULL: AggregatorUpdateValue = AggregatorUpdateValue::Null;
+    const FLOAT_SUM: AggregatorDescriptor = AggregatorDescriptor {
+        operation: AggregatorOperation::Sum,
+        value_type: AggregatorValueType::Float64,
+    };
+
+    let unchecked = |updates: &[(u32, AggregatorUpdateValue)]| -> Vec<u8> {
+        rmp_serde::to_vec(updates).expect("the updates should serialize")
+    };
+    let valid = serialized_updates(&[(0, 10.into()), (2, 0.5.into()), (3, NULL)]);
+    let one = Some(1);
+    let cases = [
+        (
+            "bytes that are no list",
+            vec![0xc1],
+            one,
+            "the aggregator updates are malformed: ",
+        ),
+        (
+            "a truncated list",
+            valid[..valid.len() - 1].to_vec(),
+            one,
+            "the aggregator updates are malformed: ",
+        ),
+        (
+            "bytes after the list",
+            [&valid[..], &[0]].concat(),
+            one,
+            "the aggregator updates are malformed: 1 bytes follow the list",
+        ),
+        (
+            "an unknown kind of value",
+            rmp_serde::to_vec(&[(0, "Decimal")])?,
+            one,
+            "the aggregator updates are malformed: ",
+        ),
+        (
+            "too many bytes",
+            [&valid[..], &vec![0; 64 * 1024]].concat(),
+            one,
+            "bytes exceed the limit of 65536 bytes",
+        ),
+        (
+            "a duplicate",
+            unchecked(&[(0, 1.into()), (2, 0.5.into()), (2, 0.5.into())]),
+            one,
+            "not in ascending order: aggregator 2 follows aggregator 2",
+        ),
+        (
+            "descending IDs",
+            unchecked(&[(2, 0.5.into()), (0, 1.into())]),
+            one,
+            "not in ascending order: aggregator 0 follows aggregator 2",
+        ),
+        (
+            "an ID after the last one",
+            serialized_updates(&[(0, 1.into()), (4, 1.into())]),
+            one,
+            "updates aggregator 4, but its job can only use 4 aggregators",
+        ),
+        (
+            "NULL for an ID after the last one",
+            serialized_updates(&[(u32::MAX, NULL)]),
+            one,
+            "updates aggregator 4294967295, but its job can only use 4 aggregators",
+        ),
+        (
+            "an integer for a float",
+            serialized_updates(&[(0, 1.into()), (2, 1.into())]),
+            one,
+            "updates aggregator 2 with a value of type Int64",
+        ),
+        (
+            "a float for an integer",
+            serialized_updates(&[(0, 1.0.into())]),
+            one,
+            "updates aggregator 0 with a value of type Float64",
+        ),
+        (
+            "a number for ranges",
+            serialized_updates(&[(0, 1.into()), (3, 1.into())]),
+            one,
+            "updates aggregator 3 with a value of type Int64",
+        ),
+        (
+            "an aggregator that is connected too",
+            serialized_updates(&[(0, 1.into()), (1, 1.into())]),
+            one,
+            "updates aggregator 1, which is also connected",
+        ),
+        (
+            "NULL for an aggregator that is connected too",
+            serialized_updates(&[(0, 1.into()), (1, NULL)]),
+            one,
+            "updates aggregator 1, which is also connected",
+        ),
+        (
+            "an aggregator that is connected too, with NULL",
+            serialized_updates(&[(0, 1.into()), (1, 1.into())]),
+            None,
+            "updates aggregator 1, which is also connected",
+        ),
+    ];
+
+    let env = TestEnv::start().await;
+    let child = AggregatorJob::child_of(4, 1, &[]).using(&[]);
+    for (what, invalid, contribution, message) in cases {
+        for max_num_retry in [0, 1] {
+            let job = AggregatorJob {
+                execution_policy: ExecutionPolicy {
+                    max_num_retry,
+                    ..ExecutionPolicy::default()
+                },
+                ..AggregatorJob::new(1, &[SUM, MIN, FLOAT_SUM, FIFTH_LARGEST]).using(&[1])
+            };
+            let job_id = env.start_aggregator_root(&job).await;
+            let (instance_id, _) = env.create_reading_instance(job_id, 0).await;
+            let state = env
+                .report_updates(
+                    (job_id, 0, instance_id),
+                    &[contribution],
+                    invalid.clone(),
+                    vec![child.child()],
+                )
+                .await?;
+            assert_eq!(env.children_of(job_id).await, Vec::new(), "{what}");
+            if max_num_retry == 0 {
+                assert_eq!(state, JobState::Failed, "{what}");
+                let error = &env.tree_errors(job_id).await[&job_id];
+                assert!(error.contains(message), "{what}: {error}");
+                env.assert_no_final_values(job_id, JobState::Failed, what)
+                    .await;
+                continue;
+            }
+            assert_eq!(state, JobState::Running, "{what}");
+            let (instance_id, values) = env.create_reading_instance(job_id, 0).await;
+            assert_eq!(values, [None], "{what}");
+            env.report_updates(
+                (job_id, 0, instance_id),
+                &[Some(3)],
+                valid.clone(),
+                vec![child.child()],
+            )
+            .await?;
+            let [child_id] = env.children_of(job_id).await[..] else {
+                panic!("{what}: the accepted report should register its child");
+            };
+            assert_eq!(
+                env.run_updating_task(child_id, 0, &[(0, 100.into())], Vec::new())
+                    .await,
+                JobState::Succeeded
+            );
+            assert_eq!(
+                env.final_values(job_id).await,
+                with_ids(
+                    0,
+                    &[
+                        AggregatorValue::Int64(110),
+                        AggregatorValue::Int64(3),
+                        AggregatorValue::Float64(0.5),
+                        AggregatorValue::Null,
+                    ]
+                ),
+                "{what}"
+            );
+        }
+    }
+    env.finish().await;
+    Ok(())
+}
+
+/// Updates and connected outputs of the same tasks, and tasks that use only one of the two.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_job_mixes_updates_and_connected_outputs() -> anyhow::Result<()> {
+    let mut env = TestEnv::start().await;
+    let job = AggregatorJob {
+        with_commit: true,
+        is_last_task_dependent: true,
+        ..AggregatorJob::new(4, &[SUM, MIN, MAX, AVE, SUM]).using(&[1, 3])
+    };
+    let job_id = env.start_aggregator_root(&job).await;
+    for with_restart in [true, false] {
+        if with_restart {
+            // The contributions of a running job are lost with the success of its tasks.
+            env.run_aggregator_task(job_id, 1, &[Some(-1000), Some(1000)])
+                .await;
+            let (instance_id, _) = env.create_reading_instance(job_id, 2).await;
+            env.report_updates(
+                (job_id, 2, instance_id),
+                &[None::<i64>; 2],
+                serialized_updates(&[(0, 1000.into()), (2, 1000.into()), (4, 1000.into())]),
+                Vec::new(),
+            )
+            .await?;
+            env = env.restart().await;
+            continue;
+        }
+        let (instance_id, values) = env.create_reading_instance(job_id, 0).await;
+        assert_eq!(values, [None, None]);
+        env.report_updates(
+            (job_id, 0, instance_id),
+            &[Some(7), Some(2)],
+            serialized_updates(&[
+                (0, 10.into()),
+                (2, (-5).into()),
+                (4, AggregatorUpdateValue::Null),
+            ]),
+            Vec::new(),
+        )
+        .await?;
+        env.run_aggregator_task(job_id, 1, &[Some(4), None]).await;
+        let (instance_id, values) = env.create_reading_instance(job_id, 2).await;
+        assert_eq!(values, [Some(4.0), Some(2.0)]);
+        env.report_updates(
+            (job_id, 2, instance_id),
+            &[None::<i64>; 2],
+            serialized_updates(&[(0, 20.into()), (2, (-6).into())]),
+            Vec::new(),
+        )
+        .await?;
+        let (instance_id, values) = env.create_reading_instance(job_id, 3).await;
+        assert_eq!(values, [Some(4.0), Some(2.0)]);
+        assert_eq!(
+            env.report_updates(
+                (job_id, 3, instance_id),
+                &[Some(5), Some(3)],
+                serialized_updates(&[(0, 0.into())]),
+                Vec::new(),
+            )
+            .await?,
+            JobState::CommitReady
+        );
+    }
+    let expected_values = with_ids(
+        0,
+        &[
+            AggregatorValue::Int64(30),
+            AggregatorValue::Int64(4),
+            AggregatorValue::Int64(-5),
+            AggregatorValue::Float64(2.5),
+            AggregatorValue::Null,
+        ],
+    );
+    let env = env.restart().await;
+    let (instance_id, context) = env.create_commit_instance(job_id).await;
+    assert_eq!(
+        SerializedTaskOutputs::deserialize_aggregator_values_from_raw(&context)?,
+        expected_values
+    );
+    env.commit_success(job_id, instance_id).await?;
+    assert_eq!(env.final_values(job_id).await, expected_values);
+    env.finish().await;
+    Ok(())
+}
+
+/// The successor's connected input contains the update of its predecessor.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn only_the_first_successful_instance_of_a_task_updates_aggregators() -> anyhow::Result<()> {
+    let env = TestEnv::start().await;
+    let planner = AggregatorJob::new(1, &[SUM]).using(&[]);
+    let job_id = env.start_aggregator_root(&planner).await;
+    let reader = AggregatorJob::child_of(1, 1, &[]);
+    let updater = AggregatorJob {
+        execution_policy: ExecutionPolicy {
+            max_num_instances: 2,
+            max_num_retry: 1,
+            ..ExecutionPolicy::default()
+        },
+        ..AggregatorJob::child_of(1, 1, &[]).using(&[])
+    };
+    env.run_updating_task(
+        job_id,
+        0,
+        &[(0, 1.into())],
+        vec![updater.child(), reader.child()],
+    )
+    .await;
+    let [updater_id, reader_id] = env.children_of(job_id).await[..] else {
+        panic!("the root should have two children");
+    };
+
+    let (failing_id, _) = env.create_reading_instance(updater_id, 0).await;
+    let (winning_id, _) = env.create_reading_instance(updater_id, 0).await;
+    env.task_failure(updater_id, TaskId::Index(0), failing_id, "failure")
+        .await?;
+    let (losing_id, _) = env.create_reading_instance(updater_id, 0).await;
+    env.report_updates::<i64>(
+        (updater_id, 0, winning_id),
+        &[],
+        serialized_updates(&[(0, 10.into())]),
+        Vec::new(),
+    )
+    .await?;
+    for instance_id in [losing_id, winning_id, failing_id] {
+        let stale_report = env
+            .report_updates::<i64>(
+                (updater_id, 0, instance_id),
+                &[],
+                serialized_updates(&[(0, 100.into())]),
+                Vec::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                stale_report,
+                Err(StorageServerError::Cache(CacheError::StaleState(_)))
+            ),
+            "unexpected result {stale_report:?}"
+        );
+    }
+
+    let (instance_id, values) = env.create_reading_instance(reader_id, 0).await;
+    assert_eq!(values, [Some(11.0)]);
+    env.report(reader_id, 0, instance_id, &[None::<i64>], Vec::new())
+        .await?;
+    assert_eq!(
+        env.final_values(job_id).await,
+        with_ids(0, &[AggregatorValue::Int64(11)])
+    );
+    env.finish().await;
+    Ok(())
+}
+
+/// The planning root defines an aggregator of its own, so the map that its child, its grandchildren
+/// and their children share doesn't start at 0.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn jobs_at_every_depth_update_the_aggregators_of_one_map() -> anyhow::Result<()> {
+    const NUM_LEVELS: usize = 4;
+
+    for with_restarts in [false, true] {
+        let mut env = TestEnv::start().await;
+        let root_id = env
+            .start_aggregator_root(&AggregatorJob::new(1, &[MAX]).using(&[]))
+            .await;
+        let map = [("SUM(a)", 1), ("MIN(a)", 2), ("COUNT(*)", 3)];
+        let updates = |value: i64| -> [(u32, AggregatorUpdateValue); 3] {
+            map.map(|(key, raw_id)| (raw_id, if key == "COUNT(*)" { 1 } else { value }.into()))
+        };
+        let defining_job = AggregatorJob::child_of(1, 2, &[SUM, MIN, SUM]).using(&[]);
+        // Every second level doesn't state the number of its ancestors' aggregators.
+        let deeper_jobs = [
+            AggregatorJob::child_of(4, 2, &[]).using(&[]),
+            AggregatorJob::new(2, &[]),
+        ];
+
+        env.run_updating_task(root_id, 0, &[(0, 5.into())], vec![defining_job.child()])
+            .await;
+        let query_id = env.children_of(root_id).await[0];
+        let mut job_id = query_id;
+        for level in 0..NUM_LEVELS {
+            if with_restarts {
+                env.run_updating_task(job_id, 1, &updates(-1_000_000), Vec::new())
+                    .await;
+                env = env.restart().await;
+            }
+            let children = if level + 1 < NUM_LEVELS {
+                vec![deeper_jobs[level % 2].child()]
+            } else {
+                Vec::new()
+            };
+            let scale = 10_i64.pow(u32::try_from(level)?);
+            env.run_updating_task(job_id, 0, &updates(-scale), children)
+                .await;
+            env.run_updating_task(job_id, 1, &updates(3 * scale), Vec::new())
+                .await;
+            if with_restarts {
+                env = env.restart().await;
+            }
+            if level + 1 < NUM_LEVELS {
+                job_id = env.children_of(job_id).await[0];
+            }
+        }
+        let expected_values = with_ids(
+            1,
+            &[
+                AggregatorValue::Int64(2222),
+                AggregatorValue::Int64(-1000),
+                AggregatorValue::Int64(8),
+            ],
+        );
+        for _ in 0..2 {
+            assert_eq!(env.row_state(root_id).await, JobState::Succeeded);
+            assert_eq!(env.final_values(query_id).await, expected_values);
+            assert_eq!(
+                env.final_values(root_id).await,
+                with_ids(0, &[AggregatorValue::Int64(5)])
+            );
+            env = env.restart().await;
+        }
+        env.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_nan_with_a_sign_ranks_above_all_numbers_in_both_ways_of_updating() -> anyhow::Result<()>
+{
+    const NEGATIVE_NAN: f64 = f64::from_bits(0xfff8_0000_0000_0001);
+
+    let float64 = |operation: AggregatorOperation| -> AggregatorDescriptor {
+        AggregatorDescriptor {
+            operation,
+            value_type: AggregatorValueType::Float64,
+        }
+    };
+    let aggregators = [
+        float64(AggregatorOperation::Min),
+        float64(AggregatorOperation::Max),
+    ];
+    let env = TestEnv::start().await;
+    for is_connected in [true, false] {
+        let job = AggregatorJob::new(2, &aggregators);
+        let job = if is_connected { job } else { job.using(&[]) };
+        let job_id = env.start_aggregator_root(&job).await;
+        for (task_index, value) in [NEGATIVE_NAN, f64::NEG_INFINITY].into_iter().enumerate() {
+            let (instance_id, _) = env.create_reading_instance(job_id, task_index).await;
+            let (contributions, updates) = if is_connected {
+                (vec![value; 2], Vec::new())
+            } else {
+                (
+                    Vec::new(),
+                    serialized_updates(&[(0, value.into()), (1, value.into())]),
+                )
+            };
+            env.report_updates(
+                (job_id, task_index, instance_id),
+                &contributions,
+                updates,
+                Vec::new(),
+            )
+            .await?;
+        }
+        let [
+            (_, AggregatorValue::Float64(min)),
+            (_, AggregatorValue::Float64(max)),
+        ] = env.final_values(job_id).await[..]
+        else {
+            panic!("both aggregators should have a value");
+        };
+        assert_eq!(min.to_bits(), f64::NEG_INFINITY.to_bits());
+        assert_eq!(max.to_bits(), f64::NAN.to_bits());
+    }
+    env.finish().await;
+    Ok(())
+}
+
+/// Two random trees run at once, with a restart after every second step on average. One of them
+/// succeeds. The other one fails or is cancelled, unless it succeeds before that.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn random_trees_count_each_contribution_once_despite_failures_cancels_and_restarts()
+-> anyhow::Result<()> {
+    const NUM_CASES: u64 = 24;
+
+    let mut restarted_states = Vec::new();
+    for seed in 0..NUM_CASES {
+        RandomTrees::new(seed).run(&mut restarted_states).await?;
+    }
+    for expected in [
+        (JobState::Running, false),
+        (JobState::BlockingOnChildren, true),
+        (JobState::CommitReady, true),
+        (JobState::CleanupReady, true),
+        (JobState::CleanupReady, false),
+        (JobState::Succeeded, true),
+        (JobState::Failed, true),
+        (JobState::Failed, false),
+        (JobState::Cancelled, true),
+        (JobState::Cancelled, false),
+    ] {
+        let num_restarts = restarted_states
+            .iter()
+            .filter(|restarted| **restarted == expected)
+            .count();
+        println!("{expected:?}: {num_restarts}");
+        assert!(num_restarts > 0, "no restart with a job in {expected:?}");
+    }
+    Ok(())
+}
+
+/// How a tree of [`RandomTrees`] ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Success,
+    Failure,
+    Cancel,
+}
+
+/// A job of [`RandomTrees`], with the contribution of each task that succeeded.
+struct RandomJob {
+    job: AggregatorJob,
+    id: JobId,
+    parent: Option<usize>,
+    depth: u32,
+    contributions: BTreeMap<TaskIndex, i64>,
+
+    /// The children that the first task submitted, before the job registers them.
+    submitted_children: Vec<AggregatorJob>,
+}
+
+/// Random trees of jobs with aggregators on one storage service, and what their aggregators should
+/// hold. The states of the jobs are those of their rows.
+struct RandomTrees {
+    seed: u64,
+    rng: StdRng,
+    jobs: Vec<RandomJob>,
+}
+
+impl RandomTrees {
+    const MAX_NUM_JOBS: usize = 14;
+    const MAX_TREE_DEPTH: u32 = 4;
+    const OPERATIONS: [AggregatorDescriptor; 3] = [SUM, MIN, MAX];
+
+    fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            rng: StdRng::seed_from_u64(seed),
+            jobs: Vec::new(),
+        }
+    }
+
+    /// Runs both trees to their ends. Adds each combination of a job's state and whether it has
+    /// stored its aggregators, at a restart, to `restarted_states`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * The errors of the service.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a check doesn't hold.
+    async fn run(mut self, restarted_states: &mut Vec<(JobState, bool)>) -> anyhow::Result<()> {
+        let fates = [
+            Fate::Success,
+            [Fate::Failure, Fate::Cancel][self.rng.random_range(0..2)],
+        ];
+        let mut env = TestEnv::start().await;
+        for _ in fates {
+            let job = self.random_job(0);
+            let id = env.start_aggregator_root(&job).await;
+            self.jobs.push(RandomJob {
+                job,
+                id,
+                parent: None,
+                depth: 0,
+                contributions: BTreeMap::new(),
+                submitted_children: Vec::new(),
+            });
+        }
+        let mut is_ended_early = false;
+        loop {
+            let mut active_jobs = Vec::new();
+            for (index, job) in self.jobs.iter().enumerate() {
+                let state = env.row_state(job.id).await;
+                if matches!(
+                    state,
+                    JobState::Running | JobState::CommitReady | JobState::CleanupReady
+                ) {
+                    active_jobs.push((index, state));
+                }
+            }
+            let Some((job, state)) = active_jobs.choose(&mut self.rng).copied() else {
+                break;
+            };
+            let fate = fates[self.root_of(job)];
+            if !is_ended_early && fate != Fate::Success && self.rng.random_ratio(1, 8) {
+                if fate == Fate::Cancel {
+                    env.cancel(self.jobs[self.root_of(job)].id).await?;
+                } else {
+                    let id = self.jobs[job].id;
+                    let task_id = if state == JobState::CommitReady {
+                        TaskId::Commit
+                    } else {
+                        TaskId::Index(self.next_task(job))
+                    };
+                    let instance_id = env.create_instance(id, task_id).await;
+                    env.task_failure(id, task_id, instance_id, "failure")
+                        .await?;
+                }
+                is_ended_early = true;
+            } else {
+                self.step(&env, job, state).await?;
+            }
+            self.check_final_values(&env).await;
+            if self.rng.random() {
+                for job in &self.jobs {
+                    restarted_states.push((
+                        env.row_state(job.id).await,
+                        env.has_aggregator_state(job.id).await,
+                    ));
+                }
+                env = env.restart().await;
+                for job in &mut self.jobs {
+                    if env.row_state(job.id).await == JobState::Running {
+                        job.contributions.clear();
+                        job.submitted_children.clear();
+                    }
+                }
+                self.check_final_values(&env).await;
+            }
+        }
+        for (root, fate) in fates.into_iter().enumerate() {
+            let state = env.row_state(self.jobs[root].id).await;
+            assert_eq!(
+                state == JobState::Succeeded,
+                fate == Fate::Success || !is_ended_early,
+                "seed {}: {fate:?} gave {state}",
+                self.seed
+            );
+        }
+        env.finish().await;
+        Ok(())
+    }
+
+    /// Runs one task of `job`, which is in `state`, to success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * The errors of the service.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the task gets other values than those of the model.
+    async fn step(&mut self, env: &TestEnv, job: usize, state: JobState) -> anyhow::Result<()> {
+        let id = self.jobs[job].id;
+        let what = format!("seed {}, job {job} in {state}", self.seed);
+        match state {
+            JobState::CommitReady => {
+                let (instance_id, context) = env.create_commit_instance(id).await;
+                assert_eq!(
+                    SerializedTaskOutputs::deserialize_aggregator_values_from_raw(&context)?,
+                    self.expected_final_values(job),
+                    "{what}"
+                );
+                env.commit_success(id, instance_id).await?;
+                return Ok(());
+            }
+            JobState::CleanupReady => {
+                let instance_id = env.create_instance(id, TaskId::Cleanup).await;
+                env.cleanup_success(id, instance_id).await?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let task_index = self.next_task(job);
+        let (instance_id, values) = env.create_reading_instance(id, task_index).await;
+        let connected = self.jobs[job].job.connected.clone();
+        let expected_values: Vec<_> = connected
+            .iter()
+            .map(|raw_id| match self.expected_value(job, *raw_id) {
+                AggregatorValue::Int64(value) => Some(to_f64(value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, expected_values, "{what}: the values read");
+
+        let depth = self.jobs[job].depth;
+        let mut children = Vec::new();
+        if task_index == 0 && depth < Self::MAX_TREE_DEPTH {
+            let num_submitted_children: usize = self
+                .jobs
+                .iter()
+                .map(|job| job.submitted_children.len())
+                .sum();
+            let max_num_children =
+                (Self::MAX_NUM_JOBS - self.jobs.len() - num_submitted_children).min(3);
+            let num_visible = self.jobs[job].num_visible();
+            for _ in 0..self.rng.random_range(0..=max_num_children) {
+                children.push(self.random_job(num_visible));
+            }
+        }
+        let contribution = self.rng.random_range(1..1 << 40);
+        let updates: Vec<_> = self.jobs[job]
+            .job
+            .updated
+            .iter()
+            .map(|raw_id| (*raw_id, contribution.into()))
+            .collect();
+        env.report_updates(
+            (id, task_index, instance_id),
+            &vec![contribution; connected.len()],
+            serialized_updates(&updates),
+            children.iter().map(AggregatorJob::child).collect(),
+        )
+        .await?;
+        self.jobs[job]
+            .contributions
+            .insert(task_index, contribution);
+        if task_index == 0 {
+            self.jobs[job].submitted_children = children;
+        }
+        if self.jobs[job].contributions.len() == self.jobs[job].job.num_tasks {
+            let child_ids = env.children_of(id).await;
+            let children = std::mem::take(&mut self.jobs[job].submitted_children);
+            assert_eq!(child_ids.len(), children.len(), "{what}: the children");
+            for (child, child_id) in children.into_iter().zip(child_ids) {
+                self.jobs.push(RandomJob {
+                    job: child,
+                    id: child_id,
+                    parent: Some(job),
+                    depth: depth + 1,
+                    contributions: BTreeMap::new(),
+                    submitted_children: Vec::new(),
+                });
+            }
+            assert!(self.jobs.len() <= Self::MAX_NUM_JOBS, "{what}: the jobs");
+        }
+        Ok(())
+    }
+
+    /// Checks the final values of every job that has succeeded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the check doesn't hold.
+    async fn check_final_values(&self, env: &TestEnv) {
+        for job in 0..self.jobs.len() {
+            let id = self.jobs[job].id;
+            if env.row_state(id).await == JobState::Succeeded {
+                assert_eq!(
+                    env.final_values(id).await,
+                    self.expected_final_values(job),
+                    "seed {}: the final values of job {job}",
+                    self.seed
+                );
+            }
+        }
+    }
+
+    /// # Returns
+    ///
+    /// A random job whose ancestors define `num_ancestor_aggregators` aggregators.
+    fn random_job(&mut self, num_ancestor_aggregators: u32) -> AggregatorJob {
+        let num_aggregators = self.rng.random_range(0..3);
+        let aggregators: Vec<_> = (0..num_aggregators)
+            .map(|_| Self::OPERATIONS[self.rng.random_range(0..Self::OPERATIONS.len())])
+            .collect();
+        let job = AggregatorJob {
+            with_commit: self.rng.random(),
+            with_cleanup: self.rng.random(),
+            ..AggregatorJob::child_of(
+                num_ancestor_aggregators,
+                self.rng.random_range(1..3),
+                &aggregators,
+            )
+        };
+        let connected: Vec<_> = job
+            .connected
+            .iter()
+            .copied()
+            .filter(|_| self.rng.random())
+            .collect();
+        let updated = job
+            .connected
+            .iter()
+            .copied()
+            .filter(|raw_id| !connected.contains(raw_id) && self.rng.random_ratio(2, 3))
+            .collect();
+        AggregatorJob {
+            updated,
+            ..job.using(&connected)
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The first task of the running job `job` that hasn't succeeded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if all have.
+    fn next_task(&self, job: usize) -> TaskIndex {
+        (0..self.jobs[job].job.num_tasks)
+            .find(|task_index| !self.jobs[job].contributions.contains_key(task_index))
+            .expect("a running job should have a task that hasn't succeeded")
+    }
+
+    /// # Returns
+    ///
+    /// The root of the tree of `job`.
+    fn root_of(&self, job: usize) -> usize {
+        self.jobs[job]
+            .parent
+            .map_or(job, |parent| self.root_of(parent))
+    }
+
+    /// # Returns
+    ///
+    /// The job that defines the aggregator `raw_id` of `job`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `job` can't use it.
+    fn owner_of(&self, job: usize, raw_id: u32) -> usize {
+        if raw_id >= self.jobs[job].job.num_ancestor_aggregators {
+            return job;
+        }
+        self.owner_of(
+            self.jobs[job]
+                .parent
+                .expect("an aggregator should have an owner"),
+            raw_id,
+        )
+    }
+
+    /// # Returns
+    ///
+    /// The value that the aggregator `raw_id` of `job` should have.
+    fn expected_value(&self, job: usize, raw_id: u32) -> AggregatorValue {
+        let owner = self.owner_of(job, raw_id);
+        let contributions = (0..self.jobs.len())
+            .filter(|contributor| {
+                let AggregatorJob {
+                    connected, updated, ..
+                } = &self.jobs[*contributor].job;
+                (connected.contains(&raw_id) || updated.contains(&raw_id))
+                    && self.owner_of(*contributor, raw_id) == owner
+            })
+            .flat_map(|contributor| self.jobs[contributor].contributions.values().copied());
+        let AggregatorJob {
+            num_ancestor_aggregators,
+            aggregators,
+            ..
+        } = &self.jobs[owner].job;
+        match aggregators[(raw_id - num_ancestor_aggregators) as usize].operation {
+            AggregatorOperation::Sum => contributions.reduce(|left, right| left + right),
+            AggregatorOperation::Min => contributions.min(),
+            _ => contributions.max(),
+        }
+        .map_or(AggregatorValue::Null, AggregatorValue::Int64)
+    }
+
+    /// # Returns
+    ///
+    /// The final values that `job` should have.
+    fn expected_final_values(&self, job: usize) -> Vec<(AggregatorId, AggregatorValue)> {
+        (self.jobs[job].job.num_ancestor_aggregators..self.jobs[job].num_visible())
+            .map(|raw_id| (AggregatorId::new(raw_id), self.expected_value(job, raw_id)))
+            .collect()
+    }
+}
+
+impl RandomJob {
+    /// # Returns
+    ///
+    /// The number of aggregators that the job's tasks can use.
+    fn num_visible(&self) -> u32 {
+        self.job.num_ancestor_aggregators + to_u32(self.job.aggregators.len())
+    }
+}
+
+/// Sets the stored aggregator state of `job_id`.
+///
+/// # Panics
+///
+/// Panics if the update fails or doesn't change exactly one row.
+async fn set_aggregator_state(pool: &MySqlPool, job_id: JobId, stored_state: Option<&[u8]>) {
+    let result = sqlx::query("UPDATE `jobs` SET `serialized_aggregator_state` = ? WHERE `id` = ?;")
+        .bind(stored_state)
+        .bind(job_id)
+        .execute(pool)
+        .await
+        .expect("the aggregator state update should succeed");
+    assert_eq!(result.rows_affected(), 1);
+}
+
 /// Sets the end time of `job_ids` to an hour ago.
 ///
 /// # Panics
@@ -1912,6 +3153,32 @@ fn serialized_outputs<ContributionType: Serialize>(contributions: &[Contribution
 
 /// # Returns
 ///
+/// The serialized aggregator updates of a task that sets `updates`, which are empty if there are
+/// none.
+fn serialized_updates(updates: &[(u32, AggregatorUpdateValue)]) -> Vec<u8> {
+    let mut aggregator_updates = AggregatorUpdates::default();
+    for (raw_id, value) in updates {
+        aggregator_updates.set(AggregatorId::new(*raw_id), *value);
+    }
+    if aggregator_updates.is_empty() {
+        Vec::new()
+    } else {
+        aggregator_updates.to_bytes()
+    }
+}
+
+/// # Returns
+///
+/// `values` with the IDs that follow `first_raw_id`.
+fn with_ids(first_raw_id: u32, values: &[AggregatorValue]) -> Vec<(AggregatorId, AggregatorValue)> {
+    (first_raw_id..)
+        .map(AggregatorId::new)
+        .zip(values.iter().copied())
+        .collect()
+}
+
+/// # Returns
+///
 /// What the task `task_index` of the job `job` of a [`Scenario`] contributes: between 2^8 and 2^52,
 /// so that all sums are exact as floats.
 const fn contribution(job: usize, task_index: TaskIndex) -> i64 {
@@ -1921,22 +3188,11 @@ const fn contribution(job: usize, task_index: TaskIndex) -> i64 {
 
 /// # Returns
 ///
-/// The descriptor of an integer aggregator that its job defines.
-const fn owned(operation: AggregatorOperation) -> AggregatorDescriptor {
+/// The descriptor of an integer aggregator.
+const fn int64(operation: AggregatorOperation) -> AggregatorDescriptor {
     AggregatorDescriptor {
         operation,
         value_type: AggregatorValueType::Int64,
-        inherited_from: None,
-    }
-}
-
-/// # Returns
-///
-/// `descriptor`, inherited from the parent's aggregator `inherited_from`.
-const fn inherited(descriptor: AggregatorDescriptor, inherited_from: u32) -> AggregatorDescriptor {
-    AggregatorDescriptor {
-        inherited_from: Some(AggregatorId::new(inherited_from)),
-        ..descriptor
     }
 }
 

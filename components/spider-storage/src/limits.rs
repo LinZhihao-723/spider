@@ -23,6 +23,7 @@
 //! [`InternalError::ChildrenOverJobLimits`]:
 //!     crate::cache::error::InternalError::ChildrenOverJobLimits
 
+pub use spider_core::job::submission::MAX_AGGREGATOR_UPDATES_SIZE;
 pub use spider_core::job::submission::MAX_CHILDREN_PER_JOB;
 pub use spider_core::job::submission::MAX_DEPTH;
 pub use spider_core::job::submission::MAX_JOB_CHILDREN_SIZE;
@@ -64,7 +65,10 @@ pub(crate) const MAX_CHILD_JOB_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
 const TASK_INSTANCE_MESSAGE_MARGIN: u64 = 1024 * 1024;
 
 const _: () = assert!(
-    MAX_REPORT_OUTPUTS_SIZE + MAX_TASK_CHILDREN_SIZE + TASK_INSTANCE_MESSAGE_MARGIN
+    MAX_REPORT_OUTPUTS_SIZE
+        + MAX_TASK_CHILDREN_SIZE
+        + MAX_AGGREGATOR_UPDATES_SIZE as u64
+        + TASK_INSTANCE_MESSAGE_MARGIN
         <= MAX_TASK_INSTANCE_MESSAGE_SIZE as u64
 );
 

@@ -244,6 +244,7 @@ async fn a_report_with_children_blocks_its_job_and_inserts_them_once() -> anyhow
         session_id: env.service.session_id(),
         serialized_outputs: TaskOutputsSerializer::from_tuple(&(&[1u8; 4][..],))?,
         children: children.into_iter().map(Into::into).collect(),
+        serialized_aggregator_updates: Vec::new(),
     };
     timeout(
         HOOK_TIMEOUT,

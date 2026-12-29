@@ -653,6 +653,7 @@ async fn insert_child_job_rows(
 #[cfg(test)]
 mod tests {
     use spider_core::job::JobState;
+    use spider_core::task::AggregatorId;
     use spider_core::task::AggregatorOperation;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
@@ -1165,8 +1166,9 @@ mod tests {
     /// The stored state of a job that defines `num_aggregators` SUM aggregators without values.
     fn sum_states(num_aggregators: usize) -> JobAggregatorState {
         JobAggregatorState {
+            first_aggregator_id: AggregatorId::new(0),
             owned: vec![StoredAggregatorState::new(AggregatorOperation::Sum); num_aggregators],
-            inherited: Vec::new(),
+            contributions: Vec::new(),
         }
     }
 }

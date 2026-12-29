@@ -5,7 +5,8 @@ use std::num::NonZeroU64;
 use serde::Deserialize;
 use serde::Serialize;
 
-/// The stable index of an aggregator in a task graph.
+/// The ID of an aggregator. A job's aggregators are numbered after those of its ancestors, so an ID
+/// refers to the same aggregator in the job that defines it and in every job below that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AggregatorId {
@@ -17,7 +18,7 @@ impl AggregatorId {
     ///
     /// # Returns
     ///
-    /// The ID of the aggregator at position `raw` in its task graph.
+    /// The aggregator ID whose underlying raw ID is `raw`.
     #[must_use]
     pub const fn new(raw: u32) -> Self {
         Self { raw }
@@ -79,10 +80,40 @@ pub enum AggregatorValueType {
 pub struct AggregatorDescriptor {
     pub operation: AggregatorOperation,
     pub value_type: AggregatorValueType,
+}
 
-    /// The parent job's aggregator that this one refers to, or [`None`] if this job defines it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inherited_from: Option<AggregatorId>,
+/// The value that a task contributes to an aggregator with a run-time update.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum AggregatorUpdateValue {
+    /// Changes nothing.
+    Null,
+
+    Int64(i64),
+    Float64(f64),
+}
+
+impl From<i64> for AggregatorUpdateValue {
+    fn from(value: i64) -> Self {
+        Self::Int64(value)
+    }
+}
+
+impl From<f64> for AggregatorUpdateValue {
+    fn from(value: f64) -> Self {
+        Self::Float64(value)
+    }
+}
+
+impl From<Option<i64>> for AggregatorUpdateValue {
+    fn from(value: Option<i64>) -> Self {
+        value.map_or(Self::Null, Self::Int64)
+    }
+}
+
+impl From<Option<f64>> for AggregatorUpdateValue {
+    fn from(value: Option<f64>) -> Self {
+        value.map_or(Self::Null, Self::Float64)
+    }
 }
 
 /// The final value of an aggregator.

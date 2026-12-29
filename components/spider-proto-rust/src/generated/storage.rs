@@ -30,7 +30,7 @@ pub struct JobOutputsResponse {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JobAggregatorValuesResponse {
-    /// The index of the first value. The job inherits all aggregators below it.
+    /// The ID of the first value. The job's ancestors define all aggregators below it.
     #[prost(uint32, tag = "1")]
     pub first_aggregator_id: u32,
     #[prost(message, repeated, tag = "2")]
@@ -119,6 +119,9 @@ pub struct ExecutionContext {
     pub timeout_policy: ::core::option::Option<TimeoutPolicy>,
     #[prost(bytes = "vec", tag = "4")]
     pub serialized_task_io: ::prost::alloc::vec::Vec<u8>,
+    /// The number of aggregators that the task can use. It is 0 for commit and cleanup tasks.
+    #[prost(uint32, tag = "5")]
+    pub num_aggregators: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TdlContext {
@@ -157,6 +160,10 @@ pub struct ReportTaskSuccessRequest {
     pub serialized_outputs: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, repeated, tag = "7")]
     pub children: ::prost::alloc::vec::Vec<CompressedJobSubmission>,
+    /// The values that a regular task sets for aggregators while it runs. It is empty if there are
+    /// none.
+    #[prost(bytes = "vec", tag = "8")]
+    pub serialized_aggregator_updates: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReportTaskFailureRequest {

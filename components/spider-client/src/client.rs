@@ -185,8 +185,8 @@ impl SpiderClient {
     }
 
     /// Gets the final values of the aggregators that a job defines, for a root or a child job. The
-    /// values of the aggregators that the job inherits are left out. They are read from the job
-    /// that defines them.
+    /// values of its ancestors' aggregators are left out. They are read from the jobs that define
+    /// them.
     ///
     /// # Returns
     ///
