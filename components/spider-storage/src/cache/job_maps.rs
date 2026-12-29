@@ -76,13 +76,20 @@ impl JobMaps {
     /// # Returns
     ///
     /// What the map at `position` among those that the job defines leaves behind, or [`None`] if
-    /// its pairs are stored. To be called once the job's regular tasks are stored.
-    pub(super) fn outcome(&self, position: u16) -> Option<&Outcome> {
+    /// its pairs are stored. To be called once the job's regular tasks are stored, and before
+    /// [`Self::forget_outcomes`].
+    pub(super) fn outcome(&self, position: u16) -> Option<Outcome> {
         let map_id = (self.contributed.core.id, position);
         self.contributed
             .outcomes()
-            .iter()
-            .find_map(|(id, outcome)| (*id == map_id).then_some(outcome))
+            .into_iter()
+            .find_map(|(id, outcome)| (id == map_id).then_some(outcome))
+    }
+
+    /// Drops what the job's maps leave behind. To be called once the database has it, or if nobody
+    /// needs it any more.
+    pub(super) fn forget_outcomes(&self) {
+        self.contributed.forget_outcomes();
     }
 
     /// Reserves memory for `serialized_maps`, the maps of a report, and decodes them. A large

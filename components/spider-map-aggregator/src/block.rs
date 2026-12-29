@@ -421,7 +421,12 @@ impl Block {
     /// Copies an entry with its counter to a block that has room for it.
     pub fn copy_entry(&self, o: usize, to: &mut Block) {
         let m = self.get(o + 1);
-        let at = to.push(m, self.key(o), self.sum(o));
+        let (at, w) = (to.end, words_of(m));
+        assert!(at + w <= to.words && to.len < to.slots - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(o), to.ptr.as_ptr().add(at), w);
+        }
+        to.end += w;
         to.link(m >> HASH, at);
         to.len += 1;
     }

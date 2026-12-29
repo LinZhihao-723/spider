@@ -285,7 +285,7 @@ impl<
                 continue;
             }
             let outcome = if let Some(outcome) = jcb.map_outcome(position) {
-                outcome.clone()
+                outcome
             } else {
                 // A pause that the service's shutdown ends lets the round go on, as the round would
                 // without the hook.
@@ -323,6 +323,9 @@ impl<
     async fn apply_to_cache(&mut self, transition: Transition) -> Result<(), CacheError> {
         let Transition { job_id, from, to } = transition;
         self.jcb(job_id).apply_tree_state(from, to).await?;
+        if !matches!(to, JobState::Running | JobState::BlockingOnChildren) {
+            self.jcb(job_id).forget_map_outcomes();
+        }
         self.structure.apply_state(job_id, to);
         if to.is_terminal() {
             self.jcbs.remove(&job_id);

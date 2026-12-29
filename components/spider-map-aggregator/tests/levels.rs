@@ -181,3 +181,37 @@ async fn sums_outgrow_their_entries() {
 fn small_channel() -> Channel {
     Channel::new(&Config::new(database("none"), 32 << 20))
 }
+
+/// Small steps bring sums to 2^31 and more in entries of 4 bytes, up to 2^20 above it. Those that
+/// move to the parts of the next level then become wide there.
+#[tokio::test]
+async fn sums_just_above_31_bits_can_move() {
+    for (keys, len) in [(2_000_u64, 8_usize), (2_600, 4), (900, 40), (120_000, 8)] {
+        let pool = Pool::new(1 << 30, 1);
+        let m = Metrics::default();
+        let key = CacheKey { job: 1, idx: 0, contributor: 1 };
+        let c = Cache::new(key, JobCore::new(1), pool.clone(), 1024, false, false);
+        let mut want = BTreeMap::new();
+        for (from, n) in [(0, i64::from(i32::MAX)), (0, 1), (keys, 1), (2 * keys, 1)] {
+            let pairs: BTreeMap<Vec<u8>, i64> = (from..from + keys)
+                .map(|i| (mix(i + 1).to_be_bytes().repeat(5)[..len].to_vec(), n))
+                .collect();
+            for (k, n) in &pairs {
+                *want.entry(k.clone()).or_insert(0) += n;
+            }
+            let mut f = FrameBuilder::default();
+            f.map(0, pairs.iter().map(|(k, n)| (k.as_slice(), *n)));
+            let f = f.finish();
+            let mut work = MapWork::new(c.clone(), decode(&f, 1).unwrap().remove(0).items);
+            work.hits(&f, &m).await;
+            assert!(matches!(work.misses(&f, &mut None, &m).await, Step::Done));
+        }
+        println!("{keys} keys of {len} bytes: {} splits", m.snapshot().splits);
+        let mut d = c.drain().unwrap();
+        let mut have = BTreeMap::new();
+        while let Some((k, n)) = d.next() {
+            have.insert(k.to_vec(), n);
+        }
+        assert!(have == want);
+    }
+}

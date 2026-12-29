@@ -52,7 +52,7 @@ pub struct JobMaps {
     /// For each of `maps`, what it leaves behind if nobody else adds to it.
     results: Vec<MapResult>,
     keeps_pairs: AtomicBool,
-    outcomes: OnceLock<Vec<(MapId, Outcome)>>,
+    outcomes: Mutex<Vec<(MapId, Outcome)>>,
     /// Tasks that haven't counted, and reports that aren't applied.
     pub open: AtomicU64,
     /// For a job that is limited.
@@ -67,9 +67,14 @@ impl JobMaps {
     }
 
     /// What maps left behind whose pairs were never stored. The pairs of all others are. Complete
-    /// once the job is stored.
-    pub fn outcomes(&self) -> &[(MapId, Outcome)] {
-        self.outcomes.get().map_or(&[], Vec::as_slice)
+    /// once the job is stored, and until [`Self::forget_outcomes`].
+    pub fn outcomes(&self) -> Vec<(MapId, Outcome)> {
+        self.outcomes.lock().clone()
+    }
+
+    /// To be called once the database has the outcomes, or if nobody needs them any more.
+    pub fn forget_outcomes(&self) {
+        *self.outcomes.lock() = Vec::new();
     }
 
     /// The memory of its caches.
@@ -434,7 +439,7 @@ impl MapStore {
             maps,
             results,
             keeps_pairs: AtomicBool::new(false),
-            outcomes: OnceLock::new(),
+            outcomes: Mutex::default(),
             open: AtomicU64::new(tasks),
             one_grant: Arc::new(Semaphore::new(1)),
         });
@@ -490,7 +495,11 @@ impl MapStore {
             end.run()
         };
         if !outcomes.is_empty() {
-            let _ = job.outcomes.set(outcomes);
+            *job.outcomes.lock() = outcomes;
+            if job.core.is_cancelled() {
+                job.forget_outcomes();
+                return;
+            }
             self.config.step("end:computed").await;
         }
         if job.core.wrote_early.load(SeqCst) {

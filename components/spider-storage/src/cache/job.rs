@@ -346,9 +346,18 @@ impl<
     /// # Returns
     ///
     /// What the map at `position` among those that the job defines leaves behind, or [`None`] if
-    /// its pairs are stored. To be called once the job's regular tasks are done.
-    pub(crate) fn map_outcome(&self, position: u16) -> Option<&Outcome> {
+    /// its pairs are stored. To be called once the job's regular tasks are done, and before
+    /// [`Self::forget_map_outcomes`].
+    pub(crate) fn map_outcome(&self, position: u16) -> Option<Outcome> {
         self.inner.maps.as_ref()?.outcome(position)
+    }
+
+    /// Drops what the job's maps leave behind. To be called once the database has it, or if nobody
+    /// needs it any more.
+    pub(crate) fn forget_map_outcomes(&self) {
+        if let Some(maps) = &self.inner.maps {
+            maps.forget_outcomes();
+        }
     }
 
     /// Wakes the cleaner of maps, because the database knows what a map leaves behind whose pairs
