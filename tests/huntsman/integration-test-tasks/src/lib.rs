@@ -28,6 +28,10 @@
 //!   that succeeds.
 //! * [`task_decl::update_aggregators_along_a_chain`] — updates by a map that the task passes on to
 //!   the child that it submits.
+//! * [`task_decl::add_maps`] — maps for aggregators, for each way a task can end.
+//! * [`task_decl::add_maps_and_updates`] — maps and updates together, for an instance that panics or
+//!   not.
+//! * [`task_decl::add_generated_map`] — a map of a given size for an aggregator.
 //! * [`task_decl::assert_initialized`] — confirms the package's init hook ran on load.
 //!
 //! The package also registers an init hook ([`task_decl::package_init`]) that runs once when the
@@ -49,6 +53,7 @@ mod task_decl {
     use std::time::Duration;
 
     use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorMap;
     use spider_core::task::AggregatorUpdateValue;
     use spider_core::task::AggregatorValue;
     use spider_core::task::DataTypeDescriptor;
@@ -292,17 +297,10 @@ mod task_decl {
     ///
     /// # Errors
     ///
-    /// ## Returned directly
-    ///
-    /// * [`TdlError::ExecutionError`] if `ending` is "failure" or unknown.
-    ///
     /// ## Forwarded from calls
     ///
     /// * [`TaskContext::set_aggregator_update`]'s errors.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `ending` is "panic".
+    /// * [`end`]'s errors.
     #[task(name = "update_aggregators")]
     pub fn update_aggregators(
         ctx: TaskContext,
@@ -312,17 +310,103 @@ mod task_decl {
         for (aggregator, value) in updates {
             ctx.set_aggregator_update(aggregator, value)?;
         }
-        match ending.as_str() {
-            "success" => Ok(()),
-            "panic" => panic!("intentional panic after aggregator updates"),
-            "hang" => {
-                sleep(Duration::from_secs(60));
-                Ok(())
+        end(&ending)
+    }
+
+    /// Adds a map to an aggregator for each entry of `maps`, a list of keys and values. The values
+    /// of equal keys of an entry are added. Then ends as `ending` states: "success", "failure",
+    /// "panic" or "hang".
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`AggregatorMap::add`]'s errors, as [`TdlError::InvalidAggregatorMap`].
+    /// * [`TaskContext::set_aggregator_map`]'s errors.
+    /// * [`end`]'s errors.
+    #[task(name = "add_maps")]
+    pub fn add_maps(
+        ctx: TaskContext,
+        maps: Vec<(AggregatorId, Vec<(String, int64)>)>,
+        ending: String,
+    ) -> Result<(), TdlError> {
+        for (aggregator, pairs) in maps {
+            let mut map = AggregatorMap::new();
+            for (key, value) in pairs {
+                map.add(key.as_bytes(), value)?;
             }
-            _ => Err(TdlError::ExecutionError(
-                "intentional failure after aggregator updates".to_owned(),
-            )),
+            ctx.set_aggregator_map(aggregator, map)?;
         }
+        end(&ending)
+    }
+
+    /// Adds maps like [`add_maps`] and updates aggregators, then panics if `marker` is the name of a
+    /// file that doesn't exist yet, which it creates.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskContext::set_aggregator_update`]'s errors.
+    /// * [`AggregatorMap::add`]'s errors, as [`TdlError::InvalidAggregatorMap`].
+    /// * [`TaskContext::set_aggregator_map`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `marker` isn't empty and doesn't exist.
+    #[task(name = "add_maps_and_updates")]
+    pub fn add_maps_and_updates(
+        ctx: TaskContext,
+        maps: Vec<(AggregatorId, Vec<(String, int64)>)>,
+        updates: Vec<(AggregatorId, AggregatorUpdateValue)>,
+        marker: String,
+    ) -> Result<(), TdlError> {
+        for (aggregator, value) in updates {
+            ctx.set_aggregator_update(aggregator, value)?;
+        }
+        for (aggregator, pairs) in maps {
+            let mut map = AggregatorMap::new();
+            for (key, value) in pairs {
+                map.add(key.as_bytes(), value)?;
+            }
+            ctx.set_aggregator_map(aggregator, map)?;
+        }
+        assert!(
+            marker.is_empty() || std::fs::File::create_new(marker).is_err(),
+            "intentional panic of the first instance"
+        );
+        Ok(())
+    }
+
+    /// Adds a map of `num_keys` keys of `key_size` bytes, each with `value`, to `aggregator`. The
+    /// keys are the numbers from `first_key` on in decimal, with leading zeros.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::ExecutionError`] if `key_size` is negative.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`AggregatorMap::add`]'s errors, as [`TdlError::InvalidAggregatorMap`].
+    /// * [`TaskContext::set_aggregator_map`]'s errors.
+    #[task(name = "add_generated_map")]
+    pub fn add_generated_map(
+        ctx: TaskContext,
+        aggregator: AggregatorId,
+        first_key: int64,
+        num_keys: int64,
+        key_size: int64,
+        value: int64,
+    ) -> Result<(), TdlError> {
+        let key_size = usize::try_from(key_size)
+            .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
+        let mut map = AggregatorMap::new();
+        for index in first_key..first_key + num_keys {
+            map.add(format!("{index:0key_size$}").as_bytes(), value)?;
+        }
+        ctx.set_aggregator_map(aggregator, map)
     }
 
     /// Updates aggregators, then panics unless the file `marker` exists, which it creates.
@@ -426,6 +510,29 @@ mod task_decl {
     /// Set by [`package_init`] so [`assert_initialized`] can confirm the init hook ran on load.
     static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::ExecutionError`] if `ending` is "failure" or unknown.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ending` is "panic".
+    fn end(ending: &str) -> Result<(), TdlError> {
+        match ending {
+            "success" => Ok(()),
+            "panic" => panic!("intentional panic after aggregator updates"),
+            "hang" => {
+                sleep(Duration::from_secs(60));
+                Ok(())
+            }
+            _ => Err(TdlError::ExecutionError(
+                "intentional failure after aggregator updates".to_owned(),
+            )),
+        }
+    }
+
     fn fib(index: u64) -> u64 {
         if index < 2 {
             index
@@ -511,6 +618,9 @@ spider_tdl::register_tdl_package! {
         task_decl::update_aggregators,
         task_decl::update_aggregators_on_retry,
         task_decl::update_aggregators_along_a_chain,
+        task_decl::add_maps,
+        task_decl::add_maps_and_updates,
+        task_decl::add_generated_map,
         task_decl::assert_initialized,
     ],
 }

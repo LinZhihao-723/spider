@@ -119,6 +119,14 @@ impl MariaDbStorageConnector {
 
     /// # Returns
     ///
+    /// The ID of the `storage_fence` row that the connector fences its writes with.
+    #[must_use]
+    pub const fn fence_id(&self) -> u64 {
+        self.fence_id
+    }
+
+    /// # Returns
+    ///
     /// The connection pool options built from `config`.
     fn pool_options(config: &DatabaseConfig) -> MySqlPoolOptions {
         let pool_options = MySqlPoolOptions::new()

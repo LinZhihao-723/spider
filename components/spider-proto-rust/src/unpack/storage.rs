@@ -4,6 +4,9 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use spider_core::job::submission::TaskSuccessOutcome;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMapQuery;
+use spider_core::task::PairOrder;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -15,7 +18,9 @@ use spider_utils::config::Host;
 use tonic::Code;
 
 use crate::storage::AddResourceGroupRequest;
+use crate::storage::AggregatorPairOrder;
 use crate::storage::ExecutionManagerIdRequest;
+use crate::storage::JobAggregatorMapRequest;
 use crate::storage::JobIdRequest;
 use crate::storage::PollReadyTasksRequest;
 use crate::storage::RegisterExecutionManagerRequest;
@@ -55,6 +60,42 @@ impl RequestUnpack for JobIdRequest {
     }
 }
 
+/// Unpacks [`JobAggregatorMapRequest`] into a tuple containing:
+///
+/// * The job ID.
+/// * The aggregator ID.
+/// * The valid query.
+impl RequestUnpack for JobAggregatorMapRequest {
+    type Unpacked = (JobId, AggregatorId, AggregatorMapQuery);
+
+    fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
+        let order = match self.order() {
+            AggregatorPairOrder::Unspecified => {
+                return Err(invalid_argument(format!(
+                    "the order of the pairs is missing or unknown: {}",
+                    self.order
+                )));
+            }
+            AggregatorPairOrder::Key => PairOrder::KeyAscending,
+            AggregatorPairOrder::ValueDesc => PairOrder::ValueDescending,
+        };
+        let query = AggregatorMapQuery {
+            order,
+            limit: self.limit,
+            after_key: self.after_key,
+            with_num_keys: self.with_num_keys,
+        };
+        query
+            .validate()
+            .map_err(|error| invalid_argument(error.to_string()))?;
+        Ok((
+            JobId::from(self.job_id),
+            AggregatorId::new(self.aggregator_id),
+            query,
+        ))
+    }
+}
+
 /// Unpacks [`RegisterTaskInstanceRequest`] into a tuple containing:
 ///
 /// * The session ID.
@@ -88,8 +129,8 @@ impl RequestUnpack for RegisterTaskInstanceRequest {
 /// * The job ID.
 /// * The task ID.
 /// * The task instance ID.
-/// * The successful task outcome. Regular tasks preserve outputs, child submission order, and
-///   aggregator updates; commit and cleanup tasks must carry none of them.
+/// * The successful task outcome. Regular tasks preserve outputs, child submission order,
+///   aggregator updates, and aggregator maps; commit and cleanup tasks must carry none of them.
 impl RequestUnpack for ReportTaskSuccessRequest {
     type Unpacked = (SessionId, JobId, TaskId, TaskInstanceId, TaskSuccessOutcome);
 
@@ -109,17 +150,20 @@ impl RequestUnpack for ReportTaskSuccessRequest {
                 serialized_outputs: self.serialized_outputs,
                 children: self.children.into_iter().map(Into::into).collect(),
                 serialized_aggregator_updates: self.serialized_aggregator_updates,
+                serialized_aggregator_maps: self.serialized_aggregator_maps,
             },
             TaskId::Commit | TaskId::Cleanup
                 if self.serialized_outputs.is_empty()
                     && self.children.is_empty()
-                    && self.serialized_aggregator_updates.is_empty() =>
+                    && self.serialized_aggregator_updates.is_empty()
+                    && self.serialized_aggregator_maps.is_empty() =>
             {
                 TaskSuccessOutcome::Finalizing
             }
             TaskId::Commit | TaskId::Cleanup => {
                 return Err(invalid_argument(
-                    "termination tasks cannot report outputs, child jobs, or aggregator updates"
+                    "termination tasks cannot report outputs, child jobs, aggregator updates, or \
+                     aggregator maps"
                         .to_owned(),
                 ));
             }
@@ -277,6 +321,7 @@ mod tests {
         serialized_outputs: Vec<u8>,
         children: Vec<storage::CompressedJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
+        serialized_aggregator_maps: Vec<u8>,
     ) -> ReportTaskSuccessRequest {
         ReportTaskSuccessRequest {
             session_id: 11,
@@ -287,6 +332,7 @@ mod tests {
             serialized_outputs,
             children,
             serialized_aggregator_updates,
+            serialized_aggregator_maps,
         }
     }
 
@@ -302,15 +348,16 @@ mod tests {
                 compressed_serialized_job_inputs: vec![5, 6],
             },
         ];
-        for (outputs, children, updates) in [
-            (Vec::new(), Vec::new(), Vec::new()),
-            (vec![7, 8], children, vec![9]),
+        for (outputs, children, updates, maps) in [
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            (vec![7, 8], children, vec![9], vec![10, 11]),
         ] {
             let request = success_request(
                 TaskId::Index(23),
                 outputs.clone(),
                 children.clone().into_iter().map(Into::into).collect(),
                 updates.clone(),
+                maps.clone(),
             );
             assert_eq!(
                 request.unpack()?,
@@ -323,6 +370,7 @@ mod tests {
                         serialized_outputs: outputs,
                         children,
                         serialized_aggregator_updates: updates,
+                        serialized_aggregator_maps: maps,
                     },
                 )
             );
@@ -334,7 +382,8 @@ mod tests {
     fn finalizing_success_unpacks_empty_report() -> Result<(), Status> {
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
             assert_eq!(
-                success_request(task_id, Vec::new(), Vec::new(), Vec::new()).unpack()?,
+                success_request(task_id, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    .unpack()?,
                 (
                     11,
                     JobId::from(13),
@@ -354,17 +403,75 @@ mod tests {
             compressed_serialized_task_graph_input: vec![2],
         };
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
-            for (outputs, children, updates) in [
-                (vec![3], Vec::new(), Vec::new()),
-                (Vec::new(), vec![child.clone()], Vec::new()),
-                (Vec::new(), Vec::new(), vec![4]),
-                (vec![3], vec![child.clone()], vec![4]),
+            for (outputs, children, updates, maps) in [
+                (vec![3], Vec::new(), Vec::new(), Vec::new()),
+                (Vec::new(), vec![child.clone()], Vec::new(), Vec::new()),
+                (Vec::new(), Vec::new(), vec![4], Vec::new()),
+                (Vec::new(), Vec::new(), Vec::new(), vec![5]),
+                (vec![3], vec![child.clone()], vec![4], vec![5]),
             ] {
-                let error = success_request(task_id, outputs, children, updates)
+                let error = success_request(task_id, outputs, children, updates, maps)
                     .unpack()
                     .expect_err("finalizing reports must carry no payloads");
                 assert_eq!(Status::from(error).code(), Code::InvalidArgument);
             }
         }
+    }
+
+    #[test]
+    fn aggregator_map_requests_unpack_only_valid_queries() -> Result<(), Status> {
+        let request = JobAggregatorMapRequest {
+            job_id: 5,
+            aggregator_id: 3,
+            order: AggregatorPairOrder::Key.into(),
+            limit: None,
+            after_key: Some(vec![0, 1]),
+            with_num_keys: true,
+        };
+        assert_eq!(
+            request.clone().unpack()?,
+            (
+                JobId::from(5),
+                AggregatorId::new(3),
+                AggregatorMapQuery {
+                    order: PairOrder::KeyAscending,
+                    limit: None,
+                    after_key: Some(vec![0, 1]),
+                    with_num_keys: true,
+                }
+            )
+        );
+        let by_value = JobAggregatorMapRequest {
+            order: AggregatorPairOrder::ValueDesc.into(),
+            limit: Some(10),
+            after_key: None,
+            ..request.clone()
+        };
+        assert_eq!(
+            by_value.clone().unpack()?.2.order,
+            PairOrder::ValueDescending
+        );
+        for invalid in [
+            JobAggregatorMapRequest {
+                order: 0,
+                ..request.clone()
+            },
+            JobAggregatorMapRequest {
+                order: 3,
+                ..request
+            },
+            JobAggregatorMapRequest {
+                limit: None,
+                ..by_value.clone()
+            },
+            JobAggregatorMapRequest {
+                after_key: Some(Vec::new()),
+                ..by_value
+            },
+        ] {
+            let error = invalid.unpack().expect_err("the query is invalid");
+            assert_eq!(Status::from(error).code(), Code::InvalidArgument);
+        }
+        Ok(())
     }
 }

@@ -14,6 +14,8 @@ use serde::Serialize;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMap;
+use spider_core::task::AggregatorMaps;
 use spider_core::task::AggregatorOperation;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorUpdates;
@@ -21,6 +23,7 @@ use spider_core::task::AggregatorValue;
 use spider_core::task::AggregatorValueType;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
+use spider_core::task::MapResult;
 use spider_core::task::TaskDescriptor;
 use spider_core::task::TaskIndex;
 use spider_core::task::TdlContext;
@@ -366,6 +369,7 @@ impl TestEnv {
                 serialized_outputs(contributions),
                 children,
                 serialized_updates,
+                Vec::new(),
             )
             .await
     }
@@ -1041,6 +1045,7 @@ impl Scenario {
                 nth_value(&ranked_values, n)
             }
             AggregatorOperation::NthSmallest { n } => nth_value(&ranked_values, n),
+            AggregatorOperation::MapSum { .. } => AggregatorValue::Null,
         }
     }
 
@@ -1241,6 +1246,7 @@ async fn concurrent_reports_of_a_job_and_its_children_are_each_counted_once() ->
                         instance.task_instance_id,
                         task_index,
                         serialized_outputs(&[value, 7, 1]),
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                     )
@@ -1727,6 +1733,7 @@ async fn a_report_contributes_before_its_successors_are_ready_and_its_task_count
                 first_instance_id,
                 0,
                 serialized_outputs(&[1]),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -2402,6 +2409,113 @@ async fn an_invalid_aggregator_update_rejects_the_whole_report() -> anyhow::Resu
             );
         }
     }
+    env.finish().await;
+    Ok(())
+}
+
+/// The job is retried after each rejected report.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_job_with_an_aggregator_of_maps_rejects_numbers_connections_and_maps_for_numbers()
+-> anyhow::Result<()> {
+    let map = AggregatorDescriptor::map_sum(MapResult::AllPairs);
+    let mut maps = AggregatorMaps::default();
+    let mut pairs = AggregatorMap::new();
+    pairs.add(b"key", 1)?;
+    maps.set(AggregatorId::new(0), pairs)?;
+    let connected_child = AggregatorJob::child_of(2, 1, &[]).using(&[1]);
+
+    let env = TestEnv::start().await;
+    for (what, updates, maps, children, message) in [
+        (
+            "a number for a map",
+            serialized_updates(&[(0, 1.into()), (1, 1.into())]),
+            Vec::new(),
+            Vec::new(),
+            "updates aggregator 1 with a value of type Int64, but the aggregator is MapSum",
+        ),
+        (
+            "a map for a number",
+            serialized_updates(&[(0, 1.into())]),
+            maps.to_bytes(),
+            Vec::new(),
+            "the task adds a map to aggregator 0, but the aggregator is Sum over Int64",
+        ),
+        (
+            "a child that is connected to a map",
+            Vec::new(),
+            Vec::new(),
+            vec![connected_child.child()],
+            "child job 0 is invalid: a task is connected to aggregator 1, which adds up maps",
+        ),
+    ] {
+        for max_num_retry in [0, 1] {
+            let job = AggregatorJob {
+                execution_policy: ExecutionPolicy {
+                    max_num_retry,
+                    ..ExecutionPolicy::default()
+                },
+                ..AggregatorJob::new(1, &[SUM, map]).using(&[])
+            };
+            let job_id = env.start_aggregator_root(&job).await;
+            let (instance_id, _) = env.create_reading_instance(job_id, 0).await;
+            let state = env
+                .service
+                .succeed_task_instance(
+                    env.service.session_id(),
+                    job_id,
+                    instance_id,
+                    0,
+                    serialized_outputs::<i64>(&[]),
+                    children.clone(),
+                    updates.clone(),
+                    maps.clone(),
+                )
+                .await?;
+            assert_eq!(env.children_of(job_id).await, Vec::new(), "{what}");
+            if max_num_retry == 0 {
+                assert_eq!(state, JobState::Failed, "{what}");
+                let error = &env.tree_errors(job_id).await[&job_id];
+                assert!(error.contains(message), "{what}: {error}");
+                continue;
+            }
+            assert_eq!(state, JobState::Running, "{what}");
+            assert_eq!(
+                env.run_updating_task(job_id, 0, &[(0, 3.into())], Vec::new())
+                    .await,
+                JobState::Running,
+                "{what}"
+            );
+            env.wait_for_job_state(job_id, JobState::Succeeded).await;
+            assert_eq!(
+                env.final_values(job_id).await,
+                with_ids(0, &[AggregatorValue::Int64(3), AggregatorValue::Null]),
+                "{what}"
+            );
+        }
+    }
+
+    let job_id = env
+        .start_aggregator_root(&AggregatorJob::new(1, &[SUM, map]).using(&[0]))
+        .await;
+    let (instance_id, _) = env.create_reading_instance(job_id, 0).await;
+    let child = AggregatorJob::child_of(2, 1, &[map]).using(&[0]).child();
+    env.report(job_id, 0, instance_id, &[5], vec![child])
+        .await?;
+    env.wait_for_job_state(job_id, JobState::BlockingOnChildren)
+        .await;
+    let children = env.children_of(job_id).await;
+    let env = env.restart().await;
+    env.run_aggregator_task(children[0], 0, &[Some(20)]).await;
+    env.wait_for_job_state(job_id, JobState::Succeeded).await;
+    assert_eq!(
+        env.final_values(job_id).await,
+        with_ids(0, &[AggregatorValue::Int64(25), AggregatorValue::Null])
+    );
+    assert_eq!(
+        env.final_values(children[0]).await,
+        with_ids(2, &[AggregatorValue::Null])
+    );
     env.finish().await;
     Ok(())
 }

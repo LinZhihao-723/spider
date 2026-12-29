@@ -208,7 +208,8 @@ impl<
     }
 
     /// Adds the state of the job's aggregators to `update` if `update` moves the job on after its
-    /// regular tasks, or after all jobs below it, are done.
+    /// regular tasks, or after all jobs below it, are done. Makes the job's maps final if the job
+    /// succeeds.
     fn add_aggregator_state(&self, update: &mut JobStateUpdate) {
         let is_moving_on = matches!(
             update.to,
@@ -222,6 +223,9 @@ impl<
         };
         if is_moving_on && is_state_changed {
             update.aggregator_state = Some(aggregators.to_job_state());
+        }
+        if update.to == JobState::Succeeded {
+            update.final_map_positions = aggregators.owned_map_positions();
         }
     }
 

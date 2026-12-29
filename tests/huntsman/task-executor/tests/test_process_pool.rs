@@ -11,10 +11,13 @@
 //! Each of those paths is followed by a second `execute` that asserts the pool transparently
 //! respawned the child and is ready to serve again.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMap;
+use spider_core::task::AggregatorMaps;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorValue;
@@ -507,5 +510,207 @@ async fn only_a_successful_task_updates_aggregators() -> anyhow::Result<()> {
         matches!(outcome, Outcome::InTaskFailure { .. }),
         "expected a rejected update, got {outcome:?}"
     );
+    Ok(())
+}
+
+/// # Returns
+///
+/// The map of the task `add_generated_map`.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`AggregatorMap::add`]'s errors.
+fn generated_map(num_keys: i64, key_size: usize, value: i64) -> anyhow::Result<AggregatorMap> {
+    let mut map = AggregatorMap::new();
+    for index in 0..num_keys {
+        map.add(format!("{index:0key_size$}").as_bytes(), value)?;
+    }
+    Ok(map)
+}
+
+/// Decodes a frame of maps without the types that built it.
+///
+/// # Returns
+///
+/// The pairs of each map, by the raw ID of its aggregator.
+///
+/// # Panics
+///
+/// Panics if the frame is malformed.
+fn decode_frame(mut frame: &[u8]) -> BTreeMap<u16, BTreeMap<Vec<u8>, i64>> {
+    fn take<'frame>(frame: &mut &'frame [u8], len: usize) -> &'frame [u8] {
+        let (taken, rest) = frame.split_at(len);
+        *frame = rest;
+        taken
+    }
+    let take_u16 = |frame: &mut &[u8]| {
+        u16::from_le_bytes(take(frame, 2).try_into().expect("two bytes should fit"))
+    };
+
+    let num_maps = take_u16(&mut frame);
+    let mut maps = BTreeMap::new();
+    for _ in 0..num_maps {
+        let id = take_u16(&mut frame);
+        let num_pairs = u32::from_le_bytes(
+            take(&mut frame, 4)
+                .try_into()
+                .expect("four bytes should fit"),
+        );
+        let mut pairs = BTreeMap::new();
+        for _ in 0..num_pairs {
+            let key_len = take_u16(&mut frame);
+            let value = i64::from_le_bytes(
+                take(&mut frame, 8)
+                    .try_into()
+                    .expect("eight bytes should fit"),
+            );
+            let key = take(&mut frame, key_len.into()).to_vec();
+            assert_eq!(pairs.insert(key, value), None);
+        }
+        assert_eq!(maps.insert(id, pairs), None);
+    }
+    assert!(frame.is_empty());
+    maps
+}
+
+/// Each instance that adds maps is followed by one that adds none.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn only_a_successful_task_adds_maps() -> anyhow::Result<()> {
+    let id = AggregatorId::new;
+    let maps = [
+        (id(4), vec![("dropped", 9)]),
+        (id(0), vec![("a", 1), ("b", 2), ("a", 10), ("zero", 3), ("zero", -3)]),
+        (id(4), vec![("", -7), ("\0", i64::MAX - 7)]),
+        (id(2), vec![]),
+    ];
+    let make_mapping_request = |maps: &[(AggregatorId, Vec<(&str, i64)>)], ending: &str| {
+        let mut inputs = single_input(&maps);
+        inputs.extend(single_input(&ending));
+        let mut request = make_request("add_maps", inputs);
+        request.ctx.num_aggregators = 5;
+        request
+    };
+    let expected: BTreeMap<u16, BTreeMap<Vec<u8>, i64>> = [
+        (0, vec![("a", 11), ("b", 2), ("zero", 0)]),
+        (2, vec![]),
+        (4, vec![("", -7), ("\0", i64::MAX - 7)]),
+    ]
+    .into_iter()
+    .map(|(id, pairs)| {
+        let pairs = pairs
+            .into_iter()
+            .map(|(key, value): (&str, i64)| (key.as_bytes().to_vec(), value))
+            .collect();
+        (id, pairs)
+    })
+    .collect();
+
+    let pool = build_pool();
+    for ending in ["failure", "panic", "hang", "success"] {
+        let hard_timeout = if ending == "hang" {
+            SHORT_TIMEOUT
+        } else {
+            NORMAL_TIMEOUT
+        };
+        let outcome = pool
+            .execute(make_mapping_request(&maps, ending), hard_timeout)
+            .await?;
+        assert_eq!(outcome.has_aggregator_maps(), ending == "success");
+        match (ending, outcome) {
+            ("failure", Outcome::InTaskFailure { .. })
+            | ("panic", Outcome::ExecutorCrash { .. })
+            | ("hang", Outcome::Timeout { .. }) => {}
+            (
+                "success",
+                Outcome::Success {
+                    aggregator_updates,
+                    aggregator_maps,
+                    ..
+                },
+            ) => {
+                assert_eq!(aggregator_updates, Vec::<u8>::new());
+                assert_eq!(decode_frame(&aggregator_maps), expected);
+            }
+            (_, outcome) => panic!("unexpected outcome of {ending}: {outcome:?}"),
+        }
+        let outcome = pool
+            .execute(make_mapping_request(&[], "success"), NORMAL_TIMEOUT)
+            .await?;
+        let Outcome::Success {
+            aggregator_maps, ..
+        } = outcome
+        else {
+            panic!("expected Success after {ending}, got {outcome:?}");
+        };
+        assert_eq!(aggregator_maps, Vec::<u8>::new());
+    }
+
+    for (invalid, message) in [
+        ((id(5), vec![("a", 1)]), "aggregator 5 is unknown"),
+        (
+            (id(0), vec![("a", i64::MAX), ("b", 1)]),
+            "the sum of the absolute values of a map reaches 2^63",
+        ),
+        (
+            (id(0), vec![("a", i64::MAX), ("a", 1)]),
+            "the sum of the absolute values of a map reaches 2^63",
+        ),
+    ] {
+        let outcome = pool
+            .execute(make_mapping_request(&[invalid], "success"), NORMAL_TIMEOUT)
+            .await?;
+        let Outcome::InTaskFailure { error, .. } = outcome else {
+            panic!("expected a rejected map, got {outcome:?}");
+        };
+        let error: ExecutorError = rmp_serde::from_slice(&error)?;
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn maps_up_to_the_limit_survive_the_executor_protocol() -> anyhow::Result<()> {
+    const KEY_SIZE: i64 = 40;
+    const PAIR_SIZE: i64 = KEY_SIZE + 10;
+    const MAX_NUM_KEYS: i64 = (10 * 1024 * 1024 - 8) / PAIR_SIZE;
+
+    let pool = build_pool();
+    for num_keys in [1000, MAX_NUM_KEYS, MAX_NUM_KEYS + 1] {
+        let mut inputs = single_input(&AggregatorId::new(1));
+        for input in [0, num_keys, KEY_SIZE, 3] {
+            inputs.extend(single_input(&input));
+        }
+        let mut request = make_request("add_generated_map", inputs);
+        request.ctx.num_aggregators = 2;
+        let outcome = pool.execute(request, NORMAL_TIMEOUT).await?;
+        if num_keys > MAX_NUM_KEYS {
+            let Outcome::InTaskFailure { error, .. } = outcome else {
+                panic!("expected a rejected map");
+            };
+            let error: ExecutorError = rmp_serde::from_slice(&error)?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("exceeds the limit of 10485760 bytes"),
+                "{error}"
+            );
+            continue;
+        }
+        let Outcome::Success {
+            aggregator_maps, ..
+        } = outcome
+        else {
+            panic!("expected Success for {num_keys} keys");
+        };
+        let map = generated_map(num_keys, usize::try_from(KEY_SIZE)?, 3)?;
+        let mut expected = AggregatorMaps::default();
+        expected.set(AggregatorId::new(1), map)?;
+        assert_eq!(aggregator_maps.len(), expected.to_bytes().len());
+        assert!(decode_frame(&aggregator_maps) == decode_frame(&expected.to_bytes()));
+    }
     Ok(())
 }

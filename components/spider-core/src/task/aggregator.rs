@@ -65,6 +65,30 @@ pub enum AggregatorOperation {
         /// At most [`MAX_NTH`](crate::job::submission::MAX_NTH).
         n: NonZeroU64,
     },
+
+    MapSum {
+        result: MapResult,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum MapResult {
+    AllPairs,
+    KeyCount,
+    Top {
+        /// At most [`MAX_TOP_PAIRS`](crate::job::submission::MAX_TOP_PAIRS).
+        n: NonZeroU64,
+        by: PairOrder,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairOrder {
+    KeyAscending,
+
+    /// Pairs with equal values are in ascending order of their keys.
+    ValueDescending,
 }
 
 /// The type of the values applied to an aggregator.
@@ -80,6 +104,21 @@ pub enum AggregatorValueType {
 pub struct AggregatorDescriptor {
     pub operation: AggregatorOperation,
     pub value_type: AggregatorValueType,
+}
+
+impl AggregatorDescriptor {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The descriptor of an aggregator that adds up maps and leaves behind `result`.
+    #[must_use]
+    pub const fn map_sum(result: MapResult) -> Self {
+        Self {
+            operation: AggregatorOperation::MapSum { result },
+            value_type: AggregatorValueType::Int64,
+        }
+    }
 }
 
 /// The value that a task contributes to an aggregator with a run-time update.

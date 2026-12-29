@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use spider_core::job::JobState;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMapPage;
+use spider_core::task::AggregatorMapQuery;
 use spider_core::task::AggregatorValue;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
@@ -21,6 +23,7 @@ use spider_core::types::io::TaskOutput;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
+use spider_map_aggregator::store::MapStore;
 use spider_tdl::error::TdlError;
 use spider_utils::config::Host;
 use spider_utils::shutdown::ShutdownHandle;
@@ -82,6 +85,9 @@ pub struct ServiceStateParams<
     pub job_cache_gc_handle: JobCacheGcHandle,
     pub shutdown_handle: ShutdownHandle,
     pub hooks: TestHooks,
+
+    /// Adds up the maps of the service's jobs. Without it, the service rejects reports with maps.
+    pub map_store: Option<Arc<MapStore>>,
 }
 
 /// Per-request service state providing access to the storage layer.
@@ -100,7 +106,7 @@ pub struct ServiceState<
     DbConnectorType: DbStorage + 'static,
     TaskInstancePoolConnectorType: TaskInstancePoolConnector + 'static,
 > {
-    pub(super) inner: Arc<
+    pub(in crate::state) inner: Arc<
         ServiceStateInner<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>,
     >,
 }
@@ -135,6 +141,7 @@ impl<
             job_cache_gc_handle,
             shutdown_handle,
             hooks,
+            map_store,
         } = params;
         hooks.register_runtime(&shutdown_handle);
         let committer_env = Arc::new(CommitterEnv {
@@ -158,6 +165,7 @@ impl<
                 shutdown_handle,
                 task_tracker: TaskTracker::new(),
                 hooks,
+                map_store,
             }),
         }
     }
@@ -233,6 +241,7 @@ impl<
                 .map_err(CacheError::from)?;
 
             let (tree, receivers) = TreeControlBlock::new(this.inner.shutdown_handle.clone());
+            let tree = tree.with_map_store(this.inner.map_store.clone());
             let jcb = SharedJobControlBlock::create(
                 job_id,
                 resource_group_id,
@@ -435,6 +444,51 @@ impl<
             .map_or_else(Vec::new, |state| state.owned_values()))
     }
 
+    /// Gets pairs of the map of an aggregator that a succeeded job defines.
+    ///
+    /// # Returns
+    ///
+    /// The page of pairs that answers `query` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::BadRequest`] if the query is invalid, or if the job doesn't define
+    ///   `aggregator_id` as an aggregator of maps.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`crate::db::ExternalJobOrchestration::get_aggregator_state`]'s errors.
+    /// * [`crate::db::ExternalJobOrchestration::get_aggregator_map`]'s errors.
+    pub async fn get_job_aggregator_map(
+        &self,
+        job_id: JobId,
+        aggregator_id: AggregatorId,
+        query: &AggregatorMapQuery,
+    ) -> Result<AggregatorMapPage, StorageServerError> {
+        query
+            .validate()
+            .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
+        let position = self
+            .inner
+            .db
+            .get_aggregator_state(job_id)
+            .await?
+            .and_then(|state| state.map_position(aggregator_id))
+            .ok_or_else(|| {
+                StorageServerError::BadRequest(format!(
+                    "job {job_id} doesn't define aggregator {} as one of maps",
+                    aggregator_id.get()
+                ))
+            })?;
+        Ok(self
+            .inner
+            .db
+            .get_aggregator_map(job_id, position, query)
+            .await?)
+    }
+
     /// Gets the direct children of a job.
     ///
     /// # Returns
@@ -524,9 +578,10 @@ impl<
         .await
     }
 
-    /// Marks a task instance as succeeded, with the child jobs that its report creates and its
-    /// serialized [`AggregatorUpdates`](spider_core::task::AggregatorUpdates), which are empty if
-    /// there are none.
+    /// Marks a task instance as succeeded, with the child jobs that its report creates, its
+    /// serialized [`AggregatorUpdates`](spider_core::task::AggregatorUpdates), and its serialized
+    /// [`AggregatorMaps`](spider_core::task::AggregatorMaps). The last two are empty if there are
+    /// none.
     ///
     /// A job's reports with children are serialized once they reach the job's child job quota lock,
     /// in the order they reach it (see [`SharedJobControlBlock::succeed_task_instance`]).
@@ -561,7 +616,7 @@ impl<
     ///   [`StorageServerError::Tdl`], with their message in a [`TdlError::DeserializationError`].
     #[expect(
         clippy::too_many_arguments,
-        reason = "a report has three payloads and four identifiers"
+        reason = "a report has four payloads and four identifiers"
     )]
     pub async fn succeed_task_instance(
         &self,
@@ -572,6 +627,7 @@ impl<
         serialized_outputs: Vec<u8>,
         children: Vec<CompressedJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
+        serialized_aggregator_maps: Vec<u8>,
     ) -> Result<JobState, StorageServerError> {
         self.validate_session(session_id)?;
         let task_outputs = TaskOutputsSerializer::deserialize(&serialized_outputs)
@@ -588,6 +644,7 @@ impl<
                 task_outputs,
                 children,
                 serialized_aggregator_updates,
+                serialized_aggregator_maps,
                 this.inner.db.max_statement_payload(),
             ) {
                 Ok(report) => report,
@@ -1292,23 +1349,24 @@ impl<
 /// * `InboundQueueSenderType` - The type of the inbound queue sender.
 /// * `DbConnectorType` - The type of the DB-layer connector.
 /// * `TaskInstancePoolConnectorType` - The type of the task instance pool connector.
-pub(super) struct ServiceStateInner<
+pub(in crate::state) struct ServiceStateInner<
     InboundQueueSenderType: InboundQueueSender + 'static,
     DbConnectorType: DbStorage + 'static,
     TaskInstancePoolConnectorType: TaskInstancePoolConnector + 'static,
 > {
     db: DbConnectorType,
     session_id: SessionId,
-    pub(super) job_cache: JobCache<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+    pub(in crate::state) job_cache: JobCache<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     inbound_queue_sender: InboundQueueSenderType,
     inbound_queue_receiver: InboundQueueReceiverHandle,
     task_instance_pool_connector: TaskInstancePoolConnectorType,
     committer_env:
         Arc<CommitterEnv<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>>,
     has_previous_scheduler_connection: tokio::sync::Mutex<bool>,
-    pub(super) shutdown_handle: ShutdownHandle,
+    pub(in crate::state) shutdown_handle: ShutdownHandle,
     pub(super) task_tracker: TaskTracker,
     pub(super) hooks: TestHooks,
+    map_store: Option<Arc<MapStore>>,
 }
 
 /// The [`JoinHandle`] of a handler body spawned by [`ServiceState::spawn_body`], which resolves to

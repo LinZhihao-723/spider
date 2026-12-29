@@ -165,11 +165,13 @@ async fn main() -> Result<()> {
                     &raw_inputs,
                 ) {
                     Ok(outcome) => {
-                        let (outputs, children, aggregator_updates) = outcome.into_parts();
+                        let (outputs, children, aggregator_updates, aggregator_maps) =
+                            outcome.into_parts();
                         ExecutorOutcome::Success {
                             outputs,
                             children,
                             aggregator_updates,
+                            aggregator_maps,
                         }
                     }
                     Err(e) => ExecutorOutcome::Failure {

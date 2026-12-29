@@ -25,6 +25,10 @@ pub enum CacheError {
     #[error("storage service is shutting down")]
     ServiceStopping,
 
+    /// The report changed nothing and can be repeated.
+    #[error("no memory for the aggregator maps of a report at the moment")]
+    Busy,
+
     #[error(transparent)]
     ReportRejected(#[from] ReportRejection),
 }
@@ -149,6 +153,9 @@ pub enum InternalError {
 
     #[error("invalid task instance pool config: {0}")]
     TaskInstancePoolInvalidConfig(&'static str),
+
+    #[error("invalid map aggregator config: {0}")]
+    MapAggregatorInvalidConfig(&'static str),
 
     #[error("invalid job cache GC config: {0}")]
     JobCacheGcInvalidConfig(&'static str),
@@ -286,6 +293,41 @@ pub enum ReportRejection {
         aggregator.get()
     )]
     AggregatorUpdatedTwice { aggregator: AggregatorId },
+
+    #[error(
+        "task output {position} is connected to aggregator {}, which adds up maps",
+        aggregator.get()
+    )]
+    ConnectedMapAggregator {
+        position: usize,
+        aggregator: AggregatorId,
+    },
+
+    #[error(
+        "the task adds a map to aggregator {}, but the aggregator is {:?} over {:?}",
+        aggregator.get(),
+        descriptor.operation,
+        descriptor.value_type
+    )]
+    NotAMapAggregator {
+        aggregator: AggregatorId,
+        descriptor: AggregatorDescriptor,
+    },
+
+    #[error("aggregator maps of {size} bytes exceed the limit of {limit} bytes")]
+    AggregatorMapsTooLarge { size: usize, limit: usize },
+
+    #[error("the storage service can't add up maps")]
+    AggregatorMapsUnsupported,
+
+    #[error("the task adds maps, but its job can't use aggregators of maps")]
+    NoMapAggregators,
+
+    #[error("the aggregator maps are invalid: {0}")]
+    InvalidAggregatorMaps(String),
+
+    #[error("the absolute values that the job adds to an aggregator of maps reach 2^63")]
+    AggregatorMapOverflow,
 
     #[error("task outputs of {size} bytes exceed the limit of {limit} bytes")]
     OutputsTooLarge { size: u64, limit: u64 },

@@ -690,7 +690,13 @@ impl InstrumentedJcb {
         task_index: TaskIndex,
         task_outputs: Vec<TaskOutput>,
     ) -> Result<JobState, CacheError> {
-        let report = CheckedSuccessReport::create(task_outputs, Vec::new(), Vec::new(), u64::MAX)
+        let report = CheckedSuccessReport::create(
+            task_outputs,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            u64::MAX,
+        )
             .expect("the report should be within the limits of one report");
         if let Some(sender) = &self.instrument_sender {
             let start = Instant::now();

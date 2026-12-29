@@ -1,14 +1,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicUsize,
     Ordering::{Relaxed, SeqCst},
 };
 
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::Cache;
+use crate::store::JobMaps;
+
+/// The job that owns a map, and the number of the map among those of the job.
+pub type MapId = (u64, u16);
 
 /// The part of a job that caches, channel and writer know.
 pub struct JobCore {
@@ -33,10 +36,16 @@ pub struct JobCore {
 impl JobCore {
     #[must_use]
     pub fn new(id: u64) -> Arc<Self> {
+        Self::below(id, &CancellationToken::new())
+    }
+
+    /// Like [`Self::new`], but the job's token also ends with `parent`.
+    #[must_use]
+    pub fn below(id: u64, parent: &CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             id,
             cancelled: AtomicBool::new(false),
-            token: CancellationToken::new(),
+            token: parent.child_token(),
             wrote_early: AtomicBool::new(false),
             slowed: AtomicBool::new(false),
             slots: AtomicUsize::new(0),
@@ -207,33 +216,27 @@ impl Tree {
     }
 }
 
-/// What the job's lock protects.
-pub struct Live {
-    pub state: State,
-    /// One for each of `Job::maps`. Empty once the job doesn't run any more, so that their memory
-    /// is free even if the job stays known.
-    pub caches: Vec<Arc<Cache>>,
-}
-
 /// A stand-in for Spider's job control block.
 pub struct Job {
     pub id: u64,
     pub spec: JobSpec,
     pub parent: Option<Arc<Job>>,
     pub tree: Arc<Tree>,
-    pub core: Arc<JobCore>,
+    pub shared: Arc<JobMaps>,
     /// The job's lock: reports take the read side when they count.
-    pub live: RwLock<Live>,
+    pub live: RwLock<State>,
     pub tasks: Box<[Mutex<Task>]>,
-    /// Tasks that haven't counted, and reports that aren't applied.
-    pub open: AtomicU64,
     pub children: Mutex<Vec<(u32, JobSpec)>>,
     pub open_children: AtomicUsize,
-    /// The job's own maps, then those of its parent, and so on.
-    pub maps: Vec<(u64, u16)>,
-    /// For a job that is limited.
-    pub one_grant: Arc<Semaphore>,
     pub maps_to_clean: AtomicUsize,
+}
+
+impl std::ops::Deref for Job {
+    type Target = JobMaps;
+
+    fn deref(&self) -> &JobMaps {
+        &self.shared
+    }
 }
 
 impl Job {
@@ -241,6 +244,6 @@ impl Job {
         self.core.is_slowed()
     }
     pub fn state(&self) -> State {
-        self.live.read().state
+        *self.live.read()
     }
 }

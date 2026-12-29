@@ -73,8 +73,9 @@ pub enum HookPoint {
     /// incomplete tasks is decremented.
     TaskSuccessAfterTcbFlip,
 
-    /// In a task success that completes the job's last task, after the job's read guard is dropped,
-    /// before the job's outputs are committed.
+    /// In a task success that completes the job's last task, or once the maps of a job's tasks are
+    /// stored, after the job's read guard is dropped, before the job's outputs are committed. In
+    /// the second case, the context has no task instance.
     TaskSuccessBeforeOutputsCommit,
 
     /// In a task success, after the outputs are written, before the first successor's lock.
@@ -98,6 +99,14 @@ pub enum HookPoint {
 
     /// In a round of a tree's committer, after the round's database write, before its apply.
     CommitterRoundAfterDbWrite,
+
+    /// In a task success of a job with aggregators of maps, after the task and the sums of its maps
+    /// have counted and the job's read guard is dropped, before the maps are applied.
+    TaskSuccessBeforeMapsApply,
+
+    /// At the step of the map aggregator with this name. Injected faults have no effect there, and
+    /// steps in code that can't wait never hit.
+    MapAggregator(&'static str),
 
     /// In the apply of a tree's transition to a cached job, after the job's write lock is found
     /// held, before the apply waits for it.

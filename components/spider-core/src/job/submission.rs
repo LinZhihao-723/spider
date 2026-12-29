@@ -24,6 +24,13 @@ pub const MAX_AGGREGATORS_PER_JOB: usize = 1024;
 /// task.
 pub const MAX_AGGREGATOR_UPDATES_SIZE: usize = 64 * 1024;
 
+/// The maximum serialized size of the [`AggregatorMaps`](crate::task::AggregatorMaps) of one task.
+pub const MAX_AGGREGATOR_MAPS_SIZE: usize = 10 * 1024 * 1024;
+
+/// The maximum `n` of a [`MapResult::Top`](crate::task::MapResult::Top), and the maximum number of
+/// pairs that one request can read in the order of their values.
+pub const MAX_TOP_PAIRS: u64 = 1024;
+
 /// The maximum `n` of an [`NthLargest`](crate::task::AggregatorOperation::NthLargest) or an
 /// [`NthSmallest`](crate::task::AggregatorOperation::NthSmallest) aggregator.
 pub const MAX_NTH: u64 = 1 << 32;
@@ -60,21 +67,25 @@ pub enum InvalidFinalizingOutcome {
 
     #[error("termination tasks cannot update aggregators")]
     AggregatorUpdates,
+
+    #[error("termination tasks cannot add maps to aggregators")]
+    AggregatorMaps,
 }
 
 /// The outcome of a successful task execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskSuccessOutcome {
-    /// A regular task's wire-format outputs, its child submissions in submission order, and its
+    /// A regular task's wire-format outputs, its child submissions in submission order, its
     /// serialized [`AggregatorUpdates`](crate::task::AggregatorUpdates), which are empty if there
-    /// are none.
+    /// are none, and its serialized [`AggregatorMaps`](crate::task::AggregatorMaps), which are too.
     Regular {
         serialized_outputs: Vec<u8>,
         children: Vec<CompressedJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
+        serialized_aggregator_maps: Vec<u8>,
     },
-    /// A commit or cleanup task's success, without outputs, child submissions, or aggregator
-    /// updates.
+    /// A commit or cleanup task's success, without outputs, child submissions, aggregator updates,
+    /// or aggregator maps.
     Finalizing,
 }
 
@@ -92,23 +103,30 @@ impl TaskSuccessOutcome {
     /// * [`InvalidFinalizingOutcome::Children`] if a commit or cleanup task submits children.
     /// * [`InvalidFinalizingOutcome::AggregatorUpdates`] if a commit or cleanup task updates
     ///   aggregators.
+    /// * [`InvalidFinalizingOutcome::AggregatorMaps`] if a commit or cleanup task adds maps to
+    ///   aggregators.
     pub fn new(
         task_id: TaskId,
         serialized_outputs: Vec<u8>,
         children: Vec<CompressedJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
+        serialized_aggregator_maps: Vec<u8>,
     ) -> Result<Self, InvalidFinalizingOutcome> {
         match task_id {
             TaskId::Index(_) => Ok(Self::Regular {
                 serialized_outputs,
                 children,
                 serialized_aggregator_updates,
+                serialized_aggregator_maps,
             }),
             TaskId::Commit | TaskId::Cleanup if !children.is_empty() => {
                 Err(InvalidFinalizingOutcome::Children)
             }
             TaskId::Commit | TaskId::Cleanup if !serialized_aggregator_updates.is_empty() => {
                 Err(InvalidFinalizingOutcome::AggregatorUpdates)
+            }
+            TaskId::Commit | TaskId::Cleanup if !serialized_aggregator_maps.is_empty() => {
+                Err(InvalidFinalizingOutcome::AggregatorMaps)
             }
             TaskId::Commit | TaskId::Cleanup => Ok(Self::Finalizing),
         }
@@ -129,7 +147,7 @@ mod tests {
     use crate::types::id::TaskId;
 
     #[test]
-    fn regular_outcome_preserves_outputs_children_and_aggregator_updates() -> anyhow::Result<()> {
+    fn regular_outcome_preserves_its_payloads() -> anyhow::Result<()> {
         let children = vec![
             CompressedJobSubmission {
                 compressed_serialized_task_graph: vec![1],
@@ -141,11 +159,18 @@ mod tests {
             },
         ];
         assert_eq!(
-            TaskSuccessOutcome::new(TaskId::Index(0), vec![5], children.clone(), vec![6])?,
+            TaskSuccessOutcome::new(
+                TaskId::Index(0),
+                vec![5],
+                children.clone(),
+                vec![6],
+                vec![7],
+            )?,
             TaskSuccessOutcome::Regular {
                 serialized_outputs: vec![5],
                 children,
                 serialized_aggregator_updates: vec![6],
+                serialized_aggregator_maps: vec![7],
             },
         );
         Ok(())
@@ -155,7 +180,7 @@ mod tests {
     fn finalizing_outcome_discards_outputs() -> anyhow::Result<()> {
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
             assert_eq!(
-                TaskSuccessOutcome::new(task_id, vec![1, 2], Vec::new(), Vec::new())?,
+                TaskSuccessOutcome::new(task_id, vec![1, 2], Vec::new(), Vec::new(), Vec::new())?,
                 TaskSuccessOutcome::Finalizing,
             );
         }
@@ -163,11 +188,15 @@ mod tests {
     }
 
     #[test]
-    fn finalizing_outcome_rejects_children_and_aggregator_updates() {
+    fn finalizing_outcome_rejects_children_and_aggregator_contributions() {
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
             assert_eq!(
-                TaskSuccessOutcome::new(task_id, Vec::new(), Vec::new(), vec![1]),
+                TaskSuccessOutcome::new(task_id, Vec::new(), Vec::new(), vec![1], Vec::new()),
                 Err(InvalidFinalizingOutcome::AggregatorUpdates)
+            );
+            assert_eq!(
+                TaskSuccessOutcome::new(task_id, Vec::new(), Vec::new(), Vec::new(), vec![1]),
+                Err(InvalidFinalizingOutcome::AggregatorMaps)
             );
             assert_eq!(
                 TaskSuccessOutcome::new(
@@ -177,6 +206,7 @@ mod tests {
                         compressed_serialized_task_graph: vec![1],
                         compressed_serialized_job_inputs: vec![2],
                     }],
+                    Vec::new(),
                     Vec::new(),
                 ),
                 Err(InvalidFinalizingOutcome::Children)

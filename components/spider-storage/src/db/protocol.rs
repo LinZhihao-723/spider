@@ -3,6 +3,8 @@ use std::net::IpAddr;
 
 use async_trait::async_trait;
 use spider_core::job::JobState;
+use spider_core::task::AggregatorMapPage;
+use spider_core::task::AggregatorMapQuery;
 use spider_core::task::TerminationTaskDescriptor;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
@@ -277,6 +279,10 @@ pub struct JobStateUpdate {
 
     /// The aggregator state to persist, if any.
     pub aggregator_state: Option<JobAggregatorState>,
+
+    /// The positions of the aggregators of maps among those that the job defines, if the update
+    /// makes their maps final.
+    pub final_map_positions: Vec<u16>,
 }
 
 impl JobStateUpdate {
@@ -295,6 +301,7 @@ impl JobStateUpdate {
             outputs: None,
             error_message: None,
             aggregator_state: None,
+            final_map_positions: Vec::new(),
         }
     }
 }
@@ -501,6 +508,34 @@ pub trait ExternalJobOrchestration {
         job_id: JobId,
     ) -> Result<Option<JobAggregatorState>, DbError>;
 
+    /// Gets pairs of the final map of an aggregator.
+    ///
+    /// # Parameters
+    ///
+    /// * `job_id` - The ID of the job that defines the aggregator.
+    /// * `position` - The position of the aggregator among those that the job defines.
+    /// * `query` - Which pairs to get. It must be valid.
+    ///
+    /// # Returns
+    ///
+    /// The page of pairs that answers `query` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::AggregatorMapNotFinal`] if the job hasn't succeeded, if its tree failed later,
+    ///   or if there is no such aggregator of maps.
+    /// * [`DbError::AggregatorMapOverflow`] if a sum among the pairs that are read doesn't fit in
+    ///   [`i64`].
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn get_aggregator_map(
+        &self,
+        job_id: JobId,
+        position: u16,
+        query: &AggregatorMapQuery,
+    ) -> Result<AggregatorMapPage, DbError>;
+
     /// Gets the direct children of a job.
     ///
     /// # Parameters
@@ -589,7 +624,7 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     fn max_statement_payload(&self) -> u64;
 
     /// Deletes all expired terminated jobs, except those whose tree's root exists and isn't
-    /// terminated: recovering the tree needs their rows.
+    /// terminated: recovering the tree needs their rows. The pairs of their maps are deleted later.
     ///
     /// # Parameters
     ///

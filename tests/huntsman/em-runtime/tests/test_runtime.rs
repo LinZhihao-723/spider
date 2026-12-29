@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use spider_core::task::AggregatorId;
 use spider_core::task::TdlContext;
 use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::JobId;
@@ -802,6 +803,168 @@ async fn storage_report_error_does_not_kill_runtime() -> anyhow::Result<()> {
         storage.failure_reports()
     );
     assert_eq!(scheduler.outstanding(), &[]);
+    Ok(())
+}
+
+/// The first report with maps is lost or refused several times. Until it has an answer, the second
+/// one isn't sent.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn one_report_with_maps_is_repeated_at_a_time() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_ERRORS: usize = 4;
+
+    let scheduler = MockScheduler::new();
+    let storage = MockStorage::new();
+    let liveness = MockLiveness::with_initial_session(SESSION_ID);
+    let (runtime, shutdown_handle) = Runtime::create(
+        scheduler.clone(),
+        storage.clone(),
+        Arc::new(liveness),
+        runtime_config(HEARTBEAT_INTERVAL),
+    )
+    .await?;
+
+    for index in 0..NUM_ERRORS {
+        storage.push_success_response(Err(if index % 2 == 0 {
+            StorageResponseError::Transport("connection lost".to_owned())
+        } else {
+            StorageResponseError::Busy("no memory for reports".to_owned())
+        }));
+    }
+    storage.push_success_response(Ok(()));
+    storage.push_success_response(Err(StorageResponseError::Transport(
+        "connection lost".to_owned(),
+    )));
+    storage.push_success_response(Err(StorageResponseError::CacheStale(
+        "task already succeeded".to_owned(),
+    )));
+    for task_instance_id in [1, 2, 3] {
+        let maps = [(
+            AggregatorId::new(0),
+            [("key", i64::try_from(task_instance_id)?)],
+        )];
+        let mut context = if task_instance_id == 3 {
+            execution_context("fibonacci", single_input(&10_u64))
+        } else {
+            let mut inputs = single_input(&maps);
+            inputs.extend(single_input(&"success"));
+            execution_context("add_maps", inputs)
+        };
+        context.task_instance_id = task_instance_id;
+        context.num_aggregators = 1;
+        storage.push_register_response(Ok(context));
+        scheduler.push(Ok(assignment_with_session(SESSION_ID)));
+    }
+    let join = tokio::spawn(runtime.run());
+
+    let expected = [1, 1, 1, 1, 1, 2, 2, 3];
+    assert!(
+        wait_until(
+            || storage.success_reports().len() >= expected.len(),
+            5 * BOUNDED_WAIT
+        )
+        .await,
+        "expected {} reports; got {}",
+        expected.len(),
+        storage.success_reports().len()
+    );
+    // Nothing is repeated after the last answers.
+    tokio::time::sleep(TIGHT_WAIT).await;
+    shutdown_handle.shut_down_gracefully();
+    join.await??;
+
+    let reports = storage.success_reports();
+    let mut with_maps: Vec<_> = reports
+        .iter()
+        .filter(|report| !report.serialized_aggregator_maps.is_empty())
+        .collect();
+    assert_eq!(
+        with_maps
+            .iter()
+            .map(|report| report.task_instance_id)
+            .collect::<Vec<_>>(),
+        expected[..7]
+    );
+    with_maps.dedup_by(|report, previous| {
+        report.task_instance_id == previous.task_instance_id
+            && report.serialized_aggregator_maps == previous.serialized_aggregator_maps
+    });
+    assert_eq!(with_maps.len(), 2, "a repeated report should be the same");
+    assert_eq!(reports.len(), expected.len());
+    assert!(storage.failure_reports().is_empty());
+    assert_eq!(scheduler.outstanding(), &[]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_report_without_an_answer_blocks_neither_other_reports_nor_the_shutdown()
+-> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+
+    let scheduler = MockScheduler::new();
+    let storage = MockStorage::new();
+    let liveness = MockLiveness::with_initial_session(SESSION_ID);
+    let (runtime, shutdown_handle) = Runtime::create(
+        scheduler.clone(),
+        storage.clone(),
+        Arc::new(liveness),
+        runtime_config(HEARTBEAT_INTERVAL),
+    )
+    .await?;
+    for _ in 0..1000 {
+        storage.push_success_response(Err(StorageResponseError::Transport(
+            "connection lost".to_owned(),
+        )));
+    }
+    // The second one with maps waits for the first one, so the last task never runs.
+    let mut inputs = single_input(&[(AggregatorId::new(0), [("key", 1)])]);
+    inputs.extend(single_input(&"success"));
+    let contexts = [
+        execution_context("fibonacci", single_input(&10_u64)),
+        execution_context("add_maps", inputs.clone()),
+        execution_context("fibonacci", single_input(&10_u64)),
+        execution_context("add_maps", inputs),
+        execution_context("fibonacci", single_input(&10_u64)),
+    ];
+    for (task_instance_id, mut context) in (1..).zip(contexts) {
+        context.task_instance_id = task_instance_id;
+        context.num_aggregators = 1;
+        storage.push_register_response(Ok(context));
+        scheduler.push(Ok(assignment_with_session(SESSION_ID)));
+    }
+    let join = tokio::spawn(runtime.run());
+    assert!(
+        wait_until(
+            || storage
+                .success_reports()
+                .iter()
+                .any(|report| report.task_instance_id == 3),
+            BOUNDED_WAIT
+        )
+        .await,
+        "the third task should be reported while two reports have no answer"
+    );
+    assert!(wait_until(|| storage.register_calls().len() == 4, BOUNDED_WAIT).await);
+    tokio::time::sleep(TIGHT_WAIT).await;
+    assert_eq!(storage.register_calls().len(), 4);
+
+    shutdown_handle.shut_down_gracefully();
+    tokio::time::timeout(BOUNDED_WAIT, join)
+        .await
+        .context("the runtime should not wait for reports")???;
+    let reports = storage.success_reports();
+    assert!(reports.iter().all(|report| report.task_instance_id <= 3));
+    assert!((1..=3).all(|id| {
+        reports
+            .iter()
+            .filter(|report| report.task_instance_id == id)
+            .count()
+            > 1
+    }));
+    tokio::time::sleep(2 * TIGHT_WAIT).await;
+    assert_eq!(storage.success_reports().len(), reports.len());
     Ok(())
 }
 

@@ -19,7 +19,7 @@ path = "src/bin/crash.rs"
 foldhash = "0.1.5"
 libc = "0.2"
 parking_lot = "0.12.5"
-sha2 = "0.10.9"
+spider-core = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio"] }
 thiserror = { workspace = true }
 tokio = {

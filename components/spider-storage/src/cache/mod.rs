@@ -5,6 +5,7 @@ pub mod error;
 mod held_ranges;
 pub mod io;
 pub mod job;
+mod job_maps;
 mod sync;
 pub mod task;
 pub mod tree;

@@ -15,6 +15,8 @@ mod job_tree_cancel_test;
 mod job_tree_completion_test;
 mod job_tree_ordering_test;
 mod job_tree_recovery_test;
+mod map_aggregator_random_test;
+mod map_aggregator_test;
 mod mariadb_test;
 mod point_of_no_return_test;
 mod pool_config_test;

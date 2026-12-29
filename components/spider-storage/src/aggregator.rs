@@ -398,6 +398,7 @@ impl StoredAggregatorState {
         let is_partial_matching = match &self.partial {
             None => true,
             Some(PartialState::Aggregate(partial)) => match partial.total {
+                _ if matches!(operation, AggregatorOperation::MapSum { .. }) => false,
                 AggregateTotal::Int64(total) => {
                     value_type == AggregatorValueType::Int64
                         && (matches!(
@@ -520,6 +521,20 @@ impl JobAggregatorState {
 
     /// # Returns
     ///
+    /// The position of `aggregator` among those that the job defines, or [`None`] if the job
+    /// defines no aggregator of maps with this ID.
+    #[must_use]
+    pub(crate) fn map_position(&self, aggregator: AggregatorId) -> Option<u16> {
+        let position = aggregator
+            .get()
+            .checked_sub(self.first_aggregator_id.get())?;
+        let position = u16::try_from(position).ok()?;
+        let state = self.owned.get(usize::from(position))?;
+        matches!(state.operation, AggregatorOperation::MapSum { .. }).then_some(position)
+    }
+
+    /// # Returns
+    ///
     /// Whether the state is one of a job whose task graph defines `descriptors`.
     #[must_use]
     pub(crate) fn matches(&self, descriptors: &[AggregatorDescriptor]) -> bool {
@@ -558,6 +573,9 @@ pub(crate) enum OperationKind {
     Max,
     NthLargest,
     NthSmallest,
+
+    /// Its maps are added up elsewhere, so its state never has contributions.
+    MapSum,
 }
 
 impl OperationKind {
@@ -603,6 +621,7 @@ impl From<AggregatorOperation> for OperationKind {
             AggregatorOperation::Max => Self::Max,
             AggregatorOperation::NthLargest { .. } => Self::NthLargest,
             AggregatorOperation::NthSmallest { .. } => Self::NthSmallest,
+            AggregatorOperation::MapSum { .. } => Self::MapSum,
         }
     }
 }

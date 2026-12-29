@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use spider_core::job::submission::TaskSuccessOutcome;
@@ -17,8 +18,11 @@ use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::TaskAssignmentRecord;
+use spider_utils::grpc::retry::backoff;
 use spider_utils::shutdown::ShutdownGuard;
 use spider_utils::shutdown::ShutdownHandle;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -109,6 +113,10 @@ pub struct Runtime<
     log_join: JoinHandle<()>,
     scheduler_poll_wait_ms: u64,
     prev_assignments: VecDeque<TaskAssignmentRecord>,
+
+    /// Its only permit belongs to the report with aggregator maps that has no answer yet.
+    map_report_slot: Arc<Semaphore>,
+
     shutdown_handle: ShutdownHandle,
     _shutdown_guard: ShutdownGuard,
 }
@@ -227,6 +235,7 @@ impl<
             log_join,
             scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
             prev_assignments: VecDeque::new(),
+            map_report_slot: Arc::new(Semaphore::new(1)),
             shutdown_handle: shutdown_handle.clone(),
             _shutdown_guard: shutdown_handle.drop_guard(),
         };
@@ -336,6 +345,10 @@ impl<
     ///
     /// * [`Self::register_task_instance`]'s errors.
     /// * [`ProcessPool::execute`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
+    ///
+    /// # Panics
+    ///
+    /// Never: [`Self::map_report_slot`] is never closed.
     async fn main_loop(&mut self) -> Result<(), RuntimeError> {
         loop {
             let response = tokio::select! {
@@ -422,18 +435,40 @@ impl<
                 continue;
             }
 
+            let target = ReportTarget {
+                em: self.em_id,
+                job: response.task_assignment.job_id,
+                task: response.task_assignment.task_id,
+                task_instance_id,
+                session: response.task_assignment.session_id,
+            };
+            let map_report_permit = if outcome.has_aggregator_maps() {
+                let permit = tokio::select! {
+                    biased;
+                    () = self.shutdown_handle.cancelled() => {
+                        tracing::warn!(
+                            job_id = ? target.job,
+                            task_id = ? target.task,
+                            "The execution manager is shutting down. Dropping the report."
+                        );
+                        return Ok(());
+                    }
+                    permit = Arc::clone(&self.map_report_slot).acquire_owned() => permit,
+                };
+                Some(permit.expect("the semaphore should never be closed"))
+            } else {
+                None
+            };
+
             // Fire-and-forget the outcome report so the main loop can dispatch the next task
             // without waiting on storage. Errors are logged inside `report_outcome`.
             tokio::spawn(report_outcome(
                 self.storage_client.clone(),
-                ReportTarget {
-                    em: self.em_id,
-                    job: response.task_assignment.job_id,
-                    task: response.task_assignment.task_id,
-                    task_instance_id,
-                    session: response.task_assignment.session_id,
-                },
+                target,
                 outcome,
+                self.session_tracker.clone(),
+                self.shutdown_handle.clone(),
+                map_report_permit,
             ));
         }
     }
@@ -552,6 +587,7 @@ impl Report {
                 outputs,
                 children,
                 aggregator_updates,
+                aggregator_maps,
                 elapsed_us,
             } => {
                 let outcome = match TaskSuccessOutcome::new(
@@ -559,6 +595,7 @@ impl Report {
                     outputs,
                     children,
                     aggregator_updates,
+                    aggregator_maps,
                 ) {
                     Ok(outcome) => outcome,
                     Err(error) => {
@@ -568,7 +605,7 @@ impl Report {
                             error = ? error,
                             "Task returned an invalid success outcome."
                         );
-                        return Self::Failure(format!("invalid success payload: {error}"));
+                        return Self::invalid_success(&error);
                     }
                 };
                 tracing::info!(
@@ -624,7 +661,14 @@ impl Report {
         }
     }
 
-    /// Sends the report to storage, reporting an oversized success as a task failure instead.
+    /// # Returns
+    ///
+    /// The report of a task failure for a success that can't be reported because of `error`.
+    fn invalid_success(error: &impl std::fmt::Display) -> Self {
+        Self::Failure(format!("invalid success payload: {error}"))
+    }
+
+    /// Sends the report to storage once.
     ///
     /// # Type Parameters
     ///
@@ -634,11 +678,10 @@ impl Report {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`StorageClient::report_task_success`]'s errors, except
-    ///   [`StorageResponseError::ReportTooLarge`], which it reports as a task failure instead.
+    /// * [`StorageClient::report_task_success`]'s errors.
     /// * [`StorageClient::report_task_failure`]'s errors.
     async fn send<StorageClientType: StorageClient>(
-        self,
+        &self,
         storage_client: &StorageClientType,
         target: ReportTarget,
     ) -> Result<(), StorageResponseError> {
@@ -651,37 +694,116 @@ impl Report {
         } = target;
         match self {
             Self::Success(outcome) => {
-                match storage_client
-                    .report_task_success(job, task, task_instance_id, em, session, outcome)
+                storage_client
+                    .report_task_success(job, task, task_instance_id, em, session, outcome.clone())
                     .await
-                {
-                    Err(error @ StorageResponseError::ReportTooLarge { .. }) => {
-                        storage_client
-                            .report_task_failure(
-                                job,
-                                task,
-                                task_instance_id,
-                                em,
-                                session,
-                                format!("invalid success payload: {error}"),
-                            )
-                            .await
-                    }
-                    result => result,
-                }
             }
             Self::Failure(message) => {
                 storage_client
-                    .report_task_failure(job, task, task_instance_id, em, session, message)
+                    .report_task_failure(job, task, task_instance_id, em, session, message.clone())
                     .await
             }
         }
+    }
+
+    /// Sends the report to storage until storage gives a definite answer, or until no answer
+    /// matters any more. An oversized success is reported as a task failure instead.
+    ///
+    /// Repeating is safe: storage answers a report that it has already processed as stale.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `StorageClientType` - Concrete [`StorageClient`] the report is sent through.
+    ///
+    /// # Returns
+    ///
+    /// Why the report isn't sent any more.
+    async fn send_until_answered<StorageClientType: StorageClient>(
+        mut self,
+        storage_client: &StorageClientType,
+        target: ReportTarget,
+        session_tracker: &SessionTracker,
+        shutdown_handle: &ShutdownHandle,
+    ) -> ReportEnd {
+        const MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+        let mut num_repeats = 0;
+        loop {
+            let result = tokio::select! {
+                biased;
+                () = wait_for_newer_session(session_tracker, target.session) => {
+                    return ReportEnd::SessionEnded;
+                }
+                result = self.send(storage_client, target) => result,
+            };
+            let error = match result {
+                Ok(()) => return ReportEnd::Accepted,
+                Err(error @ StorageResponseError::ReportTooLarge { .. })
+                    if matches!(self, Self::Success(_)) =>
+                {
+                    self = Self::invalid_success(&error);
+                    continue;
+                }
+                Err(
+                    StorageResponseError::StaleSession(_) | StorageResponseError::CacheStale(_),
+                ) if num_repeats > 0 => return ReportEnd::StaleAfterRepeat,
+                Err(
+                    error @ (StorageResponseError::Transport(_) | StorageResponseError::Busy(_)),
+                ) => error,
+                Err(error) => return ReportEnd::Rejected(error),
+            };
+
+            tracing::warn!(
+                err = % error,
+                job_id = ? target.job,
+                task_id = ? target.task,
+                task_instance_id = target.task_instance_id,
+                num_repeats,
+                "Storage gave no definite answer to a report. Repeating it."
+            );
+            tokio::select! {
+                biased;
+                () = shutdown_handle.cancelled() => return ReportEnd::ShutDown,
+                () = wait_for_newer_session(session_tracker, target.session) => {
+                    return ReportEnd::SessionEnded;
+                }
+                () = tokio::time::sleep(backoff(num_repeats, MAX_BACKOFF)) => {}
+            }
+            num_repeats += 1;
+        }
+    }
+}
+
+/// Why a report isn't sent any more.
+#[derive(Debug)]
+enum ReportEnd {
+    Accepted,
+
+    /// Storage has already processed the report, or doesn't need it any more.
+    StaleAfterRepeat,
+
+    Rejected(StorageResponseError),
+
+    /// The session of the task instance is over, and the instance with it.
+    SessionEnded,
+
+    ShutDown,
+}
+
+/// Waits until the current session is newer than `session`.
+async fn wait_for_newer_session(session_tracker: &SessionTracker, session: SessionId) {
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+    while session_tracker.current() <= session {
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
 /// Reports a single task outcome to storage. Designed to run as a detached background task spawned
 /// by [`Runtime::main_loop`] so reporting overlaps with the next round of task dispatching; errors
 /// are logged rather than propagated.
+///
+/// `_map_report_permit` is held until the report isn't sent any more.
 ///
 /// # Type Parameters
 ///
@@ -690,17 +812,352 @@ async fn report_outcome<StorageClientType: StorageClient + 'static>(
     storage_client: StorageClientType,
     target: ReportTarget,
     outcome: Outcome,
+    session_tracker: SessionTracker,
+    shutdown_handle: ShutdownHandle,
+    _map_report_permit: Option<OwnedSemaphorePermit>,
 ) {
-    let report = Report::from_outcome(outcome, target);
-    let _ = report
-        .send(&storage_client, target)
-        .await
-        .inspect_err(|err| {
+    let end = Report::from_outcome(outcome, target)
+        .send_until_answered(&storage_client, target, &session_tracker, &shutdown_handle)
+        .await;
+    match end {
+        ReportEnd::Accepted => {}
+        ReportEnd::StaleAfterRepeat => {
+            tracing::info!(
+                job_id = ? target.job,
+                task_id = ? target.task,
+                task_instance_id = target.task_instance_id,
+                "The repeated report is stale. Storage has processed it or doesn't need it."
+            );
+        }
+        ReportEnd::Rejected(err) => {
             tracing::error!(
                 err = ? err,
                 job_id = ? target.job,
                 task_id = ? target.task,
                 "Failed to report task outcome to storage. Dropping the report."
             );
-        });
+        }
+        ReportEnd::SessionEnded | ReportEnd::ShutDown => {
+            tracing::warn!(
+                reason = ? end,
+                job_id = ? target.job,
+                task_id = ? target.task,
+                task_instance_id = target.task_instance_id,
+                "Dropping the report without an answer from storage."
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use spider_core::task::TaskState;
+
+    use super::*;
+
+    const SESSION: SessionId = 5;
+
+    /// What the mock does with a report.
+    enum Reaction {
+        Answer(Result<(), StorageResponseError>),
+        Hang,
+    }
+
+    /// Answers reports with `reactions`, then with success, or with a lost connection.
+    #[derive(Default)]
+    struct ScriptedStorage {
+        reactions: Mutex<VecDeque<Reaction>>,
+        is_always_lost: bool,
+
+        /// The outcome of each report, or the message of a failure.
+        reports: Mutex<Vec<Result<TaskSuccessOutcome, String>>>,
+    }
+
+    impl ScriptedStorage {
+        fn new(reactions: impl IntoIterator<Item = Reaction>) -> Self {
+            Self {
+                reactions: Mutex::new(reactions.into_iter().collect()),
+                ..Self::default()
+            }
+        }
+
+        fn num_reports(&self) -> usize {
+            self.reports.lock().expect("lock poisoned").len()
+        }
+
+        async fn react(
+            &self,
+            report: Result<TaskSuccessOutcome, String>,
+        ) -> Result<(), StorageResponseError> {
+            self.reports.lock().expect("lock poisoned").push(report);
+            let reaction = self.reactions.lock().expect("lock poisoned").pop_front();
+            match reaction {
+                Some(Reaction::Answer(answer)) => answer,
+                Some(Reaction::Hang) => std::future::pending().await,
+                None if self.is_always_lost => Err(lost()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageClient for ScriptedStorage {
+        async fn register_task_instance(
+            &self,
+            _job_id: JobId,
+            _task_id: TaskId,
+            _em_id: ExecutionManagerId,
+            _session_id: SessionId,
+        ) -> Result<ExecutionContext, StorageResponseError> {
+            unreachable!("reports register nothing")
+        }
+
+        async fn report_task_success(
+            &self,
+            _job_id: JobId,
+            _task_id: TaskId,
+            task_instance_id: TaskInstanceId,
+            _em_id: ExecutionManagerId,
+            session_id: SessionId,
+            outcome: TaskSuccessOutcome,
+        ) -> Result<(), StorageResponseError> {
+            assert_eq!((task_instance_id, session_id), (13, SESSION));
+            self.react(Ok(outcome)).await
+        }
+
+        async fn report_task_failure(
+            &self,
+            _job_id: JobId,
+            _task_id: TaskId,
+            task_instance_id: TaskInstanceId,
+            _em_id: ExecutionManagerId,
+            session_id: SessionId,
+            error_message: String,
+        ) -> Result<(), StorageResponseError> {
+            assert_eq!((task_instance_id, session_id), (13, SESSION));
+            self.react(Err(error_message)).await
+        }
+    }
+
+    fn lost() -> StorageResponseError {
+        StorageResponseError::Transport("connection lost".to_owned())
+    }
+
+    fn busy() -> StorageResponseError {
+        StorageResponseError::Busy("no memory for reports".to_owned())
+    }
+
+    fn stale() -> StorageResponseError {
+        StorageResponseError::CacheStale(format!("already {:?}", TaskState::Succeeded))
+    }
+
+    fn create_outcome() -> TaskSuccessOutcome {
+        TaskSuccessOutcome::Regular {
+            serialized_outputs: vec![1],
+            children: Vec::new(),
+            serialized_aggregator_updates: vec![2],
+            serialized_aggregator_maps: vec![3],
+        }
+    }
+
+    async fn send(
+        storage: &ScriptedStorage,
+        report: Report,
+        session_tracker: &SessionTracker,
+        shutdown_handle: &ShutdownHandle,
+    ) -> ReportEnd {
+        let target = ReportTarget {
+            em: ExecutionManagerId::random(),
+            job: JobId::random(),
+            task: TaskId::Index(0),
+            task_instance_id: 13,
+            session: SESSION,
+        };
+        report
+            .send_until_answered(storage, target, session_tracker, shutdown_handle)
+            .await
+    }
+
+    async fn send_undisturbed(storage: &ScriptedStorage, report: Report) -> ReportEnd {
+        send(
+            storage,
+            report,
+            &SessionTracker::new(SESSION),
+            &ShutdownHandle::new(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_without_a_definite_answer_is_repeated_unchanged() {
+        const NUM_REPEATS: usize = 1000;
+
+        for is_success in [true, false] {
+            let storage = ScriptedStorage::new((0..NUM_REPEATS).map(|index| {
+                Reaction::Answer(Err(if index % 2 == 0 { lost() } else { busy() }))
+            }));
+            let (report, expected) = if is_success {
+                (Report::Success(create_outcome()), Ok(create_outcome()))
+            } else {
+                (
+                    Report::Failure("failure".to_owned()),
+                    Err("failure".to_owned()),
+                )
+            };
+            let start = tokio::time::Instant::now();
+            let end = send_undisturbed(&storage, report).await;
+            assert!(matches!(end, ReportEnd::Accepted), "unexpected end {end:?}");
+            assert_eq!(
+                *storage.reports.lock().expect("lock poisoned"),
+                vec![expected; NUM_REPEATS + 1]
+            );
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed > Duration::from_secs(990) && elapsed < Duration::from_secs(1030),
+                "the backoff should grow to about a second, but all took {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_report_is_an_error_only_at_the_first_attempt() {
+        for (first_error, is_stale_session) in [(lost(), false), (busy(), true)] {
+            let last_error = if is_stale_session {
+                StorageResponseError::StaleSession("6".to_owned())
+            } else {
+                stale()
+            };
+            let storage = ScriptedStorage::new([
+                Reaction::Answer(Err(first_error)),
+                Reaction::Answer(Err(last_error)),
+            ]);
+            let end = send_undisturbed(&storage, Report::Success(create_outcome())).await;
+            assert!(
+                matches!(end, ReportEnd::StaleAfterRepeat),
+                "unexpected end {end:?}"
+            );
+            assert_eq!(storage.num_reports(), 2);
+        }
+
+        let storage = ScriptedStorage::new([Reaction::Answer(Err(stale()))]);
+        let end = send_undisturbed(&storage, Report::Success(create_outcome())).await;
+        assert!(
+            matches!(
+                end,
+                ReportEnd::Rejected(StorageResponseError::CacheStale(_))
+            ),
+            "unexpected end {end:?}"
+        );
+        assert_eq!(storage.num_reports(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_report_is_not_repeated() {
+        for error in [
+            StorageResponseError::Server("internal".to_owned()),
+            StorageResponseError::InvalidInput("malformed".to_owned()),
+        ] {
+            let storage = ScriptedStorage::new([
+                Reaction::Answer(Err(busy())),
+                Reaction::Answer(Err(error)),
+            ]);
+            let end = send_undisturbed(&storage, Report::Success(create_outcome())).await;
+            assert!(
+                matches!(end, ReportEnd::Rejected(_)),
+                "unexpected end {end:?}"
+            );
+            assert_eq!(storage.num_reports(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_failure_for_an_oversized_report_is_repeated_too() {
+        let too_large = || StorageResponseError::ReportTooLarge { size: 2, limit: 1 };
+        let storage = ScriptedStorage::new([
+            Reaction::Answer(Err(too_large())),
+            Reaction::Answer(Err(lost())),
+        ]);
+        let end = send_undisturbed(&storage, Report::Success(create_outcome())).await;
+        assert!(matches!(end, ReportEnd::Accepted), "unexpected end {end:?}");
+        let failure = Err(format!("invalid success payload: {}", too_large()));
+        assert_eq!(
+            *storage.reports.lock().expect("lock poisoned"),
+            [Ok(create_outcome()), failure.clone(), failure]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeats_end_with_the_execution_manager() {
+        let storage = ScriptedStorage {
+            is_always_lost: true,
+            ..ScriptedStorage::default()
+        };
+        let session_tracker = SessionTracker::new(SESSION);
+        let shutdown_handle = ShutdownHandle::new();
+        let (end, num_reports) = tokio::join!(
+            send(
+                &storage,
+                Report::Success(create_outcome()),
+                &session_tracker,
+                &shutdown_handle
+            ),
+            async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                shutdown_handle.shut_down_gracefully();
+                storage.num_reports()
+            }
+        );
+        assert!(matches!(end, ReportEnd::ShutDown), "unexpected end {end:?}");
+        assert!(num_reports > 10);
+        assert_eq!(storage.num_reports(), num_reports);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_under_way_at_the_shutdown_counts() {
+        let storage = ScriptedStorage::default();
+        let shutdown_handle = ShutdownHandle::new();
+        shutdown_handle.shut_down_gracefully();
+        let end = send(
+            &storage,
+            Report::Success(create_outcome()),
+            &SessionTracker::new(SESSION),
+            &shutdown_handle,
+        )
+        .await;
+        assert!(matches!(end, ReportEnd::Accepted), "unexpected end {end:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeats_end_with_the_session_even_if_storage_never_answers() {
+        for reactions in [vec![Reaction::Hang], Vec::new()] {
+            let storage = ScriptedStorage {
+                is_always_lost: true,
+                ..ScriptedStorage::new(reactions)
+            };
+            let session_tracker = SessionTracker::new(SESSION);
+            let shutdown_handle = ShutdownHandle::new();
+            let start = tokio::time::Instant::now();
+            let (end, ()) = tokio::join!(
+                send(
+                    &storage,
+                    Report::Success(create_outcome()),
+                    &session_tracker,
+                    &shutdown_handle
+                ),
+                async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    assert!(session_tracker.try_advance(SESSION + 1));
+                }
+            );
+            assert!(
+                matches!(end, ReportEnd::SessionEnded),
+                "unexpected end {end:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(61));
+        }
+    }
 }

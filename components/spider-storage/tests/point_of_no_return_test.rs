@@ -42,6 +42,7 @@ async fn a_report_with_the_wrong_output_count_fails_its_task_instance() -> anyho
             wrong_output_count.clone(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
         .await?;
     assert_eq!(
@@ -61,6 +62,7 @@ async fn a_report_with_the_wrong_output_count_fails_its_task_instance() -> anyho
             instance_id,
             0,
             wrong_output_count,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )
@@ -103,6 +105,7 @@ async fn a_fault_after_the_tcb_flip_is_fatal_and_a_restart_reruns_the_task() -> 
                 serialized_output(1),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             )
             .await;
         assert!(
@@ -128,6 +131,7 @@ async fn a_fault_after_the_tcb_flip_is_fatal_and_a_restart_reruns_the_task() -> 
                 instance_id,
                 0,
                 serialized_output(2),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -160,6 +164,7 @@ async fn stale_reports_before_a_mutation_are_not_fatal() -> anyhow::Result<()> {
             serialized_output(1),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
         .await?;
     assert_eq!(state, JobState::Running);
@@ -173,6 +178,7 @@ async fn stale_reports_before_a_mutation_are_not_fatal() -> anyhow::Result<()> {
             straggler_instance_id,
             0,
             serialized_output(2),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )
@@ -215,6 +221,7 @@ async fn stale_reports_before_a_mutation_are_not_fatal() -> anyhow::Result<()> {
             serialized_output(1),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
         .await;
     assert!(
@@ -232,6 +239,7 @@ async fn stale_reports_before_a_mutation_are_not_fatal() -> anyhow::Result<()> {
             instance_id,
             1,
             serialized_output(3),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )

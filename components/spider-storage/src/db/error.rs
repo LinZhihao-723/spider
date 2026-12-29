@@ -83,6 +83,15 @@ pub enum DbError {
         limit: u64,
     },
 
+    #[error("the map of aggregator {position} of those that job `{job_id}` defines isn't final")]
+    AggregatorMapNotFinal { job_id: JobId, position: u16 },
+
+    #[error(
+        "a sum in the map of aggregator {position} of those that job `{job_id}` defines doesn't \
+         fit in 64 bits"
+    )]
+    AggregatorMapOverflow { job_id: JobId, position: u16 },
+
     #[error(transparent)]
     Sql(#[from] sqlx::error::Error),
 }

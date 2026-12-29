@@ -2,6 +2,7 @@ use const_format::formatcp;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::io::SerializedTaskOutputs;
+use sqlx::Connection;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
 use sqlx::QueryBuilder;
@@ -13,15 +14,22 @@ use crate::db::TreeTransition;
 use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::SELECT_MAX_ALLOWED_PACKET_QUERY;
 use crate::db::mariadb::fence::FencePredicate;
+use crate::db::mariadb::job::insert_map_aggregator_rows;
+use crate::db::mariadb::job::make_maps_final;
 use crate::db::mariadb::mysql_error::is_connection_loss;
 use crate::db::mariadb::mysql_error::is_payload_rejection;
+use crate::db::mariadb::run_read_committed_tx;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
 
 impl MariaDbStorageConnector {
     /// Atomically writes job state updates guarded by their expected states and this connector's
-    /// session fence, then inserts the transition's child jobs.
+    /// session fence, then inserts the transition's child jobs, and the rows of their aggregators
+    /// of maps, and makes the maps final that the updates name.
+    ///
+    /// A transition with maps runs under `READ COMMITTED`, because the gap locks of two concurrent
+    /// transitions on the rows of their aggregators could deadlock otherwise.
     ///
     /// # Returns
     ///
@@ -35,11 +43,9 @@ impl MariaDbStorageConnector {
     /// * [`UpdateStatement::group`]'s errors.
     /// * [`chunk_child_insertions`]'s errors.
     /// * [`Self::apply_single_row_update_in_statement`]'s errors.
-    /// * [`sqlx::Pool::begin`]'s errors.
-    /// * [`Self::check_fence`]'s errors.
-    /// * [`Self::execute_update_statement`]'s errors.
-    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
-    /// * [`sqlx::Transaction::commit`]'s errors.
+    /// * [`sqlx::Pool::acquire`]'s errors.
+    /// * [`run_read_committed_tx`]'s errors.
+    /// * [`Self::write_in_tx`]'s errors.
     /// * [`insert_child_job_rows`]'s errors, which [`Self::classify_child_insertion_failure`] maps:
     ///   a [`DbError::Sql`] into [`DbError::PayloadRejected`] if the database rejects a child
     ///   insertion's payload as too large, or if the connection breaks during a child insertion
@@ -47,8 +53,21 @@ impl MariaDbStorageConnector {
     ///   [`DbError::Sql`] otherwise. [`DbError::CorruptedDbState`] is forwarded unchanged.
     pub(super) async fn write_tree_transition(
         &self,
-        transition: TreeTransition<'_>,
+        mut transition: TreeTransition<'_>,
     ) -> Result<Vec<JobId>, DbError> {
+        let final_maps: Vec<(JobId, Vec<u16>)> = transition
+            .updates
+            .iter_mut()
+            .filter(|update| !update.final_map_positions.is_empty())
+            .map(|update| (update.job_id, std::mem::take(&mut update.final_map_positions)))
+            .collect();
+        let has_maps = !final_maps.is_empty()
+            || transition.child_insertions.iter().any(|insertion| {
+                !insertion
+                    .compressed_job_submission
+                    .map_positions()
+                    .is_empty()
+            });
         let statements = UpdateStatement::group(
             transition.updates,
             self.max_statement_payload,
@@ -59,7 +78,8 @@ impl MariaDbStorageConnector {
             self.max_statement_payload,
             self.max_row_payload,
         )?;
-        if insert_chunks.is_empty()
+        if !has_maps
+            && insert_chunks.is_empty()
             && let [statement] = statements.as_slice()
             && statement.rows.len() == 1
         {
@@ -67,26 +87,80 @@ impl MariaDbStorageConnector {
             return Ok(Vec::new());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let insertion_result = if has_maps {
+            run_read_committed_tx(self.pool.clone(), async |connection| {
+                self.write_in_tx(connection, &statements, &insert_chunks, &final_maps)
+                    .await
+            })
+            .await?
+        } else {
+            let mut connection = self.pool.acquire().await?;
+            self.write_in_tx(&mut connection, &statements, &insert_chunks, &final_maps)
+                .await?
+        };
+        match insertion_result {
+            Ok(child_ids) => Ok(child_ids),
+            Err(ChildInsertionFailure { chunk_index, error }) => Err(self
+                .classify_child_insertion_failure(insert_chunks[chunk_index], error)
+                .await),
+        }
+    }
+
+    /// Writes `statements`, the child jobs of `insert_chunks` and `final_maps`, the jobs whose maps
+    /// become final and the positions of their aggregators, in one transaction.
+    ///
+    /// # Returns
+    ///
+    /// The IDs of the inserted child jobs, or the failure of a child insertion, which rolls back
+    /// the transaction, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Connection::begin`]'s errors.
+    /// * [`Self::check_fence`]'s errors.
+    /// * [`Self::execute_update_statement`]'s errors.
+    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
+    /// * [`insert_map_aggregator_rows`]'s errors.
+    /// * [`make_maps_final`]'s errors.
+    /// * [`sqlx::Transaction::commit`]'s errors.
+    async fn write_in_tx(
+        &self,
+        connection: &mut MySqlConnection,
+        statements: &[UpdateStatement],
+        insert_chunks: &[&[ChildJobInsertion<'_>]],
+        final_maps: &[(JobId, Vec<u16>)],
+    ) -> Result<Result<Vec<JobId>, ChildInsertionFailure>, DbError> {
+        let mut tx = connection.begin().await?;
         self.check_fence(&mut tx).await?;
-        for statement in &statements {
+        for statement in statements {
             let matched_rows = self
                 .execute_update_statement(&mut tx, statement, false)
                 .await?;
             statement.ensure_every_row_matched(matched_rows)?;
         }
-        let mut child_ids = Vec::with_capacity(transition.child_insertions.len());
-        for chunk in insert_chunks {
+        let mut child_ids = Vec::new();
+        for (chunk_index, chunk) in insert_chunks.iter().enumerate() {
             match insert_child_job_rows(&mut tx, chunk).await {
                 Ok(chunk_child_ids) => child_ids.extend(chunk_child_ids),
-                Err(e) => {
-                    drop(tx);
-                    return Err(self.classify_child_insertion_failure(chunk, e).await);
-                }
+                Err(error) => return Ok(Err(ChildInsertionFailure { chunk_index, error })),
             }
         }
+        let child_maps: Vec<_> = child_ids
+            .iter()
+            .copied()
+            .zip(insert_chunks.iter().copied().flatten())
+            .map(|(child_id, insertion)| {
+                (child_id, insertion.compressed_job_submission.map_positions())
+            })
+            .collect();
+        insert_map_aggregator_rows(&mut tx, &child_maps).await?;
+        for (job_id, positions) in final_maps {
+            make_maps_final(&mut tx, *job_id, positions).await?;
+        }
         tx.commit().await?;
-        Ok(child_ids)
+        Ok(Ok(child_ids))
     }
 
     /// Classifies `error`, the failure of inserting `chunk`, as a payload rejection or not. If the
@@ -177,6 +251,12 @@ impl MariaDbStorageConnector {
             .await?
             .rows_affected())
     }
+}
+
+/// The failure of the insertion of a chunk of child jobs.
+struct ChildInsertionFailure {
+    chunk_index: usize,
+    error: DbError,
 }
 
 /// The maximum batching target for a statement's payload. A single row may exceed this target.

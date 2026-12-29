@@ -17,6 +17,9 @@ use rand::SeedableRng;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMapPage;
+use spider_core::task::AggregatorMapQuery;
+use spider_core::task::AggregatorOperation;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
 use spider_core::task::TaskDescriptor;
@@ -227,6 +230,15 @@ impl ExternalJobOrchestration for MockDbConnector {
             .aggregator_states
             .get(&job_id)
             .map(|state| state.clone()))
+    }
+
+    async fn get_aggregator_map(
+        &self,
+        job_id: JobId,
+        position: u16,
+        _query: &AggregatorMapQuery,
+    ) -> Result<AggregatorMapPage, DbError> {
+        Err(DbError::AggregatorMapNotFinal { job_id, position })
     }
 
     async fn get_child_ids(&self, job_id: JobId) -> Result<Vec<JobId>, DbError> {
@@ -635,7 +647,7 @@ pub fn create_test_task_graph_with_termination_tasks(
 /// # Returns
 ///
 /// A task graph of one task that defines `aggregators`, whose only input is byte-typed and whose
-/// outputs are the contributions to `aggregators`.
+/// outputs are the contributions to those `aggregators` that don't add up maps.
 ///
 /// # Panics
 ///
@@ -661,10 +673,12 @@ pub fn create_test_child_task_graph(
     let first_aggregator_id = AggregatorId::new(num_ancestor_aggregators);
     let mut task_graph = SubmittedTaskGraph::new_child(first_aggregator_id, None, None)
         .expect("task graph creation should succeed");
-    let own_ids = aggregators.iter().map(|descriptor| {
-        task_graph
+    let own_ids = aggregators.iter().filter_map(|descriptor| {
+        let aggregator = task_graph
             .insert_aggregator(*descriptor)
-            .expect("aggregator insertion should succeed")
+            .expect("aggregator insertion should succeed");
+        let is_map = matches!(descriptor.operation, AggregatorOperation::MapSum { .. });
+        (!is_map).then_some(aggregator)
     });
     let outputs = (0..num_ancestor_aggregators)
         .map(AggregatorId::new)
@@ -724,7 +738,7 @@ pub fn create_test_checked_success_report(
     task_outputs: Vec<TaskOutput>,
     children: Vec<CompressedJobSubmission>,
 ) -> CheckedSuccessReport {
-    CheckedSuccessReport::create(task_outputs, children, Vec::new(), u64::MAX)
+    CheckedSuccessReport::create(task_outputs, children, Vec::new(), Vec::new(), u64::MAX)
         .expect("the report should be within the limits of one report")
 }
 

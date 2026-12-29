@@ -1,6 +1,9 @@
 //! The recovery of job trees at startup.
 
+use std::sync::Arc;
+
 use spider_core::types::id::JobId;
+use spider_map_aggregator::store::MapStore;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
@@ -81,7 +84,7 @@ impl<
 }
 
 /// Recovers every job tree that has a recoverable job from the database, with `hooks` as the test
-/// hooks of their jobs:
+/// hooks of their jobs, which add their maps to `map_store`:
 ///
 /// 1. Loads every recoverable job, counts the child rows of each by state, and groups the jobs into
 ///    trees by their roots (see [`LoadedTree::load_from_db`]).
@@ -132,6 +135,7 @@ pub(super) async fn recover_trees<
     inbound_queue_sender: &InboundQueueSenderType,
     task_instance_pool_connector: &TaskInstancePoolConnectorType,
     hooks: &TestHooks,
+    map_store: Option<&Arc<MapStore>>,
 ) -> Result<
     Vec<RecoveredJobTree<InboundQueueSenderType, TaskInstancePoolConnectorType>>,
     StorageServerError,
@@ -148,6 +152,7 @@ pub(super) async fn recover_trees<
                     inbound_queue_sender.clone(),
                     task_instance_pool_connector.clone(),
                     hooks.clone(),
+                    map_store.cloned(),
                 ));
             }
             Err(failure) => failures.push(failure),
@@ -194,12 +199,14 @@ async fn recover_tree<
     inbound_queue_sender: InboundQueueSenderType,
     task_instance_pool_connector: TaskInstancePoolConnectorType,
     hooks: TestHooks,
+    map_store: Option<Arc<MapStore>>,
 ) -> Result<
     RecoveredJobTree<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     StorageServerError,
 > {
     let (root_id, contexts, descendant_contributions) = tree.into_parts();
     let (tree_control_block, receivers) = TreeControlBlock::new(shutdown_handle);
+    let tree_control_block = tree_control_block.with_map_store(map_store);
     let mut jcbs = Vec::with_capacity(contexts.len());
     for context in contexts {
         let (job_id, state, parent_id) = (
@@ -425,6 +432,7 @@ mod tests {
             &MockInboundQueueSender,
             &MockTaskInstancePoolConnector,
             &TestHooks::default(),
+            None,
         )
         .await?;
         let mut root_ids = recovered_trees
@@ -452,6 +460,7 @@ mod tests {
             &MockInboundQueueSender,
             &MockTaskInstancePoolConnector,
             &TestHooks::default(),
+            None,
         )
         .await?;
         assert_eq!(
@@ -539,6 +548,7 @@ mod tests {
                 &MockInboundQueueSender,
                 &MockTaskInstancePoolConnector,
                 &TestHooks::default(),
+                None,
             )
             .await
             .err();
@@ -631,6 +641,7 @@ mod tests {
                 &MockInboundQueueSender,
                 &MockTaskInstancePoolConnector,
                 &TestHooks::default(),
+                None,
             )
             .await
             .err();
@@ -663,6 +674,7 @@ mod tests {
             &MockInboundQueueSender,
             &MockTaskInstancePoolConnector,
             &TestHooks::default(),
+            None,
         )
         .await
         .map(|recovered_trees| {

@@ -25,12 +25,15 @@ use crate::task_context::TaskContext;
 /// * [`ExecutionResult::Err`] holds a msgpack-encoded [`TdlError`].
 pub type ExecutionResult = std::result::Result<Vec<u8>, Vec<u8>>;
 
-/// Wire-format task outputs, child job submissions in submission order, and aggregator updates.
+/// Wire-format task outputs, child job submissions in submission order, aggregator updates, and
+/// aggregator maps.
 ///
 /// The serialized form consists of two or three consecutive wire frames. The first contains the
 /// task outputs. The second contains a graph payload followed by an inputs payload for each child.
-/// The third exists only if the task updated aggregators, and contains the serialized
-/// [`AggregatorUpdates`](spider_core::task::AggregatorUpdates) as its only payload.
+/// The third exists only if the task updated aggregators or added maps to them. It contains the
+/// serialized [`AggregatorUpdates`](spider_core::task::AggregatorUpdates), which are empty if there
+/// are none, and, only if there are any, the serialized
+/// [`AggregatorMaps`](spider_core::task::AggregatorMaps).
 #[derive(Debug)]
 pub struct ExecutionSuccessOutcome {
     outputs: Vec<u8>,
@@ -38,21 +41,24 @@ pub struct ExecutionSuccessOutcome {
 
     /// Empty if there are none.
     serialized_aggregator_updates: Vec<u8>,
+
+    /// Empty if there are none.
+    serialized_aggregator_maps: Vec<u8>,
 }
 
 impl ExecutionSuccessOutcome {
-    /// Decodes the frames. The aggregator updates stay serialized and aren't checked.
+    /// Decodes the frames. The aggregator updates and maps stay serialized and aren't checked.
     ///
     /// # Returns
     ///
-    /// The task outputs, child submissions, and aggregator updates on success.
+    /// The task outputs, child submissions, aggregator updates, and aggregator maps on success.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
     /// * [`ExecutionSuccessDecodeError`] if bytes follow the third frame, if the third frame
-    ///   doesn't have exactly one payload, or if a child payload is missing its pair, with a
+    ///   doesn't have one or two payloads, or if a child payload is missing its pair, with a
     ///   [`WireError::InvalidFormat`] as its cause.
     ///
     /// ## Forwarded from calls
@@ -66,22 +72,26 @@ impl ExecutionSuccessOutcome {
         let outputs_len = bytes.len() - remaining.len();
         let (child_payloads, remaining) =
             WireFrameBuilder::unframe_payload_slices(remaining).map_err(to_decode_error)?;
-        let serialized_aggregator_updates = if remaining.is_empty() {
-            Vec::new()
+        let (serialized_aggregator_updates, serialized_aggregator_maps) = if remaining.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let (payloads, remaining) =
                 WireFrameBuilder::unframe_payload_slices(remaining).map_err(to_decode_error)?;
-            let [updates] = payloads[..] else {
-                return Err(to_decode_error(WireError::InvalidFormat(
-                    "aggregator updates frame must have one payload",
-                )));
+            let (updates, maps): (&[u8], &[u8]) = match payloads[..] {
+                [updates] => (updates, &[]),
+                [updates, maps] => (updates, maps),
+                _ => {
+                    return Err(to_decode_error(WireError::InvalidFormat(
+                        "aggregator frame must have one or two payloads",
+                    )));
+                }
             };
             if !remaining.is_empty() {
                 return Err(to_decode_error(WireError::InvalidFormat(
-                    "bytes after aggregator updates frame",
+                    "bytes after aggregator frame",
                 )));
             }
-            updates.to_vec()
+            (updates.to_vec(), maps.to_vec())
         };
         let (children, unpaired) = child_payloads.as_chunks::<2>();
         if !unpaired.is_empty() {
@@ -101,6 +111,7 @@ impl ExecutionSuccessOutcome {
             outputs: bytes,
             children,
             serialized_aggregator_updates,
+            serialized_aggregator_maps,
         };
         Ok(outcome)
     }
@@ -124,6 +135,15 @@ impl ExecutionSuccessOutcome {
         &self.serialized_aggregator_updates
     }
 
+    /// # Returns
+    ///
+    /// The serialized [`AggregatorMaps`](spider_core::task::AggregatorMaps), which are empty if
+    /// there are none.
+    #[must_use]
+    pub fn serialized_aggregator_maps(&self) -> &[u8] {
+        &self.serialized_aggregator_maps
+    }
+
     /// Consumes the outcome and returns its contents.
     ///
     /// # Returns
@@ -134,17 +154,20 @@ impl ExecutionSuccessOutcome {
     /// * The child job submissions in submission order.
     /// * The serialized [`AggregatorUpdates`](spider_core::task::AggregatorUpdates), which are
     ///   empty if there are none.
+    /// * The serialized [`AggregatorMaps`](spider_core::task::AggregatorMaps), which are empty if
+    ///   there are none.
     #[must_use]
-    pub fn into_parts(self) -> (Vec<u8>, Vec<CompressedJobSubmission>, Vec<u8>) {
+    pub fn into_parts(self) -> (Vec<u8>, Vec<CompressedJobSubmission>, Vec<u8>, Vec<u8>) {
         (
             self.outputs,
             self.children,
             self.serialized_aggregator_updates,
+            self.serialized_aggregator_maps,
         )
     }
 
-    /// Appends the child submissions frame and, if there are any, the aggregator updates frame to
-    /// the outputs frame.
+    /// Appends the child submissions frame and, if there are aggregator updates or maps, the
+    /// aggregator frame to the outputs frame.
     ///
     /// # Returns
     ///
@@ -161,9 +184,13 @@ impl ExecutionSuccessOutcome {
             builder.append_payload(&child.compressed_serialized_task_graph)?;
             builder.append_payload(&child.compressed_serialized_job_inputs)?;
         }
-        if !self.serialized_aggregator_updates.is_empty() {
+        let has_maps = !self.serialized_aggregator_maps.is_empty();
+        if has_maps || !self.serialized_aggregator_updates.is_empty() {
             builder = WireFrameBuilder::with_prefix(builder.release());
             builder.append_payload(&self.serialized_aggregator_updates)?;
+        }
+        if has_maps {
+            builder.append_payload(&self.serialized_aggregator_maps)?;
         }
         Ok(builder.release())
     }
@@ -296,7 +323,7 @@ impl<TaskType: Task + Send + Sync> TaskHandler for TaskHandlerImpl<TaskType> {
             .map_err(|e| serialize_error(&TdlError::DeserializationError(e.to_string())))?;
         let (ctx, submission_receiver) = TaskContext::from_raw(raw);
         let result = TaskType::execute(ctx, params);
-        let (children, aggregator_updates) = submission_receiver.take();
+        let (children, aggregator_updates, aggregator_maps) = submission_receiver.take();
         let outputs = result
             .and_then(|result_tuple| TaskType::serialize_return(&result_tuple))
             .map_err(|e| serialize_error(&e))?;
@@ -307,6 +334,11 @@ impl<TaskType: Task + Send + Sync> TaskHandler for TaskHandlerImpl<TaskType> {
                 Vec::new()
             } else {
                 aggregator_updates.to_bytes()
+            },
+            serialized_aggregator_maps: if aggregator_maps.is_empty() {
+                Vec::new()
+            } else {
+                aggregator_maps.to_bytes()
             },
         };
         outcome
@@ -344,6 +376,8 @@ mod tests {
     use serde::Deserialize;
     use serde::Serialize;
     use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorMap;
+    use spider_core::task::AggregatorMaps;
     use spider_core::task::AggregatorUpdateValue;
     use spider_core::task::AggregatorUpdates;
     use spider_core::task::TaskGraph;
@@ -457,6 +491,7 @@ mod tests {
                 &TaskGraphInputBuilder::new().build(),
             )?;
             ctx.set_aggregator_update(AggregatorId::new(1), 7)?;
+            ctx.set_aggregator_map(AggregatorId::new(0), create_map())?;
             RETAINED_CONTEXT.with(|retained| *retained.borrow_mut() = Some(ctx));
             match params.mode {
                 SubmitMode::Succeed | SubmitMode::FailSerialization => Ok((params.mode,)),
@@ -483,6 +518,19 @@ mod tests {
         }
     }
 
+    /// # Returns
+    ///
+    /// The map that [`SubmitChild`] adds.
+    ///
+    /// # Panics
+    ///
+    /// Never: the value fits.
+    fn create_map() -> AggregatorMap {
+        let mut map = AggregatorMap::new();
+        map.add(b"key", 5).expect("the value should fit");
+        map
+    }
+
     fn assert_submissions_closed(ctx: &TaskContext) {
         assert!(matches!(
             ctx.create_child_job_submission(
@@ -493,6 +541,10 @@ mod tests {
         ));
         assert!(matches!(
             ctx.set_aggregator_update(AggregatorId::new(1), 8),
+            Err(TdlError::InvalidTaskContext(_))
+        ));
+        assert!(matches!(
+            ctx.set_aggregator_map(AggregatorId::new(0), AggregatorMap::new()),
             Err(TdlError::InvalidTaskContext(_))
         ));
     }
@@ -545,9 +597,11 @@ mod tests {
                     outputs: serialized_outputs,
                     children,
                     serialized_aggregator_updates,
+                    serialized_aggregator_maps,
                 } = ExecutionSuccessOutcome::from_wire(bytes)?;
                 assert_eq!(children, Vec::new());
                 assert_eq!(serialized_aggregator_updates, [] as [u8; 0]);
+                assert_eq!(serialized_aggregator_maps, [] as [u8; 0]);
                 let outputs = TaskOutputsSerializer::deserialize(&serialized_outputs)?;
                 assert_eq!(outputs.len(), 1);
                 let sum: int32 = rmp_serde::from_slice(&outputs[0])?;
@@ -581,6 +635,20 @@ mod tests {
             b"updates"
         );
         bytes_after_updates.push(0);
+        let mut maps_builder = WireFrameBuilder::with_prefix(
+            WireFrameBuilder::with_prefix(outputs.clone()).release(),
+        );
+        maps_builder.append_payload(b"")?;
+        maps_builder.append_payload(b"maps")?;
+        let only_maps = ExecutionSuccessOutcome::from_wire(maps_builder.release())?;
+        assert_eq!(only_maps.serialized_aggregator_updates(), b"");
+        assert_eq!(only_maps.serialized_aggregator_maps(), b"maps");
+        let mut long_builder = WireFrameBuilder::with_prefix(
+            WireFrameBuilder::with_prefix(outputs.clone()).release(),
+        );
+        for payload in [&b"updates"[..], b"maps", b""] {
+            long_builder.append_payload(payload)?;
+        }
 
         for (bytes, diagnostic) in [
             (outputs, "buffer too small for the payload count header"),
@@ -594,9 +662,13 @@ mod tests {
             ),
             (
                 empty_updates_frame,
-                "aggregator updates frame must have one payload",
+                "aggregator frame must have one or two payloads",
             ),
-            (bytes_after_updates, "bytes after aggregator updates frame"),
+            (
+                long_builder.release(),
+                "aggregator frame must have one or two payloads",
+            ),
+            (bytes_after_updates, "bytes after aggregator frame"),
         ] {
             let error =
                 ExecutionSuccessOutcome::from_wire(bytes).expect_err("a malformed frame must fail");
@@ -687,12 +759,16 @@ mod tests {
                         outputs: serialized_outputs,
                         children,
                         serialized_aggregator_updates,
+                        serialized_aggregator_maps,
                     } = ExecutionSuccessOutcome::from_wire(bytes)?;
                     assert_eq!(children.len(), 1);
                     assert_eq!(
                         AggregatorUpdates::from_bytes(&serialized_aggregator_updates)?.as_slice(),
                         [(AggregatorId::new(1), AggregatorUpdateValue::Int64(7))]
                     );
+                    let mut maps = AggregatorMaps::default();
+                    maps.set(AggregatorId::new(0), create_map())?;
+                    assert_eq!(serialized_aggregator_maps, maps.to_bytes());
                     assert_eq!(
                         TaskOutputsSerializer::deserialize(&serialized_outputs)?,
                         vec![rmp_serde::to_vec(&mode)?]

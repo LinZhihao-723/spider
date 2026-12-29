@@ -13,6 +13,7 @@ use portable_atomic::AtomicI128;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorOperation;
 use spider_core::task::AggregatorValueType;
+use spider_core::task::MapResult;
 
 use crate::aggregator::AggregateTotal;
 use crate::aggregator::AggregatorState;
@@ -52,6 +53,9 @@ pub(super) struct AggregatorCells {
     headers: Vec<CellHeader>,
 
     words: Vec<CellWords>,
+
+    /// The slot and the result of each aggregator of maps, in ascending order of the slots.
+    map_results: Vec<(usize, MapResult)>,
 }
 
 impl AggregatorCells {
@@ -72,6 +76,14 @@ impl AggregatorCells {
             words: descriptors
                 .iter()
                 .map(|descriptor| -> CellWords { CellWords::new(descriptor, max_num_ranges) })
+                .collect(),
+            map_results: descriptors
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, descriptor)| match descriptor.operation {
+                    AggregatorOperation::MapSum { result } => Some((slot, result)),
+                    _ => None,
+                })
                 .collect(),
         }
     }
@@ -111,6 +123,24 @@ impl AggregatorCells {
 
     /// # Returns
     ///
+    /// The slot and the result of each aggregator of maps, in ascending order of the slots.
+    pub(super) fn map_results(&self) -> &[(usize, MapResult)] {
+        &self.map_results
+    }
+
+    /// # Returns
+    ///
+    /// The result of the aggregator at `slot`, or [`None`] if it doesn't add up maps.
+    pub(super) fn map_result(&self, slot: usize) -> Option<MapResult> {
+        let index = self
+            .map_results
+            .binary_search_by_key(&slot, |(slot, _)| *slot)
+            .ok()?;
+        Some(self.map_results[index].1)
+    }
+
+    /// # Returns
+    ///
     /// The operation of the aggregator at `slot`.
     ///
     /// # Panics
@@ -127,6 +157,11 @@ impl AggregatorCells {
             },
             OperationKind::NthSmallest => AggregatorOperation::NthSmallest {
                 n: self.words[slot].shared_ranges().n,
+            },
+            OperationKind::MapSum => AggregatorOperation::MapSum {
+                result: self
+                    .map_result(slot)
+                    .expect("an aggregator of maps should have a result"),
             },
         }
     }
@@ -150,12 +185,17 @@ impl AggregatorCells {
     /// * `slot` is out of bounds.
     /// * `partial` has another value type than the aggregator.
     /// * `partial` is a minimum or a maximum of integers outside the range of [`i64`].
+    /// * The aggregator adds up maps.
     pub(super) fn apply(&self, slot: usize, partial: &PartialAggregate) {
         let header = &self.headers[slot];
         let words = &self.words[slot];
         debug_assert!(
             !header.operation.has_ranges(),
             "a contribution to an operation with ranges should be ranges"
+        );
+        assert!(
+            header.operation != OperationKind::MapSum,
+            "an aggregator of maps should get no single values"
         );
         match (header.value_type, partial.total()) {
             (AggregatorValueType::Int64, AggregateTotal::Int64(total)) => match header.operation {
@@ -164,7 +204,8 @@ impl AggregatorCells {
                 OperationKind::Min
                 | OperationKind::Max
                 | OperationKind::NthLargest
-                | OperationKind::NthSmallest => {
+                | OperationKind::NthSmallest
+                | OperationKind::MapSum => {
                     words.apply_extreme(
                         header,
                         i64::try_from(total)
@@ -179,7 +220,8 @@ impl AggregatorCells {
                     OperationKind::Min
                     | OperationKind::Max
                     | OperationKind::NthLargest
-                    | OperationKind::NthSmallest => {
+                    | OperationKind::NthSmallest
+                    | OperationKind::MapSum => {
                         words.apply_extreme(header, float_to_key(total));
                     }
                 }
@@ -235,7 +277,8 @@ impl AggregatorCells {
             | OperationKind::Min
             | OperationKind::Max
             | OperationKind::NthLargest
-            | OperationKind::NthSmallest => (stage.load(Ordering::Acquire) != CellHeader::EMPTY)
+            | OperationKind::NthSmallest
+            | OperationKind::MapSum => (stage.load(Ordering::Acquire) != CellHeader::EMPTY)
                 .then(|| -> PartialAggregate {
                     let narrow = words.narrow.load(Ordering::Acquire);
                     let total = match (value_type, operation) {
@@ -379,9 +422,8 @@ impl CellWords {
                 | AggregatorOperation::NthSmallest { .. },
                 _,
             ) => (i64::MIN, 0),
-            (AggregatorOperation::Sum | AggregatorOperation::Ave, AggregatorValueType::Int64) => {
-                (0, 0)
-            }
+            (AggregatorOperation::Sum | AggregatorOperation::Ave, AggregatorValueType::Int64)
+            | (AggregatorOperation::MapSum { .. }, _) => (0, 0),
             // -0.0 is the only float that no addition notices.
             (AggregatorOperation::Sum, AggregatorValueType::Float64) => {
                 ((-0.0f64).to_bits().cast_signed(), 0)
@@ -394,7 +436,8 @@ impl CellWords {
             AggregatorOperation::Sum
             | AggregatorOperation::Ave
             | AggregatorOperation::Min
-            | AggregatorOperation::Max => None,
+            | AggregatorOperation::Max
+            | AggregatorOperation::MapSum { .. } => None,
             AggregatorOperation::NthLargest { n } | AggregatorOperation::NthSmallest { n } => {
                 Some(SharedRanges {
                     n,
@@ -1533,6 +1576,9 @@ mod tests {
                                 AggregatorOperation::NthLargest { .. }
                                 | AggregatorOperation::NthSmallest { .. } => {
                                     panic!("{operation:?} takes ranges")
+                                }
+                                AggregatorOperation::MapSum { .. } => {
+                                    panic!("{operation:?} takes maps")
                                 }
                             };
                             assert!(!is_going_back, "{partial:?} was read after {previous:?}");

@@ -42,6 +42,7 @@ async fn outputs_over_the_packet_size_fail_the_job() -> anyhow::Result<()> {
                 serialized_output(incompressible(OUTPUT_SIZE, u64::try_from(task_index)?)),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             )
             .await?;
     }
@@ -207,6 +208,7 @@ async fn a_job_failure_cancels_the_jobs_other_running_tasks() -> anyhow::Result<
             running_instance_id,
             1,
             serialized_output(vec![1; 4]),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )

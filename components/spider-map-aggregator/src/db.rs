@@ -5,7 +5,7 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlDatabaseError, MySqlPoolOptions, MyS
 use sqlx::{ConnectOptions, Connection, Executor, MySqlConnection, MySqlPool, Row};
 
 use crate::config::{Broken, Config, Database};
-use crate::job::{JobSpec, State};
+use crate::job::{JobSpec, MapId, State};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -62,7 +62,7 @@ pub fn options(d: &Database, port: u16) -> MySqlConnectOptions {
         .username(&d.user)
         .password(&d.password)
         .database(&d.name)
-        .ssl_mode(MySqlSslMode::Disabled)
+        .ssl_mode(if d.tls { MySqlSslMode::Preferred } else { MySqlSslMode::Disabled })
         .disable_statement_logging()
 }
 
@@ -120,16 +120,19 @@ pub async fn pool(c: &Config) -> Result<MySqlPool, DbError> {
         .await?)
 }
 
-/// The tables of the design, and stand-ins for Spider's jobs, sessions and fence.
-pub const SCHEMA: &[&str] = &[
+/// Stand-ins for Spider's jobs, sessions and fence.
+const STAND_INS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS sessions (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS storage_fence (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, session_id \
      BIGINT UNSIGNED NOT NULL)",
-    "INSERT IGNORE INTO storage_fence VALUES (0, 0)",
     "CREATE TABLE IF NOT EXISTS jobs (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
      parent_id BIGINT UNSIGNED, root_id BIGINT UNSIGNED, state VARCHAR(20) NOT NULL, tasks INT \
      UNSIGNED NOT NULL, maps SMALLINT UNSIGNED NOT NULL, payload BIGINT UNSIGNED NOT NULL, INDEX \
      (parent_id), INDEX (root_id), INDEX (state))",
+];
+
+/// The tables of the design.
+pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS aggregators (job_id BIGINT UNSIGNED NOT NULL, idx SMALLINT UNSIGNED \
      NOT NULL, operation VARCHAR(16) NOT NULL, value_type VARCHAR(16) NOT NULL, is_final BOOLEAN \
      NOT NULL, int_value BIGINT, double_value DOUBLE, state BLOB, PRIMARY KEY (job_id, idx))",
@@ -173,15 +176,27 @@ pub async fn check_fence(
     if config.is(Broken::NoFence) {
         return Ok(());
     }
-    let s: Option<u64> = c
-        .fetch_optional("SELECT session_id FROM storage_fence WHERE id = 0 LOCK IN SHARE MODE")
-        .await?
-        .map(|r| r.get(0));
+    let sql = format!(
+        "SELECT session_id FROM storage_fence WHERE id = {} LOCK IN SHARE MODE",
+        config.fence_id
+    );
+    let s: Option<u64> = c.fetch_optional(sql.as_str()).await?.map(|r| r.get(0));
     match s {
         Some(s) if s == session => Ok(()),
         Some(s) => Err(DbError::Fenced(s)),
         None => Err(DbError::Corrupt("no fence".into())),
     }
+}
+
+/// Like [`take_fence`], and starts the numbers of the writers' batches.
+///
+/// # Errors
+///
+/// Forwards the errors of the statements.
+pub async fn take_over(c: &Config) -> Result<u64, DbError> {
+    let session = take_fence(c).await?;
+    start_batches(c, session).await?;
+    Ok(session)
 }
 
 /// Creates the tables, draws a session number and takes the fence. The fence waits until the
@@ -190,16 +205,19 @@ pub async fn check_fence(
 /// # Errors
 ///
 /// Forwards the errors of the statements.
-pub async fn take_over(c: &Config) -> Result<u64, DbError> {
+pub async fn take_fence(c: &Config) -> Result<u64, DbError> {
     let mut k = connect(&c.database, c.database.port, false).await?;
-    for s in SCHEMA {
+    for s in STAND_INS.iter().chain(SCHEMA) {
         k.execute(*s).await?;
     }
+    let sql = format!("INSERT IGNORE INTO storage_fence VALUES ({}, 0)", c.fence_id);
+    k.execute(sql.as_str()).await?;
     let session = k.execute("INSERT INTO sessions VALUES ()").await?.last_insert_id();
     k.execute("SET SESSION innodb_lock_wait_timeout = 5").await?;
     if !c.is(Broken::NoFence) {
         let sql = format!(
-            "UPDATE storage_fence SET session_id = GREATEST(session_id, {session}) WHERE id = 0"
+            "UPDATE storage_fence SET session_id = GREATEST(session_id, {session}) WHERE id = {}",
+            c.fence_id
         );
         let mut tries = 0;
         while let Err(e) = k.execute(sql.as_str()).await.map_err(DbError::from) {
@@ -214,12 +232,49 @@ pub async fn take_over(c: &Config) -> Result<u64, DbError> {
         let sql = format!("DELETE FROM unique_count_batches WHERE session_id < {session}");
         k.execute(sql.as_str()).await?;
     }
+    k.close().await?;
+    Ok(session)
+}
+
+/// # Errors
+///
+/// Forwards the errors of the statements.
+pub async fn start_batches(c: &Config, session: u64) -> Result<(), DbError> {
+    let mut k = connect(&c.database, c.database.port, false).await?;
     for w in 0..c.writers {
         let sql = format!("INSERT INTO unique_count_batches VALUES ({session}, {w}, 0)");
         k.execute(sql.as_str()).await?;
     }
     k.close().await?;
-    Ok(session)
+    Ok(())
+}
+
+/// The maps with rows that running jobs contribute to, each with these jobs.
+///
+/// # Errors
+///
+/// Forwards the errors of the statement.
+pub async fn rows_of_running_jobs(c: &Config) -> Result<Vec<(MapId, Vec<u64>)>, DbError> {
+    const SQL: &str = "WITH RECURSIVE up (job, owner) AS (SELECT id, id FROM jobs WHERE state IN \
+                       ('Ready', 'Running') UNION ALL SELECT up.job, j.parent_id FROM up JOIN jobs \
+                       j ON j.id = up.owner WHERE j.parent_id IS NOT NULL) SELECT a.job_id, a.idx, \
+                       up.job, (SELECT 1 FROM unique_counts u WHERE u.job_id = a.job_id AND u.idx \
+                       = a.idx LIMIT 1) FROM up JOIN aggregators a ON a.job_id = up.owner ORDER BY \
+                       a.job_id, a.idx, up.job";
+    let mut k = connect(&c.database, c.database.port, false).await?;
+    let mut out: Vec<(MapId, Vec<u64>)> = Vec::new();
+    for r in k.fetch_all(SQL).await? {
+        if r.get::<Option<i64>, _>(3).is_none() {
+            continue;
+        }
+        let map = (r.get(0), r.get(1));
+        match out.last_mut() {
+            Some((m, who)) if *m == map => who.push(r.get(2)),
+            _ => out.push((map, vec![r.get(2)])),
+        }
+    }
+    k.close().await?;
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]

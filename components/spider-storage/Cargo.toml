@@ -32,6 +32,7 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 spider-core = { workspace = true }
 spider-derive = { workspace = true }
+spider-map-aggregator = { workspace = true }
 spider-proto-rust = { workspace = true }
 spider-tdl = { workspace = true }
 spider-utils = { workspace = true }

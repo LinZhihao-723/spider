@@ -467,6 +467,7 @@ pub fn database(name: &str) -> Database {
         password: "bench".into(),
         name: format!("mapagg_{name}"),
         writer_port: None,
+        tls: false,
     }
 }
 

@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::cache::error::CacheError;
@@ -16,10 +17,12 @@ use crate::inbound_queue::InboundQueueSenderHandle;
 use crate::inbound_queue::create_inbound_queue;
 use crate::state::JobCache;
 use crate::state::JobCacheGcConfig;
+use crate::state::MapAggregatorConfig;
 use crate::state::ServiceState;
 use crate::state::ServiceStateParams;
 use crate::state::StorageServerError;
 use crate::state::create_job_cache_gc;
+use crate::state::map_aggregator::start_map_store;
 use crate::state::recovery::recover_trees;
 use crate::task_instance_pool::TaskInstancePoolConfig;
 use crate::task_instance_pool::TaskInstancePoolConnector;
@@ -35,6 +38,8 @@ pub struct RuntimeConfig {
     pub task_instance_pool: TaskInstancePoolConfig,
     #[serde(default)]
     pub job_cache_gc: JobCacheGcConfig,
+    #[serde(default)]
+    pub map_aggregator: MapAggregatorConfig,
 }
 
 /// Runtime state for the storage service.
@@ -180,6 +185,9 @@ pub async fn create_runtime(
 
 /// Creates a storage server runtime from the given configurations, with `hooks` as its test hooks.
 ///
+/// The pairs that running jobs stored for aggregators of maps are deleted before anything else
+/// starts, because their tasks run again.
+///
 /// # Returns
 ///
 /// The newly created runtime instance on success.
@@ -189,6 +197,7 @@ pub async fn create_runtime(
 /// ## Forwarded from calls
 ///
 /// * [`MariaDbStorageConnector::connect`]'s errors.
+/// * [`start_map_store`]'s errors.
 /// * [`recover_trees`]'s errors.
 /// * [`ServiceState::recover`]'s errors.
 /// * [`create_task_instance_pool`]'s errors, as [`CacheError`].
@@ -203,6 +212,17 @@ pub async fn create_runtime_with_hooks(
     let shutdown_handle = ShutdownHandle::new();
     let db = MariaDbStorageConnector::connect(&config.db).await?;
     let session_id = db.session_id();
+    let map_store_token = CancellationToken::new();
+    let map_store_guard = map_store_token.clone().drop_guard();
+    let (map_store, map_events) = start_map_store(
+        &config.map_aggregator,
+        &config.db,
+        db.fence_id(),
+        session_id,
+        &hooks,
+        map_store_token,
+    )
+    .await?;
     let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
     let (task_instance_pool_connector, task_instance_pool_join_handle) = create_task_instance_pool(
         inbound_queue_sender.clone(),
@@ -225,8 +245,11 @@ pub async fn create_runtime_with_hooks(
         &inbound_queue_sender,
         &task_instance_pool_connector,
         &hooks,
+        Some(&map_store),
     )
     .await?;
+    // The recovery may have failed trees.
+    map_store.notify_cleaner();
     let service_state = ServiceState::recover(
         ServiceStateParams {
             db,
@@ -238,10 +261,13 @@ pub async fn create_runtime_with_hooks(
             job_cache_gc_handle,
             shutdown_handle: shutdown_handle.clone(),
             hooks,
+            map_store: Some(map_store.clone()),
         },
         recovered_trees,
     )
     .await?;
+    service_state.spawn_map_event_loop(map_store, map_events);
+    map_store_guard.disarm();
 
     Ok(Runtime {
         task_tracker: service_state.task_tracker().clone(),
@@ -301,6 +327,7 @@ mod tests {
             job_cache_gc_handle,
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
+            map_store: None,
         });
 
         // Wired with a real job cache GC task, which should always be terminated without errors.
@@ -312,6 +339,37 @@ mod tests {
             job_cache_gc_join_handle,
             stop_timeout: Duration::from_secs(stop_timeout_sec),
         }
+    }
+
+    #[test]
+    fn a_config_without_a_map_aggregator_block_has_the_default_memory_limit() -> anyhow::Result<()>
+    {
+        let config = |map_aggregator: Option<serde_json::Value>| {
+            let mut config = serde_json::json!({
+                "db": {
+                    "host": "db",
+                    "port": 3306,
+                    "name": "spider",
+                    "max_connections": 8,
+                    "credentials": {"username": "user", "password": "pass"},
+                },
+            });
+            if let Some(map_aggregator) = map_aggregator {
+                config["map_aggregator"] = map_aggregator;
+            }
+            serde_json::from_value::<RuntimeConfig>(config)
+        };
+        for (map_aggregator, expected, is_valid) in [
+            (None, 512, true),
+            (Some(serde_json::json!({})), 512, true),
+            (Some(serde_json::json!({"memory_limit_mib": 8})), 8, true),
+            (Some(serde_json::json!({"memory_limit_mib": 7})), 7, false),
+        ] {
+            let map_aggregator = config(map_aggregator)?.map_aggregator;
+            assert_eq!(map_aggregator.memory_limit_mib, expected);
+            assert_eq!(map_aggregator.validate().is_ok(), is_valid);
+        }
+        Ok(())
     }
 
     #[tokio::test]

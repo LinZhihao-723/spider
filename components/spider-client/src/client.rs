@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use spider_core::job::JobState;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMapPage;
+use spider_core::task::AggregatorMapQuery;
 use spider_core::task::AggregatorValue;
+use spider_core::task::PairOrder;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -215,6 +218,71 @@ impl SpiderClient {
     ) -> Result<Vec<(AggregatorId, AggregatorValue)>, ClientError> {
         self.job_orchestration
             .get_job_aggregator_values(job_id)
+            .await
+    }
+
+    /// Gets pairs of an aggregator that a job defines and that adds up maps, for a root or a child
+    /// job.
+    ///
+    /// # Returns
+    ///
+    /// The page that answers `query` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::JobNotFound`] if no job with `job_id` exists.
+    /// * [`ClientError::InvalidJobState`] if the job has not yet succeeded.
+    /// * [`ClientError::InvalidArgument`] if `query` is invalid or the storage server rejects the
+    ///   request as invalid.
+    /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
+    ///   unauthenticated.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
+    ///   or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status, including a client-side transport
+    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
+    pub async fn get_job_aggregator_map_page(
+        &self,
+        job_id: JobId,
+        aggregator: AggregatorId,
+        query: AggregatorMapQuery,
+    ) -> Result<AggregatorMapPage, ClientError> {
+        self.job_orchestration
+            .get_job_aggregator_map_page(job_id, aggregator, query)
+            .await
+    }
+
+    /// Gets all pairs of an aggregator that a job defines and that adds up maps, with as many
+    /// requests as needed.
+    ///
+    /// # Returns
+    ///
+    /// The pairs, in ascending order of their keys, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::JobNotFound`] if no job with `job_id` exists.
+    /// * [`ClientError::InvalidJobState`] if the job has not yet succeeded.
+    /// * [`ClientError::InvalidArgument`] if the storage server rejects the request as invalid.
+    /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
+    ///   unauthenticated.
+    /// * [`ClientError::Deserialization`] if a response doesn't get further than the one before it.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
+    ///   or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status, including a client-side transport
+    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
+    pub async fn get_job_aggregator_map(
+        &self,
+        job_id: JobId,
+        aggregator: AggregatorId,
+    ) -> Result<Vec<(Vec<u8>, i64)>, ClientError> {
+        self.job_orchestration
+            .get_job_aggregator_map(job_id, aggregator)
             .await
     }
 
@@ -448,6 +516,7 @@ fn assert_client_futures_send(
     client: &SpiderClient,
     resource_group_id: ResourceGroupId,
     job_id: JobId,
+    aggregator: AggregatorId,
     task_graph: &TaskGraph,
     task_graph_input: &TaskGraphInput,
     credentials: ExternalResourceGroupCredentials,
@@ -459,6 +528,17 @@ fn assert_client_futures_send(
     assert_send(&client.get_job_state(job_id));
     assert_send(&client.get_job_outputs(job_id));
     assert_send(&client.get_job_aggregator_values(job_id));
+    assert_send(&client.get_job_aggregator_map_page(
+        job_id,
+        aggregator,
+        AggregatorMapQuery {
+            order: PairOrder::KeyAscending,
+            limit: None,
+            after_key: None,
+            with_num_keys: false,
+        },
+    ));
+    assert_send(&client.get_job_aggregator_map(job_id, aggregator));
     assert_send(&client.get_child_job_ids(job_id));
     assert_send(&client.get_job_error(job_id));
     assert_send(&client.add_resource_group(credentials.clone()));

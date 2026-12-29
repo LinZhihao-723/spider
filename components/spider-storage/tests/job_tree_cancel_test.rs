@@ -717,6 +717,7 @@ impl TestEnv {
                 serialized_outputs.clone(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             )
             .await?;
         assert_eq!(state, JobState::CommitReady, "{what}: the regular task");

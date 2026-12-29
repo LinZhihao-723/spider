@@ -3,10 +3,16 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use const_format::formatcp;
 use spider_core::job::JobState;
+use spider_core::task::AggregatorMapPage;
+use spider_core::task::AggregatorMapQuery;
+use spider_core::task::PairOrder;
+use spider_core::task::aggregator_map::MAX_PAGE_SIZE;
+use spider_core::task::aggregator_map::PAGE_PAIR_OVERHEAD;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
+use sqlx::Connection;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
 use sqlx::QueryBuilder;
@@ -28,9 +34,12 @@ use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::mysql_error::MYSQL_ER_BAD_NULL_ERROR;
 use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
+use crate::db::mariadb::run_read_committed_tx;
+use crate::db::mariadb::schema::AGGREGATORS_TABLE_NAME;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::schema::UNIQUE_COUNTS_TABLE_NAME;
 use crate::db::mariadb::tree_transition::IN_LIST_MAX_IDS;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedCompressedJobSubmission;
@@ -115,6 +124,114 @@ impl MariaDbStorageConnector {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Like [`Self::insert_job_with_fence`], in one transaction with the rows of the job's
+    /// aggregators of maps.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the inserted job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`run_read_committed_tx`]'s errors.
+    /// * [`Self::insert_job_with_fence`]'s errors.
+    /// * [`insert_map_aggregator_rows`]'s errors.
+    /// * [`sqlx::Transaction::commit`]'s errors.
+    async fn insert_job_with_maps(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_job_submission: &ValidatedCompressedJobSubmission,
+    ) -> Result<JobId, DbError> {
+        run_read_committed_tx(self.pool.clone(), async |connection| {
+            let mut tx = connection.begin().await?;
+            let job_id = self
+                .insert_job_with_fence(&mut tx, resource_group_id, compressed_job_submission)
+                .await?;
+            insert_map_aggregator_rows(
+                &mut tx,
+                &[(job_id, compressed_job_submission.map_positions())],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(job_id)
+        })
+        .await
+    }
+
+    /// Reads the pairs of a map that [`AggregatorMapPage::collect`] needs to answer `query`.
+    /// `position` is that of its aggregator among those that `job_id` defines.
+    ///
+    /// # Returns
+    ///
+    /// The pairs, in the order of `query`, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::QueryAs::fetch_all`]'s errors.
+    /// * [`parse_pair`]'s errors.
+    async fn read_map_pairs(
+        connection: &mut MySqlConnection,
+        job_id: JobId,
+        position: u16,
+        query: &AggregatorMapQuery,
+    ) -> Result<Vec<(Vec<u8>, i64)>, DbError> {
+        /// Enough for a page of the longest keys.
+        const FIRST_NUM_ROWS: usize = 2_048;
+        const MIN_NUM_ROWS: usize = 256;
+        const MAX_NUM_ROWS: usize = 16_384;
+
+        const PREFIX: &str = formatcp!(
+            "SELECT `k`, CAST(SUM(`n`) AS CHAR) FROM `{table}` WHERE `job_id` = ? AND `idx` = ?",
+            table = UNIQUE_COUNTS_TABLE_NAME,
+        );
+        const VALUE_ORDER_QUERY: &str =
+            formatcp!("{PREFIX} GROUP BY `k` ORDER BY SUM(`n`) DESC, `k` LIMIT ?;");
+        const FIRST_KEYS_QUERY: &str = formatcp!("{PREFIX} GROUP BY `k` ORDER BY `k` LIMIT ?;");
+        const NEXT_KEYS_QUERY: &str =
+            formatcp!("{PREFIX} AND `k` > ? GROUP BY `k` ORDER BY `k` LIMIT ?;");
+
+        let num_pairs_to_read = query.num_pairs_to_read();
+        let (statement, mut num_rows) = match query.order {
+            PairOrder::ValueDescending => (VALUE_ORDER_QUERY, num_pairs_to_read),
+            PairOrder::KeyAscending => (FIRST_KEYS_QUERY, FIRST_NUM_ROWS.min(num_pairs_to_read)),
+        };
+        let mut after_key = query.after_key.clone();
+        let mut pairs: Vec<(Vec<u8>, i64)> = Vec::new();
+        let mut size = 0;
+        loop {
+            let mut statement = sqlx::query_as::<_, (Vec<u8>, String)>(
+                after_key.as_ref().map_or(statement, |_| NEXT_KEYS_QUERY),
+            )
+            .persistent(false)
+            .bind(job_id)
+            .bind(position);
+            if let Some(after_key) = after_key.take() {
+                statement = statement.bind(after_key);
+            }
+            let rows = statement
+                .bind(num_rows as u64)
+                .fetch_all(&mut *connection)
+                .await?;
+            let is_last = rows.len() < num_rows;
+            for row in rows {
+                size += row.0.len() + PAGE_PAIR_OVERHEAD;
+                pairs.push(parse_pair(job_id, position, row)?);
+            }
+            if is_last || pairs.len() >= num_pairs_to_read || size > MAX_PAGE_SIZE {
+                return Ok(pairs);
+            }
+            let average_size = size / pairs.len();
+            num_rows = ((MAX_PAGE_SIZE - size) / average_size + 1)
+                .clamp(MIN_NUM_ROWS, MAX_NUM_ROWS)
+                .min(num_pairs_to_read - pairs.len());
+            after_key = pairs.last().map(|(key, _)| key.clone());
+        }
+    }
 }
 
 #[async_trait]
@@ -124,6 +241,11 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
     ) -> Result<JobId, DbError> {
+        if !compressed_job_submission.map_positions().is_empty() {
+            return self
+                .insert_job_with_maps(resource_group_id, compressed_job_submission)
+                .await;
+        }
         let mut connection = self.pool.acquire().await?;
         self.insert_job_with_fence(
             &mut connection,
@@ -227,6 +349,49 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
             .transpose()
     }
 
+    async fn get_aggregator_map(
+        &self,
+        job_id: JobId,
+        position: u16,
+        query: &AggregatorMapQuery,
+    ) -> Result<AggregatorMapPage, DbError> {
+        const IS_FINAL_QUERY: &str = formatcp!(
+            "SELECT `is_final` FROM `{table}` WHERE `job_id` = ? AND `idx` = ?;",
+            table = AGGREGATORS_TABLE_NAME,
+        );
+        const NUM_KEYS_QUERY: &str = formatcp!(
+            "SELECT COUNT(*) FROM (SELECT `k` FROM `{table}` WHERE `job_id` = ? AND `idx` = ? \
+             GROUP BY `k`) `keys`;",
+            table = UNIQUE_COUNTS_TABLE_NAME,
+        );
+
+        // The cleaner hides a map before it deletes the first pair, so a transaction that sees the
+        // map as final has a snapshot with all pairs.
+        let mut tx = self.pool.begin().await?;
+        let is_final: Option<bool> = sqlx::query_scalar(IS_FINAL_QUERY)
+            .bind(job_id)
+            .bind(position)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if is_final != Some(true) {
+            return Err(DbError::AggregatorMapNotFinal { job_id, position });
+        }
+        let num_keys = if query.with_num_keys {
+            let num_keys: i64 = sqlx::query_scalar(NUM_KEYS_QUERY)
+                .persistent(false)
+                .bind(job_id)
+                .bind(position)
+                .fetch_one(&mut *tx)
+                .await?;
+            Some(num_keys.unsigned_abs())
+        } else {
+            None
+        };
+        let pairs = Self::read_map_pairs(&mut tx, job_id, position, query).await?;
+        tx.commit().await?;
+        Ok(AggregatorMapPage::collect(query, pairs, num_keys))
+    }
+
     async fn get_child_ids(&self, job_id: JobId) -> Result<Vec<JobId>, DbError> {
         const QUERY: &str = formatcp!(
             "SELECT `id` FROM `{table}` WHERE `parent_id` = ? ORDER BY `id`;",
@@ -303,54 +468,70 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
             cancelled_state = JobState::Cancelled.as_str(),
         );
 
-        let mut deleted_job_ids: Vec<JobId> = Vec::new();
-        let mut tx = self.pool.begin().await?;
-        self.check_fence(&mut tx).await?;
+        // The maps' pairs are left for the cleaner, which finds that their jobs are gone.
+        const DELETE_AGGREGATORS_PREFIX: &str = formatcp!(
+            "DELETE FROM `{table}` WHERE `job_id` IN ",
+            table = AGGREGATORS_TABLE_NAME,
+        );
 
-        loop {
-            let candidate_ids: Vec<JobId> = sqlx::query_scalar(SELECT_CANDIDATES_QUERY)
-                .bind(expire_after_sec)
-                .fetch_all(&mut *tx)
-                .await?;
+        run_read_committed_tx(self.pool.clone(), async |connection| {
+            let mut deleted_job_ids: Vec<JobId> = Vec::new();
+            let mut tx = connection.begin().await?;
+            self.check_fence(&mut tx).await?;
 
-            if candidate_ids.is_empty() {
-                break;
+            loop {
+                let candidate_ids: Vec<JobId> = sqlx::query_scalar(SELECT_CANDIDATES_QUERY)
+                    .bind(expire_after_sec)
+                    .fetch_all(&mut *tx)
+                    .await?;
+
+                if candidate_ids.is_empty() {
+                    break;
+                }
+
+                let candidate_count = candidate_ids.len();
+                let placeholders = std::iter::repeat_n("?", candidate_count)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let delete_stmt = format!(
+                    "DELETE FROM `{table}` WHERE `id` IN ({placeholders}) AND `state` IN \
+                     ('{succeeded_state}','{failed_state}','{cancelled_state}');",
+                    table = JOBS_TABLE_NAME,
+                    succeeded_state = JobState::Succeeded.as_str(),
+                    failed_state = JobState::Failed.as_str(),
+                    cancelled_state = JobState::Cancelled.as_str(),
+                );
+                let mut delete_query = sqlx::query(&delete_stmt);
+                for job_id in &candidate_ids {
+                    delete_query = delete_query.bind(job_id);
+                }
+                let rows_affected = delete_query.execute(&mut *tx).await?.rows_affected();
+
+                if rows_affected != candidate_count as u64 {
+                    return Err(DbError::CorruptedDbState(format!(
+                        "expected to delete {candidate_count} rows but only {rows_affected} rows \
+                         deleted"
+                    )));
+                }
+
+                let delete_aggregators_stmt = format!("{DELETE_AGGREGATORS_PREFIX}({placeholders});");
+                let mut delete_aggregators_query = sqlx::query(&delete_aggregators_stmt);
+                for job_id in &candidate_ids {
+                    delete_aggregators_query = delete_aggregators_query.bind(job_id);
+                }
+                delete_aggregators_query.execute(&mut *tx).await?;
+
+                deleted_job_ids.extend(candidate_ids);
+
+                if candidate_count < DELETE_BATCH_SIZE {
+                    break;
+                }
             }
 
-            let candidate_count = candidate_ids.len();
-            let placeholders = std::iter::repeat_n("?", candidate_count)
-                .collect::<Vec<_>>()
-                .join(",");
-            let delete_stmt = format!(
-                "DELETE FROM `{table}` WHERE `id` IN ({placeholders}) AND `state` IN \
-                 ('{succeeded_state}','{failed_state}','{cancelled_state}');",
-                table = JOBS_TABLE_NAME,
-                succeeded_state = JobState::Succeeded.as_str(),
-                failed_state = JobState::Failed.as_str(),
-                cancelled_state = JobState::Cancelled.as_str(),
-            );
-            let mut delete_query = sqlx::query(&delete_stmt);
-            for job_id in &candidate_ids {
-                delete_query = delete_query.bind(job_id);
-            }
-            let rows_affected = delete_query.execute(&mut *tx).await?.rows_affected();
-
-            if rows_affected != candidate_count as u64 {
-                return Err(DbError::CorruptedDbState(format!(
-                    "expected to delete {candidate_count} rows but only {rows_affected} rows \
-                     deleted"
-                )));
-            }
-
-            deleted_job_ids.extend(candidate_ids);
-
-            if candidate_count < DELETE_BATCH_SIZE {
-                break;
-            }
-        }
-
-        tx.commit().await?;
-        Ok(deleted_job_ids)
+            tx.commit().await?;
+            Ok(deleted_job_ids)
+        })
+        .await
     }
 
     async fn get_recoverable_jobs(&self) -> Result<Vec<RecoverableJobContext>, DbError> {
@@ -463,6 +644,111 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         }
         Ok(contributions)
     }
+}
+
+/// Inserts the rows of the aggregators of maps of each job in `jobs`, whose positions among the
+/// aggregators that the job defines come with it.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::Query::execute`]'s errors.
+pub(super) async fn insert_map_aggregator_rows(
+    connection: &mut MySqlConnection,
+    jobs: &[(JobId, &[u16])],
+) -> Result<(), DbError> {
+    const MAX_ROWS_PER_STATEMENT: usize = 5_000;
+    const INSERT_PREFIX: &str = formatcp!(
+        "INSERT INTO `{table}` (`job_id`, `idx`, `operation`, `value_type`, `is_final`) ",
+        table = AGGREGATORS_TABLE_NAME,
+    );
+
+    let rows: Vec<_> = jobs
+        .iter()
+        .flat_map(|(job_id, positions)| positions.iter().map(|position| (*job_id, *position)))
+        .collect();
+    for chunk in rows.chunks(MAX_ROWS_PER_STATEMENT) {
+        let mut query_builder = QueryBuilder::<MySql>::new(INSERT_PREFIX);
+        query_builder.push_values(chunk, |mut row, (job_id, position)| {
+            row.push_bind(job_id)
+                .push_bind(position)
+                .push("'map_sum'")
+                .push("'int64'")
+                .push("FALSE");
+        });
+        query_builder.push(";");
+        query_builder
+            .build()
+            .persistent(false)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Makes the maps of `job_id` final whose aggregators have the given `positions` among those that
+/// the job defines.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::CorruptedDbState`] if one of the aggregators has no row.
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::Query::execute`]'s errors.
+pub(super) async fn make_maps_final(
+    connection: &mut MySqlConnection,
+    job_id: JobId,
+    positions: &[u16],
+) -> Result<(), DbError> {
+    const UPDATE_PREFIX: &str = formatcp!(
+        "UPDATE `{table}` SET `is_final` = TRUE WHERE `job_id` = ",
+        table = AGGREGATORS_TABLE_NAME,
+    );
+
+    let mut query_builder = QueryBuilder::<MySql>::new(UPDATE_PREFIX);
+    query_builder.push_bind(job_id).push(" AND `idx` IN (");
+    let mut separated_positions = query_builder.separated(",");
+    for position in positions {
+        separated_positions.push_bind(position);
+    }
+    query_builder.push(");");
+    let num_matched_rows = query_builder
+        .build()
+        .execute(connection)
+        .await?
+        .rows_affected();
+    if num_matched_rows != positions.len() as u64 {
+        return Err(DbError::CorruptedDbState(format!(
+            "job `{job_id}` has rows for only {num_matched_rows} of its {} aggregators of maps",
+            positions.len()
+        )));
+    }
+    Ok(())
+}
+
+/// # Returns
+///
+/// The pair of `key` and `sum`, a decimal number, on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::AggregatorMapOverflow`] if `sum` doesn't fit in [`i64`]. The contributions of each
+///   job fit, but not always those of several jobs of a tree together.
+fn parse_pair(
+    job_id: JobId,
+    position: u16,
+    (key, sum): (Vec<u8>, String),
+) -> Result<(Vec<u8>, i64), DbError> {
+    let sum = sum
+        .parse()
+        .map_err(|_| DbError::AggregatorMapOverflow { job_id, position })?;
+    Ok((key, sum))
 }
 
 /// A raw row of the number of child rows of one job in one state.

@@ -1,7 +1,11 @@
 //! The control block through which the jobs of a tree submit their events to its committer.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use spider_map_aggregator::store::MapStore;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -18,6 +22,12 @@ pub struct TreeControlBlock {
     fast_forward: mpsc::UnboundedSender<Pending>,
     regular: mpsc::UnboundedSender<Pending>,
     shutdown_handle: ShutdownHandle,
+
+    /// Adds up the maps of the tree's jobs, or [`None`] if the service can't.
+    map_store: Option<Arc<MapStore>>,
+
+    /// Whether a job of the tree could use aggregators of maps since the service started.
+    has_maps: Arc<AtomicBool>,
 }
 
 impl TreeControlBlock {
@@ -39,12 +49,22 @@ impl TreeControlBlock {
                 fast_forward,
                 regular,
                 shutdown_handle,
+                map_store: None,
+                has_maps: Arc::default(),
             },
             EventReceivers {
                 fast_forward: fast_forward_receiver,
                 regular: regular_receiver,
             },
         )
+    }
+
+    /// # Returns
+    ///
+    /// The control block, whose jobs add their maps to `map_store`.
+    #[must_use]
+    pub fn with_map_store(self, map_store: Option<Arc<MapStore>>) -> Self {
+        Self { map_store, ..self }
     }
 
     /// Sends `event` to the tree's committer at the call, before the returned future is first
@@ -103,6 +123,25 @@ impl TreeControlBlock {
     /// The shutdown handle of the service that the tree belongs to.
     pub(crate) const fn shutdown_handle(&self) -> &ShutdownHandle {
         &self.shutdown_handle
+    }
+
+    /// # Returns
+    ///
+    /// What adds up the maps of the tree's jobs, or [`None`] if the service can't. Notes that the
+    /// tree has maps.
+    pub(crate) fn use_map_store(&self) -> Option<&Arc<MapStore>> {
+        self.has_maps.store(true, Ordering::Release);
+        self.map_store.as_ref()
+    }
+
+    /// Wakes the cleaner of maps if the tree has some. To be called once the database knows that
+    /// a job of the tree has failed or was cancelled, and the job's maps in memory are dropped.
+    pub(crate) fn notify_map_cleaner(&self) {
+        if self.has_maps.load(Ordering::Acquire)
+            && let Some(map_store) = &self.map_store
+        {
+            map_store.notify_cleaner();
+        }
     }
 }
 

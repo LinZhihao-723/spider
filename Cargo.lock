@@ -1796,6 +1796,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_bytes"
+version = "0.11.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1961,6 +1971,8 @@ dependencies = [
 name = "spider-client"
 version = "0.1.0-dev"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "spider-core",
  "spider-proto-rust",
  "spider-utils",
@@ -1981,6 +1993,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "spider-derive",
  "spider-utils",
  "sqlx",
@@ -2032,7 +2045,7 @@ dependencies = [
  "foldhash",
  "libc",
  "parking_lot",
- "sha2",
+ "spider-core",
  "sqlx",
  "thiserror",
  "tokio",
@@ -2095,6 +2108,7 @@ dependencies = [
  "spider-core",
  "spider-derive",
  "spider-execution-manager",
+ "spider-map-aggregator",
  "spider-proto-rust",
  "spider-tdl",
  "spider-utils",
@@ -2121,6 +2135,7 @@ dependencies = [
  "libloading",
  "rmp-serde",
  "serde",
+ "serde_bytes",
  "spider-core",
  "spider-tdl",
  "thiserror",

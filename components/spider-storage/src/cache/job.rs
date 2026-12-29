@@ -31,9 +31,11 @@ use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
+use crate::cache::job_maps::JobMaps;
 use crate::cache::task::PreparedChild;
 use crate::cache::task::PreparedSuccessReport;
 use crate::cache::task::SharedTaskControlBlock;
+use crate::cache::task::SucceededTask;
 use crate::cache::task::TaskGraph;
 use crate::cache::tree::Lane;
 use crate::cache::tree::TreeControlBlock;
@@ -57,7 +59,7 @@ use crate::test_hooks::TestHooks;
 
 /// A shareable control block for a job.
 ///
-/// All mutable state but the job's child job quota and aggregators, including the task graph,
+/// All mutable state but the job's child job quota, aggregators and maps, including the task graph,
 /// connectors, and inbound-queue sender, is held inside the underlying [`JobExecutionState`] and
 /// protected by [`JobExecutionStateHandle`]'s read-write lock. Its job-level transitions are events
 /// of the job's tree, which the tree's committer applies.
@@ -120,6 +122,7 @@ impl<
                 parent_id: None,
                 depth: 0,
                 child_job_quota: ChildJobQuota::default(),
+                maps: JobMaps::create(id, num_tasks, &aggregators, &tree),
                 aggregators,
                 hooks,
                 tree,
@@ -151,7 +154,8 @@ impl<
         let task_instance_pool_connector =
             parent_execution_state.task_instance_pool_connector.clone();
         drop(parent_execution_state);
-        let (task_graph, num_tasks, aggregators) = prepared_child.into_parts();
+        let (task_graph, num_tasks, descriptors) = prepared_child.into_parts();
+        let aggregators = JobAggregators::create(id, &descriptors, Some(&parent_jcb.aggregators));
         let job_execution_state = JobExecutionState {
             state: JobState::Running,
             task_graph,
@@ -166,11 +170,8 @@ impl<
                 parent_id: Some(parent_jcb.id),
                 depth: parent.child_depth(),
                 child_job_quota: ChildJobQuota::default(),
-                aggregators: JobAggregators::create(
-                    id,
-                    &aggregators,
-                    Some(&parent_jcb.aggregators),
-                ),
+                maps: JobMaps::create(id, num_tasks, &aggregators, &parent_jcb.tree),
+                aggregators,
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
                 job_execution_state: JobExecutionStateHandle {
@@ -285,6 +286,7 @@ impl<
                 parent_id: lineage.map(|lineage| lineage.parent_id),
                 depth,
                 child_job_quota: ChildJobQuota::default(),
+                maps: JobMaps::create(id, num_incomplete_tasks, &aggregators, &tree),
                 aggregators,
                 hooks,
                 tree,
@@ -500,6 +502,10 @@ impl<
     /// on. Otherwise, if the completed task unblocks any child tasks, those child tasks are
     /// enqueued to the inbound queue.
     ///
+    /// If the job can use aggregators of maps, the report first waits, without any lock, for memory
+    /// for its maps. It never moves the job on: once the maps of all tasks are stored,
+    /// [`Self::finish_regular_tasks`] does.
+    ///
     /// # Returns
     ///
     /// The current [`JobState`] after the operation on success. Must be one of:
@@ -516,10 +522,15 @@ impl<
     /// ## Returned directly
     ///
     /// * [`InternalError::TaskIndexOutOfBound`] if the task index is out of range.
+    /// * [`ReportRejection::NoMapAggregators`], as [`CacheError::ReportRejected`], if the report
+    ///   has aggregator maps, but the job can't use aggregators of maps.
+    /// * [`ReportRejection::AggregatorMapsUnsupported`], as [`CacheError::ReportRejected`], if the
+    ///   report has aggregator maps, but the service can't add up maps.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`JobExecutionStateHandle::read_running`]'s errors.
+    /// * [`JobMaps::prepare`]'s errors.
     /// * [`Self::prepare_children`]'s errors.
     /// * [`JobAggregators::decode_updates`]'s errors.
     /// * [`Self::apply_task_instance_success`]'s errors.
@@ -537,7 +548,24 @@ impl<
             .task_graph
             .get_task_control_block(task_index)
             .ok_or(InternalError::TaskIndexOutOfBound)?;
-        let (task_outputs, reported_children, serialized_aggregator_updates) = report.into_parts();
+        let (
+            task_outputs,
+            reported_children,
+            serialized_aggregator_updates,
+            serialized_aggregator_maps,
+        ) = report.into_parts();
+        let prepared_maps = match &self.inner.maps {
+            Some(maps) => Some(
+                maps.prepare(&serialized_aggregator_maps, &self.inner.aggregators)
+                    .await?,
+            ),
+            None if serialized_aggregator_maps.is_empty() => None,
+            None if self.inner.aggregators.has_maps() => {
+                return Err(ReportRejection::AggregatorMapsUnsupported.into());
+            }
+            None => return Err(ReportRejection::NoMapAggregators.into()),
+        };
+        drop(serialized_aggregator_maps);
         let prepared_children = if reported_children.is_empty() {
             None
         } else {
@@ -557,7 +585,77 @@ impl<
                 task_outputs,
                 prepared_children,
                 aggregator_updates,
+                prepared_maps,
             },
+        )
+        .await
+    }
+
+    /// Submits the job's outputs and the children that its tasks prepared to the job's tree, once
+    /// all maps of its regular tasks are stored, and waits until the committer has stored them and
+    /// moved the job on.
+    ///
+    /// # Returns
+    ///
+    /// The current [`JobState`] after the operation on success (see
+    /// [`Self::succeed_task_instance`]).
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::TaskGraphCorrupted`], as [`CacheError::Internal`], if a regular task
+    ///   hasn't succeeded.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobExecutionStateHandle::read_running`]'s errors.
+    /// * [`TaskGraph::read_output_payloads`]'s errors.
+    /// * [`JobControlBlock::hit_hook`]'s errors.
+    /// * [`Self::submit_event_and_wait_for_reply`]'s errors.
+    pub(crate) async fn finish_regular_tasks(&self) -> Result<JobState, CacheError> {
+        let jcb = &self.inner;
+        let job = jcb.job_execution_state.read_running().await?;
+        let num_incomplete_tasks = job.num_incomplete_tasks.load(Ordering::Acquire);
+        if num_incomplete_tasks != 0 {
+            return Err(InternalError::TaskGraphCorrupted(format!(
+                "all maps are stored, but {num_incomplete_tasks} tasks are incomplete"
+            ))
+            .into());
+        }
+        let partial_mutation_guard =
+            PartialMutationGuard::new(jcb.tree.shutdown_handle(), jcb.id);
+        let outputs = job.task_graph.read_output_payloads().await?;
+        let children = job.task_graph.take_prepared_children().await;
+        drop(job);
+        jcb.hit_hook(HookPoint::TaskSuccessBeforeOutputsCommit, None)
+            .await?;
+        self.submit_event_and_wait_for_reply(
+            TreeEventKind::RegularTasksDone { outputs, children },
+            Some(partial_mutation_guard),
+        )
+        .await
+    }
+
+    /// Submits the job's failure to the job's tree and waits for the committer, because the
+    /// database refuses a row of the maps of the job's regular tasks.
+    ///
+    /// # Returns
+    ///
+    /// [`JobState::Failed`] on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::submit_event_and_wait_for_reply`]'s errors.
+    pub(crate) async fn fail_refused_maps(&self, reason: &str) -> Result<JobState, CacheError> {
+        self.submit_event_and_wait_for_reply(
+            TreeEventKind::TerminalFailure {
+                lane: Lane::Regular,
+                message: format!("the database refuses a pair of an aggregator map: {reason}"),
+            },
+            None,
         )
         .await
     }
@@ -838,7 +936,8 @@ impl<
     ///
     /// A job that the transition deactivates gets its non-terminal tasks cancelled; a job that
     /// leaves [`JobState::Running`] or is deactivated drops its tasks' prepared children and
-    /// releases its regular tasks.
+    /// releases its regular tasks. A job that doesn't succeed any more drops its maps, and wakes
+    /// the cleaner that deletes those that are stored.
     ///
     /// # Errors
     ///
@@ -889,6 +988,15 @@ impl<
             job.task_graph.finalize();
         }
         drop(job);
+        if matches!(
+            to,
+            JobState::Failed | JobState::Cancelled | JobState::CleanupReady
+        ) {
+            if let Some(maps) = &jcb.maps {
+                maps.cancel();
+            }
+            jcb.tree.notify_map_cleaner();
+        }
         Ok(())
     }
 
@@ -1040,7 +1148,11 @@ impl<
     ) -> Result<JobState, CacheError> {
         let jcb = &self.inner;
         let job = jcb.job_execution_state.read_running().await?;
-        let (ready_task_indices, partial_mutation_guard) = tcb
+        let SucceededTask {
+            ready_child_indices: ready_task_indices,
+            raised_maps,
+            partial_mutation_guard,
+        } = tcb
             .succeed_task_instance(
                 task_instance_id,
                 report,
@@ -1071,7 +1183,8 @@ impl<
                 InternalError::TaskGraphCorrupted("incomplete-task counter underflow".to_owned())
             })?;
 
-        if !ready_task_indices.is_empty() {
+        let is_unblocking = !ready_task_indices.is_empty();
+        if is_unblocking {
             if num_incomplete_tasks == 0 {
                 return Err(InternalError::TaskGraphCorrupted(
                     "no incomplete tasks while new ready task indices are generated".to_owned(),
@@ -1081,11 +1194,24 @@ impl<
             job.inbound_queue_sender
                 .send_task_ready(jcb.owner_id, jcb.id, ready_task_indices)
                 .await?;
-            partial_mutation_guard.disarm();
-            return Ok(job.state);
         }
 
-        if num_incomplete_tasks != 0 {
+        if let Some(raised_maps) = raised_maps {
+            let state = job.state;
+            drop(job);
+            jcb.hit_hook(
+                HookPoint::TaskSuccessBeforeMapsApply,
+                Some(task_instance_id),
+            )
+            .await?;
+            // The maps are applied from this call on, even if nobody waits for them.
+            let is_applied = raised_maps.apply();
+            partial_mutation_guard.disarm();
+            is_applied.await;
+            return Ok(state);
+        }
+
+        if is_unblocking || num_incomplete_tasks != 0 {
             partial_mutation_guard.disarm();
             return Ok(job.state);
         }
@@ -1361,9 +1487,9 @@ impl<
 /// The control block for a job.
 ///
 /// This struct holds the immutable identity of a job and its place in its tree, its child job
-/// quota, its aggregators, its test hooks, the control block of its tree, and a handle to its
-/// execution state. All other mutable state and the connectors live inside [`JobExecutionState`]
-/// and are protected by the read-write lock in [`JobExecutionStateHandle`].
+/// quota, its aggregators, its maps, its test hooks, the control block of its tree, and a handle to
+/// its execution state. All other mutable state and the connectors live inside
+/// [`JobExecutionState`] and are protected by the read-write lock in [`JobExecutionStateHandle`].
 ///
 /// # Type Parameters
 ///
@@ -1379,6 +1505,7 @@ struct JobControlBlock<
     depth: u32,
     child_job_quota: ChildJobQuota,
     aggregators: JobAggregators,
+    maps: Option<JobMaps>,
     hooks: TestHooks,
     tree: TreeControlBlock,
     job_execution_state:

@@ -19,11 +19,14 @@ use crate::compression::decode_zstd_bytes;
 use crate::compression::encode_zstd_bytes;
 use crate::job::submission::MAX_AGGREGATORS_PER_JOB;
 use crate::job::submission::MAX_NTH;
+use crate::job::submission::MAX_TOP_PAIRS;
 use crate::task::AggregatorDescriptor;
 use crate::task::AggregatorId;
 use crate::task::AggregatorOperation;
+use crate::task::AggregatorValueType;
 use crate::task::DataTypeDescriptor;
 use crate::task::Error;
+use crate::task::MapResult;
 
 /// A unique identifier for a task within a task graph, assigned based on insertion order.
 ///
@@ -702,6 +705,8 @@ impl TaskGraph {
     ///     ancestors.
     ///   * `descriptor` is an [`AggregatorOperation::NthLargest`] or an
     ///     [`AggregatorOperation::NthSmallest`] whose `n` exceeds [`MAX_NTH`].
+    ///   * `descriptor` is an [`AggregatorOperation::MapSum`] whose values aren't integers, or
+    ///     whose [`MapResult::Top`] has an `n` that exceeds [`MAX_TOP_PAIRS`].
     ///
     /// # Panics
     ///
@@ -725,6 +730,22 @@ impl TaskGraph {
             return Err(Error::InvalidAggregator(format!(
                 "the n of an aggregator can't exceed {MAX_NTH}, but is {n}"
             )));
+        }
+
+        if let AggregatorOperation::MapSum { result } = descriptor.operation {
+            if descriptor.value_type != AggregatorValueType::Int64 {
+                return Err(Error::InvalidAggregator(format!(
+                    "the values of a map must be of type `Int64`, but are of type `{:?}`",
+                    descriptor.value_type
+                )));
+            }
+            if let MapResult::Top { n, .. } = result
+                && n.get() > MAX_TOP_PAIRS
+            {
+                return Err(Error::InvalidAggregator(format!(
+                    "the n of the top pairs of a map can't exceed {MAX_TOP_PAIRS}, but is {n}"
+                )));
+            }
         }
 
         self.aggregators.push(descriptor);
@@ -1017,6 +1038,7 @@ impl TaskGraph {
     /// * [`Error::InvalidAggregatorConnection`] if:
     ///   * A position that isn't connected to an aggregator follows one that is.
     ///   * A connected aggregator is defined neither by the graph nor by an ancestor of the job.
+    ///   * A connected aggregator that the graph defines is an [`AggregatorOperation::MapSum`].
     ///   * The connected aggregators aren't in ascending order without duplicates.
     fn validate_connected_positions(
         &self,
@@ -1035,6 +1057,20 @@ impl TaskGraph {
             if id.get() as usize >= self.get_num_aggregators() {
                 return Err(Error::InvalidAggregatorConnection(format!(
                     "position {position} is connected to aggregator {}, which doesn't exist",
+                    id.get()
+                )));
+            }
+            if (id.get() as usize)
+                .checked_sub(self.num_ancestor_aggregators)
+                .is_some_and(|slot| {
+                    matches!(
+                        self.aggregators[slot].operation,
+                        AggregatorOperation::MapSum { .. }
+                    )
+                })
+            {
+                return Err(Error::InvalidAggregatorConnection(format!(
+                    "position {position} is connected to aggregator {}, which adds up maps",
                     id.get()
                 )));
             }
@@ -1620,10 +1656,10 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::*;
-    use crate::task::AggregatorValueType;
     use crate::task::DataTypeDescriptor;
     use crate::task::IntTypeDescriptor;
     use crate::task::MapKeyTypeDescriptor;
+    use crate::task::PairOrder;
     use crate::task::ValueTypeDescriptor;
 
     const TEST_PACKAGE: &str = "test_pkg";
@@ -3463,6 +3499,83 @@ mod tests {
                 );
             }
             assert_eq!(graph.get_aggregators().len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregators_of_maps_survive_serialization_and_are_checked() -> anyhow::Result<()> {
+        let top = |n: u64, by| -> anyhow::Result<MapResult> {
+            Ok(MapResult::Top {
+                n: NonZeroU64::try_from(n)?,
+                by,
+            })
+        };
+        let results = [
+            MapResult::AllPairs,
+            MapResult::KeyCount,
+            top(1, PairOrder::KeyAscending)?,
+            top(MAX_TOP_PAIRS, PairOrder::ValueDescending)?,
+        ];
+        let mut graph = TaskGraph::default();
+        graph.insert_aggregator(DEFINED_AGGREGATOR)?;
+        for result in results {
+            let descriptor = AggregatorDescriptor::map_sum(result);
+            assert_eq!(descriptor.value_type, AggregatorValueType::Int64);
+            graph.insert_aggregator(descriptor)?;
+        }
+        for invalid in [
+            AggregatorDescriptor::map_sum(top(MAX_TOP_PAIRS + 1, PairOrder::KeyAscending)?),
+            AggregatorDescriptor {
+                value_type: AggregatorValueType::Float64,
+                ..AggregatorDescriptor::map_sum(MapResult::AllPairs)
+            },
+        ] {
+            assert!(matches!(
+                graph.insert_aggregator(invalid),
+                Err(Error::InvalidAggregator(_))
+            ));
+        }
+
+        let connection = |raw_id| vec![DataTypeDescriptor::Aggregator(AggregatorId::new(raw_id))];
+        for (inputs, outputs, is_valid) in [
+            (connection(0), connection(0), true),
+            (connection(1), Vec::new(), false),
+            (Vec::new(), connection(4), false),
+        ] {
+            let result = graph.insert_task(TaskDescriptor {
+                inputs,
+                outputs,
+                ..new_task_descriptor("fn")
+            });
+            assert_eq!(
+                result.is_ok(),
+                is_valid,
+                "unexpected result {result:?}"
+            );
+            assert!(is_valid || matches!(result, Err(Error::InvalidAggregatorConnection(_))));
+        }
+
+        let decoded = TaskGraph::from_zstd_compressed_json(&graph.to_zstd_compressed_json()?)?;
+        assert_eq!(decoded, graph);
+        assert_eq!(
+            decoded.get_aggregators()[1..],
+            results.map(AggregatorDescriptor::map_sum)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_graph_can_connect_to_unknown_aggregators_of_ancestors_but_not_to_its_own_maps()
+    -> anyhow::Result<()> {
+        let mut graph = TaskGraph::new_child(AggregatorId::new(1), None, None)?;
+        graph.insert_aggregator(AggregatorDescriptor::map_sum(MapResult::KeyCount))?;
+        for (raw_id, is_valid) in [(0, true), (1, false)] {
+            let result = graph.insert_task(TaskDescriptor {
+                outputs: vec![DataTypeDescriptor::Aggregator(AggregatorId::new(raw_id))],
+                ..new_task_descriptor("fn")
+            });
+            assert_eq!(result.is_ok(), is_valid, "unexpected result {result:?}");
         }
         Ok(())
     }

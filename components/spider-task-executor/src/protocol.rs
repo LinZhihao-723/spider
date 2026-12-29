@@ -46,12 +46,15 @@ pub enum Response {
 /// Outcome of a task execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutorOutcome {
-    /// Task outputs serialized in wire-format, compressed child job submissions, and the serialized
-    /// [`spider_core::task::AggregatorUpdates`], which are empty if there are none.
+    /// Task outputs serialized in wire-format, compressed child job submissions, the serialized
+    /// [`spider_core::task::AggregatorUpdates`], and the serialized
+    /// [`spider_core::task::AggregatorMaps`]. The last two are empty if there are none.
     Success {
         outputs: Vec<u8>,
         children: Vec<CompressedJobSubmission>,
         aggregator_updates: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        aggregator_maps: Vec<u8>,
     },
 
     /// [`crate::ExecutorError`] serialized in msgpack.

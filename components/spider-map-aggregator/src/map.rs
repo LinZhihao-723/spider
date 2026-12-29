@@ -1,14 +1,11 @@
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
-use sha2::Digest;
+pub use spider_core::task::aggregator_map::{
+    AggregatorMap, FrameBuilder, MAX_KEY, columns, shorten,
+};
 
 use crate::region::{Buf, Region};
-
-/// Keys of this length or more are shortened.
-pub const MAX_KEY: usize = 1000;
-const KEPT: usize = MAX_KEY - 32;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum MapError {
@@ -16,95 +13,6 @@ pub enum MapError {
     Overflow,
     #[error("bad report: {0}")]
     Format(&'static str),
-}
-
-/// The map that a task hands in.
-#[derive(Default, Clone, Debug)]
-pub struct AggregatorMap {
-    pairs: HashMap<Vec<u8>, i64>,
-}
-
-#[must_use]
-pub fn shorten(k: &[u8]) -> Vec<u8> {
-    if k.len() < MAX_KEY {
-        return k.to_vec();
-    }
-    let mut v = k[..KEPT].to_vec();
-    v.extend_from_slice(&sha2::Sha256::digest(k));
-    v
-}
-
-impl AggregatorMap {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// # Errors
-    ///
-    /// * [`MapError::Overflow`] if the value of the key leaves `int64`.
-    pub fn add(&mut self, k: &[u8], n: i64) -> Result<(), MapError> {
-        let put = |v: &mut i64| {
-            *v = v.checked_add(n).ok_or(MapError::Overflow)?;
-            Ok(())
-        };
-        if k.len() < MAX_KEY {
-            if let Some(v) = self.pairs.get_mut(k) {
-                return put(v);
-            }
-        }
-        put(self.pairs.entry(shorten(k)).or_insert(0))
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.pairs.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.pairs.is_empty()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], i64)> {
-        self.pairs.iter().map(|(k, n)| (k.as_slice(), *n))
-    }
-}
-
-/// All maps of a report: `u16` maps, then for each its index, the number of pairs, and the pairs.
-/// A pair is the length of the key, the number and the key.
-pub struct FrameBuilder {
-    buf: Vec<u8>,
-    maps: u16,
-}
-
-impl Default for FrameBuilder {
-    fn default() -> Self {
-        Self { buf: vec![0, 0], maps: 0 }
-    }
-}
-
-impl FrameBuilder {
-    pub fn map<'a>(&mut self, index: u16, pairs: impl Iterator<Item = (&'a [u8], i64)>) {
-        self.maps += 1;
-        self.buf.extend_from_slice(&index.to_le_bytes());
-        let at = self.buf.len();
-        self.buf.extend_from_slice(&[0; 4]);
-        let mut count = 0u32;
-        for (k, n) in pairs {
-            self.buf.extend_from_slice(&(k.len() as u16).to_le_bytes());
-            self.buf.extend_from_slice(&n.to_le_bytes());
-            self.buf.extend_from_slice(k);
-            count += 1;
-        }
-        self.buf[at..at + 4].copy_from_slice(&count.to_le_bytes());
-    }
-
-    #[must_use]
-    pub fn finish(mut self) -> Vec<u8> {
-        self.buf[..2].copy_from_slice(&self.maps.to_le_bytes());
-        self.buf
-    }
 }
 
 /// A pair of a frame: where it is, and the hash of its key.
@@ -202,23 +110,46 @@ pub fn decode_in(
     Ok(out)
 }
 
-/// One key out of the values of several columns. It keeps their order and borders.
-#[must_use]
-pub fn columns(values: &[Option<&[u8]>]) -> Vec<u8> {
-    let mut k = Vec::new();
-    for v in values {
-        match v {
-            None => k.extend_from_slice(&[0, 0]),
-            Some(v) => {
-                for b in *v {
-                    k.push(*b);
-                    if *b == 0 {
-                        k.push(0xff);
-                    }
-                }
+#[cfg(test)]
+mod tests {
+    use spider_core::task::{AggregatorId, AggregatorMaps};
+
+    use super::*;
+
+    #[test]
+    fn maps_of_a_task_are_decoded_with_the_ids_of_their_aggregators() {
+        let long = vec![b'x'; 3000];
+        let mut maps = AggregatorMaps::default();
+        for (id, pairs) in [
+            (1023, vec![(&b"a"[..], 1), (b"zero", 0), (&long, -5)]),
+            (2, vec![]),
+            (300, vec![(b"", i64::MAX)]),
+        ] {
+            let mut m = AggregatorMap::new();
+            for (k, n) in pairs {
+                m.add(k, n).unwrap();
             }
+            maps.set(AggregatorId::new(id), m).unwrap();
         }
-        k.extend_from_slice(&[0, 1]);
+        let f = maps.to_bytes();
+        let decoded = decode(&f, 1024).unwrap();
+        let have: Vec<_> = decoded
+            .iter()
+            .map(|m| {
+                let mut pairs: Vec<_> = m.items.iter().map(|i| pair(&f, i.at)).collect();
+                pairs.sort_unstable();
+                (m.index, m.total, pairs)
+            })
+            .collect();
+        let short = shorten(&long);
+        assert_eq!(
+            have,
+            [
+                (2, 0, vec![]),
+                (300, (1 << 63) - 1, vec![(&b""[..], i64::MAX)]),
+                (1023, 6, vec![(b"a", 1), (&short, -5), (b"zero", 0)]),
+            ]
+        );
+        assert!(decode(&f, 1023).is_err());
     }
-    k
 }

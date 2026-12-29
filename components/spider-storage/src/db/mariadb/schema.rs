@@ -13,11 +13,15 @@ pub(super) const EXECUTION_MANAGERS_TABLE_NAME: &str = "execution_managers";
 pub(super) const SCHEDULERS_TABLE_NAME: &str = "schedulers";
 pub(super) const SESSIONS_TABLE_NAME: &str = "sessions";
 pub(super) const STORAGE_FENCE_TABLE_NAME: &str = "storage_fence";
+pub(super) const AGGREGATORS_TABLE_NAME: &str = "aggregators";
+pub(super) const UNIQUE_COUNTS_TABLE_NAME: &str = "unique_counts";
+pub(super) const UNIQUE_COUNT_BATCHES_TABLE_NAME: &str = "unique_count_batches";
+pub(super) const FINAL_UNIQUE_COUNTS_VIEW_NAME: &str = "final_unique_counts";
 
 /// The Rust type of the jobs table's `depth` column.
 pub(super) type DepthColumn = u16;
 
-/// Creates every storage table that does not exist yet.
+/// Creates every storage table and view that does not exist yet.
 ///
 /// # Errors
 ///
@@ -40,6 +44,18 @@ pub(super) async fn create_tables(pool: &MySqlPool) -> Result<(), DbError> {
         .execute(pool)
         .await?;
     sqlx::query(storage_fence_creation_query())
+        .execute(pool)
+        .await?;
+    sqlx::query(aggregators_creation_query())
+        .execute(pool)
+        .await?;
+    sqlx::query(unique_counts_creation_query())
+        .execute(pool)
+        .await?;
+    sqlx::query(unique_count_batches_creation_query())
+        .execute(pool)
+        .await?;
+    sqlx::query(final_unique_counts_creation_query())
         .execute(pool)
         .await?;
     Ok(())
@@ -189,5 +205,63 @@ CREATE TABLE IF NOT EXISTS `{STORAGE_FENCE_TABLE_NAME}` (
   `session_id` BIGINT UNSIGNED NOT NULL,
   PRIMARY KEY (`id`)
 );"
+    )
+}
+
+#[must_use]
+const fn aggregators_creation_query() -> &'static str {
+    formatcp!(
+        r"
+CREATE TABLE IF NOT EXISTS `{AGGREGATORS_TABLE_NAME}` (
+  `job_id` BIGINT UNSIGNED NOT NULL,
+  `idx` SMALLINT UNSIGNED NOT NULL,
+  `operation` VARCHAR(16) NOT NULL,
+  `value_type` VARCHAR(16) NOT NULL,
+  `is_final` BOOLEAN NOT NULL,
+  `int_value` BIGINT,
+  `double_value` DOUBLE,
+  `state` BLOB,
+  PRIMARY KEY (`job_id`, `idx`)
+);"
+    )
+}
+
+#[must_use]
+const fn unique_counts_creation_query() -> &'static str {
+    formatcp!(
+        r"
+CREATE TABLE IF NOT EXISTS `{UNIQUE_COUNTS_TABLE_NAME}` (
+  `job_id` BIGINT UNSIGNED NOT NULL,
+  `idx` SMALLINT UNSIGNED NOT NULL,
+  `k` VARBINARY(1000) NOT NULL,
+  `contributor_id` BIGINT UNSIGNED NOT NULL,
+  `n` BIGINT NOT NULL,
+  PRIMARY KEY (`job_id`, `idx`, `k`, `contributor_id`)
+);"
+    )
+}
+
+#[must_use]
+const fn unique_count_batches_creation_query() -> &'static str {
+    formatcp!(
+        r"
+CREATE TABLE IF NOT EXISTS `{UNIQUE_COUNT_BATCHES_TABLE_NAME}` (
+  `session_id` BIGINT UNSIGNED NOT NULL,
+  `writer` SMALLINT UNSIGNED NOT NULL,
+  `seq` BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (`session_id`, `writer`)
+);"
+    )
+}
+
+#[must_use]
+const fn final_unique_counts_creation_query() -> &'static str {
+    formatcp!(
+        r"
+CREATE VIEW IF NOT EXISTS `{FINAL_UNIQUE_COUNTS_VIEW_NAME}` AS
+  SELECT `u`.`job_id`, `u`.`idx`, `u`.`k`, `u`.`contributor_id`, `u`.`n`
+  FROM `{UNIQUE_COUNTS_TABLE_NAME}` `u` JOIN `{AGGREGATORS_TABLE_NAME}` `a`
+    ON `a`.`job_id` = `u`.`job_id` AND `a`.`idx` = `u`.`idx`
+  WHERE `a`.`is_final`;"
     )
 }

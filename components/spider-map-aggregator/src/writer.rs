@@ -17,11 +17,14 @@ use crate::job::JobCore;
 use crate::map::MAX_KEY;
 use crate::metrics::{Metrics, add};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Everything that the job contributed is stored.
     Stored(u64),
     /// The database refuses a row of the job.
     Refused(u64, String),
+    /// The store has stopped because of an error.
+    Fatal(String),
 }
 
 const INSERT: &[u8] = b"INSERT INTO unique_counts VALUES ";

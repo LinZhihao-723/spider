@@ -150,7 +150,8 @@ fn is_retriable_status(status: &Status) -> bool {
 ///
 /// An exponentially increasing delay capped at `max_backoff`, plus a small random jitter; the
 /// returned value may slightly exceed `max_backoff`.
-fn backoff(retry: usize, max_backoff: Duration) -> Duration {
+#[must_use]
+pub fn backoff(retry: usize, max_backoff: Duration) -> Duration {
     /// The backoff applied before the first retry, doubled on each subsequent retry.
     const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
     /// The maximum random jitter, in milliseconds, added on top of the capped backoff.

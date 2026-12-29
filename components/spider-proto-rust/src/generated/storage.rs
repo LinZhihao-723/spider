@@ -56,6 +56,43 @@ pub mod aggregator_value {
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct JobAggregatorMapRequest {
+    #[prost(uint64, tag = "1")]
+    pub job_id: u64,
+    /// The job must define the aggregator.
+    #[prost(uint32, tag = "2")]
+    pub aggregator_id: u32,
+    #[prost(enumeration = "AggregatorPairOrder", tag = "3")]
+    pub order: i32,
+    /// The maximum number of pairs in the response. It must be set for `VALUE_DESC`. Without it, the
+    /// response has as many pairs as fit in.
+    #[prost(uint64, optional, tag = "4")]
+    pub limit: ::core::option::Option<u64>,
+    /// Only pairs with keys above this one are returned. It can only be set for `KEY`.
+    #[prost(bytes = "vec", optional, tag = "5")]
+    pub after_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(bool, tag = "6")]
+    pub with_num_keys: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct JobAggregatorMapResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub pairs: ::prost::alloc::vec::Vec<AggregatorPair>,
+    /// For `KEY`, the `after_key` of the next request, if there are more pairs.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub next_after_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// The number of keys of the whole map, if the request asks for it.
+    #[prost(uint64, optional, tag = "3")]
+    pub num_keys: ::core::option::Option<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AggregatorPair {
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(sint64, tag = "2")]
+    pub value: i64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct JobErrorResponse {
     #[prost(string, tag = "1")]
     pub error_message: ::prost::alloc::string::String,
@@ -164,6 +201,9 @@ pub struct ReportTaskSuccessRequest {
     /// none.
     #[prost(bytes = "vec", tag = "8")]
     pub serialized_aggregator_updates: ::prost::alloc::vec::Vec<u8>,
+    /// The maps that a regular task adds to aggregators. It is empty if there are none.
+    #[prost(bytes = "vec", tag = "9")]
+    pub serialized_aggregator_maps: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReportTaskFailureRequest {
@@ -279,6 +319,36 @@ pub struct GetSchedulersResponse {
 pub struct GetSessionResponse {
     #[prost(uint64, tag = "1")]
     pub session_id: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AggregatorPairOrder {
+    Unspecified = 0,
+    Key = 1,
+    /// Pairs with equal values are in ascending order of their keys.
+    ValueDesc = 2,
+}
+impl AggregatorPairOrder {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "AGGREGATOR_PAIR_ORDER_UNSPECIFIED",
+            Self::Key => "KEY",
+            Self::ValueDesc => "VALUE_DESC",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "AGGREGATOR_PAIR_ORDER_UNSPECIFIED" => Some(Self::Unspecified),
+            "KEY" => Some(Self::Key),
+            "VALUE_DESC" => Some(Self::ValueDesc),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -575,6 +645,35 @@ pub mod job_orchestration_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        pub async fn get_job_aggregator_map(
+            &mut self,
+            request: impl tonic::IntoRequest<super::JobAggregatorMapRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::JobAggregatorMapResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/storage.JobOrchestrationService/GetJobAggregatorMap",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "storage.JobOrchestrationService",
+                        "GetJobAggregatorMap",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn get_job_error(
             &mut self,
             request: impl tonic::IntoRequest<super::JobIdRequest>,
@@ -679,6 +778,13 @@ pub mod job_orchestration_service_server {
             request: tonic::Request<super::JobIdRequest>,
         ) -> std::result::Result<
             tonic::Response<super::JobAggregatorValuesResponse>,
+            tonic::Status,
+        >;
+        async fn get_job_aggregator_map(
+            &self,
+            request: tonic::Request<super::JobAggregatorMapRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::JobAggregatorMapResponse>,
             tonic::Status,
         >;
         async fn get_job_error(
@@ -1045,6 +1151,57 @@ pub mod job_orchestration_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = GetJobAggregatorValuesSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/storage.JobOrchestrationService/GetJobAggregatorMap" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetJobAggregatorMapSvc<T: JobOrchestrationService>(
+                        pub Arc<T>,
+                    );
+                    impl<
+                        T: JobOrchestrationService,
+                    > tonic::server::UnaryService<super::JobAggregatorMapRequest>
+                    for GetJobAggregatorMapSvc<T> {
+                        type Response = super::JobAggregatorMapResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::JobAggregatorMapRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as JobOrchestrationService>::get_job_aggregator_map(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetJobAggregatorMapSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

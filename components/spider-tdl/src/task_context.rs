@@ -7,6 +7,8 @@ use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::job::submission::MAX_CHILDREN_PER_JOB;
 use spider_core::job::submission::MAX_TASK_CHILDREN_SIZE;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMap;
+use spider_core::task::AggregatorMaps;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorValue;
@@ -23,7 +25,8 @@ use spider_core::types::io::TaskOutput;
 
 use crate::error::TdlError;
 
-/// Runtime context for a task execution. Clones share child job submissions and aggregator updates.
+/// Runtime context for a task execution. Clones share child job submissions, aggregator updates, and
+/// aggregator maps.
 #[derive(Debug, Clone)]
 pub struct TaskContext {
     raw: CoreTaskContext,
@@ -130,10 +133,10 @@ impl TaskContext {
     /// ## Returned directly
     ///
     /// * [`TdlError::InvalidTaskContext`] if this is a commit or cleanup task.
-    /// * [`TdlError::UnknownAggregator`] if the task can't use `aggregator`.
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::check_aggregator`]'s errors.
     /// * [`TaskSubmissionSender::set_aggregator_update`]'s errors.
     pub fn set_aggregator_update(
         &self,
@@ -145,15 +148,36 @@ impl TaskContext {
                 "termination tasks cannot update aggregators".to_owned(),
             ));
         }
-        let num_aggregators = self.num_aggregators();
-        if aggregator.get() >= num_aggregators {
-            return Err(TdlError::UnknownAggregator {
-                aggregator,
-                num_aggregators,
-            });
-        }
+        self.check_aggregator(aggregator)?;
         self.submission_sender
             .set_aggregator_update(aggregator, value.into())
+    }
+
+    /// Sets the map that this task adds to `aggregator` if it succeeds. It replaces the map of an
+    /// earlier call for the same aggregator. The two are never combined.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::InvalidTaskContext`] if this is a commit or cleanup task.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::check_aggregator`]'s errors.
+    /// * [`TaskSubmissionSender::set_aggregator_map`]'s errors.
+    pub fn set_aggregator_map(
+        &self,
+        aggregator: AggregatorId,
+        map: AggregatorMap,
+    ) -> Result<(), TdlError> {
+        if !matches!(self.task_id(), TaskId::Index(_)) {
+            return Err(TdlError::InvalidTaskContext(
+                "termination tasks cannot add maps to aggregators".to_owned(),
+            ));
+        }
+        self.check_aggregator(aggregator)?;
+        self.submission_sender.set_aggregator_map(aggregator, map)
     }
 
     /// Deserializes the job's task-graph outputs carried by this context.
@@ -214,12 +238,14 @@ impl TaskContext {
     /// A tuple containing:
     ///
     /// * The task context.
-    /// * The receiver for the context's child job submissions and aggregator updates.
+    /// * The receiver for the context's child job submissions, aggregator updates, and aggregator
+    ///   maps.
     pub(crate) fn from_raw(raw: CoreTaskContext) -> (Self, TaskSubmissionReceiver) {
         let submissions = Arc::new(Mutex::new(TaskSubmissions::Collecting {
             children: Vec::new(),
             compressed_size: 0,
             aggregator_updates: AggregatorUpdates::default(),
+            aggregator_maps: AggregatorMaps::default(),
         }));
         let context = Self {
             raw,
@@ -229,14 +255,30 @@ impl TaskContext {
         };
         (context, TaskSubmissionReceiver { submissions })
     }
+
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::UnknownAggregator`] if the task can't use `aggregator`.
+    const fn check_aggregator(&self, aggregator: AggregatorId) -> Result<(), TdlError> {
+        let num_aggregators = self.num_aggregators();
+        if aggregator.get() >= num_aggregators {
+            return Err(TdlError::UnknownAggregator {
+                aggregator,
+                num_aggregators,
+            });
+        }
+        Ok(())
+    }
 }
 
-/// Receives the child job submissions and the aggregator updates of one task context and its
-/// clones.
+/// Receives the child job submissions, the aggregator updates, and the aggregator maps of one task
+/// context and its clones.
 ///
 /// Dropping the receiver discards what is uncollected and closes the sender.
 #[derive(Debug)]
-#[must_use = "dropping the receiver closes child job submissions and aggregator updates"]
+#[must_use = "dropping the receiver closes child job submissions and aggregator contributions"]
 pub(crate) struct TaskSubmissionReceiver {
     submissions: Arc<Mutex<TaskSubmissions>>,
 }
@@ -250,15 +292,21 @@ impl TaskSubmissionReceiver {
     ///
     /// * The child job submissions in submission order.
     /// * The aggregator updates.
+    /// * The aggregator maps.
     #[must_use]
-    pub(crate) fn take(self) -> (Vec<CompressedJobSubmission>, AggregatorUpdates) {
+    pub(crate) fn take(self) -> (Vec<CompressedJobSubmission>, AggregatorUpdates, AggregatorMaps) {
         match self.close() {
             TaskSubmissions::Collecting {
                 children,
                 aggregator_updates,
+                aggregator_maps,
                 ..
-            } => (children, aggregator_updates),
-            TaskSubmissions::Closed => (Vec::new(), AggregatorUpdates::default()),
+            } => (children, aggregator_updates, aggregator_maps),
+            TaskSubmissions::Closed => (
+                Vec::new(),
+                AggregatorUpdates::default(),
+                AggregatorMaps::default(),
+            ),
         }
     }
 
@@ -281,6 +329,28 @@ impl TaskSubmissionReceiver {
                 aggregator_updates, ..
             } => aggregator_updates.clone(),
             TaskSubmissions::Closed => AggregatorUpdates::default(),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The aggregator maps collected so far.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the submission lock is poisoned.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub(crate) fn aggregator_maps(&self) -> AggregatorMaps {
+        match &*self
+            .submissions
+            .lock()
+            .expect("submission lock must not be poisoned")
+        {
+            TaskSubmissions::Collecting {
+                aggregator_maps, ..
+            } => aggregator_maps.clone(),
+            TaskSubmissions::Closed => AggregatorMaps::default(),
         }
     }
 
@@ -311,11 +381,12 @@ enum TaskSubmissions {
         children: Vec<CompressedJobSubmission>,
         compressed_size: u64,
         aggregator_updates: AggregatorUpdates,
+        aggregator_maps: AggregatorMaps,
     },
     Closed,
 }
 
-/// Sends child job submissions and aggregator updates to the paired receiver.
+/// Sends child job submissions, aggregator updates, and aggregator maps to the paired receiver.
 #[derive(Debug, Clone)]
 struct TaskSubmissionSender {
     submissions: Arc<Mutex<TaskSubmissions>>,
@@ -413,14 +484,54 @@ impl TaskSubmissionSender {
         drop(submissions);
         Ok(())
     }
+
+    /// Sets the map of `aggregator` to `map`, in place of an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::InvalidTaskContext`] if the receiver has closed.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`AggregatorMaps::set`]'s errors, as [`TdlError::InvalidAggregatorMap`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the submission lock is poisoned.
+    fn set_aggregator_map(
+        &self,
+        aggregator: AggregatorId,
+        map: AggregatorMap,
+    ) -> Result<(), TdlError> {
+        let mut submissions = self
+            .submissions
+            .lock()
+            .expect("submission lock must not be poisoned");
+        let TaskSubmissions::Collecting {
+            aggregator_maps, ..
+        } = &mut *submissions
+        else {
+            return Err(TdlError::InvalidTaskContext(
+                "aggregator maps are closed".to_owned(),
+            ));
+        };
+        aggregator_maps.set(aggregator, map)?;
+        drop(submissions);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use spider_core::job::submission::MAX_AGGREGATOR_MAPS_SIZE;
     use spider_core::job::submission::MAX_CHILDREN_PER_JOB;
     use spider_core::job::submission::MAX_TASK_CHILDREN_SIZE;
     use spider_core::task::AggregatorDescriptor;
     use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorMap;
+    use spider_core::task::AggregatorMapError;
     use spider_core::task::AggregatorOperation;
     use spider_core::task::AggregatorUpdateValue;
     use spider_core::task::AggregatorValueType;
@@ -652,6 +763,100 @@ mod tests {
         Ok(())
     }
 
+    /// # Returns
+    ///
+    /// A map of `pairs`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the values of a key overflow.
+    fn create_map(pairs: &[(&str, i64)]) -> AggregatorMap {
+        let mut map = AggregatorMap::new();
+        for (key, value) in pairs {
+            map.add(key.as_bytes(), *value)
+                .expect("the value should fit");
+        }
+        map
+    }
+
+    #[test]
+    fn the_latest_map_of_an_aggregator_wins() -> anyhow::Result<()> {
+        let (ctx, handle) = TaskContextBuilder::index(0).num_aggregators(5).build()?;
+        let clone = ctx.clone();
+        assert_eq!(handle.aggregator_maps(), []);
+        ctx.set_aggregator_map(AggregatorId::new(4), create_map(&[("a", 1), ("b", 2)]))?;
+        clone.set_aggregator_map(AggregatorId::new(4), create_map(&[("b", 3), ("c", 0)]))?;
+        ctx.set_aggregator_map(AggregatorId::new(1), AggregatorMap::new())?;
+        ctx.set_aggregator_update(AggregatorId::new(2), 5)?;
+        let expected = [
+            (AggregatorId::new(1), AggregatorMap::new()),
+            (AggregatorId::new(4), create_map(&[("b", 3), ("c", 0)])),
+        ];
+        assert_eq!(handle.aggregator_maps(), expected);
+
+        let mut too_large = AggregatorMap::new();
+        for index in 0..=u32::try_from(MAX_AGGREGATOR_MAPS_SIZE / 14)? {
+            too_large.add(&index.to_le_bytes(), 1)?;
+        }
+        for (map, is_too_large) in [
+            (too_large, true),
+            (create_map(&[("a", i64::MAX), ("b", 1)]), false),
+        ] {
+            let error = ctx
+                .set_aggregator_map(AggregatorId::new(4), map)
+                .expect_err("the map should be rejected");
+            let TdlError::InvalidAggregatorMap(error) = error else {
+                panic!("unexpected error {error:?}");
+            };
+            assert_eq!(
+                matches!(error, AggregatorMapError::TooLarge { .. }),
+                is_too_large
+            );
+            assert_eq!(error == AggregatorMapError::Overflow, !is_too_large);
+        }
+        assert_eq!(handle.aggregator_maps(), expected);
+
+        assert_eq!(handle.take(), Vec::new());
+        assert_eq!(
+            clone.set_aggregator_map(AggregatorId::new(4), AggregatorMap::new()),
+            Err(TdlError::InvalidTaskContext(
+                "aggregator maps are closed".to_owned()
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn maps_that_the_task_cannot_add_fail_in_the_call() -> anyhow::Result<()> {
+        for num_aggregators in [0, 3] {
+            let (ctx, handle) = TaskContextBuilder::index(0)
+                .num_aggregators(num_aggregators)
+                .build()?;
+            for raw_id in [num_aggregators, u32::MAX] {
+                let aggregator = AggregatorId::new(raw_id);
+                assert_eq!(
+                    ctx.set_aggregator_map(aggregator, create_map(&[("a", 1)])),
+                    Err(TdlError::UnknownAggregator {
+                        aggregator,
+                        num_aggregators,
+                    })
+                );
+            }
+            assert_eq!(handle.aggregator_maps(), []);
+        }
+        for task_id in [TaskId::Commit, TaskId::Cleanup] {
+            let (ctx, receiver) = create_context(task_id);
+            assert_eq!(
+                ctx.set_aggregator_map(AggregatorId::new(0), create_map(&[("a", 1)])),
+                Err(TdlError::InvalidTaskContext(
+                    "termination tasks cannot add maps to aggregators".to_owned()
+                ))
+            );
+            assert!(receiver.take().2.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn child_jobs_preserve_storage_encoding_and_order() -> anyhow::Result<()> {
         use spider_core::types::io::TaskGraphInput;
@@ -666,7 +871,7 @@ mod tests {
             ctx.create_child_job_submission(&graph, &input)?;
             expected_inputs.push(input);
         }
-        let (children, _) = receiver.take();
+        let (children, ..) = receiver.take();
         assert_eq!(children.len(), expected_inputs.len());
         for (child, expected_input) in children.iter().zip(expected_inputs) {
             assert_eq!(

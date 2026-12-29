@@ -14,6 +14,7 @@ use crate::cache::tree::ChildJobUsage;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::JobSubmissionError;
 use crate::job_submission::ValidatedJobSubmission;
+use crate::limits::MAX_AGGREGATOR_MAPS_SIZE;
 use crate::limits::MAX_CHILD_JOB_DECOMPRESSED_SIZE;
 use crate::limits::MAX_CHILDREN_PER_JOB;
 use crate::limits::MAX_JOB_CHILDREN_SIZE;
@@ -27,6 +28,9 @@ pub struct CheckedSuccessReport {
 
     /// Not checked yet, because the checks depend on the report's job. Empty if there are none.
     serialized_aggregator_updates: Vec<u8>,
+
+    /// Not checked yet, apart from their size. Empty if there are none.
+    serialized_aggregator_maps: Vec<u8>,
 }
 
 impl CheckedSuccessReport {
@@ -46,6 +50,8 @@ impl CheckedSuccessReport {
     /// * [`ReportRejection::OutputsTooLarge`] if the outputs exceed [`MAX_REPORT_OUTPUTS_SIZE`].
     /// * [`ReportRejection::ChildTooLarge`] if a child exceeds `max_child_size`.
     /// * [`ReportRejection::ChildrenTooLarge`] if the children exceed [`MAX_TASK_CHILDREN_SIZE`].
+    /// * [`ReportRejection::AggregatorMapsTooLarge`] if the aggregator maps exceed
+    ///   [`MAX_AGGREGATOR_MAPS_SIZE`].
     ///
     /// # Panics
     ///
@@ -54,8 +60,15 @@ impl CheckedSuccessReport {
         task_outputs: Vec<TaskOutput>,
         children: Vec<CompressedJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
+        serialized_aggregator_maps: Vec<u8>,
         max_child_size: u64,
     ) -> Result<Self, ReportRejection> {
+        if serialized_aggregator_maps.len() > MAX_AGGREGATOR_MAPS_SIZE {
+            return Err(ReportRejection::AggregatorMapsTooLarge {
+                size: serialized_aggregator_maps.len(),
+                limit: MAX_AGGREGATOR_MAPS_SIZE,
+            });
+        }
         let outputs_size: u64 = task_outputs
             .iter()
             .map(|output| u64::try_from(output.len()).expect("`usize` should fit in `u64`"))
@@ -94,6 +107,7 @@ impl CheckedSuccessReport {
                 children,
             },
             serialized_aggregator_updates,
+            serialized_aggregator_maps,
         })
     }
 
@@ -106,11 +120,13 @@ impl CheckedSuccessReport {
     /// * The report's task outputs.
     /// * The report's children.
     /// * The report's serialized aggregator updates.
-    pub(super) fn into_parts(self) -> (Vec<TaskOutput>, ReportedChildren, Vec<u8>) {
+    /// * The report's serialized aggregator maps.
+    pub(super) fn into_parts(self) -> (Vec<TaskOutput>, ReportedChildren, Vec<u8>, Vec<u8>) {
         (
             self.task_outputs,
             self.reported_children,
             self.serialized_aggregator_updates,
+            self.serialized_aggregator_maps,
         )
     }
 }
@@ -229,8 +245,14 @@ impl ChildJobQuota {
         if children.is_empty() {
             return None;
         }
-        let (_, reported_children, _) =
-            CheckedSuccessReport::create(Vec::new(), children, Vec::new(), u64::MAX)
+        let (_, reported_children, ..) =
+            CheckedSuccessReport::create(
+                Vec::new(),
+                children,
+                Vec::new(),
+                Vec::new(),
+                u64::MAX,
+            )
                 .expect("the report should be within the limits of one report")
                 .into_parts();
         Some(
@@ -329,8 +351,8 @@ pub(super) struct PreparedChildren<'quota> {
 }
 
 impl PreparedChildren<'_> {
-    /// Checks the aggregator IDs of the children against `aggregators`, those of the job that
-    /// submits them, in report order.
+    /// Checks the aggregator IDs and the aggregator connections of the children against
+    /// `aggregators`, those of the job that submits them, in report order.
     ///
     /// # Errors
     ///
@@ -338,6 +360,7 @@ impl PreparedChildren<'_> {
     ///
     /// * [`JobAggregators::check_child`]'s errors, as [`ReportRejection::InvalidChild`], for the
     ///   first child whose aggregators aren't numbered after those of the job.
+    /// * [`JobAggregators::check_connections`]'s errors, as [`ReportRejection::InvalidChild`].
     pub(super) fn check_aggregator_ids(
         &self,
         aggregators: &JobAggregators,
@@ -345,6 +368,7 @@ impl PreparedChildren<'_> {
         for (index, child) in self.children.iter().enumerate() {
             aggregators
                 .check_child(child.first_aggregator_id(), child.aggregators())
+                .and_then(|()| aggregators.check_connections(child.connected_aggregators()))
                 .map_err(|source| ReportRejection::InvalidChild { index, source })?;
         }
         Ok(())
@@ -425,6 +449,7 @@ mod tests {
                 })
                 .collect(),
             Vec::new(),
+            Vec::new(),
             max_child_size,
         )
     }
@@ -443,7 +468,7 @@ mod tests {
             (Vec::new(), vec![1, MAX_CHILD_SIZE], MAX_CHILD_SIZE),
             (Vec::new(), vec![MAX_TASK_CHILDREN_SIZE - 1, 1], u64::MAX),
         ] {
-            let (task_outputs, reported_children, _) =
+            let (task_outputs, reported_children, ..) =
                 checked_report(&output_sizes, &child_sizes, max_child_size)?.into_parts();
             assert_eq!(
                 task_outputs
@@ -517,8 +542,14 @@ mod tests {
     ///
     /// Panics if the report is over a limit of one report.
     fn reported_children(children: Vec<CompressedJobSubmission>) -> ReportedChildren {
-        let (_, reported_children, _) =
-            CheckedSuccessReport::create(Vec::new(), children, Vec::new(), u64::MAX)
+        let (_, reported_children, ..) =
+            CheckedSuccessReport::create(
+                Vec::new(),
+                children,
+                Vec::new(),
+                Vec::new(),
+                u64::MAX,
+            )
                 .expect("the report should be within the limits of one report")
                 .into_parts();
         reported_children
@@ -588,6 +619,24 @@ mod tests {
             "unexpected result {result:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_report_is_accepted_up_to_the_limit_of_its_maps() {
+        let create = |size: usize| {
+            CheckedSuccessReport::create(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![0; size],
+                u64::MAX,
+            )
+        };
+        assert!(create(MAX_AGGREGATOR_MAPS_SIZE).is_ok());
+        assert!(matches!(
+            create(MAX_AGGREGATOR_MAPS_SIZE + 1),
+            Err(ReportRejection::AggregatorMapsTooLarge { .. })
+        ));
     }
 
     #[tokio::test]

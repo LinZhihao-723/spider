@@ -12,6 +12,8 @@ pub struct Database {
     pub name: String,
     /// The writer's own port, for a proxy that breaks connections.
     pub writer_port: Option<u16>,
+    /// Whether connections are encrypted if the server can.
+    pub tls: bool,
 }
 
 /// The mistakes of the design's model, to check that the tests find them.
@@ -37,6 +39,8 @@ pub type Hook =
 #[derive(Clone)]
 pub struct Config {
     pub database: Database,
+    /// The row of `storage_fence` that holds the session.
+    pub fence_id: u64,
     pub cache_bytes: usize,
     pub small_report_bytes: usize,
     pub large_report_bytes: usize,
@@ -88,6 +92,7 @@ impl Config {
         let channel = (limit / 16).max(4 * PLACE);
         Self {
             database,
+            fence_id: 0,
             cache_bytes: limit.saturating_sub(limit / 4 + channel + writer),
             small_report_bytes: limit / 8,
             large_report_bytes: limit / 8,
@@ -139,7 +144,7 @@ impl Config {
     /// The largest report that is accepted. Reports are counted twice.
     #[must_use]
     pub fn max_report(&self) -> usize {
-        (11 << 20).min(self.large_report_bytes / 2)
+        (10 << 20).min(self.large_report_bytes / 2)
     }
 
     #[must_use]

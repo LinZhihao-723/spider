@@ -2,6 +2,8 @@ use spider_core::compression::decode_bounded_zstd_bytes;
 use spider_core::compression::{self};
 pub use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorOperation;
+use spider_core::task::MapResult;
 use spider_core::task::TaskGraph;
 use spider_core::task::{self};
 use spider_core::types::io::TaskGraphInput;
@@ -41,6 +43,22 @@ pub enum JobSubmissionError {
     InvalidFirstAggregatorId {
         expected: AggregatorId,
         actual: AggregatorId,
+    },
+
+    /// An input or an output of a task is connected to an aggregator of an ancestor that adds up
+    /// maps.
+    #[error("a task is connected to aggregator {}, which adds up maps", aggregator.get())]
+    ConnectedMapAggregator { aggregator: AggregatorId },
+
+    #[error(
+        "aggregator {} of the task graph leaves behind {result:?}, but aggregators of maps can only \
+         leave behind {:?} yet",
+        aggregator.get(),
+        MapResult::AllPairs
+    )]
+    UnsupportedMapResult {
+        aggregator: AggregatorId,
+        result: MapResult,
     },
 }
 
@@ -169,10 +187,18 @@ impl ValidatedJobSubmission {
                 actual: actual_num_inputs,
             });
         }
+        let map_positions = (0..)
+            .zip(task_graph.get_aggregators())
+            .filter(|(_, descriptor)| {
+                matches!(descriptor.operation, AggregatorOperation::MapSum { .. })
+            })
+            .map(|(position, _)| position)
+            .collect();
         Ok(Self {
             task_graph,
             task_graph_input,
             compressed: ValidatedCompressedJobSubmission {
+                map_positions,
                 compressed_job_submission: CompressedJobSubmission {
                     compressed_serialized_task_graph,
                     compressed_serialized_job_inputs,
@@ -221,6 +247,10 @@ impl ValidatedJobSubmission {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValidatedCompressedJobSubmission {
     compressed_job_submission: CompressedJobSubmission,
+
+    /// The positions of the aggregators of maps among those that the task graph defines, in
+    /// ascending order.
+    map_positions: Vec<u16>,
 }
 
 impl ValidatedCompressedJobSubmission {
@@ -252,6 +282,15 @@ impl ValidatedCompressedJobSubmission {
     #[must_use]
     pub const fn size(&self) -> u64 {
         self.compressed_job_submission.size()
+    }
+
+    /// # Returns
+    ///
+    /// The positions of the aggregators of maps among those that the task graph defines, in
+    /// ascending order.
+    #[must_use]
+    pub fn map_positions(&self) -> &[u16] {
+        &self.map_positions
     }
 }
 

@@ -31,6 +31,7 @@ use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::inbound_queue::InboundQueueSenderHandle;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::MapAggregatorConfig;
 use spider_storage::state::Runtime;
 use spider_storage::state::ServiceState;
 use spider_storage::state::StorageServerError;
@@ -107,11 +108,29 @@ impl TestEnv {
     ///
     /// Panics if any step fails.
     pub async fn start_with_task_instance_pool(task_instance_pool: TaskInstancePoolConfig) -> Self {
+        Self::start_with(task_instance_pool, MapAggregatorConfig::default()).await
+    }
+
+    /// Like [`Self::start`], with `task_instance_pool` and `map_aggregator` as the configs of the
+    /// task instance pool and of the map aggregator.
+    ///
+    /// # Returns
+    ///
+    /// The environment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the setup fails.
+    pub async fn start_with(
+        task_instance_pool: TaskInstancePoolConfig,
+        map_aggregator: MapAggregatorConfig,
+    ) -> Self {
         let isolated_test_db = IsolatedTestDb::create().await;
         let config = RuntimeConfig {
             db: isolated_test_db.config(),
             task_instance_pool,
             job_cache_gc: JobCacheGcConfig::default(),
+            map_aggregator,
         };
         let pool = create_raw_pool(&config.db).await;
         let hooks = TestHooks::default();
@@ -433,6 +452,7 @@ impl TestEnv {
                 task_index,
                 serialized_outputs,
                 children,
+                Vec::new(),
                 Vec::new(),
             ))
             .await

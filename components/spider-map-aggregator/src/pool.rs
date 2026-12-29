@@ -54,6 +54,10 @@ impl Pool {
         self.cap
     }
 
+    pub fn open_caches(&self) -> usize {
+        self.open.load(Relaxed)
+    }
+
     /// Free memory that only caches up to `SMALL` may take: for those that are open, and a quarter of
     /// all for those that may come.
     fn kept(&self) -> usize {

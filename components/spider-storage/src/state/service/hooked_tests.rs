@@ -188,6 +188,7 @@ async fn succeed(
             create_test_serialized_outputs(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
         .await
 }

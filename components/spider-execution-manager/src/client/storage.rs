@@ -32,6 +32,11 @@ pub enum StorageResponseError {
     #[error("transport error: {0}")]
     Transport(String),
 
+    /// Storage has no room for the report at the moment and hasn't processed it. Callers may back
+    /// off and retry.
+    #[error("storage busy: {0}")]
+    Busy(String),
+
     /// The storage server returned an otherwise-uncategorized error.
     #[error("storage server: {0}")]
     Server(String),
@@ -98,6 +103,7 @@ pub trait StorageClient: Send + Sync {
     ///   session.
     /// * [`StorageResponseError::CacheStale`] if storage's job cache rejected the report.
     /// * [`StorageResponseError::Transport`] if the connection was lost or timed out.
+    /// * [`StorageResponseError::Busy`] if storage has no room for the report at the moment.
     /// * [`StorageResponseError::Server`] if storage returned an otherwise-uncategorized error.
     /// * [`StorageResponseError::InvalidInput`] if the outcome does not match the task kind, or
     ///   storage rejects the report.

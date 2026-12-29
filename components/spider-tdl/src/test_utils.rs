@@ -2,6 +2,7 @@
 
 use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMap;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorValue;
 use spider_core::task::TaskContext as CoreTaskContext;
@@ -136,7 +137,8 @@ impl TaskContextBuilder {
     /// A tuple on success, containing:
     ///
     /// * The task context.
-    /// * The handle to the context's child job submissions and aggregator updates.
+    /// * The handle to the context's child job submissions, aggregator updates, and aggregator
+    ///   maps.
     ///
     /// # Errors
     ///
@@ -195,12 +197,14 @@ impl TaskContextBuilder {
     }
 }
 
-/// Collects the child job submissions and the aggregator updates of a [`TaskContext`] built by
-/// [`TaskContextBuilder`], for tests only. Available with the `test-utils` feature.
+/// Collects the child job submissions, the aggregator updates, and the aggregator maps of a
+/// [`TaskContext`] built by [`TaskContextBuilder`], for tests only. Available with the `test-utils`
+/// feature.
 ///
-/// Dropping the handle discards what is uncollected and rejects later submissions and updates.
+/// Dropping the handle discards what is uncollected and rejects later submissions, updates, and
+/// maps.
 #[derive(Debug)]
-#[must_use = "dropping the handle closes child job submissions and aggregator updates"]
+#[must_use = "dropping the handle closes child job submissions and aggregator contributions"]
 pub struct ChildJobSubmissionHandle {
     submission_receiver: TaskSubmissionReceiver,
 }
@@ -218,7 +222,21 @@ impl ChildJobSubmissionHandle {
             .to_vec()
     }
 
-    /// Closes child job submissions and aggregator updates, and takes the collected submissions.
+    /// # Returns
+    ///
+    /// The ID and the latest map of each aggregator that the task has set so far, in ascending
+    /// order of the IDs.
+    #[must_use]
+    pub fn aggregator_maps(&self) -> Vec<(AggregatorId, AggregatorMap)> {
+        self.submission_receiver
+            .aggregator_maps()
+            .iter()
+            .map(|(aggregator, map)| (aggregator, map.clone()))
+            .collect()
+    }
+
+    /// Closes child job submissions, aggregator updates, and aggregator maps, and takes the
+    /// collected submissions.
     ///
     /// # Returns
     ///

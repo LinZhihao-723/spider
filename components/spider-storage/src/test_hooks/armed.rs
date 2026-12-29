@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use spider_core::types::id::JobId;
+use spider_map_aggregator::config::Hook;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
@@ -136,6 +137,22 @@ impl TestHooks {
     /// every pause.
     pub fn register_runtime(&self, shutdown_handle: &ShutdownHandle) {
         self.lock().shutdown_handle = Some(shutdown_handle.clone());
+    }
+
+    /// # Returns
+    ///
+    /// The hook of the map aggregator, which hits [`HookPoint::MapAggregator`] at its steps.
+    #[must_use]
+    pub fn map_aggregator_hook(&self) -> Option<Hook> {
+        let hooks = self.clone();
+        Some(Arc::new(move |step| {
+            let hooks = hooks.clone();
+            Some(Box::pin(async move {
+                let _ = hooks
+                    .hit(HookPoint::MapAggregator(step), HookContext::default)
+                    .await;
+            }))
+        }))
     }
 
     /// Fires every armed hook at `point` that matches the context that `context` builds.

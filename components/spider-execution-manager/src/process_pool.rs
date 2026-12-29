@@ -73,11 +73,14 @@ pub enum Outcome {
     /// `serialized_outputs`. `children` retains compressed job submissions in submission order.
     /// `aggregator_updates` is the serialized [`spider_core::task::AggregatorUpdates`], ready to
     /// forward to storage as `serialized_aggregator_updates`, and is empty if there are none.
+    /// `aggregator_maps` is the serialized [`spider_core::task::AggregatorMaps`], ready to forward
+    /// to storage as `serialized_aggregator_maps`, and is empty if there are none.
     /// `elapsed_us` is the in-FFI duration measured by the executor.
     Success {
         outputs: Vec<u8>,
         children: Vec<CompressedJobSubmission>,
         aggregator_updates: Vec<u8>,
+        aggregator_maps: Vec<u8>,
         elapsed_us: u64,
     },
 
@@ -96,6 +99,14 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// # Returns
+    ///
+    /// Whether the task ran to completion and added maps to aggregators.
+    #[must_use]
+    pub fn has_aggregator_maps(&self) -> bool {
+        matches!(self, Self::Success { aggregator_maps, .. } if !aggregator_maps.is_empty())
+    }
+
     /// Decodes one bounded executor response, retaining serialized payloads verbatim.
     ///
     /// # Returns
@@ -116,10 +127,12 @@ impl Outcome {
                     outputs,
                     children,
                     aggregator_updates,
+                    aggregator_maps,
                 } => Self::Success {
                     outputs,
                     children,
                     aggregator_updates,
+                    aggregator_maps,
                     elapsed_us,
                 },
                 ExecutorOutcome::Failure { error } => Self::InTaskFailure { error, elapsed_us },
@@ -627,14 +640,16 @@ mod tests {
                 compressed_serialized_job_inputs: vec![255, 5, 6],
             },
         ];
-        for (children, aggregator_updates) in
-            [(Vec::new(), Vec::new()), (children, vec![0x90, 0, 255])]
-        {
+        for (children, aggregator_updates, aggregator_maps) in [
+            (Vec::new(), Vec::new(), Vec::new()),
+            (children, vec![0x90, 0, 255], vec![1, 0, 254]),
+        ] {
             let response = Response::Result {
                 outcome: ExecutorOutcome::Success {
                     outputs: outputs.clone(),
                     children: children.clone(),
                     aggregator_updates: aggregator_updates.clone(),
+                    aggregator_maps: aggregator_maps.clone(),
                 },
                 elapsed_us: 91,
             };
@@ -642,6 +657,7 @@ mod tests {
                 outputs: actual_outputs,
                 children: actual_children,
                 aggregator_updates: actual_aggregator_updates,
+                aggregator_maps: actual_aggregator_maps,
                 elapsed_us,
             } = Outcome::decode_response(&bincode::serialize(&response)?)
             else {
@@ -650,6 +666,7 @@ mod tests {
             assert_eq!(actual_outputs, outputs);
             assert_eq!(actual_children, children);
             assert_eq!(actual_aggregator_updates, aggregator_updates);
+            assert_eq!(actual_aggregator_maps, aggregator_maps);
             assert_eq!(elapsed_us, 91);
         }
         Ok(())
@@ -683,6 +700,7 @@ mod tests {
                 outputs: vec![1, 2, 3],
                 children: Vec::new(),
                 aggregator_updates: vec![4, 5],
+                aggregator_maps: vec![6, 7],
             },
             elapsed_us: 5,
         };

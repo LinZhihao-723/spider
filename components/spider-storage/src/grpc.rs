@@ -127,6 +127,18 @@ impl<
                 Status::failed_precondition(error.to_string())
             }
 
+            error @ StorageServerError::Db(
+                DbError::AggregatorMapNotFinal { .. } | DbError::AggregatorMapOverflow { .. },
+            ) => {
+                tracing::warn!(
+                    error = % error,
+                    service = SERVICE_NAME,
+                    tag,
+                    "The aggregator map can't be read."
+                );
+                Status::failed_precondition(error.to_string())
+            }
+
             StorageServerError::Cache(CacheError::StaleState(_)) => {
                 tracing::warn!(
                     error = % error,
@@ -194,6 +206,15 @@ impl<
                 Status::not_found(format!(
                     "stale session; current storage session is {storage_session}"
                 ))
+            }
+
+            StorageServerError::Cache(CacheError::Busy) => {
+                tracing::debug!(
+                    service = SERVICE_NAME,
+                    tag,
+                    "There is no memory for the report at the moment."
+                );
+                Status::resource_exhausted(error.to_string())
             }
 
             StorageServerError::Cache(CacheError::StaleState(_)) => {
@@ -639,6 +660,29 @@ impl<
         }
     }
 
+    async fn get_job_aggregator_map(
+        &self,
+        request: Request<storage::JobAggregatorMapRequest>,
+    ) -> Result<Response<storage::JobAggregatorMapResponse>, Status> {
+        let (job_id, aggregator_id, query) = request.into_inner().unpack()?;
+        tracing::info!(
+            job_id = job_id.get(),
+            aggregator_id = aggregator_id.get(),
+            "Job aggregator map request received."
+        );
+
+        match self
+            .inner
+            .get_job_aggregator_map(job_id, aggregator_id, &query)
+            .await
+        {
+            Ok(page) => Ok(Response::new(page.into())),
+            Err(error) => {
+                Err(self.job_orchestration_service_error_handler(error, "get_job_aggregator_map"))
+            }
+        }
+    }
+
     async fn get_child_job_ids(
         &self,
         request: Request<storage::JobIdRequest>,
@@ -747,6 +791,7 @@ impl<
                     serialized_outputs,
                     children,
                     serialized_aggregator_updates,
+                    serialized_aggregator_maps,
                 },
             ) => {
                 self.inner
@@ -758,6 +803,7 @@ impl<
                         serialized_outputs,
                         children,
                         serialized_aggregator_updates,
+                        serialized_aggregator_maps,
                     )
                     .await
             }
@@ -1075,6 +1121,7 @@ mod tests {
     use spider_core::task::AggregatorValue;
     use spider_core::task::AggregatorValueType;
     use spider_core::task::ExecutionPolicy;
+    use spider_core::task::MapResult;
     use spider_core::task::TaskGraph;
     use spider_core::task::TdlContext;
     use spider_core::task::TerminationTaskDescriptor;
@@ -1164,6 +1211,7 @@ mod tests {
                         outputs.clone(),
                         Vec::new(),
                         Vec::new(),
+                        Vec::new(),
                     )
                     .await?;
                 JobState::CommitReady
@@ -1189,6 +1237,7 @@ mod tests {
                     ),
                 }],
                 serialized_aggregator_updates: AggregatorUpdates::default().to_bytes(),
+                serialized_aggregator_maps: Vec::new(),
             };
             let mut updates_only = request.clone();
             updates_only.serialized_outputs.clear();
@@ -1201,6 +1250,19 @@ mod tests {
             assert_eq!(grpc.inner.get_job_state(job_id).await?, expected_state);
 
             request.serialized_aggregator_updates.clear();
+            let maps_only = storage::ReportTaskSuccessRequest {
+                serialized_outputs: Vec::new(),
+                children: Vec::new(),
+                serialized_aggregator_maps: vec![0, 0],
+                ..request.clone()
+            };
+            let status = grpc
+                .report_task_success(Request::new(maps_only))
+                .await
+                .expect_err("termination task aggregator maps must be rejected");
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(grpc.inner.get_job_state(job_id).await?, expected_state);
+
             let mut outputs_only = request.clone();
             outputs_only.children.clear();
             let status = grpc
@@ -1330,6 +1392,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_service_without_a_map_store_rejects_maps() -> anyhow::Result<()> {
+        let grpc = create_test_grpc_service(ShutdownHandle::new());
+        let map = AggregatorDescriptor::map_sum(MapResult::AllPairs);
+        let job_id =
+            start_aggregator_job(&grpc, &create_test_task_graph_with_aggregators(&[map])).await?;
+        let em_id = ExecutionManagerId::random();
+        let instance = grpc
+            .inner
+            .create_task_instance(0, job_id, TaskId::Index(0), em_id)
+            .await?;
+        assert_eq!(instance.num_aggregators, 1);
+        grpc.report_task_success(Request::new(storage::ReportTaskSuccessRequest {
+            job_id: job_id.get(),
+            task_id: Some(common::TaskId::from(TaskId::Index(0))),
+            task_instance_id: instance.task_instance_id,
+            execution_manager_id: em_id.get(),
+            session_id: 0,
+            serialized_outputs: TaskOutputsSerializer::new().release(),
+            children: Vec::new(),
+            serialized_aggregator_updates: Vec::new(),
+            serialized_aggregator_maps: vec![0, 0],
+        }))
+        .await?;
+        assert_eq!(grpc.inner.get_job_state(job_id).await?, JobState::Failed);
+
+        let request = storage::JobAggregatorMapRequest {
+            job_id: job_id.get(),
+            aggregator_id: 0,
+            order: storage::AggregatorPairOrder::Key.into(),
+            limit: None,
+            after_key: None,
+            with_num_keys: false,
+        };
+        let status = grpc
+            .get_job_aggregator_map(Request::new(request))
+            .await
+            .expect_err("a failed job should have no map");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn aggregator_requests_for_invalid_jobs_are_rejected() -> anyhow::Result<()> {
         let grpc = create_test_grpc_service(ShutdownHandle::new());
         let invalid_root = start_aggregator_job(&grpc, &create_test_child_task_graph(1, &[])).await;
@@ -1424,6 +1528,7 @@ mod tests {
                 0,
                 serialized_outputs,
                 children,
+                Vec::new(),
                 Vec::new(),
             )
             .await?;
@@ -1524,6 +1629,7 @@ mod tests {
             job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
+            map_store: None,
         });
         GrpcServiceState::new(service_state, shutdown_handle)
     }

@@ -1,5 +1,6 @@
 //! The test hooks of a build without the `test-hooks` feature: no hook point ever fires.
 
+use spider_map_aggregator::config::Hook;
 use spider_utils::shutdown::ShutdownHandle;
 
 use crate::cache::error::CacheError;
@@ -26,6 +27,14 @@ pub struct TestHooks {}
 impl TestHooks {
     /// Does nothing: there is no hook to release a runtime to.
     pub const fn register_runtime(&self, _shutdown_handle: &ShutdownHandle) {}
+
+    /// # Returns
+    ///
+    /// [`None`], because no hook can be armed.
+    #[must_use]
+    pub const fn map_aggregator_hook(&self) -> Option<Hook> {
+        None
+    }
 
     /// Fires no hook.
     ///

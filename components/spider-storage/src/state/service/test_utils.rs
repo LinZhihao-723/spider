@@ -45,6 +45,7 @@ pub(super) fn create_test_service_with_db_and_session(
         job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
+        map_store: None,
     })
 }
 

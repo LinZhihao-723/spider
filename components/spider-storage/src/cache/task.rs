@@ -1,4 +1,5 @@
 use std::cmp::max;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -19,6 +20,8 @@ use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskInputsSerializer;
 use spider_core::types::io::TaskOutput;
+use spider_map_aggregator::store::Prepared;
+use spider_map_aggregator::store::Raised;
 use tokio::sync::RwLock;
 
 use crate::cache::aggregator::Contribution;
@@ -33,6 +36,7 @@ use crate::cache::io::InputReader;
 use crate::cache::io::OutputReader;
 use crate::cache::io::OutputWriter;
 use crate::cache::io::ValuePayload;
+use crate::cache::job_maps::raise;
 use crate::cache::sync::Reader;
 use crate::cache::sync::SharedRw;
 use crate::cache::sync::Writer;
@@ -338,6 +342,7 @@ pub struct PreparedChild {
     graph: TaskGraph,
     first_aggregator_id: AggregatorId,
     aggregators: Vec<AggregatorDescriptor>,
+    connected_aggregators: BTreeSet<AggregatorId>,
     num_tasks: usize,
     submission: ValidatedCompressedJobSubmission,
 }
@@ -364,11 +369,18 @@ impl PreparedChild {
             validated_submission.into_parts();
         let first_aggregator_id = submitted_task_graph.get_first_aggregator_id();
         let aggregators = submitted_task_graph.get_aggregators().to_vec();
+        let connected_aggregators = (0..num_tasks)
+            .filter_map(|task_index| submitted_task_graph.get_task(task_index))
+            .map(Task::get_aggregator_connections)
+            .flat_map(|connections| connections.get_inputs().iter().chain(connections.get_outputs()))
+            .copied()
+            .collect();
         let graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
         Ok(Self {
             graph,
             first_aggregator_id,
             aggregators,
+            connected_aggregators,
             num_tasks,
             submission,
         })
@@ -396,6 +408,14 @@ impl PreparedChild {
     #[must_use]
     pub fn aggregators(&self) -> &[AggregatorDescriptor] {
         &self.aggregators
+    }
+
+    /// # Returns
+    ///
+    /// The aggregators that inputs or outputs of the child's tasks are connected to.
+    #[must_use]
+    pub const fn connected_aggregators(&self) -> &BTreeSet<AggregatorId> {
+        &self.connected_aggregators
     }
 
     /// Consumes the prepared child and returns its task graph, the number of tasks in it and its
@@ -559,10 +579,7 @@ impl SharedTaskControlBlock {
     ///
     /// # Returns
     ///
-    /// A tuple on success, containing:
-    ///
-    /// * A vector of indices of the child tasks that become ready after the task instance succeeds.
-    /// * The guard that `new_partial_mutation_guard` created.
+    /// The effects of the success on success.
     ///
     /// # Errors
     ///
@@ -578,6 +595,8 @@ impl SharedTaskControlBlock {
     ///
     /// * [`TaskControlBlock::decode_contributions`]'s errors.
     /// * [`merge_updates`]'s errors.
+    /// * [`TaskControlBlockBase::admit_success`]'s errors.
+    /// * [`raise`]'s errors.
     /// * [`TaskControlBlockBase::succeed_task_instance`]'s errors.
     /// * [`TaskControlBlock::write_outputs`]'s errors.
     /// * [`TestHooks::hit`]'s errors.
@@ -589,11 +608,12 @@ impl SharedTaskControlBlock {
         new_partial_mutation_guard: impl FnOnce() -> PartialMutationGuard<'guard>,
         hooks: &TestHooks,
         context: impl FnOnce() -> HookContext,
-    ) -> Result<(Vec<TaskIndex>, PartialMutationGuard<'guard>), CacheError> {
+    ) -> Result<SucceededTask<'guard>, CacheError> {
         let PreparedSuccessReport {
             task_outputs,
             prepared_children,
             aggregator_updates,
+            prepared_maps,
         } = report;
         let mut tcb = self.inner.lock().await;
         let contributions = merge_updates(
@@ -601,6 +621,13 @@ impl SharedTaskControlBlock {
             tcb.decode_contributions(&task_outputs, aggregators)?,
             &aggregator_updates,
         )?;
+        let raised_maps = match prepared_maps {
+            Some(prepared_maps) => {
+                tcb.base.admit_success(instance_id)?;
+                Some(raise(prepared_maps)?)
+            }
+            None => None,
+        };
         tcb.base.succeed_task_instance(instance_id)?;
 
         let partial_mutation_guard = new_partial_mutation_guard();
@@ -648,7 +675,11 @@ impl SharedTaskControlBlock {
 
             Ok(ready_child_indices)
         };
-        Ok((result?, partial_mutation_guard))
+        Ok(SucceededTask {
+            ready_child_indices: result?,
+            raised_maps,
+            partial_mutation_guard,
+        })
     }
 
     /// Private factory function for creating a new task control block from a task definition.
@@ -909,6 +940,27 @@ pub(super) struct PreparedSuccessReport<'quota> {
     pub(super) task_outputs: Vec<TaskOutput>,
     pub(super) prepared_children: Option<PreparedChildren<'quota>>,
     pub(super) aggregator_updates: AggregatorUpdates,
+
+    /// The maps of the report, which can be none, or [`None`] if the job has no [`JobMaps`].
+    ///
+    /// [`JobMaps`]: crate::cache::job_maps::JobMaps
+    pub(super) prepared_maps: Option<Prepared>,
+}
+
+/// The effects of a task instance's success that go beyond the task.
+///
+/// # Type Parameters
+///
+/// * `'guard` - The lifetime of the guard over the mutation.
+pub(super) struct SucceededTask<'guard> {
+    /// The indices of the child tasks that became ready.
+    pub(super) ready_child_indices: Vec<TaskIndex>,
+
+    /// The counted maps of the report, which must be applied without the job's lock, or [`None`]
+    /// if the report had no [`PreparedSuccessReport::prepared_maps`].
+    pub(super) raised_maps: Option<Raised>,
+
+    pub(super) partial_mutation_guard: PartialMutationGuard<'guard>,
 }
 
 /// A pool of task instances that are currently running the same task.
@@ -1404,13 +1456,18 @@ mod tests {
     ) -> Result<Vec<TaskIndex>, CacheError> {
         let shutdown_handle = ShutdownHandle::new();
         let child_job_quota = ChildJobQuota::default();
-        let (ready_task_indices, partial_mutation_guard) = tcb
+        let SucceededTask {
+            ready_child_indices: ready_task_indices,
+            partial_mutation_guard,
+            ..
+        } = tcb
             .succeed_task_instance(
                 id,
                 PreparedSuccessReport {
                     task_outputs,
                     prepared_children: child_job_quota.prepare_test_children(children).await,
                     aggregator_updates: AggregatorUpdates::default(),
+                    prepared_maps: None,
                 },
                 &JobAggregators::default(),
                 || PartialMutationGuard::new(&shutdown_handle, JobId::random()),

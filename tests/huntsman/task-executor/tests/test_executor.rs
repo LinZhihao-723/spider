@@ -10,6 +10,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::SerializedTaskOutputs;
+use spider_core::types::io::TaskInput;
 use spider_core::types::io::TaskInputsSerializer;
 use spider_task_executor::ExecutorError;
 use spider_task_executor::protocol::ExecutorOutcome;
@@ -518,17 +519,47 @@ async fn termination_task_outputs_survive_the_subprocess_protocol() -> anyhow::R
 
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
-async fn termination_tasks_reject_aggregator_updates() -> anyhow::Result<()> {
-    let mut handle = ExecutorHandle::spawn();
-    let mut inputs = TaskInputsSerializer::new();
+async fn termination_tasks_reject_aggregator_updates_and_maps() -> anyhow::Result<()> {
     let updates = [(AggregatorId::new(0), AggregatorUpdateValue::Int64(1))];
-    for input in single_input(&updates)
-        .into_iter()
-        .chain(single_input(&"success"))
-    {
-        inputs.append(input)?;
+    assert_termination_tasks_fail(
+        "update_aggregators",
+        single_input(&updates),
+        "termination tasks cannot update aggregators",
+    )
+    .await?;
+    let maps = [(AggregatorId::new(0), [("key", 1)])];
+    assert_termination_tasks_fail(
+        "add_maps",
+        single_input(&maps),
+        "termination tasks cannot add maps to aggregators",
+    )
+    .await
+}
+
+/// Runs `task_func` with `inputs` and the ending "success" as a commit and as a cleanup task.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`TaskInputsSerializer::append`]'s errors.
+/// * [`TaskContext::new`]'s errors.
+/// * The errors of serialization.
+///
+/// # Panics
+///
+/// Panics if one of the tasks doesn't fail with `expected_message`.
+async fn assert_termination_tasks_fail(
+    task_func: &str,
+    inputs: Vec<TaskInput>,
+    expected_message: &str,
+) -> anyhow::Result<()> {
+    let mut handle = ExecutorHandle::spawn();
+    let mut serializer = TaskInputsSerializer::new();
+    for input in inputs.into_iter().chain(single_input(&"success")) {
+        serializer.append(input)?;
     }
-    let raw_inputs = inputs.release();
+    let raw_inputs = serializer.release();
     for task_id in [TaskId::Commit, TaskId::Cleanup] {
         let outputs = if task_id == TaskId::Commit {
             Some(SerializedTaskOutputs::serialize_with_size_hint(&[])?.to_raw())
@@ -542,7 +573,7 @@ async fn termination_tasks_reject_aggregator_updates() -> anyhow::Result<()> {
             ResourceGroupId::random(),
             outputs,
         )?;
-        let mut request = execute_request("update_aggregators", raw_inputs.clone());
+        let mut request = execute_request(task_func, raw_inputs.clone());
         let Request::Execute { raw_ctx, .. } = &mut request else {
             panic!("expected execute request");
         };
@@ -556,7 +587,7 @@ async fn termination_tasks_reject_aggregator_updates() -> anyhow::Result<()> {
         let ExecutorError::TaskError(TdlError::InvalidTaskContext(message)) = error else {
             panic!("expected invalid task context, got {error:?}");
         };
-        assert_eq!(message, "termination tasks cannot update aggregators");
+        assert_eq!(message, expected_message);
     }
     handle.shutdown_clean().await;
     Ok(())

@@ -5,11 +5,13 @@ use std::sync::OnceLock;
 
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorOperation;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorUpdatesError;
 use spider_core::task::AggregatorValue;
 use spider_core::task::AggregatorValueType;
+use spider_core::task::MapResult;
 use spider_core::types::id::JobId;
 use spider_core::types::io::TaskOutput;
 
@@ -86,11 +88,23 @@ impl JobAggregators {
     /// ## Returned directly
     ///
     /// * [`JobSubmissionError::InvalidFirstAggregatorId`] if the IDs start elsewhere.
+    /// * [`JobSubmissionError::UnsupportedMapResult`] if an aggregator of maps leaves behind
+    ///   anything but [`MapResult::AllPairs`].
     pub fn check_child(
         &self,
         first_aggregator_id: AggregatorId,
         descriptors: &[AggregatorDescriptor],
     ) -> Result<(), JobSubmissionError> {
+        for (raw_id, descriptor) in (first_aggregator_id.get()..).zip(descriptors) {
+            if let AggregatorOperation::MapSum { result } = descriptor.operation
+                && result != MapResult::AllPairs
+            {
+                return Err(JobSubmissionError::UnsupportedMapResult {
+                    aggregator: AggregatorId::new(raw_id),
+                    result,
+                });
+            }
+        }
         let expected = index_to_aggregator_id(self.num_visible);
         if first_aggregator_id == expected
             || (first_aggregator_id == AggregatorId::new(0) && descriptors.is_empty())
@@ -103,6 +117,65 @@ impl JobAggregators {
         })
     }
 
+    /// Checks that a child of the job can have tasks that are connected to the aggregators
+    /// `connected`. Those that the child defines are left out.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`JobSubmissionError::ConnectedMapAggregator`] if one of them adds up maps.
+    pub fn check_connections<'aggregators>(
+        &self,
+        connected: impl IntoIterator<Item = &'aggregators AggregatorId>,
+    ) -> Result<(), JobSubmissionError> {
+        for aggregator in connected {
+            if aggregator.get() < self.num_visible() && self.map_result(*aggregator).is_some() {
+                return Err(JobSubmissionError::ConnectedMapAggregator {
+                    aggregator: *aggregator,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds the aggregator that a task of the job adds a map to.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The job that defines `aggregator`.
+    /// * The position of `aggregator` among those that this job defines.
+    /// * What the job leaves behind for `aggregator`.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ReportRejection::UnknownAggregator`] if the job's tasks can't use `aggregator`.
+    /// * [`ReportRejection::NotAMapAggregator`] if `aggregator` doesn't add up maps.
+    pub fn locate_map(
+        &self,
+        aggregator: AggregatorId,
+    ) -> Result<(JobId, usize, MapResult), ReportRejection> {
+        let num_aggregators = self.num_visible();
+        if aggregator.get() >= num_aggregators {
+            return Err(ReportRejection::UnknownAggregator {
+                aggregator,
+                num_aggregators,
+            });
+        }
+        let (group, slot) = self.locate_group(aggregator);
+        let result = group.cells.map_result(slot).ok_or_else(|| {
+            ReportRejection::NotAMapAggregator {
+                aggregator,
+                descriptor: group.cells.descriptor(slot),
+            }
+        })?;
+        Ok((group.owner_id, slot, result))
+    }
+
     /// Decodes the outputs of a task that are connected to the aggregators `connected`, which are
     /// the last ones of `task_outputs`.
     ///
@@ -111,6 +184,10 @@ impl JobAggregators {
     /// The contributions that change anything, in the order of `connected`, on success.
     ///
     /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ReportRejection::ConnectedMapAggregator`] if a connected aggregator adds up maps.
     ///
     /// ## Forwarded from calls
     ///
@@ -137,6 +214,12 @@ impl JobAggregators {
         {
             let (cells, slot) = self.locate(*aggregator);
             let (operation, value_type) = cells.kind(slot);
+            if operation == OperationKind::MapSum {
+                return Err(ReportRejection::ConnectedMapAggregator {
+                    position: num_ordinary_outputs + position,
+                    aggregator: *aggregator,
+                });
+            }
             let partial =
                 PartialState::decode(operation, value_type, payload).map_err(|source| {
                     ReportRejection::InvalidAggregatorContribution {
@@ -168,7 +251,7 @@ impl JobAggregators {
     ///
     /// * [`ReportRejection::UnknownAggregator`] if the job's tasks can't use an updated aggregator.
     /// * [`ReportRejection::AggregatorTypeMismatch`] if a value is neither NULL nor of the type of
-    ///   its aggregator, or if it isn't NULL and its aggregator takes ranges.
+    ///   its aggregator, or if it isn't NULL and its aggregator takes ranges or maps.
     ///
     /// ## Forwarded from calls
     ///
@@ -209,7 +292,8 @@ impl JobAggregators {
             };
             let (cells, slot) = self.locate(aggregator);
             let (operation, value_type) = cells.kind(slot);
-            if operation.has_ranges() || value_type != actual {
+            if operation.has_ranges() || operation == OperationKind::MapSum || value_type != actual
+            {
                 return Err(ReportRejection::AggregatorTypeMismatch {
                     aggregator,
                     descriptor: cells.descriptor(slot),
@@ -365,6 +449,52 @@ impl JobAggregators {
 
     /// # Returns
     ///
+    /// Whether the job's tasks can use aggregators of maps.
+    #[must_use]
+    pub fn has_maps(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| !group.cells.map_results().is_empty())
+    }
+
+    /// # Returns
+    ///
+    /// The positions of the aggregators of maps among those that the job defines, in ascending
+    /// order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a position doesn't fit in [`u16`], which the limit on the aggregators of a job
+    /// rules out.
+    #[must_use]
+    pub fn owned_map_positions(&self) -> Vec<u16> {
+        self.groups[self.num_ancestor_groups()..]
+            .iter()
+            .flat_map(|group| group.cells.map_results())
+            .map(|(slot, _)| slot_to_position(*slot))
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The job that defines each aggregator that the job's tasks can use, and the aggregator's
+    /// position among those that this job defines, in ascending order of the IDs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a position doesn't fit in [`u16`], which the limit on the aggregators of a job
+    /// rules out.
+    #[must_use]
+    pub fn owners(&self) -> Vec<(JobId, u16)> {
+        self.groups
+            .iter()
+            .flat_map(AggregatorGroup::slots)
+            .map(|(group, slot)| (group.owner_id, slot_to_position(slot)))
+            .collect()
+    }
+
+    /// # Returns
+    ///
     /// The value of each aggregator that the job defines, in ascending order of the IDs.
     #[must_use]
     pub fn owned_values(&self) -> Vec<(AggregatorId, AggregatorValue)> {
@@ -433,13 +563,38 @@ impl JobAggregators {
     /// Panics if the job's tasks can't use `aggregator`.
     #[inline]
     fn locate(&self, aggregator: AggregatorId) -> (&AggregatorCells, usize) {
+        let (group, slot) = self.locate_group(aggregator);
+        (&group.cells, slot)
+    }
+
+    /// # Returns
+    ///
+    /// The aggregators of the job that defines `aggregator`, and its slot in them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the job's tasks can't use `aggregator`.
+    #[inline]
+    fn locate_group(&self, aggregator: AggregatorId) -> (&AggregatorGroup, usize) {
         let index = slot_to_index(aggregator.get());
         let group = self
             .groups
             .iter()
             .rfind(|group| group.first_index <= index)
             .expect("the job should have the aggregator");
-        (&group.cells, index - group.first_index)
+        (group, index - group.first_index)
+    }
+
+    /// # Returns
+    ///
+    /// What is left behind for `aggregator`, or [`None`] if it doesn't add up maps.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the job's tasks can't use `aggregator`.
+    fn map_result(&self, aggregator: AggregatorId) -> Option<MapResult> {
+        let (cells, slot) = self.locate(aggregator);
+        cells.map_result(slot)
     }
 
     /// # Returns
@@ -562,6 +717,17 @@ fn find_target<'group>(
 
 /// # Returns
 ///
+/// `slot` as the position of an aggregator among those that its job defines.
+///
+/// # Panics
+///
+/// Panics if `slot` doesn't fit in [`u16`].
+fn slot_to_position(slot: usize) -> u16 {
+    u16::try_from(slot).expect("the position of an aggregator should fit in `u16`")
+}
+
+/// # Returns
+///
 /// `slot` as an index.
 ///
 /// # Panics
@@ -592,7 +758,6 @@ mod tests {
     use spider_core::job::submission::MAX_AGGREGATORS_PER_JOB;
     use spider_core::job::submission::MAX_NTH;
     use spider_core::job::submission::MAX_RANGES_PER_CONTRIBUTION;
-    use spider_core::task::AggregatorOperation;
     use spider_core::task::AggregatorValueType;
     use spider_tdl::r#std::RankedRange;
 
@@ -1004,6 +1169,104 @@ mod tests {
                 "{first_raw_id} gave {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_aggregator_of_maps_is_an_empty_slot_for_everything_numeric() -> anyhow::Result<()> {
+        let map = AggregatorDescriptor::map_sum(MapResult::KeyCount);
+        let descriptors = [int64(AggregatorOperation::Sum), map];
+        let root = JobAggregators::create(ROOT_ID, &descriptors, None);
+        let child = JobAggregators::create(CHILD_ID, &[map], Some(&root));
+
+        assert!(matches!(
+            child.decode(&ids(&[0, 1]), &[serialize(&1), serialize(&None::<i64>)]),
+            Err(ReportRejection::ConnectedMapAggregator { position: 1, aggregator })
+                if aggregator == AggregatorId::new(1)
+        ));
+        let update = |value: AggregatorUpdateValue| {
+            let mut updates = AggregatorUpdates::default();
+            updates.set(AggregatorId::new(2), value);
+            child.decode_updates(&updates.to_bytes())
+        };
+        assert!(matches!(
+            update(1.into()),
+            Err(ReportRejection::AggregatorTypeMismatch { descriptor, .. }) if descriptor == map
+        ));
+        assert!(update(AggregatorUpdateValue::Null).is_ok());
+
+        report(&child, &[(0, Some(3))])?;
+        for aggregators in [&root, &child] {
+            assert_eq!(
+                read_values(aggregators, &[0, 1]),
+                [AggregatorValue::Int64(3), AggregatorValue::Null]
+            );
+        }
+        let states = [&root, &child].map(|aggregators| {
+            JobAggregatorState::from_bytes(&aggregators.to_job_state().to_bytes())
+        });
+        let [root_state, child_state] = states;
+        let (root_state, child_state) = (root_state?, child_state?);
+        assert!(root_state.matches(&descriptors));
+        assert!(child_state.matches(&[map]));
+        for other in [
+            int64(AggregatorOperation::Sum),
+            AggregatorDescriptor::map_sum(MapResult::AllPairs),
+        ] {
+            assert!(!child_state.matches(&[other]));
+        }
+        let root = JobAggregators::create(ROOT_ID, &descriptors, None);
+        let child = JobAggregators::create(CHILD_ID, &[map], Some(&root));
+        root.restore(&root_state)?;
+        child.restore(&child_state)?;
+        assert_eq!(
+            child.owned_values(),
+            [(AggregatorId::new(2), AggregatorValue::Null)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn maps_go_to_the_job_that_defines_their_aggregator() {
+        let sum = int64(AggregatorOperation::Sum);
+        let map = AggregatorDescriptor::map_sum;
+        let root = JobAggregators::create(
+            ROOT_ID,
+            &[map(MapResult::AllPairs), sum, map(MapResult::KeyCount)],
+            None,
+        );
+        let child = JobAggregators::create(CHILD_ID, &[sum, map(MapResult::AllPairs)], Some(&root));
+        for (raw_id, expected) in [
+            (0, (ROOT_ID, 0, MapResult::AllPairs)),
+            (2, (ROOT_ID, 2, MapResult::KeyCount)),
+            (4, (CHILD_ID, 1, MapResult::AllPairs)),
+        ] {
+            assert_eq!(
+                child
+                    .locate_map(AggregatorId::new(raw_id))
+                    .expect("the aggregator should add up maps"),
+                expected
+            );
+        }
+        for raw_id in [1, 3] {
+            assert!(matches!(
+                child.locate_map(AggregatorId::new(raw_id)),
+                Err(ReportRejection::NotAMapAggregator { aggregator, descriptor })
+                    if aggregator.get() == raw_id && descriptor == sum
+            ));
+        }
+        for (aggregators, raw_id) in [(&child, 5), (&root, 3), (&root, u32::MAX)] {
+            assert!(matches!(
+                aggregators.locate_map(AggregatorId::new(raw_id)),
+                Err(ReportRejection::UnknownAggregator { .. })
+            ));
+        }
+
+        assert!(root.check_connections(&ids(&[1, 3, 4])).is_ok());
+        assert!(matches!(
+            root.check_connections(&ids(&[1, 2])),
+            Err(JobSubmissionError::ConnectedMapAggregator { aggregator })
+                if aggregator == AggregatorId::new(2)
+        ));
     }
 
     #[test]

@@ -1,31 +1,23 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fmt::Write;
-use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
-    Ordering::SeqCst,
-};
-use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
-use sqlx::{Connection, Executor, MySqlConnection, MySqlPool, Row};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use sqlx::{Executor, MySqlPool, Row};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::{Cache, CacheKey, MapWork, Step};
-use crate::channel::{Batch, Channel, Ended};
+use crate::channel::Channel;
 use crate::config::{Broken, Config};
-use crate::db::{self, Backoff, DbError, check_fence, push_key};
-use crate::job::{Grant, Job, JobCore, JobSpec, Live, Slot, State, Task, Tree};
-use crate::map::decode_in;
+use crate::db::{self, Backoff, DbError, check_fence};
+use crate::deleter::{Purge, list};
+use crate::job::{Grant, Job, JobSpec, MapId, State, Task, Tree};
 use crate::metrics::{Metrics, add};
 use crate::pool::Pool;
-use crate::quota::{Quota, Taken};
-use crate::region::{Buf, Region};
 use crate::scheduler::{Assignment, Scheduler};
-use crate::writer::{Event, Writer};
+use crate::store::{MapStore, Memory, RaiseError};
+use crate::writer::Event;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -51,6 +43,7 @@ pub enum GrantAnswer {
     TooLarge,
 }
 
+/// A stand-in for Spider's storage service on top of [`MapStore`].
 pub struct Service {
     pub config: Arc<Config>,
     pub session: u64,
@@ -59,27 +52,11 @@ pub struct Service {
     pub channel: Arc<Channel>,
     pub metrics: Arc<Metrics>,
     pub scheduler: Scheduler,
-    small: Quota,
-    large: Arc<Semaphore>,
-    /// The part of `large` for jobs that are limited, and its size.
-    limited: Arc<Semaphore>,
-    most_limited: u32,
+    pub store: Arc<MapStore>,
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     changed: Notify,
     stop: CancellationToken,
-    cleaner: Arc<Notify>,
-    requests: mpsc::UnboundedSender<oneshot::Sender<usize>>,
     commits: mpsc::UnboundedSender<Commit>,
-    fatal: OnceLock<String>,
-}
-
-type MapId = (u64, u16);
-
-const TRIM: Duration = Duration::from_millis(100);
-
-/// Memory is counted in units of 64 bytes, since a semaphore has 32 bits. Reports count twice.
-fn units(bytes: usize) -> u32 {
-    (2 * bytes).div_ceil(64) as u32
 }
 
 /// A job that leaves `Running`. Whoever asks holds the commit lock of its tree until the answer.
@@ -92,16 +69,6 @@ struct Commit {
     done: oneshot::Sender<Vec<u64>>,
 }
 
-struct Apply {
-    job: Arc<Job>,
-    frame: Buf<u8>,
-    maps: Vec<MapWork>,
-    next: usize,
-    started: bool,
-    memory: (Option<Taken>, Vec<OwnedSemaphorePermit>),
-    slot: Option<Slot>,
-}
-
 impl Service {
     /// Takes over the database, deletes what running jobs wrote before, and starts them again.
     ///
@@ -109,13 +76,12 @@ impl Service {
     ///
     /// Forwards the errors of the database.
     pub async fn start(config: Config) -> Result<Arc<Self>, DbError> {
-        let config = Arc::new(config);
         let mut found_before = None;
         if config.is(Broken::LooksForRowsBeforeFence) {
             let p = db::pool(&config).await?;
             found_before = Some(Self::maps_with_rows(&p, &db::load_jobs(&p).await?).await?);
         }
-        let session = db::take_over(&config).await?;
+        let session = db::take_fence(&config).await?;
         config.step("start:fenced").await;
         let pool = db::pool(&config).await?;
         let rows = db::load_jobs(&pool).await?;
@@ -125,71 +91,40 @@ impl Service {
         };
         config.step("start:searched").await;
 
-        let (events, mut inbox) = mpsc::unbounded_channel();
-        let (requests, asked) = mpsc::unbounded_channel();
         let (commits, mut waiting) = mpsc::unbounded_channel();
-        let stop = CancellationToken::new();
-        let metrics = Arc::new(Metrics::default());
-        let channel = Arc::new(Channel::new(&config));
-        let cleaner = Arc::new(Notify::new());
-        let large = config.large_report_bytes / 64;
-        let bytes = config.cache_bytes + config.channel_bytes + config.large_report_bytes;
-        let region = Region::new(bytes);
+        let fence_id = config.fence_id;
+        let (store, mut inbox) =
+            MapStore::start(config, session, fence_id, CancellationToken::new()).await?;
         let s = Arc::new(Self {
             session,
             db: pool,
-            pool: Pool::in_region(config.cache_bytes, config.caches_at_once, region),
-            channel: channel.clone(),
-            metrics: metrics.clone(),
-            scheduler: Scheduler::new(config.slots),
-            small: Quota::new(config.small_report_bytes, 2 * config.inline_bytes),
-            large: Arc::new(Semaphore::new(large)),
-            limited: Arc::new(Semaphore::new(large / 2)),
-            most_limited: (large / 2) as u32,
+            pool: store.pool.clone(),
+            channel: store.channel.clone(),
+            metrics: store.metrics.clone(),
+            scheduler: Scheduler::new(store.config.slots),
             jobs: Mutex::default(),
             changed: Notify::new(),
-            stop: stop.clone(),
-            cleaner: cleaner.clone(),
-            requests,
+            stop: store.stop.clone(),
             commits,
-            fatal: OnceLock::new(),
-            config: config.clone(),
+            config: store.config.clone(),
+            store,
         });
 
-        for number in 0..config.writers {
-            let writer = Writer::new(
-                config.clone(),
-                channel.clone(),
-                metrics.clone(),
-                events.clone(),
-                stop.clone(),
-                cleaner.clone(),
-                session,
-                number,
-            );
-            let x = s.clone();
-            tokio::spawn(async move {
-                if let Err(e) = writer.run().await {
-                    x.fail(&e);
-                }
-            });
-        }
-        drop(events);
         let x = s.clone();
         tokio::spawn(async move {
-            while let Some(e) = inbox.recv().await {
-                let id = match &e {
-                    Event::Stored(id) | Event::Refused(id, _) => *id,
-                };
-                let Some(job) = x.job(id) else { continue };
+            while let Some(Some(e)) = x.stop.run_until_cancelled(inbox.recv()).await {
                 match e {
-                    Event::Stored(_) => {
-                        let x = x.clone();
-                        tokio::spawn(async move { x.complete(job).await });
+                    Event::Stored(id) => {
+                        if let Some(job) = x.job(id) {
+                            tokio::spawn(x.clone().complete(job));
+                        }
                     }
-                    Event::Refused(..) => {
-                        x.stop_tree(job.tree.root, Some(id));
+                    Event::Refused(id, _) => {
+                        if let Some(job) = x.job(id) {
+                            x.stop_tree(job.tree.root, Some(id));
+                        }
                     }
+                    Event::Fatal(_) => {}
                 }
             }
         });
@@ -204,42 +139,26 @@ impl Service {
             }
         });
 
-        let (x, stop) = (s.clone(), stop.clone());
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(TRIM);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            while stop.run_until_cancelled(every.tick()).await.is_some() {
-                x.pool.region().trim();
-            }
-        });
-
         let purge = s.recover(rows, &dirty);
         let x = s.clone();
-        tokio::spawn(async move {
-            if let Err(e) = (Deleter { s: x.clone(), c: None }).run(purge, asked).await {
-                x.fail(&e);
+        s.store.purge_beside(purge, move |p| {
+            for j in p.who.iter().filter_map(|id| x.job(*id)) {
+                if j.maps_to_clean.fetch_sub(1, SeqCst) == 1
+                    && !x.config.is(Broken::TasksBeforeDelete)
+                {
+                    x.run_tasks(&j);
+                }
             }
-        });
+        })?;
         Ok(s)
     }
 
-    fn fail(&self, e: &DbError) {
-        if !matches!(e, DbError::Stopped) {
-            let _ = self.fatal.set(e.to_string());
-            for j in self.jobs.lock().values() {
-                j.core.cancel();
-            }
-        }
-        self.stop.cancel();
-        self.changed.notify_waiters();
-    }
-
     pub fn fatal(&self) -> Option<&String> {
-        self.fatal.get()
+        self.store.fatal()
     }
 
     pub async fn shut_down(&self) {
-        self.stop.cancel();
+        self.store.stop().await;
         self.db.close().await;
     }
 
@@ -261,46 +180,32 @@ impl Service {
             let n = self.changed.notified();
             tokio::pin!(n);
             n.as_mut().enable();
-            if self.open_jobs() == 0 || self.stop.is_cancelled() {
+            if self.open_jobs() == 0 || self.stop.run_until_cancelled(n).await.is_none() {
                 return;
             }
-            n.await;
         }
     }
 
     // ---- jobs
 
     fn make(&self, id: u64, spec: JobSpec, parent: Option<Arc<Job>>, tree: &Arc<Tree>, state: State) -> Arc<Job> {
-        let core = JobCore::new(id);
         let mut maps: Vec<MapId> = (0..spec.maps).map(|i| (id, i)).collect();
         if let Some(p) = &parent {
             maps.extend_from_slice(&p.maps);
         }
         let running = matches!(state, State::Running | State::Waiting);
-        let caches = maps
-            .iter()
-            .filter(|_| running)
-            .map(|m| {
-                let key = CacheKey { job: m.0, idx: m.1, contributor: id };
-                let c = &self.config;
-                Cache::new(key, core.clone(), self.pool.clone(), c.parts, c.tokio_locks, c.measure_locks)
-            })
-            .collect();
         let job = Arc::new(Job {
             id,
             spec,
             parent,
             tree: tree.clone(),
-            core,
-            live: RwLock::new(Live { state, caches }),
+            shared: self.store.job(id, maps, u64::from(spec.tasks)),
+            live: RwLock::new(state),
             tasks: (0..if running { spec.tasks } else { 0 })
                 .map(|_| Mutex::new(Task::default()))
                 .collect(),
-            open: AtomicU64::new(u64::from(spec.tasks)),
             children: Mutex::default(),
             open_children: AtomicUsize::new(0),
-            maps,
-            one_grant: Arc::new(Semaphore::new(1)),
             maps_to_clean: AtomicUsize::new(0),
         });
         tree.jobs.lock().push(job.clone());
@@ -315,13 +220,13 @@ impl Service {
     fn run_tasks(self: &Arc<Self>, job: &Arc<Job>) {
         {
             let mut l = job.live.write();
-            if l.state.is_over() {
+            if l.is_over() {
                 return;
             }
-            l.state = State::Running;
+            *l = State::Running;
         }
         if job.spec.tasks == 0 {
-            tokio::spawn(self.clone().end(job.clone()));
+            self.store.end(job.shared.clone());
         } else {
             self.scheduler.push(job, 0..job.spec.tasks);
         }
@@ -370,7 +275,7 @@ impl Service {
             let state = if r.state == State::Running { State::Waiting } else { r.state };
             made.insert(r.id, self.make(r.id, r.spec, parent, &tree, state));
         }
-        let mut purge: BTreeMap<MapId, Vec<Arc<Job>>> = BTreeMap::new();
+        let mut purge: BTreeMap<MapId, Vec<u64>> = BTreeMap::new();
         for j in made.values() {
             if j.state() != State::Waiting {
                 continue;
@@ -378,14 +283,14 @@ impl Service {
             for m in &j.maps {
                 if dirty.contains(m) && !self.config.is(Broken::OldRowsKept) {
                     j.maps_to_clean.fetch_add(1, SeqCst);
-                    purge.entry(*m).or_default().push(j.clone());
+                    purge.entry(*m).or_default().push(j.id);
                 }
             }
             if j.maps_to_clean.load(SeqCst) == 0 || self.config.is(Broken::TasksBeforeDelete) {
                 self.run_tasks(j);
             }
         }
-        purge.into_iter().map(|(map, jobs)| Purge { map, jobs, from: None }).collect()
+        purge.into_iter().map(|(map, who)| Purge { map, who }).collect()
     }
 
     /// The maps that running jobs contribute to and that have rows.
@@ -418,34 +323,6 @@ impl Service {
         Ok(out)
     }
 
-    /// Hands what is left in the job's caches to the writer.
-    async fn end(self: Arc<Self>, job: Arc<Job>) {
-        self.config.step("end:begin").await;
-        if job.core.is_cancelled() {
-            return;
-        }
-        let mut maps = VecDeque::new();
-        let caches = std::mem::take(&mut job.live.write().caches);
-        for c in &caches {
-            maps.extend(c.drain());
-            tokio::task::yield_now().await;
-        }
-        if job.core.wrote_early.load(SeqCst) {
-            add(&self.metrics.mine().jobs_early, 1);
-        }
-        self.config.step("end:drained").await;
-        if maps.is_empty() {
-            if job.core.stored(1) {
-                self.complete(job).await;
-            }
-        } else {
-            self.channel.end(Ended { core: job.core.clone(), maps });
-            if self.config.is(Broken::EndIgnoresWriter) {
-                self.complete(job).await;
-            }
-        }
-    }
-
     /// The transition out of `Running`, and what follows from it for the ancestors.
     async fn complete(self: Arc<Self>, job: Arc<Job>) {
         self.config.step("job:stored").await;
@@ -476,7 +353,7 @@ impl Service {
         self.config.step("job:committed").await;
         if specs.is_empty() {
             for (i, j) in over.iter().enumerate() {
-                j.live.write().state = State::Succeeded;
+                *j.live.write() = State::Succeeded;
                 if let Some(p) = &j.parent {
                     p.open_children.fetch_sub(1, SeqCst);
                 }
@@ -486,7 +363,7 @@ impl Service {
                 self.forget(&tree);
             }
         } else {
-            job.live.write().state = State::BlockingOnChildren;
+            *job.live.write() = State::BlockingOnChildren;
             job.open_children.store(specs.len(), SeqCst);
             let made: Vec<_> = ids
                 .iter()
@@ -512,7 +389,7 @@ impl Service {
                 }
                 Err(e) if e.is_temporary() && !self.stop.is_cancelled() => backoff.wait().await,
                 Err(e) => {
-                    self.fail(&e);
+                    self.store.fail(&e);
                     return false;
                 }
             }
@@ -572,17 +449,13 @@ impl Service {
 
     fn stop_job(&self, j: &Job) {
         j.core.cancel();
-        let caches = {
+        {
             let mut l = j.live.write();
-            if !l.state.is_over() {
-                l.state = State::Cancelled;
+            if !l.is_over() {
+                *l = State::Cancelled;
             }
-            std::mem::take(&mut l.caches)
-        };
-        for c in &caches {
-            c.close();
         }
-        self.channel.remove(j.id);
+        self.store.cancel(j);
         for t in &j.tasks {
             // What a report uses at this moment isn't in the instance.
             t.lock().instances.clear();
@@ -619,14 +492,14 @@ impl Service {
                     Ok(done) => break done,
                     Err(e) if e.is_temporary() && !x.stop.is_cancelled() => backoff.wait().await,
                     Err(e) => {
-                        x.fail(&e);
+                        x.store.fail(&e);
                         return false;
                     }
                 }
             };
             x.config.step("cancel:committed").await;
             x.forget(&tree);
-            x.cleaner.notify_one();
+            x.store.notify_cleaner();
             done
         })
     }
@@ -672,7 +545,7 @@ impl Service {
             Some(i.busy || i.grant.as_ref().is_some_and(|g| g.bytes >= bytes))
         };
         let core = &a.job.core;
-        let give = |permits| {
+        let give = |permits: Vec<OwnedSemaphorePermit>| {
             let mut t = task.lock();
             let Some(i) = t.instances.iter_mut().find(|i| i.id == a.instance) else {
                 return GrantAnswer::Gone;
@@ -682,54 +555,19 @@ impl Service {
             }
             GrantAnswer::Granted
         };
-        if !core.is_limited() && !core.is_cancelled() && has() == Some(false) {
-            if let Ok(p) = self.large.clone().try_acquire_many_owned(units(bytes)) {
-                return give(vec![p]);
+        if has() == Some(false) {
+            if let Some(p) = self.store.large_memory_now(core, bytes) {
+                return give(p);
             }
         }
-        let ask = async |limited: bool| {
-            let mut permits = Vec::new();
-            if limited {
-                permits.push(a.job.one_grant.clone().acquire_owned().await.ok()?);
-                // A report that is larger than this part has all of it for itself.
-                let n = units(bytes).min(self.most_limited);
-                permits.push(self.limited.clone().acquire_many_owned(n).await.ok()?);
-            }
-            permits.push(self.large.clone().acquire_many_owned(units(bytes)).await.ok()?);
-            Some(permits)
+        let ends = || match has() {
+            None => Some(GrantAnswer::Gone),
+            Some(true) => Some(GrantAnswer::Granted),
+            Some(false) => (!self.has_slot(a)).then_some(GrantAnswer::PutBack),
         };
-        let mut changed = Box::pin(core.limits.notified());
-        changed.as_mut().enable();
-        let mut asked = core.is_limited();
-        let mut wait = Box::pin(ask(asked));
-        loop {
-            match has() {
-                None => return GrantAnswer::Gone,
-                Some(true) => return GrantAnswer::Granted,
-                Some(false) => {}
-            }
-            if !self.has_slot(a) {
-                return GrantAnswer::PutBack;
-            }
-            tokio::select! {
-                biased;
-                () = core.token.cancelled() => return GrantAnswer::Gone,
-                () = &mut changed => {
-                    // Requests of one kind don't wait behind those of the other.
-                    changed.set(core.limits.notified());
-                    changed.as_mut().enable();
-                    asked = core.is_limited();
-                    wait.set(ask(asked));
-                }
-                p = &mut wait => {
-                    return p.map_or(GrantAnswer::Gone, give);
-                }
-                () = tokio::time::sleep(Duration::from_millis(100)) => {
-                    if core.is_limited() != asked {
-                        core.limits.notify_waiters();
-                    }
-                }
-            }
+        match self.store.large_memory(&a.job, bytes, ends).await {
+            Ok(p) => give(p),
+            Err(end) => end.unwrap_or(GrantAnswer::Gone),
         }
     }
 
@@ -809,7 +647,7 @@ impl Service {
         let job = &a.job;
         let task = &job.tasks[a.task as usize];
         let size = frame.len();
-        let mut memory = (None, Vec::new());
+        let mut granted = Vec::new();
         {
             let mut t = task.lock();
             if t.done == Some(a.instance) && !again {
@@ -828,7 +666,7 @@ impl Service {
                 }
                 if size > self.config.inline_bytes {
                     match i.grant.take() {
-                        Some(g) if g.bytes >= size => memory.1 = g.permits,
+                        Some(g) if g.bytes >= size => granted = g.permits,
                         g => {
                             i.grant = g;
                             return Answer::NoGrant;
@@ -840,98 +678,63 @@ impl Service {
                 return Answer::Stale;
             }
         }
-        if size <= self.config.inline_bytes {
-            match self.small.take(2 * size) {
-                Some(m) => memory.0 = Some(m),
-                None => {
-                    add(&self.metrics.mine().busy, 1);
-                    return Answer::Busy;
-                }
-            }
-        }
-        // From here on, the memory for the message and its index is reserved.
-        let region = (size > self.config.inline_bytes).then(|| self.pool.region());
-        let mut copy = Buf::with_capacity(region, size);
-        copy.extend_from_slice(frame);
-        let frame = copy;
-        let maps = match decode_in(&frame, job.maps.len(), region) {
-            Ok(m) => m,
-            Err(e) => return self.refuse(a, &e.to_string()),
+        let memory = if size > self.config.inline_bytes {
+            Memory::large(granted)
+        } else {
+            let Some(m) = self.store.small_memory(size) else { return Answer::Busy };
+            m
+        };
+        let prepared = match self.store.decode(&job.shared, frame, memory) {
+            Ok(p) => p,
+            Err(e) => return self.refuse(a, &e),
         };
         let slot;
-        let maps: Vec<MapWork> = {
+        let raised = {
             let live = job.live.read();
-            if live.state != State::Running || live.caches.len() != job.maps.len() {
+            if *live != State::Running {
                 return Answer::Stale;
             }
             let mut t = task.lock();
-            match t.done {
-                Some(i) if i == a.instance && again => {
-                    slot = None;
-                    job.open.fetch_add(1, SeqCst);
-                }
+            let counted = match t.done {
+                Some(i) if i == a.instance && again => true,
                 Some(i) if i == a.instance => return Answer::Duplicate,
                 Some(_) => return Answer::Stale,
-                None => {
-                    let Some(at) = t.instances.iter().position(|i| i.id == a.instance) else {
-                        return Answer::Stale;
-                    };
-                    for (n, m) in maps.iter().enumerate() {
-                        if !live.caches[m.index as usize].raise(m.total) {
-                            for m in &maps[..n] {
-                                live.caches[m.index as usize].lower(m.total);
-                            }
-                            drop((t, live));
-                            return self.refuse(a, "the sum of the absolute values reaches 2^63");
-                        }
-                    }
-                    t.done = Some(a.instance);
-                    slot = t.instances.swap_remove(at).slot;
-                    // Grants and slots of the other instances end.
-                    t.instances = Vec::new();
-                    if !children.is_empty() {
-                        job.children.lock().extend(children.iter().map(|c| (a.task, *c)));
-                    }
-                }
+                None => false,
+            };
+            let at = t.instances.iter().position(|i| i.id == a.instance);
+            if !counted && at.is_none() {
+                return Answer::Stale;
             }
-            maps.into_iter()
-                .map(|m| MapWork::new(live.caches[m.index as usize].clone(), m.items))
-                .collect()
-        };
-        add(&self.metrics.mine().reports, 1);
-        let mut w =
-            Apply { job: job.clone(), frame, maps, next: 0, started: false, memory, slot };
-        if self.config.is(Broken::EndIgnoresReports) {
-            self.close_one(job);
-            tokio::task::yield_now().await;
-        }
-        self.config.step_now("report:counted");
-        let can_wait = self.config.tokio_locks;
-        if !can_wait {
-            let mut batch = None;
-            let step = {
-                let f = std::pin::pin!(w.advance(self, &mut batch));
-                match f.poll(&mut Context::from_waker(Waker::noop())) {
-                    Poll::Ready(s) => s,
-                    Poll::Pending => unreachable!(),
+            let raised = match prepared.raise() {
+                Ok(r) => r,
+                Err(RaiseError::Over) => return Answer::Stale,
+                Err(e @ RaiseError::Overflow) => {
+                    drop((t, live));
+                    return self.refuse(a, &e.to_string());
                 }
             };
-            if !matches!(step, Step::NeedPlace) {
-                w.finish(self);
-                return Answer::Accepted;
+            if counted {
+                slot = None;
+                job.open.fetch_add(1, SeqCst);
+            } else {
+                t.done = Some(a.instance);
+                slot = t.instances.swap_remove(at.unwrap()).slot;
+                // Grants and slots of the other instances end.
+                t.instances = Vec::new();
+                if !children.is_empty() {
+                    job.children.lock().extend(children.iter().map(|c| (a.task, *c)));
+                }
             }
-        }
+            raised
+        };
         let s = self.clone();
-        let mut rest = Box::pin(async move {
-            if !can_wait || matches!(w.advance(&s, &mut None).await, Step::NeedPlace) {
-                w.wait(&s).await;
+        let applied = raised.apply_then(move || {
+            if slot.is_some() {
+                drop(slot);
+                s.scheduler.wake();
             }
-            w.finish(&s);
         });
-        if std::future::poll_fn(|c| Poll::Ready(rest.as_mut().poll(c).is_pending())).await {
-            // The rest goes on even if the caller goes away.
-            let _ = tokio::spawn(rest).await;
-        }
+        applied.await;
         Answer::Accepted
     }
 
@@ -941,298 +744,12 @@ impl Service {
         Answer::Refused(why.into())
     }
 
-    fn close_one(self: &Arc<Self>, job: &Arc<Job>) {
-        if job.open.fetch_sub(1, SeqCst) == 1 {
-            tokio::spawn(self.clone().end(job.clone()));
-        }
-    }
-
     pub fn free_report_memory(&self) -> (usize, usize, usize) {
-        (
-            self.small.free(),
-            self.large.available_permits() * 64,
-            self.limited.available_permits() * 64,
-        )
+        self.store.free_report_memory()
     }
 
     /// Runs the cleaner now. Returns the number of maps that it removed.
     pub async fn clean(&self) -> usize {
-        let (a, b) = oneshot::channel();
-        let _ = self.requests.send(a);
-        b.await.unwrap_or(0)
+        self.store.clean().await
     }
 }
-
-impl Apply {
-    /// Adds the pairs until all are in or a place in the channel is needed.
-    async fn advance(&mut self, s: &Service, batch: &mut Option<Batch>) -> Step {
-        while let Some(w) = self.maps.get_mut(self.next) {
-            if !self.started {
-                w.hits(&self.frame, &s.metrics).await;
-                self.started = true;
-                s.config.step_now("report:hits");
-            }
-            match w.misses(&self.frame, batch, &s.metrics).await {
-                Step::Cancelled => return Step::Cancelled,
-                Step::Done => {
-                    if let Some(b) = batch.take().filter(|b| b.rows() > 0) {
-                        s.send(b);
-                    }
-                    self.next += 1;
-                    self.started = false;
-                }
-                Step::NeedPlace => {
-                    if let Some(b) = batch.take() {
-                        s.send(b);
-                    }
-                    *batch = s.channel.try_reserve(&w.cache);
-                    if batch.is_none() {
-                        return Step::NeedPlace;
-                    }
-                }
-            }
-        }
-        Step::Done
-    }
-
-    async fn wait(&mut self, s: &Service) {
-        loop {
-            self.job.core.slow_down();
-            add(&s.metrics.mine().waits, 1);
-            s.config.step("report:waiting").await;
-            let cache = self.maps[self.next].cache.clone();
-            let Some(b) = s.channel.reserve(&cache).await else { return };
-            let mut batch = Some(b);
-            if !matches!(self.advance(s, &mut batch).await, Step::NeedPlace) {
-                return;
-            }
-        }
-    }
-
-    fn finish(self, s: &Arc<Service>) {
-        s.config.step_now("report:applied");
-        let had_slot = self.slot.is_some();
-        let (all, new) = self.maps.iter().map(MapWork::counts).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        self.job.core.saw(all, new);
-        drop((self.slot, self.maps, self.frame));
-        drop(self.memory);
-        if had_slot {
-            s.scheduler.wake();
-        }
-        if !s.config.is(Broken::EndIgnoresReports) {
-            s.close_one(&self.job);
-        }
-    }
-}
-
-impl Service {
-    fn send(&self, b: Batch) {
-        add(&self.metrics.mine().batches, 1);
-        self.channel.send(b);
-        self.config.step_now("report:sent");
-    }
-}
-
-struct Purge {
-    map: MapId,
-    jobs: Vec<Arc<Job>>,
-    from: Option<Vec<u8>>,
-}
-
-fn list<'a>(ids: impl Iterator<Item = &'a u64>) -> String {
-    let mut s = String::new();
-    for i in ids {
-        write!(s, "{}{i}", if s.is_empty() { "" } else { "," }).unwrap();
-    }
-    s
-}
-
-/// The second connection. It only deletes.
-struct Deleter {
-    s: Arc<Service>,
-    c: Option<MySqlConnection>,
-}
-
-impl Deleter {
-    async fn run(
-        mut self,
-        purge: Vec<Purge>,
-        mut asked: mpsc::UnboundedReceiver<oneshot::Sender<usize>>,
-    ) -> Result<(), DbError> {
-        // Maps take turns, one range each.
-        let mut turns: VecDeque<Purge> = purge.into();
-        while let Some(mut p) = turns.pop_front() {
-            let who: Vec<u64> = p.jobs.iter().map(|j| j.id).collect();
-            let who = (!self.s.config.is(Broken::DeletesWholeMap)).then_some(who.as_slice());
-            let next = self.range(p.map, p.from.as_deref(), who).await?;
-            self.s.config.step("start:range").await;
-            if next.is_some() {
-                p.from = next;
-                turns.push_back(p);
-                continue;
-            }
-            for j in p.jobs {
-                if j.maps_to_clean.fetch_sub(1, SeqCst) == 1
-                    && !self.s.config.is(Broken::TasksBeforeDelete)
-                {
-                    self.s.run_tasks(&j);
-                }
-            }
-        }
-        let every = self.s.config.clean_every;
-        let stop = self.s.stop.clone();
-        let cleaner = self.s.cleaner.clone();
-        self.clean().await?;
-        loop {
-            let ask = tokio::select! {
-                () = stop.cancelled() => return Ok(()),
-                a = asked.recv() => a,
-                () = cleaner.notified() => None,
-                () = tokio::time::sleep(every) => None,
-            };
-            let n = self.clean().await?;
-            if let Some(a) = ask {
-                let _ = a.send(n);
-            }
-        }
-    }
-
-    async fn connection(&mut self) -> Result<MySqlConnection, DbError> {
-        if let Some(mut c) = self.c.take() {
-            // It may have rested for longer than the server allows.
-            if c.ping().await.is_ok() {
-                return Ok(c);
-            }
-        }
-        let d = &self.s.config.database;
-        db::connect(d, d.port, true).await
-    }
-
-    /// Deletes one range of keys after `from`. Returns where the next one begins.
-    async fn range(
-        &mut self,
-        map: MapId,
-        from: Option<&[u8]>,
-        who: Option<&[u64]>,
-    ) -> Result<Option<Vec<u8>>, DbError> {
-        let mut backoff = Backoff::default();
-        loop {
-            if self.s.stop.is_cancelled() {
-                return Err(DbError::Stopped);
-            }
-            match self.try_range(map, from, who).await {
-                Err(e) if e.is_temporary() => backoff.wait().await,
-                r => return r,
-            }
-        }
-    }
-
-    async fn try_range(
-        &mut self,
-        map: MapId,
-        from: Option<&[u8]>,
-        who: Option<&[u64]>,
-    ) -> Result<Option<Vec<u8>>, DbError> {
-        let literal = |k: &[u8]| {
-            let mut v = Vec::new();
-            push_key(&mut v, k);
-            String::from_utf8(v).unwrap()
-        };
-        let mut c = self.connection().await?;
-        c.execute("BEGIN").await?;
-        check_fence(&mut c, self.s.session, &self.s.config).await?;
-        let range = from.map_or_else(|| "k >= ''".into(), |k| format!("k > {}", literal(k)));
-        let within = format!("job_id = {} AND idx = {} AND {range}", map.0, map.1);
-        let sql = format!(
-            "SELECT k FROM unique_counts WHERE {within} ORDER BY k LIMIT 1 OFFSET {}",
-            self.s.config.delete_range - 1
-        );
-        let next: Option<Vec<u8>> = c.fetch_optional(sql.as_str()).await?.map(|r| r.get(0));
-        let mut sql = format!("DELETE FROM unique_counts WHERE {within}");
-        if let Some(k) = &next {
-            write!(sql, " AND k <= {}", literal(k)).unwrap();
-        }
-        if let Some(who) = who {
-            write!(sql, " AND contributor_id IN ({})", list(who.iter())).unwrap();
-        }
-        let n = c.execute(sql.as_str()).await?.rows_affected();
-        self.s.config.step("delete:before-commit").await;
-        c.execute("COMMIT").await?;
-        add(&self.s.metrics.mine().deleted_rows, n as usize);
-        self.c = Some(c);
-        Ok(next)
-    }
-
-    /// Removes the maps whose job, or whose tree, was cancelled, failed or is gone.
-    async fn clean(&mut self) -> Result<usize, DbError> {
-        let root = if self.s.config.is(Broken::CleanerIgnoresRoot) {
-            ""
-        } else {
-            "OR r.id IS NULL OR r.state IN ('Cancelled', 'Failed')"
-        };
-        let search = format!(
-            "SELECT m.job_id, m.idx FROM (SELECT DISTINCT job_id, idx FROM unique_counts) m LEFT \
-             JOIN jobs j ON j.id = m.job_id LEFT JOIN jobs r ON r.id = COALESCE(j.root_id, j.id) \
-             WHERE j.id IS NULL OR j.state IN ('Cancelled', 'Failed') {root} LIMIT 1000"
-        );
-        let mut n = 0;
-        let mut backoff = Backoff::default();
-        loop {
-            let maps: Vec<MapId> = match self.find(&search).await {
-                Ok(m) => m,
-                Err(e) if e.is_temporary() => {
-                    if self.s.stop.is_cancelled() {
-                        return Err(DbError::Stopped);
-                    }
-                    backoff.wait().await;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if maps.is_empty() {
-                return Ok(n);
-            }
-            for m in maps {
-                while let Err(e) = self.hide(m).await {
-                    if !e.is_temporary() || self.s.stop.is_cancelled() {
-                        return Err(e);
-                    }
-                    backoff.wait().await;
-                }
-                self.s.config.step("clean:hidden").await;
-                let mut from: Option<Vec<u8>> = None;
-                loop {
-                    from = self.range(m, from.as_deref(), None).await?;
-                    if from.is_none() {
-                        break;
-                    }
-                    self.s.config.step("clean:range").await;
-                }
-                n += 1;
-            }
-        }
-    }
-
-    async fn find(&mut self, search: &str) -> Result<Vec<MapId>, DbError> {
-        let mut c = self.connection().await?;
-        let rows = c.fetch_all(search).await?;
-        self.c = Some(c);
-        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
-    }
-
-    /// Nobody may see a part of the map as a result.
-    async fn hide(&mut self, m: MapId) -> Result<(), DbError> {
-        let mut c = self.connection().await?;
-        c.execute("BEGIN").await?;
-        check_fence(&mut c, self.s.session, &self.s.config).await?;
-        let sql = format!(
-            "UPDATE aggregators SET is_final = 0 WHERE job_id = {} AND idx = {}",
-            m.0, m.1
-        );
-        c.execute(sql.as_str()).await?;
-        c.execute("COMMIT").await?;
-        self.c = Some(c);
-        Ok(())
-    }
-}
-

@@ -4,6 +4,7 @@
 //! [`ExecutionResult::Error`], so it derives both [`serde::Serialize`] and [`serde::Deserialize`].
 
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMapError;
 use spider_utils::wire::WireError;
 
 /// All possible errors produced while executing a user-defined task inside the task executor. This
@@ -42,6 +43,9 @@ pub enum TdlError {
         aggregator: AggregatorId,
         num_aggregators: u32,
     },
+
+    #[error("invalid aggregator map: {0}")]
+    InvalidAggregatorMap(#[from] AggregatorMapError),
 }
 
 /// Failure to decode a successful task result.
@@ -66,6 +70,7 @@ impl ExecutionSuccessDecodeError {
 #[cfg(test)]
 mod tests {
     use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorMapError;
 
     use super::TdlError;
 
@@ -86,6 +91,8 @@ mod tests {
                 aggregator: AggregatorId::new(3),
                 num_aggregators: 3,
             },
+            TdlError::InvalidAggregatorMap(AggregatorMapError::Overflow),
+            TdlError::InvalidAggregatorMap(AggregatorMapError::TooLarge { size: 3, limit: 2 }),
         ];
         for error in errors_to_test {
             let encoded = rmp_serde::to_vec(&error)?;

@@ -4,7 +4,10 @@ use std::num::NonZeroUsize;
 
 use spider_core::job::JobState;
 use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMapPage;
+use spider_core::task::AggregatorMapQuery;
 use spider_core::task::AggregatorValue;
+use spider_core::task::PairOrder;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -294,6 +297,101 @@ impl JobOrchestrationClient {
         job_aggregator_values_response_to_result(response)
     }
 
+    /// Gets pairs of an aggregator that adds up maps.
+    ///
+    /// # Returns
+    ///
+    /// The page that answers `query` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`AggregatorMapQuery::validate`]'s errors, as [`ClientError::InvalidArgument`].
+    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`JobOrchestrationServiceClient::get_job_aggregator_map`]'s errors, mapped by their gRPC
+    ///   status code into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    pub async fn get_job_aggregator_map_page(
+        &self,
+        job_id: JobId,
+        aggregator: AggregatorId,
+        query: AggregatorMapQuery,
+    ) -> Result<AggregatorMapPage, ClientError> {
+        query
+            .validate()
+            .map_err(|error| ClientError::InvalidArgument(error.to_string()))?;
+        let request = storage::JobAggregatorMapRequest {
+            job_id: job_id.get(),
+            aggregator_id: aggregator.get(),
+            order: storage::AggregatorPairOrder::from(query.order).into(),
+            limit: query.limit,
+            after_key: query.after_key,
+            with_num_keys: query.with_num_keys,
+        };
+        let pool = self.connection_pool.clone();
+        let response = call_with_retry(self.retry_config, move || {
+            let mut client = pool.get_client();
+            let request = request.clone();
+            async move { client.get_job_aggregator_map(request).await }
+        })
+        .await
+        .map_err(|status| job_status_to_error(&status))?
+        .into_inner();
+
+        Ok(response.into())
+    }
+
+    /// Gets all pairs of an aggregator that adds up maps, page by page.
+    ///
+    /// # Returns
+    ///
+    /// The pairs, in ascending order of their keys, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::Deserialization`] if a page doesn't get further than the one before it.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::get_job_aggregator_map_page`]'s errors.
+    pub async fn get_job_aggregator_map(
+        &self,
+        job_id: JobId,
+        aggregator: AggregatorId,
+    ) -> Result<Vec<(Vec<u8>, i64)>, ClientError> {
+        let mut pairs = Vec::new();
+        let mut after_key = None;
+        loop {
+            let query = AggregatorMapQuery {
+                order: PairOrder::KeyAscending,
+                limit: None,
+                after_key: after_key.clone(),
+                with_num_keys: false,
+            };
+            let mut page = self
+                .get_job_aggregator_map_page(job_id, aggregator, query)
+                .await?;
+            pairs.append(&mut page.pairs);
+            if page.next_after_key.is_none() {
+                return Ok(pairs);
+            }
+            if page.next_after_key <= after_key {
+                return Err(ClientError::Deserialization(
+                    "a page of an aggregator's map doesn't get further than the one before it"
+                        .to_owned(),
+                ));
+            }
+            after_key = page.next_after_key;
+        }
+    }
+
     /// Gets a job's error message.
     ///
     /// # Returns
@@ -448,12 +546,270 @@ fn job_status_to_error(status: &Status) -> ClientError {
 
 #[cfg(test)]
 mod tests {
-    use spider_core::task::AggregatorId;
-    use spider_core::task::AggregatorValue;
-    use spider_proto_rust::storage;
+    use std::num::NonZeroUsize;
+    use std::ops::Bound;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
+    use async_trait::async_trait;
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorMapPage;
+    use spider_core::task::AggregatorMapQuery;
+    use spider_core::task::AggregatorValue;
+    use spider_core::task::PairOrder;
+    use spider_core::types::id::JobId;
+    use spider_proto_rust::storage;
+    use spider_proto_rust::storage::JobIdRequest;
+    use spider_proto_rust::storage::JobOrchestrationService;
+    use spider_proto_rust::storage::JobOrchestrationServiceServer;
+    use spider_proto_rust::unpack::RequestUnpack;
+    use spider_utils::grpc::retry::RetryConfig;
+    use tokio::net::TcpListener;
+    use tonic::Request;
+    use tonic::Response;
+    use tonic::Status;
+    use tonic::transport::Endpoint;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+
+    use super::JobOrchestrationClient;
     use super::job_aggregator_values_response_to_result;
     use crate::error::ClientError;
+
+    /// Serves `pairs`, which are sorted by their keys, as aggregator 3 of job 7.
+    #[derive(Clone, Default)]
+    struct MapService {
+        pairs: Arc<Vec<(Vec<u8>, i64)>>,
+        num_requests: Arc<AtomicUsize>,
+        is_stuck: bool,
+    }
+
+    impl MapService {
+        async fn connect(self) -> anyhow::Result<JobOrchestrationClient> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+            tokio::spawn(
+                Server::builder()
+                    .add_service(JobOrchestrationServiceServer::new(self))
+                    .serve_with_incoming(TcpIncoming::from(listener)),
+            );
+            let retry_config = RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            };
+            Ok(JobOrchestrationClient::connect(endpoint, NonZeroUsize::MIN, retry_config).await?)
+        }
+    }
+
+    #[async_trait]
+    impl JobOrchestrationService for MapService {
+        async fn register_job(
+            &self,
+            _request: Request<storage::RegisterJobRequest>,
+        ) -> Result<Response<storage::RegisterJobResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_job(
+            &self,
+            _request: Request<JobIdRequest>,
+        ) -> Result<Response<storage::JobStateResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn cancel_job(
+            &self,
+            _request: Request<JobIdRequest>,
+        ) -> Result<Response<storage::JobStateResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_job_state(
+            &self,
+            _request: Request<JobIdRequest>,
+        ) -> Result<Response<storage::JobStateResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_job_outputs(
+            &self,
+            _request: Request<JobIdRequest>,
+        ) -> Result<Response<storage::JobOutputsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_job_aggregator_values(
+            &self,
+            _request: Request<JobIdRequest>,
+        ) -> Result<Response<storage::JobAggregatorValuesResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_job_aggregator_map(
+            &self,
+            request: Request<storage::JobAggregatorMapRequest>,
+        ) -> Result<Response<storage::JobAggregatorMapResponse>, Status> {
+            self.num_requests.fetch_add(1, Ordering::Relaxed);
+            let (job_id, aggregator, query) = request.into_inner().unpack()?;
+            if (job_id, aggregator) != (JobId::from(7), AggregatorId::new(3)) {
+                return Err(Status::not_found("no such job"));
+            }
+            let mut pairs = self.pairs.as_ref().clone();
+            if query.order == PairOrder::ValueDescending {
+                pairs.sort_by_key(|(_, value)| std::cmp::Reverse(*value));
+            }
+            let start = match &query.after_key {
+                Some(after_key) if !self.is_stuck => Bound::Excluded(after_key.clone()),
+                _ => Bound::Unbounded,
+            };
+            let selected = pairs.into_iter().filter(|(key, _)| match &start {
+                Bound::Excluded(after_key) => key > after_key,
+                _ => true,
+            });
+            let num_keys = query.with_num_keys.then_some(self.pairs.len() as u64);
+            Ok(Response::new(
+                AggregatorMapPage::collect(&query, selected, num_keys).into(),
+            ))
+        }
+
+        async fn get_job_error(
+            &self,
+            _request: Request<JobIdRequest>,
+        ) -> Result<Response<storage::JobErrorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_child_job_ids(
+            &self,
+            _request: Request<JobIdRequest>,
+        ) -> Result<Response<storage::JobIdsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    fn create_pairs(num_pairs: u32, key_size: usize) -> Vec<(Vec<u8>, i64)> {
+        (0..num_pairs)
+            .map(|index| {
+                let mut key = index.to_be_bytes().to_vec();
+                key.resize(key_size, 0xab);
+                (key, i64::from(index % 10) - 5)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_map_is_read_page_by_page() -> anyhow::Result<()> {
+        // The last map has 10 MB, which no single message can carry.
+        for (num_pairs, key_size, expected_num_requests) in
+            [(0, 4, 1), (3, 4, 1), (200_000, 4, 4), (10_000, 1000, 5)]
+        {
+            let service = MapService {
+                pairs: Arc::new(create_pairs(num_pairs, key_size)),
+                ..MapService::default()
+            };
+            let client = service.clone().connect().await?;
+            let pairs = client
+                .get_job_aggregator_map(JobId::from(7), AggregatorId::new(3))
+                .await?;
+            assert!(
+                pairs == *service.pairs,
+                "the pairs of the map with {num_pairs} pairs differ"
+            );
+            assert_eq!(
+                service.num_requests.load(Ordering::Relaxed),
+                expected_num_requests
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queries_travel_unchanged() -> anyhow::Result<()> {
+        let service = MapService {
+            pairs: Arc::new(create_pairs(25, 4)),
+            ..MapService::default()
+        };
+        let client = service.clone().connect().await?;
+        let get_page = async |query| {
+            client
+                .get_job_aggregator_map_page(JobId::from(7), AggregatorId::new(3), query)
+                .await
+        };
+        let by_value = AggregatorMapQuery {
+            order: PairOrder::ValueDescending,
+            limit: Some(3),
+            after_key: None,
+            with_num_keys: true,
+        };
+        let key = |index: u32| index.to_be_bytes().to_vec();
+        assert_eq!(
+            get_page(by_value.clone()).await?,
+            AggregatorMapPage {
+                pairs: vec![(key(9), 4), (key(19), 4), (key(8), 3)],
+                next_after_key: None,
+                num_keys: Some(25),
+            }
+        );
+        let only_count = AggregatorMapQuery {
+            limit: Some(0),
+            ..by_value.clone()
+        };
+        assert_eq!(
+            get_page(only_count).await?,
+            AggregatorMapPage {
+                num_keys: Some(25),
+                ..AggregatorMapPage::default()
+            }
+        );
+        let by_key = AggregatorMapQuery {
+            order: PairOrder::KeyAscending,
+            limit: Some(2),
+            after_key: Some(key(4)),
+            with_num_keys: false,
+        };
+        assert_eq!(
+            get_page(by_key).await?,
+            AggregatorMapPage {
+                pairs: vec![(key(5), 0), (key(6), 1)],
+                next_after_key: Some(key(6)),
+                num_keys: None,
+            }
+        );
+        let invalid = AggregatorMapQuery {
+            limit: None,
+            ..by_value
+        };
+        assert!(matches!(
+            get_page(invalid).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client
+                .get_job_aggregator_map(JobId::from(8), AggregatorId::new(3))
+                .await,
+            Err(ClientError::JobNotFound)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pages_that_do_not_get_further_are_an_error() -> anyhow::Result<()> {
+        let client = MapService {
+            pairs: Arc::new(create_pairs(3000, 1000)),
+            is_stuck: true,
+            ..MapService::default()
+        }
+        .connect()
+        .await?;
+        assert!(matches!(
+            client
+                .get_job_aggregator_map(JobId::from(7), AggregatorId::new(3))
+                .await,
+            Err(ClientError::Deserialization(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn aggregator_values_are_paired_with_the_ids_of_their_aggregators() {

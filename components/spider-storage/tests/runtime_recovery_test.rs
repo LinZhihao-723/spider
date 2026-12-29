@@ -20,6 +20,7 @@ use spider_storage::inbound_queue::CleanupTaskMarker;
 use spider_storage::inbound_queue::CommitTaskMarker;
 use spider_storage::inbound_queue::InboundQueueEntry;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::MapAggregatorConfig;
 use spider_storage::state::Runtime;
 use spider_storage::state::ServiceState;
 use spider_storage::state::StorageServerError;
@@ -357,6 +358,7 @@ fn create_runtime_config() -> RuntimeConfig {
         db: create_mariadb_config(),
         task_instance_pool: TaskInstancePoolConfig::default(),
         job_cache_gc: JobCacheGcConfig::default(),
+        map_aggregator: MapAggregatorConfig::default(),
     }
 }
 
@@ -447,6 +449,7 @@ async fn restart_after_commit_ready(
             task_instance_id,
             inbound_entry.task_kind,
             serialized_single_output()?,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )
@@ -656,6 +659,7 @@ async fn run_single_task_job_to_succeed<
             task_instance_id,
             task_index,
             serialized_single_output()?,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )
