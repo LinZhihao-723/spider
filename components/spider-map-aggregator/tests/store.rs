@@ -10,6 +10,7 @@ use spider_map_aggregator::db::{self, DbError};
 use spider_map_aggregator::job::MapId;
 use spider_map_aggregator::map::FrameBuilder;
 use spider_map_aggregator::proxy::{Gate, gate};
+use spider_map_aggregator::result::{MapResult, Outcome, PairOrder};
 use spider_map_aggregator::store::{JobMaps, MapStore, RaiseError, Refusal};
 use spider_map_aggregator::testkit::{Rng, database, mix, rows, write_keys};
 use spider_map_aggregator::writer::Event;
@@ -346,6 +347,112 @@ async fn a_cache_is_made_for_its_first_report() {
     s.stop().await;
 }
 
+/// Only pairs that nobody else adds to, and that were never stored, become an outcome in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn outcomes_or_all_pairs() {
+    let (c, mut k) = config("store_outcomes", 32 << 20).await;
+    let (s, mut e) = start(&c, &mut k, 0).await;
+    s.purge().await.unwrap();
+    let parent = insert_job(&mut k, "BlockingOnChildren", 1, None).await;
+    let top = |n: u64, by| MapResult::Top { n: n.try_into().unwrap(), by };
+    let results = vec![
+        MapResult::KeyCount,
+        MapResult::KeyCount,
+        top(2, PairOrder::ValueDescending),
+        top(1, PairOrder::KeyAscending),
+        MapResult::AllPairs,
+        top(5, PairOrder::ValueDescending),
+    ];
+    let pairs: &[(&[u8], i64)] = &[(b"b", 1), (b"a", 1), (b"c", 0)];
+    let f = frame(&[(0, pairs), (1, pairs), (2, pairs), (3, pairs), (4, pairs)]);
+    for keeps_pairs in [false, true] {
+        let id = insert_job(&mut k, "Running", 5, Some((parent, parent))).await;
+        let maps = vec![(parent, 0), (id, 0), (id, 1), (id, 2), (id, 3), (id, 4)];
+        let j = s.job_with_results(id, maps, results.clone(), 2);
+        report(&s, &j, &f).await;
+        if keeps_pairs {
+            j.keep_pairs();
+        }
+        report(&s, &j, &f).await;
+        assert_eq!(stored(&mut e).await, id);
+        let rows = rows(&c.database, "unique_counts").await.unwrap();
+        let count = |job, idx| rows.keys().filter(|r| (r.0, r.1, r.3) == (job, idx, id)).count();
+        assert_eq!((count(parent, 0), count(id, 3), count(id, 4)), (3, 3, 0));
+        let pair = |k: &[u8], n| (k.to_vec(), n);
+        let want = [
+            ((id, 0), Outcome::KeyCount(3)),
+            ((id, 1), Outcome::Top(vec![pair(b"a", 2), pair(b"b", 2)])),
+            ((id, 2), Outcome::Top(vec![pair(b"a", 2), pair(b"b", 2)])),
+            ((id, 4), Outcome::Top(vec![])),
+        ];
+        if keeps_pairs {
+            assert_eq!(j.outcomes(), []);
+            assert!((0..3).all(|i| count(id, i) == 3));
+        } else {
+            assert_eq!(j.outcomes(), want);
+            assert!((0..3).all(|i| count(id, i) == 0));
+        }
+    }
+    is_free(&s).await;
+    s.stop().await;
+}
+
+/// Reports `n` new keys as one of the tasks of the job. Returns how many batches this sent.
+async fn new_keys(s: &Arc<MapStore>, j: &Arc<JobMaps>, from: u64, n: u64) -> u64 {
+    let before = s.metrics.snapshot().batches;
+    report(s, j, &unique(j.core.id << 40 | from, n)).await;
+    s.metrics.snapshot().batches - before
+}
+
+/// One job gets the free memory. When another one needs some, the first one gives it back, although
+/// none of its tasks reports any more, and no pair is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn a_large_job_gives_memory_back() {
+    const N: u64 = 20_000;
+    let (mut c, mut k) = config("store_give_back", 64 << 20).await;
+    c.evicted_rows_per_second = 2_000_000;
+    let (s, mut e) = start(&c, &mut k, 0).await;
+    s.purge().await.unwrap();
+    let mut job = async |tasks| {
+        let id = insert_job(&mut k, "Running", 1, None).await;
+        s.job_with_results(id, vec![(id, 0)], vec![MapResult::KeyCount], tasks)
+    };
+    let (large, other) = (job(1000).await, job(61).await);
+    let mut n = 0;
+    while new_keys(&s, &large, n * N, N).await == 0 {
+        n += 1;
+    }
+    let before = large.cache_bytes();
+    println!("{n} reports, {before} of {} bytes", s.pool.cap());
+    assert!(before > s.pool.cap() / 3);
+    sleep(Duration::from_millis(1500)).await;
+    let sent = s.metrics.snapshot().batches;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.metrics.snapshot().batches, sent, "nobody else needs memory");
+    let early = other.cache_bytes();
+    for i in 0..60 {
+        new_keys(&s, &other, i * N, N).await;
+        sleep(Duration::from_millis(20)).await;
+    }
+    let after = (large.cache_bytes(), other.cache_bytes());
+    println!("{early} bytes, then {after:?}");
+    assert!(after.0 < before * 2 / 3 && after.1 > before / 4, "{before}, {after:?}");
+    for (j, tasks) in [(&large, 1000 - n - 1), (&other, 1)] {
+        for _ in 0..tasks {
+            report(&s, j, b"").await;
+        }
+        assert_eq!(stored(&mut e).await, j.core.id);
+        assert_eq!(j.outcomes(), [], "pairs are stored");
+    }
+    let r = rows(&c.database, "unique_counts").await.unwrap();
+    assert_eq!(r.len() as u64, (n + 1 + 60) * N);
+    assert!(r.values().all(|n| *n == 1));
+    is_free(&s).await;
+    s.stop().await;
+}
+
 /// Overflow in one of several maps, and a report that is taken back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
@@ -412,6 +519,112 @@ async fn cancel_while_prepare_waits() {
     assert_eq!(stored(&mut e).await, ids[2]);
     assert_eq!(rows(&c.database, "unique_counts").await.unwrap().len(), 30_000);
     is_free(&s).await;
+    s.stop().await;
+}
+
+/// A job that ends badly costs no search through the maps of all others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn the_cleaner_looks_only_at_the_tree_that_ended() {
+    let (c, mut k) = config("store_trees", 32 << 20).await;
+    let (s, _e) = start(&c, &mut k, 0).await;
+    s.purge().await.unwrap();
+    assert_eq!(s.clean().await, 0);
+    let mut trees = Vec::new();
+    for _ in 0..2 {
+        let root = insert_job(&mut k, "Failed", 1, None).await;
+        let child = insert_job(&mut k, "Succeeded", 2, Some((root, root))).await;
+        let grandchild = insert_job(&mut k, "Succeeded", 1, Some((child, root))).await;
+        trees.push([(root, 0), (child, 0), (child, 1), (grandchild, 0)]);
+    }
+    for (job, idx) in trees.iter().flatten() {
+        let sql = format!("INSERT INTO unique_counts VALUES ({job}, {idx}, 'k', {job}, 1)");
+        k.execute(sql.as_str()).await.unwrap();
+    }
+    k.execute("UPDATE aggregators SET is_final = 1").await.unwrap();
+    s.clean_tree_of(trees[0][3].0);
+    let begin = Instant::now();
+    loop {
+        let r = rows(&c.database, "unique_counts").await.unwrap();
+        assert!(trees[1].iter().all(|m| r.keys().any(|x| (x.0, x.1) == *m)));
+        if r.len() == 4 {
+            break;
+        }
+        assert!(begin.elapsed() < SOON);
+        sleep(Duration::from_millis(5)).await;
+    }
+    let sql = "SELECT COUNT(*) FROM aggregators WHERE is_final";
+    assert_eq!(k.fetch_one(sql).await.unwrap().get::<i64, _>(0), 4);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(rows(&c.database, "unique_counts").await.unwrap().len(), 4);
+    assert_eq!(s.clean().await, 4);
+    assert!(rows(&c.database, "unique_counts").await.unwrap().is_empty());
+    s.stop().await;
+}
+
+/// What large reports occupy while they wait for memory is limited too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn only_some_large_reports_wait() {
+    const N: u64 = 40;
+    let (c, mut k) = config("store_waiting", 32 << 20).await;
+    let (s, mut e) = start(&c, &mut k, 0).await;
+    let id = insert_job(&mut k, "Running", 1, None).await;
+    let j = s.job(id, vec![(id, 0)], N + 1);
+    let f = Arc::new(unique(0, 30_000));
+    let most = c.waiting_report_bytes / f.len();
+    assert!((2..N as usize / 2).contains(&most));
+    // A job with new keys has memory for one at a time.
+    let held = s.prepare(&j, &f).await.unwrap();
+    let mut all = Vec::new();
+    for _ in 0..N {
+        let (s, j, f) = (s.clone(), j.clone(), f.clone());
+        all.push(tokio::spawn(async move { s.prepare(&j, &f).await.map(|p| p.raise().unwrap().apply()) }));
+    }
+    sleep(Duration::from_millis(300)).await;
+    let (waiting, refused): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| !w.is_finished());
+    assert_eq!(waiting.len(), most);
+    for r in refused {
+        assert_eq!(r.await.unwrap().err(), Some(Refusal::Busy));
+    }
+    drop(held);
+    for w in waiting {
+        timeout(SOON, w).await.expect("still waits").unwrap().unwrap().await;
+    }
+    for _ in most as u64..N + 1 {
+        report(&s, &j, &f).await;
+    }
+    assert_eq!(stored(&mut e).await, id);
+    let r = rows(&c.database, "unique_counts").await.unwrap();
+    assert!(r.len() == 30_000 && r.values().all(|n| *n == N as i64 + 1));
+    is_free(&s).await;
+    s.stop().await;
+}
+
+/// The server runs out of prepared statements or transactions for a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn a_limit_of_the_server_fails_no_job() {
+    let (c, mut k) = config("store_limits", 32 << 20).await;
+    k.execute("CREATE TABLE limits (is_reached INT)").await.unwrap();
+    let (s, mut e) = start(&c, &mut k, 0).await;
+    for number in [1461, 1637] {
+        let trigger = format!(
+            "CREATE OR REPLACE TRIGGER t BEFORE INSERT ON unique_counts FOR EACH ROW BEGIN IF \
+             EXISTS (SELECT 1 FROM limits) THEN SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = {number}, \
+             MESSAGE_TEXT = 'too many'; END IF; END"
+        );
+        k.execute(trigger.as_str()).await.unwrap();
+        k.execute("INSERT INTO limits VALUES (1)").await.unwrap();
+        let id = insert_job(&mut k, "Running", 1, None).await;
+        let j = s.job(id, vec![(id, 0)], 1);
+        report(&s, &j, &unique(0, 1000)).await;
+        let early = timeout(Duration::from_millis(500), e.recv()).await;
+        assert!(early.is_err(), "{number}: {early:?}");
+        k.execute("DELETE FROM limits").await.unwrap();
+        assert_eq!(stored(&mut e).await, id);
+    }
+    assert_eq!(rows(&c.database, "unique_counts").await.unwrap().len(), 2000);
     s.stop().await;
 }
 

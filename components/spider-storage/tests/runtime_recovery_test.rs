@@ -5,6 +5,7 @@ use spider_core::job::JobState;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
+use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::io::TaskOutputsSerializer;
@@ -14,6 +15,7 @@ use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::InternalError;
 use spider_storage::cache::error::StaleStateError;
 use spider_storage::db::DbError;
+use spider_storage::db::ExecutionManagerLivenessManagement;
 use spider_storage::db::ExternalJobOrchestration;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::inbound_queue::CleanupTaskMarker;
@@ -27,10 +29,12 @@ use spider_storage::state::StorageServerError;
 use spider_storage::state::create_runtime;
 use spider_storage::state::runtime::RuntimeConfig;
 use spider_storage::task_instance_pool::TaskInstancePoolConfig;
+use spider_storage::test_hooks::TestHooks;
 
 use crate::mariadb_infra::IsolatedTestDb;
 use crate::mariadb_infra::create_mariadb_config;
 use crate::mariadb_infra::create_mariadb_connector;
+use crate::runtime_infra::TestEnv;
 use crate::task_graph_builder::build_flat_task_graph;
 use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
@@ -360,6 +364,32 @@ fn create_runtime_config() -> RuntimeConfig {
         job_cache_gc: JobCacheGcConfig::default(),
         map_aggregator: MapAggregatorConfig::default(),
     }
+}
+
+/// Only one session gets to know that an execution manager is dead. If it were one that is fenced
+/// off, nobody would run the tasks of the execution manager again.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_fenced_off_session_hides_no_dead_execution_manager() -> anyhow::Result<()> {
+    let env = TestEnv::start_with_task_instance_pool(TaskInstancePoolConfig {
+        execution_manager_stale_cutoff_sec: 60,
+        gc_interval_sec: 1,
+        ..TaskInstancePoolConfig::default()
+    })
+    .await;
+    let stopped = env.stop().await;
+    let older = MariaDbStorageConnector::connect(&stopped.config.db).await?;
+    let env = stopped.start(TestHooks::default()).await;
+    let job_id = env.start_chain_job(1, 1).await;
+    env.create_instance(job_id, TaskId::Index(0)).await;
+    sqlx::query("UPDATE `execution_managers` SET `last_heartbeat_at` = NOW() - INTERVAL 1 HOUR;")
+        .execute(&env.pool)
+        .await?;
+    let result = older.get_dead_execution_managers(60).await;
+    assert_eq!(env.poll_ready_tasks(job_id, 1).await, [0]);
+    assert!(matches!(result, Err(DbError::Fenced { .. })), "{result:?}");
+    env.finish().await;
+    Ok(())
 }
 
 /// Starts a job, stops the runtime, and creates a replacement runtime over the same database.

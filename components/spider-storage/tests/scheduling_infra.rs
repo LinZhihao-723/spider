@@ -84,6 +84,7 @@ use dashmap::DashMap;
 use rand::Rng;
 use rand::SeedableRng;
 use spider_core::job::JobState;
+use spider_core::task::MapResult;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
@@ -93,6 +94,7 @@ use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
+use spider_map_aggregator::result::Outcome;
 use spider_storage::aggregator::StoredContribution;
 use spider_storage::cache::CheckedSuccessReport;
 use spider_storage::cache::error::CacheError;
@@ -176,6 +178,15 @@ impl InternalJobOrchestration for NoopDbConnector {
             .iter()
             .map(|_| JobId::from(NEXT_CHILD_ID.fetch_add(1, Ordering::Relaxed)))
             .collect())
+    }
+
+    async fn compute_map_outcome(
+        &self,
+        _job_id: JobId,
+        _position: u16,
+        _result: MapResult,
+    ) -> Result<Outcome, DbError> {
+        Ok(Outcome::KeyCount(0))
     }
 
     fn max_statement_payload(&self) -> u64 {

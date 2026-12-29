@@ -401,6 +401,10 @@ impl Block {
         }
     }
 
+    pub fn pair(&self, o: usize) -> (&[u8], i64) {
+        (self.key(o), self.sum(o))
+    }
+
     /// Calls `f` with the offset and the words of each entry.
     pub fn each(&self, mut f: impl FnMut(usize, usize)) {
         let mut o = self.first();

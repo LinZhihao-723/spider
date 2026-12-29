@@ -73,6 +73,36 @@ async fn pairs_survive_every_move() {
     }
 }
 
+/// Entries of both widths and any length, in reports of any size, while there is enough memory.
+#[tokio::test]
+async fn nothing_leaves_a_cache_that_can_grow() {
+    for seed in 0..300u64 {
+        let pool = Pool::new(1 << 30, 1);
+        let m = Metrics::default();
+        let key = CacheKey { job: 1, idx: 0, contributor: 1 };
+        let c = Cache::new(key, JobCore::new(1), pool.clone(), 1024, false, false);
+        let mut r = Rng(mix(seed));
+        let (len, wide, keys) = (r.below(60), r.below(101), 1 << (10 + r.below(8)));
+        let mut want = std::collections::BTreeSet::new();
+        for _ in 0..12 {
+            let mut f = FrameBuilder::default();
+            let pairs: BTreeMap<Vec<u8>, i64> = (0..1 << r.below(15))
+                .map(|_| {
+                    let k = mix(r.below(keys)).to_be_bytes().repeat(9)[..8 + len as usize].to_vec();
+                    (k, if r.chance(wide) { -1 } else { 1 })
+                })
+                .collect();
+            want.extend(pairs.keys().cloned());
+            f.map(0, pairs.iter().map(|(k, n)| (k.as_slice(), *n)));
+            let f = f.finish();
+            let mut work = MapWork::new(c.clone(), decode(&f, 1).unwrap().remove(0).items);
+            work.hits(&f, &m).await;
+            assert!(matches!(work.misses(&f, &mut None, &m).await, Step::Done), "seed {seed}");
+        }
+        assert_eq!(c.drain().unwrap().left(), want.len());
+    }
+}
+
 /// Sums that begin with 4 bytes and need 8 while many threads add to them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn sums_outgrow_their_entries() {

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use spider_core::types::id::JobId;
+use spider_map_aggregator::config::Config;
 use spider_map_aggregator::config::Hook;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::sync::Notify;
@@ -16,6 +17,7 @@ use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::test_hooks::HookContext;
 use crate::test_hooks::HookPoint;
+use crate::test_hooks::faults;
 
 /// Selects the hits a hook fires on. An unset field matches anything.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -146,13 +148,25 @@ impl TestHooks {
     pub fn map_aggregator_hook(&self) -> Option<Hook> {
         let hooks = self.clone();
         Some(Arc::new(move |step| {
+            faults::step(step);
             let hooks = hooks.clone();
             Some(Box::pin(async move {
+                if let Some(delay) = faults::delay(step) {
+                    tokio::time::sleep(delay).await;
+                }
                 let _ = hooks
                     .hit(HookPoint::MapAggregator(step), HookContext::default)
                     .await;
             }))
         }))
+    }
+
+    /// # Returns
+    ///
+    /// `config` with the settings that the environment sets for a test.
+    #[must_use]
+    pub fn adjust_map_aggregator(&self, config: Config) -> Config {
+        faults::adjust(config)
     }
 
     /// Fires every armed hook at `point` that matches the context that `context` builds.
@@ -172,6 +186,9 @@ impl TestHooks {
         point: HookPoint,
         context: impl FnOnce() -> HookContext,
     ) -> Result<(), InjectedFault> {
+        if !matches!(point, HookPoint::MapAggregator(_)) {
+            faults::step(&format!("{point:?}"));
+        }
         let context = context();
         let (fired, shutdown_handle) = {
             let inner = self.lock();

@@ -417,7 +417,7 @@ async fn small_jobs_write_nothing_early() {
     let s = Service::start(c.clone()).await.unwrap();
     let n = 200;
     let mut specs = vec![spec(10); n];
-    specs.push(spec(60));
+    specs.push(spec(100));
     let ids = s.create(&specs).await.unwrap();
     let mut set = tokio::task::JoinSet::new();
     for id in &ids {
@@ -445,7 +445,7 @@ async fn small_jobs_write_nothing_early() {
     println!("{m:?}");
     assert_eq!(m.jobs_early, 1);
     let r = rows(&c.database, "final_unique_counts").await.unwrap();
-    assert_eq!(r.len(), n * 500 + 600_000);
+    assert_eq!(r.len(), n * 500 + 1_000_000);
     assert!(r.iter().all(|(k, v)| *v == if k.0 == ids[n] { 1 } else { 10 }));
     check_free(&s).await.unwrap();
 }

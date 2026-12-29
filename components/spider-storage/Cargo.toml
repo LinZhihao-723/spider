@@ -20,6 +20,11 @@ name = "test_spider_storage"
 path = "tests/test_spider_storage.rs"
 required-features = ["test-hooks"]
 
+[[test]]
+name = "map_crash"
+path = "tests/map_crash/main.rs"
+required-features = ["test-hooks"]
+
 [dependencies]
 async-channel = { workspace = true }
 async-trait = { workspace = true }

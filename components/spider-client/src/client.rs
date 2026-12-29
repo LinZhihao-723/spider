@@ -233,7 +233,8 @@ impl SpiderClient {
     /// ## Returned directly
     ///
     /// * [`ClientError::JobNotFound`] if no job with `job_id` exists.
-    /// * [`ClientError::InvalidJobState`] if the job has not yet succeeded.
+    /// * [`ClientError::InvalidJobState`] if the job has not yet succeeded, or if what it leaves
+    ///   behind for the aggregator can't answer `query`.
     /// * [`ClientError::InvalidArgument`] if `query` is invalid or the storage server rejects the
     ///   request as invalid.
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
@@ -266,7 +267,8 @@ impl SpiderClient {
     /// ## Returned directly
     ///
     /// * [`ClientError::JobNotFound`] if no job with `job_id` exists.
-    /// * [`ClientError::InvalidJobState`] if the job has not yet succeeded.
+    /// * [`ClientError::InvalidJobState`] if the job has not yet succeeded, or if it does not leave
+    ///   behind all pairs of the aggregator.
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the request as invalid.
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.

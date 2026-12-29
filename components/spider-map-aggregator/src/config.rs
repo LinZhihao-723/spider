@@ -44,6 +44,8 @@ pub struct Config {
     pub cache_bytes: usize,
     pub small_report_bytes: usize,
     pub large_report_bytes: usize,
+    /// For large reports that wait for their part of `large_report_bytes`, beside the limit.
+    pub waiting_report_bytes: usize,
     pub channel_bytes: usize,
     /// Of all writers together.
     pub writer_bytes: usize,
@@ -90,18 +92,21 @@ impl Config {
         let writers = (limit / 32 / WRITER).clamp(1, 4);
         let writer = if writers == 1 { WRITER } else { limit / 32 };
         let channel = (limit / 16).max(4 * PLACE);
+        let cache_bytes = limit.saturating_sub(limit / 4 + channel + writer);
         Self {
             database,
             fence_id: 0,
-            cache_bytes: limit.saturating_sub(limit / 4 + channel + writer),
+            cache_bytes,
             small_report_bytes: limit / 8,
             large_report_bytes: limit / 8,
+            waiting_report_bytes: limit / 2,
             channel_bytes: channel,
             writer_bytes: writer,
             writers,
             inline_bytes: 32 << 10,
             caches_at_once: 1024,
-            parts: 64,
+            // A part has at most 1 MiB, and one job may need all of the memory.
+            parts: (cache_bytes >> 19).next_power_of_two().clamp(64, 1 << 12),
             tokio_locks: false,
             slots: Some(32),
             rows_per_transaction: 10_000,

@@ -1,5 +1,6 @@
 //! The test hooks of a build without the `test-hooks` feature: no hook point ever fires.
 
+use spider_map_aggregator::config::Config;
 use spider_map_aggregator::config::Hook;
 use spider_utils::shutdown::ShutdownHandle;
 
@@ -36,6 +37,14 @@ impl TestHooks {
         None
     }
 
+    /// # Returns
+    ///
+    /// `config`, because no test can change it.
+    #[must_use]
+    pub const fn adjust_map_aggregator(&self, config: Config) -> Config {
+        config
+    }
+
     /// Fires no hook.
     ///
     /// # Returns
@@ -49,3 +58,6 @@ impl TestHooks {
         std::future::ready(Ok(()))
     }
 }
+
+/// Does nothing: no fault is due at any step.
+pub const fn step(_name: &str) {}

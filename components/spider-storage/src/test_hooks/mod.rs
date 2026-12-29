@@ -40,6 +40,8 @@ use spider_core::types::id::TaskInstanceId;
 mod armed;
 #[cfg(not(feature = "test-hooks"))]
 mod disarmed;
+#[cfg(feature = "test-hooks")]
+mod faults;
 
 #[cfg(feature = "test-hooks")]
 pub use armed::ArmedHook;
@@ -57,6 +59,10 @@ pub use armed::TestHooks;
 pub use disarmed::InjectedFault;
 #[cfg(not(feature = "test-hooks"))]
 pub use disarmed::TestHooks;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use disarmed::step;
+#[cfg(feature = "test-hooks")]
+pub(crate) use faults::step;
 
 /// A point in the storage service where a hook can fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +105,10 @@ pub enum HookPoint {
 
     /// In a round of a tree's committer, after the round's database write, before its apply.
     CommitterRoundAfterDbWrite,
+
+    /// In a round of a tree's committer, before it computes from stored pairs what a map leaves
+    /// behind.
+    CommitterBeforeMapOutcome,
 
     /// In a task success of a job with aggregators of maps, after the task and the sums of its maps
     /// have counted and the job's read guard is dropped, before the maps are applied.

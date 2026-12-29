@@ -18,6 +18,7 @@ use spider_core::task::AggregatorOperation;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorValue;
 use spider_core::task::AggregatorValueType;
+use spider_core::task::MapResult;
 use spider_core::types::id::JobId;
 use spider_core::types::io::TaskInputsSerializer;
 use spider_utils::wire::WireError;
@@ -521,16 +522,18 @@ impl JobAggregatorState {
 
     /// # Returns
     ///
-    /// The position of `aggregator` among those that the job defines, or [`None`] if the job
-    /// defines no aggregator of maps with this ID.
+    /// The position of `aggregator` among those that the job defines, and what the job leaves
+    /// behind for it, or [`None`] if the job defines no aggregator of maps with this ID.
     #[must_use]
-    pub(crate) fn map_position(&self, aggregator: AggregatorId) -> Option<u16> {
+    pub(crate) fn find_map(&self, aggregator: AggregatorId) -> Option<(u16, MapResult)> {
         let position = aggregator
             .get()
             .checked_sub(self.first_aggregator_id.get())?;
         let position = u16::try_from(position).ok()?;
-        let state = self.owned.get(usize::from(position))?;
-        matches!(state.operation, AggregatorOperation::MapSum { .. }).then_some(position)
+        match self.owned.get(usize::from(position))?.operation {
+            AggregatorOperation::MapSum { result } => Some((position, result)),
+            _ => None,
+        }
     }
 
     /// # Returns

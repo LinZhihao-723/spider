@@ -1,6 +1,8 @@
 mod execution_manager;
 mod fence;
+mod guarded_connection;
 mod job;
+mod map_query;
 mod mysql_error;
 mod resource_group;
 mod scheduler;
@@ -22,6 +24,8 @@ use crate::db::DbStorage;
 use crate::db::SessionManagement;
 use crate::db::mariadb::fence::DEFAULT_FENCE_ID;
 use crate::db::mariadb::fence::bump_fence;
+use crate::db::mariadb::guarded_connection::GuardedConnection;
+use crate::db::mariadb::map_query::MapQueryPermits;
 use crate::db::mariadb::schema::SESSIONS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
 use crate::db::mariadb::schema::add_missing_columns;
@@ -37,6 +41,8 @@ pub struct MariaDbStorageConnector {
     fence_id: u64,
     max_statement_payload: u64,
     max_row_payload: u64,
+
+    map_query_permits: MapQueryPermits,
 }
 
 impl MariaDbStorageConnector {
@@ -114,6 +120,7 @@ impl MariaDbStorageConnector {
             fence_id,
             max_statement_payload: MAX_STATEMENT_PAYLOAD.min(max_allowed_packet / 2),
             max_row_payload: max_allowed_packet.saturating_sub(MAX_STATEMENT_OVERHEAD),
+            map_query_permits: MapQueryPermits::new(config.max_connections),
         })
     }
 
@@ -170,9 +177,10 @@ const _: () = assert!(2 * UNPINGED_CONNECTION_MAX_LIFETIME_SEC < SESSION_WAIT_TI
 /// on that connection. `tx` is expected to begin exactly one transaction to consume the setting,
 /// and to commit or roll it back itself.
 ///
-/// If `tx` returns an error, the connection is detached from the pool and closed rather than being
-/// released back into it. This ensures a failed attempt can never hand a later, unrelated borrower
-/// a connection still carrying the pending isolation change (or a half-open transaction).
+/// If `tx` returns an error, or if the returned future is dropped, the connection is closed rather
+/// than being released back into the pool. This ensures a failed attempt can never hand a later,
+/// unrelated borrower a connection still carrying the pending isolation change (or a half-open
+/// transaction).
 ///
 /// # Type Parameters
 ///
@@ -188,7 +196,7 @@ const _: () = assert!(2 * UNPINGED_CONNECTION_MAX_LIFETIME_SEC < SESSION_WAIT_TI
 ///
 /// ## Forwarded from calls
 ///
-/// * [`sqlx::Pool::acquire`]'s errors.
+/// * [`GuardedConnection::acquire`]'s errors.
 /// * [`sqlx::query::Query::execute`]'s errors.
 /// * `tx`'s errors.
 async fn run_read_committed_tx<ReturnType, TransactionType>(
@@ -200,11 +208,11 @@ where
         AsyncFnOnce(&'connection_lifetime mut sqlx::MySqlConnection) -> Result<ReturnType, DbError>,
 {
     const SET_READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-    let mut conn = pool.acquire().await?;
+    let mut conn = GuardedConnection::acquire(&pool).await?;
     sqlx::query(SET_READ_COMMITTED).execute(&mut *conn).await?;
     let result = tx(&mut *conn).await;
-    if result.is_err() {
-        let _ = conn.detach().close().await;
+    if result.is_ok() {
+        conn.release();
     }
     result
 }

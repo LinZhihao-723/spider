@@ -15,6 +15,7 @@ pub mod pool;
 pub mod proxy;
 pub mod quota;
 pub mod region;
+pub mod result;
 pub mod scheduler;
 pub mod service;
 pub mod store;

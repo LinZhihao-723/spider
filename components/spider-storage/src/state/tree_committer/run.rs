@@ -277,7 +277,9 @@ async fn run_committer<
             return;
         }
         ctx.in_flight = ctx.pending_queue.take_events();
-        if let Err(error) = committer.run_round(&mut ctx.in_flight).await {
+        if let Err(error) = committer
+            .run_round(&mut ctx.in_flight, &mut ctx.receivers)
+            .await {
             tracing::error!(
                 root_id = ? root_id,
                 error = % error,

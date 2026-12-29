@@ -181,6 +181,7 @@ impl Channel {
         let core = b.cache.core.clone();
         core.unstored.fetch_add(1, SeqCst);
         core.wrote_early.store(true, SeqCst);
+        b.cache.wrote_early.store(true, SeqCst);
         self.back(core.id, &core, |j| j.batches.push_back(b));
     }
 

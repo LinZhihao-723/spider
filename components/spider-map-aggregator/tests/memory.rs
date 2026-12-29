@@ -33,7 +33,9 @@ async fn the_limit_holds_for_all_memory() {
             std::thread::sleep(Duration::from_millis(1));
         }
     });
-    for (limit, len) in [(32, 20), (64, 20), (64, 200), (64, 700), (128, 8)] {
+    for (limit, len, sparse_tasks) in
+        [(32, 20, 15), (64, 20, 15), (64, 200, 15), (64, 700, 15), (128, 8, 60)]
+    {
         let mut c = Config::new(database("memory"), limit << 20);
         c.evicted_rows_per_second = 1_000_000;
         db::recreate(&c.database).await.unwrap();
@@ -41,7 +43,7 @@ async fn the_limit_holds_for_all_memory() {
         // Small maps that need more memory than there is, four sparse jobs and a hot one.
         let (small, sparse) = (400, 4);
         let mut specs = vec![JobSpec { tasks: 20, maps: 1, payload: 0 }; small];
-        specs.extend(vec![JobSpec { tasks: 15, maps: 1, payload: 1 }; sparse]);
+        specs.extend(vec![JobSpec { tasks: sparse_tasks, maps: 1, payload: 1 }; sparse]);
         specs.push(JobSpec { tasks: 200, maps: 1, payload: 2 });
         let largest = s.config.max_report();
         let keys = move |p: u64| -> u64 {
@@ -115,7 +117,7 @@ async fn the_limit_holds_for_all_memory() {
             .await
             .unwrap();
         let n = |p: u64, tasks: u64, jobs: u64| (keys(p) * jobs, keys(p) * jobs * tasks);
-        let all = [n(0, 20, small as u64), n(1, 1, 15 * sparse as u64), n(2, 200, 1)];
+        let all = [n(0, 20, small as u64), n(1, 1, u64::from(sparse_tasks) * sparse as u64), n(2, 200, 1)];
         let want = all.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         assert_eq!((r.get::<i64, _>(0) as u64, r.get::<i64, _>(1) as u64), want);
         check_free(&s).await.unwrap();

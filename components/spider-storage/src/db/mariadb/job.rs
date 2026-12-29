@@ -5,6 +5,7 @@ use const_format::formatcp;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorMapPage;
 use spider_core::task::AggregatorMapQuery;
+use spider_core::task::MapResult;
 use spider_core::task::PairOrder;
 use spider_core::task::aggregator_map::MAX_PAGE_SIZE;
 use spider_core::task::aggregator_map::PAGE_PAIR_OVERHEAD;
@@ -12,6 +13,10 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
+use spider_map_aggregator::result::Outcome;
+use spider_map_aggregator::result::pairs_from_bytes;
+use spider_map_aggregator::result::pairs_to_bytes;
+use spider_map_aggregator::result::stored_pairs;
 use sqlx::Connection;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
@@ -161,6 +166,68 @@ impl MariaDbStorageConnector {
         .await
     }
 
+    /// Answers `query` from what a map left behind for `result`, which isn't
+    /// [`MapResult::AllPairs`]. `position` is that of its aggregator among those that `job_id`
+    /// defines.
+    ///
+    /// # Returns
+    ///
+    /// The same page that all pairs of the map would give on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::AggregatorMapNotFinal`] if the map isn't final.
+    /// * [`DbError::CorruptedDbState`] if what is stored isn't `result`.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`check_answerable`]'s errors.
+    /// * [`sqlx::query::QueryAs::fetch_optional`]'s errors.
+    /// * [`narrow_pairs`]'s errors.
+    async fn answer_from_map_outcome(
+        &self,
+        job_id: JobId,
+        position: u16,
+        result: MapResult,
+        query: &AggregatorMapQuery,
+    ) -> Result<AggregatorMapPage, DbError> {
+        const OUTCOME_QUERY: &str = formatcp!(
+            "SELECT `is_final`, `int_value`, `state` FROM `{table}` WHERE `job_id` = ? AND `idx` \
+             = ?;",
+            table = AGGREGATORS_TABLE_NAME,
+        );
+
+        check_answerable(job_id, position, result, query)?;
+        let row: Option<(bool, Option<i64>, Option<Vec<u8>>)> = sqlx::query_as(OUTCOME_QUERY)
+            .bind(job_id)
+            .bind(position)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some((true, int_value, state)) = row else {
+            return Err(DbError::AggregatorMapNotFinal { job_id, position });
+        };
+        let (pairs, num_keys) = match (result, int_value, state) {
+            (MapResult::KeyCount, Some(num_keys), None) => {
+                (Some(Vec::new()), Some(num_keys.unsigned_abs()))
+            }
+            (MapResult::Top { .. }, None, Some(state)) => (pairs_from_bytes(&state), None),
+            _ => (None, None),
+        };
+        let pairs = pairs.ok_or_else(|| {
+            DbError::CorruptedDbState(format!(
+                "aggregator {position} of those that job `{job_id}` defines didn't leave behind \
+                 {result:?}"
+            ))
+        })?;
+        Ok(AggregatorMapPage::collect(
+            query,
+            narrow_pairs(job_id, position, query, pairs)?,
+            num_keys.filter(|_| query.with_num_keys),
+        ))
+    }
+
     /// Reads the pairs of a map that [`AggregatorMapPage::collect`] needs to answer `query`.
     /// `position` is that of its aggregator among those that `job_id` defines.
     ///
@@ -179,7 +246,7 @@ impl MariaDbStorageConnector {
         job_id: JobId,
         position: u16,
         query: &AggregatorMapQuery,
-    ) -> Result<Vec<(Vec<u8>, i64)>, DbError> {
+    ) -> Result<Vec<(Vec<u8>, i128)>, DbError> {
         /// Enough for a page of the longest keys.
         const FIRST_NUM_ROWS: usize = 2_048;
         const MIN_NUM_ROWS: usize = 256;
@@ -201,7 +268,7 @@ impl MariaDbStorageConnector {
             PairOrder::KeyAscending => (FIRST_KEYS_QUERY, FIRST_NUM_ROWS.min(num_pairs_to_read)),
         };
         let mut after_key = query.after_key.clone();
-        let mut pairs: Vec<(Vec<u8>, i64)> = Vec::new();
+        let mut pairs: Vec<(Vec<u8>, i128)> = Vec::new();
         let mut size = 0;
         loop {
             let mut statement = sqlx::query_as::<_, (Vec<u8>, String)>(
@@ -220,7 +287,7 @@ impl MariaDbStorageConnector {
             let is_last = rows.len() < num_rows;
             for row in rows {
                 size += row.0.len() + PAGE_PAIR_OVERHEAD;
-                pairs.push(parse_pair(job_id, position, row)?);
+                pairs.push(parse_pair(row)?);
             }
             if is_last || pairs.len() >= num_pairs_to_read || size > MAX_PAGE_SIZE {
                 return Ok(pairs);
@@ -353,43 +420,48 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
         &self,
         job_id: JobId,
         position: u16,
+        result: MapResult,
         query: &AggregatorMapQuery,
     ) -> Result<AggregatorMapPage, DbError> {
         const IS_FINAL_QUERY: &str = formatcp!(
             "SELECT `is_final` FROM `{table}` WHERE `job_id` = ? AND `idx` = ?;",
             table = AGGREGATORS_TABLE_NAME,
         );
-        const NUM_KEYS_QUERY: &str = formatcp!(
-            "SELECT COUNT(*) FROM (SELECT `k` FROM `{table}` WHERE `job_id` = ? AND `idx` = ? \
-             GROUP BY `k`) `keys`;",
-            table = UNIQUE_COUNTS_TABLE_NAME,
-        );
+        const SET_REPEATABLE_READ: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
 
+        if result != MapResult::AllPairs {
+            return self
+                .answer_from_map_outcome(job_id, position, result, query)
+                .await;
+        }
         // The cleaner hides a map before it deletes the first pair, so a transaction that sees the
-        // map as final has a snapshot with all pairs.
-        let mut tx = self.pool.begin().await?;
+        // map as final has a snapshot with all pairs, if it keeps the same one for all queries.
+        let mut connection = self.map_query_permits.acquire_to_read(&self.pool).await?;
+        sqlx::query(SET_REPEATABLE_READ).execute(&mut *connection).await?;
+        let mut tx = connection.begin().await?;
         let is_final: Option<bool> = sqlx::query_scalar(IS_FINAL_QUERY)
             .bind(job_id)
             .bind(position)
             .fetch_optional(&mut *tx)
             .await?;
         if is_final != Some(true) {
+            tx.rollback().await?;
+            connection.release();
             return Err(DbError::AggregatorMapNotFinal { job_id, position });
         }
         let num_keys = if query.with_num_keys {
-            let num_keys: i64 = sqlx::query_scalar(NUM_KEYS_QUERY)
-                .persistent(false)
-                .bind(job_id)
-                .bind(position)
-                .fetch_one(&mut *tx)
-                .await?;
-            Some(num_keys.unsigned_abs())
+            Some(count_map_keys(&mut tx, job_id, position).await?)
         } else {
             None
         };
         let pairs = Self::read_map_pairs(&mut tx, job_id, position, query).await?;
         tx.commit().await?;
-        Ok(AggregatorMapPage::collect(query, pairs, num_keys))
+        connection.release();
+        Ok(AggregatorMapPage::collect(
+            query,
+            narrow_pairs(job_id, position, query, pairs)?,
+            num_keys,
+        ))
     }
 
     async fn get_child_ids(&self, job_id: JobId) -> Result<Vec<JobId>, DbError> {
@@ -447,6 +519,42 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
 
     fn max_statement_payload(&self) -> u64 {
         self.max_statement_payload
+    }
+
+    async fn compute_map_outcome(
+        &self,
+        job_id: JobId,
+        position: u16,
+        result: MapResult,
+    ) -> Result<Outcome, DbError> {
+        let mut connection = self.map_query_permits.acquire_to_compute(&self.pool).await?;
+        let outcome = match result {
+            MapResult::AllPairs => {
+                return Err(DbError::CorruptedDbState(format!(
+                    "aggregator {position} of those that job `{job_id}` defines leaves behind all \
+                     pairs"
+                )));
+            }
+            MapResult::KeyCount => {
+                Outcome::KeyCount(count_map_keys(&mut connection, job_id, position).await?)
+            }
+            MapResult::Top { n, by } => {
+                let n = n.get();
+                let query = AggregatorMapQuery {
+                    order: by,
+                    limit: Some(n),
+                    after_key: None,
+                    with_num_keys: false,
+                };
+                let mut pairs =
+                    Self::read_map_pairs(&mut connection, job_id, position, &query).await?;
+                pairs.truncate(stored_pairs(usize::try_from(n).unwrap_or(usize::MAX), by));
+                Outcome::Top(pairs)
+            }
+        };
+        connection.release();
+        crate::test_hooks::step("outcome:computed");
+        Ok(outcome)
     }
 
     async fn delete_expired_terminated_jobs(
@@ -730,6 +838,123 @@ pub(super) async fn make_maps_final(
     Ok(())
 }
 
+/// Stores `outcome`, what a map leaves behind instead of its pairs. `position` is that of its
+/// aggregator among those that `job_id` defines.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::CorruptedDbState`] if the aggregator has no row, or if there are more keys than fit
+///   in [`i64`].
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::Query::execute`]'s errors.
+pub(super) async fn store_map_outcome(
+    connection: &mut MySqlConnection,
+    job_id: JobId,
+    position: u16,
+    outcome: &Outcome,
+) -> Result<(), DbError> {
+    const UPDATE_QUERY: &str = formatcp!(
+        "UPDATE `{table}` SET `int_value` = ?, `state` = ? WHERE `job_id` = ? AND `idx` = ?;",
+        table = AGGREGATORS_TABLE_NAME,
+    );
+
+    let (int_value, state) = match outcome {
+        Outcome::KeyCount(num_keys) => {
+            let num_keys = i64::try_from(*num_keys).map_err(|_| {
+                DbError::CorruptedDbState(format!("a map of job `{job_id}` has {num_keys} keys"))
+            })?;
+            (Some(num_keys), None)
+        }
+        Outcome::Top(pairs) => (None, Some(pairs_to_bytes(pairs))),
+    };
+    let num_matched_rows = sqlx::query(UPDATE_QUERY)
+        .bind(int_value)
+        .bind(state)
+        .bind(job_id)
+        .bind(position)
+        .execute(connection)
+        .await?
+        .rows_affected();
+    if num_matched_rows != 1 {
+        return Err(DbError::CorruptedDbState(format!(
+            "job `{job_id}` has no row for its aggregator of maps {position}"
+        )));
+    }
+    Ok(())
+}
+
+/// # Returns
+///
+/// The number of different keys among the stored pairs of a map on success. `position` is that of
+/// its aggregator among those that `job_id` defines.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
+async fn count_map_keys(
+    connection: &mut MySqlConnection,
+    job_id: JobId,
+    position: u16,
+) -> Result<u64, DbError> {
+    const NUM_KEYS_QUERY: &str = formatcp!(
+        "SELECT COUNT(*) FROM (SELECT `k` FROM `{table}` WHERE `job_id` = ? AND `idx` = ? GROUP BY \
+         `k`) `keys`;",
+        table = UNIQUE_COUNTS_TABLE_NAME,
+    );
+
+    let num_keys: i64 = sqlx::query_scalar(NUM_KEYS_QUERY)
+        .persistent(false)
+        .bind(job_id)
+        .bind(position)
+        .fetch_one(connection)
+        .await?;
+    Ok(num_keys.unsigned_abs())
+}
+
+/// Checks that `result`, what a map leaves behind instead of its pairs, answers `query` whatever
+/// the map has.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::AggregatorMapUnanswerable`] if it doesn't.
+fn check_answerable(
+    job_id: JobId,
+    position: u16,
+    result: MapResult,
+    query: &AggregatorMapQuery,
+) -> Result<(), DbError> {
+    let reason = match result {
+        MapResult::AllPairs => return Ok(()),
+        MapResult::KeyCount if query.limit != Some(0) => {
+            "only the number of keys is stored, so the limit must be 0"
+        }
+        MapResult::KeyCount => return Ok(()),
+        MapResult::Top { .. } if query.with_num_keys => "the number of keys isn't stored",
+        MapResult::Top { by, .. } if query.order != by => "the pairs are stored in another order",
+        MapResult::Top { .. } if query.after_key.is_some() => {
+            "the pairs can only be read from the first one on"
+        }
+        MapResult::Top { n, .. } if query.limit.is_none_or(|limit| limit > n.get()) => {
+            "the limit must be set and at most the stored number of pairs"
+        }
+        MapResult::Top { .. } => return Ok(()),
+    };
+    Err(DbError::AggregatorMapUnanswerable {
+        job_id,
+        position,
+        result,
+        reason,
+    })
+}
+
 /// # Returns
 ///
 /// The pair of `key` and `sum`, a decimal number, on success.
@@ -738,17 +963,42 @@ pub(super) async fn make_maps_final(
 ///
 /// ## Returned directly
 ///
-/// * [`DbError::AggregatorMapOverflow`] if `sum` doesn't fit in [`i64`]. The contributions of each
-///   job fit, but not always those of several jobs of a tree together.
-fn parse_pair(
-    job_id: JobId,
-    position: u16,
-    (key, sum): (Vec<u8>, String),
-) -> Result<(Vec<u8>, i64), DbError> {
+/// * [`DbError::CorruptedDbState`] if `sum` isn't a number.
+fn parse_pair((key, sum): (Vec<u8>, String)) -> Result<(Vec<u8>, i128), DbError> {
     let sum = sum
         .parse()
-        .map_err(|_| DbError::AggregatorMapOverflow { job_id, position })?;
+        .map_err(|_| DbError::CorruptedDbState(format!("the sum `{sum}` of a map is no number")))?;
     Ok((key, sum))
+}
+
+/// # Returns
+///
+/// `pairs`, those read for `query`, with sums of 64 bits on success. Pairs beyond the limit of
+/// `query` only tell that there are more, so their sums become 0.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::AggregatorMapOverflow`] if a sum doesn't fit in [`i64`]. The contributions of each
+///   job fit, but not always those of several jobs of a tree together.
+fn narrow_pairs(
+    job_id: JobId,
+    position: u16,
+    query: &AggregatorMapQuery,
+    pairs: Vec<(Vec<u8>, i128)>,
+) -> Result<Vec<(Vec<u8>, i64)>, DbError> {
+    (0_u64..)
+        .zip(pairs)
+        .map(|(index, (key, sum))| -> Result<(Vec<u8>, i64), DbError> {
+            if query.limit.is_some_and(|limit| index >= limit) {
+                return Ok((key, 0));
+            }
+            let sum = i64::try_from(sum)
+                .map_err(|_| DbError::AggregatorMapOverflow { job_id, position })?;
+            Ok((key, sum))
+        })
+        .collect()
 }
 
 /// A raw row of the number of child rows of one job in one state.

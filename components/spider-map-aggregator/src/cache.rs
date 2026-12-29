@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, OnceLock};
@@ -17,6 +17,7 @@ use crate::map::{Item, hash, pair};
 use crate::metrics::{Metrics, add};
 use crate::pool::{Account, Charge, Pool, SMALL};
 use crate::region::{Buf, Region, piece_below, piece_for};
+use crate::result::in_parts;
 
 /// The largest block of a part that can't be divided further.
 const MAX_PART: usize = 1 << 20;
@@ -136,6 +137,10 @@ pub struct Cache {
     pub(crate) unwritten: Arc<Semaphore>,
     /// The absolute values of all reports that count.
     total: AtomicU64,
+    /// Whether some of its pairs went to the writer before the end of the job.
+    pub wrote_early: AtomicBool,
+    /// The part that gives memory back next.
+    next_part: AtomicUsize,
     measure: bool,
 }
 
@@ -190,6 +195,8 @@ impl Cache {
             tokio,
             unwritten: Arc::new(Semaphore::new(2)),
             total: AtomicU64::new(0),
+            wrote_early: AtomicBool::new(false),
+            next_part: AtomicUsize::new(0),
             measure,
         })
     }
@@ -237,7 +244,8 @@ impl Cache {
         drop(self.take_blocks());
     }
 
-    fn take_blocks(&self) -> Vec<Block> {
+    /// Closes the cache and takes its entries out.
+    pub fn take_blocks(&self) -> Vec<Block> {
         let mut blocks = Vec::new();
         // Each level only gets entries from the one before, whose locks are all closed by then.
         for p in self.all() {
@@ -254,10 +262,42 @@ impl Cache {
         if blocks.is_empty() {
             return None;
         }
-        for b in &mut blocks {
-            b.sort();
-        }
+        in_parts(&mut blocks, |b| b.iter_mut().for_each(Block::sort));
         Some(Drain::new(self.clone(), blocks))
+    }
+
+    /// How much more than its share the cache holds, or 0 if nobody needs it.
+    pub fn too_much(&self) -> i64 {
+        if self.account.must_shrink() { self.account.cold() } else { 0 }
+    }
+
+    /// Moves an eighth of the entries of each part to `batch`, until it is full or all parts had
+    /// their turn.
+    pub async fn give_back(&self, batch: &mut Batch, m: &Metrics) {
+        let Some(level) = self.levels.iter().rposition(|l| l.parts.get().is_some()) else { return };
+        for level in &self.levels[..=level] {
+            let parts = level.parts.get().unwrap();
+            for _ in 0..parts.len() {
+                let at = self.next_part.fetch_add(1, Relaxed) % parts.len();
+                let mut g = parts[at].write().await;
+                if g.closed {
+                    return;
+                }
+                let Some(b) = &mut g.block else { continue };
+                let (mut is_full, want) = (false, (b.bytes() / 32).max(1));
+                let e = b.evict(want, |k, n| {
+                    is_full = !batch.push(k, n);
+                    !is_full
+                });
+                self.account.add_cold(e.cold);
+                add(&m.mine().evicted, e.entries);
+                self.shrink(&mut g, m);
+                drop(g);
+                if is_full || !self.account.must_shrink() {
+                    return;
+                }
+            }
+        }
     }
 
     fn since(&self) -> Option<Instant> {
@@ -275,7 +315,7 @@ impl Cache {
         };
         let (old, len, used) = g.block.as_ref().map_or((0, 0, 0), |b| (b.bytes(), b.len(), b.used()));
         let want = bytes_for(len + entries, used + words);
-        if level < self.levels.len() && want > most {
+        if level < self.levels.len() && (want > most || old >= most) {
             if self.split(at, level, g, m) {
                 return Grow::Split;
             }

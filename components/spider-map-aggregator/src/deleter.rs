@@ -1,9 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use sqlx::{Connection, Executor, MySqlConnection, Row};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::config::Broken;
 use crate::db::{self, Backoff, DbError, check_fence, push_key};
@@ -23,6 +25,34 @@ pub(crate) fn list<'a>(ids: impl Iterator<Item = &'a u64>) -> String {
         write!(s, "{}{i}", if s.is_empty() { "" } else { "," }).unwrap();
     }
     s
+}
+
+/// Where pairs may be that nobody needs any more.
+pub(crate) enum Rubbish {
+    /// Also those whose job or aggregator is gone. This search looks at all maps.
+    Anywhere,
+    InTreesOf(Vec<u64>),
+}
+
+/// Tells the cleaner where to look.
+#[derive(Default)]
+pub struct Cleaner {
+    /// `None` for anywhere.
+    jobs: Mutex<BTreeSet<Option<u64>>>,
+    notify: Notify,
+}
+
+impl Cleaner {
+    pub(crate) fn look(&self, jobs: impl IntoIterator<Item = Option<u64>>) {
+        self.jobs.lock().extend(jobs);
+        self.notify.notify_one();
+    }
+
+    async fn next(&self) -> Rubbish {
+        self.notify.notified().await;
+        let jobs = std::mem::take(&mut *self.jobs.lock());
+        jobs.into_iter().collect::<Option<Vec<_>>>().map_or(Rubbish::Anywhere, Rubbish::InTreesOf)
+    }
 }
 
 /// The second connection. It only deletes.
@@ -62,14 +92,18 @@ impl Deleter {
     pub async fn run(mut self) -> Result<(), DbError> {
         let every = self.s.config.clean_every;
         let cleaner = self.s.cleaner.clone();
-        self.clean().await?;
+        self.clean(&Rubbish::Anywhere).await?;
+        let mut next = Instant::now() + every;
         loop {
-            let ask = tokio::select! {
-                a = self.asked.recv() => a,
-                () = cleaner.notified() => None,
-                () = tokio::time::sleep(every) => None,
+            let (ask, rubbish) = tokio::select! {
+                a = self.asked.recv() => (a, Rubbish::Anywhere),
+                () = tokio::time::sleep_until(next) => (None, Rubbish::Anywhere),
+                r = cleaner.next() => (None, r),
             };
-            let n = self.clean().await?;
+            let n = self.clean(&rubbish).await?;
+            if matches!(rubbish, Rubbish::Anywhere) {
+                next = Instant::now() + every;
+            }
             if let Some(a) = ask {
                 let _ = a.send(n);
             }
@@ -142,23 +176,54 @@ impl Deleter {
         Ok(next)
     }
 
-    /// Removes the maps whose job, or whose tree, was cancelled, failed or is gone.
-    async fn clean(&mut self) -> Result<usize, DbError> {
+    /// Removes the pairs of maps whose job, or whose tree, was cancelled, failed or is gone, and of
+    /// those that left something else behind.
+    async fn clean(&mut self, rubbish: &Rubbish) -> Result<usize, DbError> {
         let root = if self.s.config.is(Broken::CleanerIgnoresRoot) {
             ""
         } else {
             "OR r.id IS NULL OR r.state IN ('CleanupReady', 'Cancelled', 'Failed')"
         };
-        let search = format!(
-            "SELECT m.job_id, m.idx FROM (SELECT DISTINCT job_id, idx FROM unique_counts) m LEFT \
-             JOIN jobs j ON j.id = m.job_id LEFT JOIN jobs r ON r.id = COALESCE(j.root_id, j.id) \
-             WHERE j.id IS NULL OR j.state IN ('CleanupReady', 'Cancelled', 'Failed') {root} LIMIT \
-             1000"
+        let is_over = format!(
+            "(j.id IS NULL OR j.state IN ('CleanupReady', 'Cancelled', 'Failed') OR a.int_value IS \
+             NOT NULL OR a.state IS NOT NULL {root})"
         );
+        let mut n = 0;
+        match rubbish {
+            Rubbish::Anywhere => {
+                let search = format!(
+                    "SELECT m.job_id, m.idx FROM (SELECT DISTINCT job_id, idx FROM unique_counts) \
+                     m LEFT JOIN jobs j ON j.id = m.job_id LEFT JOIN jobs r ON r.id = \
+                     COALESCE(j.root_id, j.id) LEFT JOIN aggregators a ON a.job_id = m.job_id AND \
+                     a.idx = m.idx WHERE {is_over} LIMIT 1000"
+                );
+                n += self.clean_found(&search).await?;
+            }
+            Rubbish::InTreesOf(jobs) => {
+                for jobs in jobs.chunks(500) {
+                    let search = format!(
+                        "WITH RECURSIVE tree (id) AS (SELECT DISTINCT COALESCE(root_id, id) FROM \
+                         jobs WHERE id IN ({}) UNION ALL SELECT c.id FROM tree JOIN jobs c ON \
+                         c.parent_id = tree.id) SELECT a.job_id, a.idx FROM tree JOIN jobs j ON \
+                         j.id = tree.id JOIN aggregators a ON a.job_id = j.id LEFT JOIN jobs r ON \
+                         r.id = COALESCE(j.root_id, j.id) WHERE {is_over} AND (SELECT 1 FROM \
+                         unique_counts u WHERE u.job_id = a.job_id AND u.idx = a.idx LIMIT 1) IS \
+                         NOT NULL LIMIT 1000",
+                        list(jobs.iter())
+                    );
+                    n += self.clean_found(&search).await?;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// Removes the pairs of the maps that `search` finds, until it finds none.
+    async fn clean_found(&mut self, search: &str) -> Result<usize, DbError> {
         let mut n = 0;
         let mut backoff = Backoff::default();
         loop {
-            let maps: Vec<MapId> = match self.find(&search).await {
+            let maps: Vec<MapId> = match self.find(search).await {
                 Ok(m) => m,
                 Err(e) if e.is_temporary() => {
                     if self.s.stop.is_cancelled() {
@@ -206,7 +271,8 @@ impl Deleter {
         c.execute("BEGIN").await?;
         check_fence(&mut c, self.s.session, &self.s.config).await?;
         let sql = format!(
-            "UPDATE aggregators SET is_final = 0 WHERE job_id = {} AND idx = {}",
+            "UPDATE aggregators SET is_final = 0 WHERE job_id = {} AND idx = {} AND int_value IS \
+             NULL AND state IS NULL",
             m.0, m.1
         );
         c.execute(sql.as_str()).await?;

@@ -207,6 +207,8 @@ async fn recover_tree<
     let (root_id, contexts, descendant_contributions) = tree.into_parts();
     let (tree_control_block, receivers) = TreeControlBlock::new(shutdown_handle);
     let tree_control_block = tree_control_block.with_map_store(map_store);
+    // The tree's succeeded jobs may have maps too, but aren't loaded.
+    let _ = tree_control_block.use_map_store();
     let mut jcbs = Vec::with_capacity(contexts.len());
     for context in contexts {
         let (job_id, state, parent_id) = (

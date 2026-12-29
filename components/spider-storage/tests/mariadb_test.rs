@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use spider_core::job::JobState;
@@ -965,6 +966,62 @@ async fn test_liveness_operations_no_deadlock_under_concurrency() {
             );
         }
     }
+}
+
+/// Clients that go away at any point leave no transaction behind, in which others would work.
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn cancelled_requests_leave_no_open_transaction() -> anyhow::Result<()> {
+    /// More than any of the requests needs.
+    const MAX_NUM_POLLS: usize = 40;
+
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let mut config = isolated_test_db.config();
+    config.max_connections = 1;
+    let storage = MariaDbStorageConnector::connect(&config).await?;
+    let em_id = register_test_em(&storage).await;
+    let credentials = ExternalResourceGroupCredentials::new("group".to_owned(), b"key".to_vec());
+    let mut num_cancelled = [0; 3];
+    for num_polls in 0..MAX_NUM_POLLS {
+        for request in 0..3 {
+            let is_done = match request {
+                0 => is_done_after(num_polls, storage.update_execution_manager_heartbeat(em_id)).await,
+                1 => is_done_after(num_polls, storage.register_scheduler("127.0.0.1", 1)).await,
+                _ => is_done_after(num_polls, storage.add_or_verify(credentials.clone())).await,
+            };
+            num_cancelled[request] += usize::from(!is_done);
+            storage
+                .get_dead_execution_managers(3600)
+                .await
+                .unwrap_or_else(|error| panic!("request {request}, {num_polls} polls: {error}"));
+        }
+    }
+    println!("cancelled: {num_cancelled:?}");
+    assert!(num_cancelled.iter().all(|num| (4..MAX_NUM_POLLS).contains(num)));
+    drop(storage);
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+/// Polls `request` at most `num_polls` times and drops it.
+///
+/// # Returns
+///
+/// Whether it was done by then.
+async fn is_done_after<OutputType>(
+    num_polls: usize,
+    request: impl Future<Output = OutputType>,
+) -> bool {
+    let mut request = std::pin::pin!(request);
+    let mut num_polls_left = num_polls;
+    std::future::poll_fn(|context| {
+        if num_polls_left == 0 {
+            return Poll::Ready(false);
+        }
+        num_polls_left -= 1;
+        request.as_mut().poll(context).map(|_| true)
+    })
+    .await
 }
 
 #[tokio::test]

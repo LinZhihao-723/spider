@@ -1,32 +1,38 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{
-    AtomicU64,
+    AtomicBool, AtomicU64,
     Ordering::SeqCst,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::cache::{Cache, CacheKey, MapWork, Step};
+use crate::cache::{Cache, CacheKey, Drain, MapWork, Step};
 use crate::channel::{Batch, Channel, Ended};
 use crate::config::{Broken, Config};
 use crate::db::{self, DbError};
-use crate::deleter::{Deleter, Purge};
+use crate::deleter::{Cleaner, Deleter, Purge};
 use crate::job::{JobCore, MapId};
 use crate::map::{DecodedMap, decode_in};
 use crate::metrics::{Metrics, add};
 use crate::pool::Pool;
 use crate::quota::{Quota, Taken};
 use crate::region::{Buf, Region};
+use crate::result::{MapResult, Outcome, compute};
 use crate::writer::{Event, Writer};
 
 const TRIM: Duration = Duration::from_millis(100);
+/// How long a cache counts as one that needs memory, at least.
+const ROUND: Duration = Duration::from_secs(1);
+/// The bytes in caches above which the end of a job has a thread of its own.
+const MUCH: usize = 256 << 10;
 
 /// Memory is counted in units of 64 bytes, since a semaphore has 32 bits. Reports count twice.
 fn units(bytes: usize) -> u32 {
@@ -43,6 +49,10 @@ pub struct JobMaps {
     /// One for each of `maps` that got pairs. `None` once the job doesn't run any more, so that
     /// their memory is free even if the job stays known.
     caches: RwLock<Option<Caches>>,
+    /// For each of `maps`, what it leaves behind if nobody else adds to it.
+    results: Vec<MapResult>,
+    keeps_pairs: AtomicBool,
+    outcomes: OnceLock<Vec<(MapId, Outcome)>>,
     /// Tasks that haven't counted, and reports that aren't applied.
     pub open: AtomicU64,
     /// For a job that is limited.
@@ -50,6 +60,23 @@ pub struct JobMaps {
 }
 
 impl JobMaps {
+    /// To be called before the last task is applied if other jobs will add to the maps of this one.
+    /// Then all pairs are stored, whatever the results are.
+    pub fn keep_pairs(&self) {
+        self.keeps_pairs.store(true, SeqCst);
+    }
+
+    /// What maps left behind whose pairs were never stored. The pairs of all others are. Complete
+    /// once the job is stored.
+    pub fn outcomes(&self) -> &[(MapId, Outcome)] {
+        self.outcomes.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// The memory of its caches.
+    pub fn cache_bytes(&self) -> usize {
+        self.caches.read().iter().flatten().flatten().map(|c| c.bytes()).sum()
+    }
+
     fn take_caches(&self) -> impl Iterator<Item = Arc<Cache>> + use<> {
         let caches = self.caches.write().take();
         caches.into_iter().flatten().flatten()
@@ -59,7 +86,7 @@ impl JobMaps {
 /// Why a report can't be prepared.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-    #[error("no memory for a small report at the moment")]
+    #[error("no memory for the report at the moment")]
     Busy,
     #[error("{0}")]
     Rejected(String),
@@ -125,14 +152,18 @@ pub struct MapStore {
     /// The part of `large` for jobs that are limited, and its size.
     limited: Arc<Semaphore>,
     most_limited: u32,
+    /// For reports that wait for a part of `large`.
+    waiting: Semaphore,
     pub(crate) stop: CancellationToken,
     tasks: TaskTracker,
-    pub(crate) cleaner: Arc<Notify>,
+    pub(crate) cleaner: Arc<Cleaner>,
     requests: mpsc::UnboundedSender<oneshot::Sender<usize>>,
     /// Until old rows are deleted.
     asked: Mutex<Option<mpsc::UnboundedReceiver<oneshot::Sender<usize>>>>,
     events: mpsc::UnboundedSender<Event>,
     fatal: OnceLock<String>,
+    /// The jobs that may have caches.
+    jobs: Mutex<Vec<Weak<JobMaps>>>,
 }
 
 /// Stops the store if the code that owns it panics.
@@ -175,13 +206,15 @@ impl MapStore {
             large: Arc::new(Semaphore::new(large)),
             limited: Arc::new(Semaphore::new(large / 2)),
             most_limited: (large / 2) as u32,
+            waiting: Semaphore::new(config.waiting_report_bytes / 64),
             stop: shutdown.child_token(),
             tasks: TaskTracker::new(),
-            cleaner: Arc::new(Notify::new()),
+            cleaner: Arc::default(),
             requests,
             asked: Mutex::new(Some(asked)),
             events,
             fatal: OnceLock::new(),
+            jobs: Mutex::default(),
             config,
         });
         for number in 0..s.config.writers {
@@ -203,6 +236,25 @@ impl MapStore {
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while x.stop.run_until_cancelled(every.tick()).await.is_some() {
                 x.pool.region().trim();
+            }
+            Ok(())
+        });
+        let x = s.clone();
+        s.spawn(async move {
+            let mut every = tokio::time::interval(TRIM);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut round = Instant::now();
+            while x.stop.run_until_cancelled(every.tick()).await.is_some() {
+                x.jobs.lock().retain(|j| j.strong_count() > 0);
+                loop {
+                    if round.elapsed() > ROUND {
+                        x.pool.next_round();
+                        round = Instant::now();
+                    }
+                    if x.stop.run_until_cancelled(x.give_back()).await != Some(true) {
+                        break;
+                    }
+                }
             }
             Ok(())
         });
@@ -310,7 +362,13 @@ impl MapStore {
     /// To be called after the database knows that a job was cancelled or has failed, and after
     /// [`Self::cancel`].
     pub fn notify_cleaner(&self) {
-        self.cleaner.notify_one();
+        self.cleaner.look([None]);
+    }
+
+    /// Like [`Self::notify_cleaner`], if only the tree of the job `id` can have pairs that nobody
+    /// needs any more.
+    pub fn clean_tree_of(&self, id: u64) {
+        self.cleaner.look([Some(id)]);
     }
 
     /// Runs the cleaner now. Returns the number of maps that it removed.
@@ -320,18 +378,68 @@ impl MapStore {
         self.stop.run_until_cancelled(b).await.map_or(0, |n| n.unwrap_or(0))
     }
 
+    /// Moves a batch out of the cache that holds the most of those that have to give memory back.
+    /// Returns whether there was one.
+    async fn give_back(self: &Arc<Self>) -> bool {
+        if !self.pool.is_short() {
+            return false;
+        }
+        let jobs: Vec<_> = self.jobs.lock().iter().filter_map(Weak::upgrade).collect();
+        let most = jobs
+            .iter()
+            .flat_map(|j| {
+                let caches: Vec<_> = j.caches.read().iter().flatten().flatten().cloned().collect();
+                caches.into_iter().map(move |c| (c.too_much(), c, j))
+            })
+            .filter(|x| x.0 > 0)
+            .max_by_key(|x| x.0);
+        let Some((_, cache, job)) = most else { return false };
+        let Some(mut batch) = self.channel.reserve(&cache).await else { return false };
+        // The job stays open until the batch counts as not stored.
+        if job.open.fetch_update(SeqCst, SeqCst, |n| (n > 0).then_some(n + 1)).is_err() {
+            return false;
+        }
+        cache.give_back(&mut batch, &self.metrics).await;
+        let gave = batch.rows() > 0;
+        if gave {
+            self.send(batch);
+        }
+        self.close_one(job);
+        gave
+    }
+
     // ---- jobs
 
     /// A job that runs `tasks` tasks. Each of them has to be applied once, also without pairs.
     #[must_use]
     pub fn job(&self, id: u64, maps: Vec<MapId>, tasks: u64) -> Arc<JobMaps> {
-        Arc::new(JobMaps {
+        let results = vec![MapResult::AllPairs; maps.len()];
+        self.job_with_results(id, maps, results, tasks)
+    }
+
+    /// Like [`Self::job`], with the result for each of `maps`. Those of other jobs always need all
+    /// pairs.
+    #[must_use]
+    pub fn job_with_results(
+        &self,
+        id: u64,
+        maps: Vec<MapId>,
+        results: Vec<MapResult>,
+        tasks: u64,
+    ) -> Arc<JobMaps> {
+        assert_eq!(maps.len(), results.len());
+        let job = Arc::new(JobMaps {
             core: JobCore::below(id, &self.stop),
             caches: RwLock::new(Some(vec![None; maps.len()].into())),
             maps,
+            results,
+            keeps_pairs: AtomicBool::new(false),
+            outcomes: OnceLock::new(),
             open: AtomicU64::new(tasks),
             one_grant: Arc::new(Semaphore::new(1)),
-        })
+        });
+        self.jobs.lock().push(Arc::downgrade(&job));
+        job
     }
 
     /// Drops what the job has in memory. Rows that are stored stay for the cleaner.
@@ -363,10 +471,27 @@ impl MapStore {
         if job.core.is_cancelled() {
             return;
         }
-        let mut maps = VecDeque::new();
-        for c in job.take_caches() {
-            maps.extend(c.drain());
-            tokio::task::yield_now().await;
+        let Some(caches) = job.caches.write().take() else { return };
+        let end = End {
+            maps: job.maps.clone(),
+            results: job.results.clone(),
+            keeps_pairs: job.keeps_pairs.load(SeqCst),
+            id: job.core.id,
+            caches,
+        };
+        let is_much = end.caches.iter().flatten().map(|c| c.bytes()).sum::<usize>() > MUCH;
+        let (maps, outcomes) = if is_much {
+            match tokio::task::spawn_blocking(|| end.run()).await.map_err(JoinError::try_into_panic) {
+                Ok(x) => x,
+                Err(Ok(panic)) => std::panic::resume_unwind(panic),
+                Err(Err(_)) => return,
+            }
+        } else {
+            end.run()
+        };
+        if !outcomes.is_empty() {
+            let _ = job.outcomes.set(outcomes);
+            self.config.step("end:computed").await;
         }
         if job.core.wrote_early.load(SeqCst) {
             add(&self.metrics.mine().jobs_early, 1);
@@ -468,7 +593,8 @@ impl MapStore {
     ///
     /// # Errors
     ///
-    /// * [`Refusal::Busy`] if there is no memory for a small report at the moment.
+    /// * [`Refusal::Busy`] if there is no memory for a small report at the moment, or too many
+    ///   large ones wait already.
     /// * [`Refusal::Rejected`] if the report is too large or isn't well formed.
     /// * [`Refusal::Cancelled`] if the job is cancelled while the report waits.
     /// * [`Refusal::Stopped`] if the store stops, or has stopped before.
@@ -489,6 +615,11 @@ impl MapStore {
         } else if let Some(p) = self.large_memory_now(&job.core, size) {
             Memory::large(p)
         } else {
+            let n = size.div_ceil(64) as u32;
+            let Ok(_waiting) = self.waiting.try_acquire_many(n) else {
+                add(&self.metrics.mine().busy, 1);
+                return Err(Refusal::Busy);
+            };
             self.config.step("prepare:waiting").await;
             match self.large_memory(job, size, || None::<()>).await {
                 Ok(p) => Memory::large(p),
@@ -632,6 +763,34 @@ impl Raised {
                 let _ = r.await;
             }
         }
+    }
+}
+
+/// The caches of a job whose tasks are applied.
+struct End {
+    id: u64,
+    maps: Vec<MapId>,
+    results: Vec<MapResult>,
+    keeps_pairs: bool,
+    caches: Caches,
+}
+
+impl End {
+    /// The pairs that have to be stored, and the outcomes of the maps that need no stored pairs.
+    fn run(self) -> (VecDeque<Drain>, Vec<(MapId, Outcome)>) {
+        let (mut rest, mut outcomes) = (VecDeque::new(), Vec::new());
+        for ((map, result), cache) in self.maps.into_iter().zip(self.results).zip(self.caches) {
+            let is_complete = map.0 == self.id
+                && !self.keeps_pairs
+                && cache.as_ref().is_none_or(|c| !c.wrote_early.load(SeqCst));
+            if result != MapResult::AllPairs && is_complete {
+                let blocks = cache.map_or_else(Vec::new, |c| c.take_blocks());
+                outcomes.extend(compute(result, blocks).map(|o| (map, o)));
+            } else {
+                rest.extend(cache.and_then(|c| c.drain()));
+            }
+        }
+        (rest, outcomes)
     }
 }
 

@@ -22,6 +22,7 @@ use spider_core::task::AggregatorMapQuery;
 use spider_core::task::AggregatorOperation;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
+use spider_core::task::MapResult;
 use spider_core::task::TaskDescriptor;
 use spider_core::task::TaskGraph as SubmittedTaskGraph;
 use spider_core::task::TdlContext;
@@ -38,6 +39,7 @@ use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
+use spider_map_aggregator::result::Outcome;
 use spider_utils::shutdown::ShutdownHandle;
 
 use crate::aggregator::JobAggregatorState;
@@ -236,6 +238,7 @@ impl ExternalJobOrchestration for MockDbConnector {
         &self,
         job_id: JobId,
         position: u16,
+        _result: MapResult,
         _query: &AggregatorMapQuery,
     ) -> Result<AggregatorMapPage, DbError> {
         Err(DbError::AggregatorMapNotFinal { job_id, position })
@@ -345,6 +348,18 @@ impl InternalJobOrchestration for MockDbConnector {
             child_ids.resize_with(child_id_count, || self.allocate_job_id());
         }
         Ok(child_ids)
+    }
+
+    async fn compute_map_outcome(
+        &self,
+        _job_id: JobId,
+        _position: u16,
+        result: MapResult,
+    ) -> Result<Outcome, DbError> {
+        Ok(match result {
+            MapResult::KeyCount => Outcome::KeyCount(0),
+            _ => Outcome::Top(Vec::new()),
+        })
     }
 
     fn max_statement_payload(&self) -> u64 {

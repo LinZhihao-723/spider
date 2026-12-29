@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use spider_core::job::JobState;
@@ -7,6 +8,7 @@ use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SessionId;
 use spider_storage::DatabaseConfig;
 use spider_storage::db::DbError;
+use spider_storage::db::ExecutionManagerLivenessManagement;
 use spider_storage::db::ExternalJobOrchestration;
 use spider_storage::db::InternalJobOrchestration;
 use spider_storage::db::JobStateUpdate;
@@ -55,6 +57,12 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         .bind(expired_job_id)
         .execute(&raw_pool)
         .await?;
+    let (dead_em_id, _) = older
+        .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
+        .await?;
+    sqlx::query("UPDATE `execution_managers` SET `last_heartbeat_at` = NOW() - INTERVAL 1 HOUR;")
+        .execute(&raw_pool)
+        .await?;
     let newer = connect(&config).await;
     let transition = TreeTransition {
         updates: vec![
@@ -86,6 +94,10 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
             "delete_expired_terminated_jobs",
             older.delete_expired_terminated_jobs(60).await.map(|_| ()),
         ),
+        (
+            "get_dead_execution_managers",
+            older.get_dead_execution_managers(60).await.map(|_| ()),
+        ),
     ];
 
     for (writer, result) in results {
@@ -111,6 +123,7 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         vec![expired_job_id],
         "{config:?}"
     );
+    assert_eq!(newer.get_dead_execution_managers(60).await?, vec![dead_em_id]);
     newer.register(rg_id, job_submission.compressed()).await?;
 
     raw_pool.close().await;

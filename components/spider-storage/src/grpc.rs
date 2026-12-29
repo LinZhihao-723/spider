@@ -128,7 +128,9 @@ impl<
             }
 
             error @ StorageServerError::Db(
-                DbError::AggregatorMapNotFinal { .. } | DbError::AggregatorMapOverflow { .. },
+                DbError::AggregatorMapNotFinal { .. }
+                | DbError::AggregatorMapOverflow { .. }
+                | DbError::AggregatorMapUnanswerable { .. },
             ) => {
                 tracing::warn!(
                     error = % error,

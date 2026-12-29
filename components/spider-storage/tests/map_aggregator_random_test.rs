@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +20,13 @@ use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorMap;
 use spider_core::task::AggregatorMapQuery;
 use spider_core::task::AggregatorMaps;
+use spider_core::task::AggregatorOperation;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorValue;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
+use spider_core::task::MapResult;
 use spider_core::task::PairOrder;
 use spider_core::task::TaskDescriptor;
 use spider_core::task::TaskIndex;
@@ -259,6 +262,26 @@ enum Script {
     Failure,
 }
 
+fn random_result(random: &mut StdRng) -> AggregatorDescriptor {
+    let top = |n, by| MapResult::Top {
+        n: NonZeroU64::new(n).unwrap(),
+        by,
+    };
+    AggregatorDescriptor::map_sum(
+        [
+            MapResult::AllPairs,
+            MapResult::KeyCount,
+            MapResult::KeyCount,
+            top(1, PairOrder::ValueDescending),
+            top(10, PairOrder::ValueDescending),
+            top(1024, PairOrder::ValueDescending),
+            top(1, PairOrder::KeyAscending),
+            top(100, PairOrder::KeyAscending),
+            top(1024, PairOrder::KeyAscending),
+        ][random.random_range(0..9)],
+    )
+}
+
 struct TaskPlan {
     maps: Vec<u8>,
     updates: Vec<u8>,
@@ -395,6 +418,15 @@ impl JobPlan {
             maps,
             sums,
             cancel_after: None,
+        }
+    }
+
+    /// Gives most maps other results.
+    fn randomize_results(&mut self, random: &mut StdRng) {
+        for descriptor in &mut self.job.aggregators {
+            if *descriptor == MAP {
+                *descriptor = random_result(random);
+            }
         }
     }
 
@@ -771,14 +803,21 @@ impl Context {
         limit: Option<u64>,
         after_key: Option<Vec<u8>>,
     ) -> Result<storage::JobAggregatorMapResponse, Status> {
-        let request = storage::JobAggregatorMapRequest {
+        self.request_map(storage::JobAggregatorMapRequest {
             job_id: job_id.get(),
             aggregator_id,
             order: order.into(),
             limit,
             after_key,
             with_num_keys: true,
-        };
+        })
+        .await
+    }
+
+    async fn request_map(
+        &self,
+        request: storage::JobAggregatorMapRequest,
+    ) -> Result<storage::JobAggregatorMapResponse, Status> {
         let mut jobs = self.grpc.jobs.clone();
         Ok(jobs.get_job_aggregator_map(request).await?.into_inner())
     }
@@ -873,9 +912,131 @@ impl Context {
         Ok(())
     }
 
+    /// Reads what a map left behind for `result` in all ways that `result` can answer and in some
+    /// that it can't, and waits until none of its pairs is stored any more.
+    async fn check_outcome(
+        &self,
+        job_id: JobId,
+        aggregator: u32,
+        position: u32,
+        result: MapResult,
+        expected: &Pairs,
+    ) -> anyhow::Result<()> {
+        use storage::AggregatorPairOrder::Key;
+        use storage::AggregatorPairOrder::ValueDesc;
+
+        let what = format!("job {job_id}, aggregator {aggregator}, {result:?}");
+        let request = |order: storage::AggregatorPairOrder, limit, after_key: Option<&[u8]>, with_num_keys| {
+            storage::JobAggregatorMapRequest {
+                job_id: job_id.get(),
+                aggregator_id: aggregator,
+                order: order.into(),
+                limit,
+                after_key: after_key.map(<[u8]>::to_vec),
+                with_num_keys,
+            }
+        };
+        let (answers, refused) = match result {
+            MapResult::AllPairs => panic!("{what} has all pairs"),
+            MapResult::KeyCount => (
+                [
+                    (request(Key, Some(0), None, true), Some(expected.len() as u64)),
+                    (request(ValueDesc, Some(0), None, true), Some(expected.len() as u64)),
+                    (request(Key, Some(0), None, false), None),
+                ]
+                .map(|(request, num_keys)| {
+                    let answer = storage::JobAggregatorMapResponse {
+                        num_keys,
+                        ..storage::JobAggregatorMapResponse::default()
+                    };
+                    (request, answer)
+                })
+                .to_vec(),
+                vec![
+                    request(Key, None, None, true),
+                    request(Key, Some(1), None, true),
+                    request(ValueDesc, Some(10), None, false),
+                ],
+            ),
+            MapResult::Top { n, by } => {
+                let n = n.get();
+                let (order, other) = match by {
+                    PairOrder::KeyAscending => (Key, ValueDesc),
+                    PairOrder::ValueDescending => (ValueDesc, Key),
+                };
+                let mut pairs: Vec<_> = expected.iter().collect();
+                if by == PairOrder::ValueDescending {
+                    pairs.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
+                }
+                let answers = [0, 1, n / 2, n - 1, n].map(|limit| {
+                    let end = pairs.len().min(usize::try_from(limit).unwrap());
+                    let has_more = by == PairOrder::KeyAscending && end < pairs.len();
+                    let answer = storage::JobAggregatorMapResponse {
+                        pairs: pairs[..end]
+                            .iter()
+                            .map(|(key, value)| storage::AggregatorPair {
+                                key: (*key).clone(),
+                                value: **value,
+                            })
+                            .collect(),
+                        next_after_key: pairs[..end]
+                            .last()
+                            .filter(|_| has_more)
+                            .map(|(key, _)| (*key).clone()),
+                        num_keys: None,
+                    };
+                    (request(order, Some(limit), None, false), answer)
+                });
+                let mut refused = vec![
+                    request(other, Some(1), None, false),
+                    request(order, Some(1), None, true),
+                ];
+                if by == PairOrder::KeyAscending {
+                    refused.push(request(Key, None, None, false));
+                    refused.push(request(Key, Some(1), Some(b""), false));
+                }
+                if by == PairOrder::KeyAscending || n < 1024 {
+                    refused.push(request(order, Some(n + 1), None, false));
+                }
+                (answers.to_vec(), refused)
+            }
+        };
+        for (request, answer) in answers {
+            assert!(self.request_map(request.clone()).await? == answer, "{what}: {request:?}");
+        }
+        for request in refused {
+            let status = self
+                .request_map(request.clone())
+                .await
+                .expect_err("the outcome can't answer this");
+            assert_eq!(status.code(), Code::FailedPrecondition, "{what}: {request:?}");
+            assert!(status.message().contains("can't answer"), "{what}: {status:?}");
+        }
+        let of_map = format!("`job_id` = {job_id} AND `idx` = {position}");
+        let sql = format!("SELECT COUNT(*) FROM `final_unique_counts` WHERE {of_map};");
+        assert_eq!(self.env.count(&sql).await, 0, "{what}");
+        let sql = format!("SELECT COUNT(*) FROM `unique_counts` WHERE {of_map};");
+        let start = Instant::now();
+        while self.env.count(&sql).await != 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}: rows are left");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sql = format!("SELECT COUNT(*) FROM `aggregators` WHERE {of_map} AND `is_final`;");
+        assert_eq!(self.env.count(&sql).await, 1, "{what}");
+        Ok(())
+    }
+
     /// Compares all that a succeeded job left behind.
     async fn check_job(&self, job_id: JobId, plan: &JobPlan) -> anyhow::Result<()> {
         for (aggregator, expected) in &plan.maps {
+            let descriptor = plan.job.aggregators[*aggregator as usize];
+            if let AggregatorOperation::MapSum { result } = descriptor.operation
+                && result != MapResult::AllPairs
+            {
+                self.check_outcome(job_id, *aggregator, *aggregator, result, expected)
+                    .await?;
+                continue;
+            }
             let page_limit = [None, Some(700), Some(97)][*aggregator as usize % 3];
             self.check_map(job_id, *aggregator, expected, page_limit)
                 .await?;
@@ -1010,14 +1171,23 @@ fn spawn_killer(pool: MySqlPool) -> JoinHandle<usize> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires MariaDB"]
 async fn random_jobs_leave_exactly_the_expected_pairs_and_numbers() -> anyhow::Result<()> {
-    for (memory_limit_mib, num_jobs) in [(8, 60), (64, 60), (512, 40)] {
+    for (memory_limit_mib, num_jobs, has_outcomes) in [
+        (8, 60, false),
+        (64, 60, false),
+        (512, 40, false),
+        (8, 60, true),
+        (512, 60, true),
+    ] {
         let context = Context::start(memory_limit_mib, 6000).await?;
         let mut jobs = Vec::new();
         for seed in 0..num_jobs {
             let mut random = StdRng::seed_from_u64(SEED + memory_limit_mib as u64 * 1000 + seed);
             let max_maps_size = max_maps_size(memory_limit_mib);
-            let plan = Arc::new(JobPlan::random(&mut random, &context.keys, max_maps_size));
-            let context = context.clone();
+            let mut plan = JobPlan::random(&mut random, &context.keys, max_maps_size);
+            if has_outcomes {
+                plan.randomize_results(&mut random);
+            }
+            let (context, plan) = (context.clone(), Arc::new(plan));
             jobs.push(tokio::spawn(async move {
                 let (job_id, state) = context.run_job(plan.clone(), seed).await?;
                 assert_eq!(state, JobState::Succeeded, "job {job_id}");
@@ -1193,6 +1363,9 @@ async fn random_jobs_that_end_badly_leave_nothing_and_disturb_no_other() -> anyh
         if seed % 3 != 0 {
             plan.doom(&mut random);
         }
+        if seed % 2 != 0 {
+            plan.randomize_results(&mut random);
+        }
         let start = Duration::from_micros(random.random_range(0..500_000));
         let (context, plan) = (context.clone(), Arc::new(plan));
         jobs.push(tokio::spawn(async move {
@@ -1251,7 +1424,13 @@ struct Node {
 
 impl Node {
     /// `visible` has the total of each map that the job's tasks can see.
-    fn random(random: &mut StdRng, keys: &[Key], depth: u32, visible: &mut Vec<Pairs>) -> Self {
+    fn random(
+        random: &mut StdRng,
+        keys: &[Key],
+        depth: u32,
+        visible: &mut Vec<Pairs>,
+        has_outcomes: bool,
+    ) -> Self {
         let num_visible_before = visible.len();
         let num_own = random.random_range(u32::from(depth == 0)..3) as usize;
         visible.extend(vec![Pairs::new(); num_own]);
@@ -1277,12 +1456,15 @@ impl Node {
         }
         let num_children = if depth < 3 { random.random_range(0..4) } else { 0 };
         let children = (0..num_children)
-            .map(|_| Self::random(random, keys, depth + 1, visible))
+            .map(|_| Self::random(random, keys, depth + 1, visible, has_outcomes))
+            .collect();
+        let aggregators: Vec<_> = (0..num_own)
+            .map(|_| if has_outcomes { random_result(random) } else { MAP })
             .collect();
         Self {
             job: MapJob {
                 num_ancestor_aggregators: u32::try_from(num_visible_before).unwrap(),
-                ..MapJob::new(num_tasks, &vec![MAP; num_own])
+                ..MapJob::new(num_tasks, &aggregators)
             },
             maps,
             children,
@@ -1414,9 +1596,11 @@ async fn random_trees_add_to_the_maps_of_all_levels() -> anyhow::Result<()> {
 
     let context = Context::start(8, 300).await?;
     let mut trees = Vec::new();
-    for seed in 0..NUM_TREES {
-        let mut random = StdRng::seed_from_u64(SEED + seed);
-        let mut root = Node::random(&mut random, &context.keys, 0, &mut Vec::new());
+    for seed in 0..2 * NUM_TREES {
+        let mut random = StdRng::seed_from_u64(SEED + seed % NUM_TREES);
+        let has_outcomes = seed >= NUM_TREES;
+        let mut root =
+            Node::random(&mut random, &context.keys, 0, &mut Vec::new(), has_outcomes);
         let is_doomed = seed % 4 == 0;
         if is_doomed {
             root.doom(&mut random);
@@ -1444,8 +1628,15 @@ async fn random_trees_add_to_the_maps_of_all_levels() -> anyhow::Result<()> {
                         ))
                         .await
                         == 1;
-                    // A map that a succeeded child of a failed tree left empty can stay.
-                    let can_be_final = state == JobState::Succeeded && expected.is_empty();
+                    let AggregatorOperation::MapSum { result } =
+                        node.job.aggregators[position as usize].operation
+                    else {
+                        unreachable!("the jobs of the tree only have maps");
+                    };
+                    // A map that a succeeded child of a failed tree left empty can stay, and so
+                    // does what a map left behind instead of its pairs.
+                    let can_be_final = state == JobState::Succeeded
+                        && (expected.is_empty() || result != MapResult::AllPairs);
                     if is_doomed && !can_be_final {
                         assert!(!is_final, "job {job_id}, map {position}");
                     }
@@ -1453,6 +1644,12 @@ async fn random_trees_add_to_the_maps_of_all_levels() -> anyhow::Result<()> {
                         continue;
                     }
                     let aggregator = node.first_own + position;
+                    if result != MapResult::AllPairs {
+                        context
+                            .check_outcome(*job_id, aggregator, position, result, expected)
+                            .await?;
+                        continue;
+                    }
                     context
                         .check_map_at(*job_id, aggregator, position, expected, None)
                         .await?;
@@ -1465,8 +1662,8 @@ async fn random_trees_add_to_the_maps_of_all_levels() -> anyhow::Result<()> {
     for tree in trees {
         num_jobs += tree.await??;
     }
-    println!("{num_jobs} jobs in {NUM_TREES} trees");
-    assert!(num_jobs > 150);
+    println!("{num_jobs} jobs in {} trees", 2 * NUM_TREES);
+    assert!(num_jobs > 300);
     context.check_that_all_memory_is_free().await?;
     context.finish().await;
     Ok(())

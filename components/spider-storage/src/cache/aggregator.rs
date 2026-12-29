@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
-use spider_core::task::AggregatorOperation;
 use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorUpdates;
 use spider_core::task::AggregatorUpdatesError;
@@ -88,23 +87,11 @@ impl JobAggregators {
     /// ## Returned directly
     ///
     /// * [`JobSubmissionError::InvalidFirstAggregatorId`] if the IDs start elsewhere.
-    /// * [`JobSubmissionError::UnsupportedMapResult`] if an aggregator of maps leaves behind
-    ///   anything but [`MapResult::AllPairs`].
     pub fn check_child(
         &self,
         first_aggregator_id: AggregatorId,
         descriptors: &[AggregatorDescriptor],
     ) -> Result<(), JobSubmissionError> {
-        for (raw_id, descriptor) in (first_aggregator_id.get()..).zip(descriptors) {
-            if let AggregatorOperation::MapSum { result } = descriptor.operation
-                && result != MapResult::AllPairs
-            {
-                return Err(JobSubmissionError::UnsupportedMapResult {
-                    aggregator: AggregatorId::new(raw_id),
-                    result,
-                });
-            }
-        }
         let expected = index_to_aggregator_id(self.num_visible);
         if first_aggregator_id == expected
             || (first_aggregator_id == AggregatorId::new(0) && descriptors.is_empty())
@@ -459,19 +446,32 @@ impl JobAggregators {
 
     /// # Returns
     ///
-    /// The positions of the aggregators of maps among those that the job defines, in ascending
-    /// order.
+    /// The position of each aggregator of maps among those that the job defines, and what the job
+    /// leaves behind for it, in ascending order of the positions.
     ///
     /// # Panics
     ///
     /// Panics if a position doesn't fit in [`u16`], which the limit on the aggregators of a job
     /// rules out.
     #[must_use]
-    pub fn owned_map_positions(&self) -> Vec<u16> {
+    pub fn owned_maps(&self) -> Vec<(u16, MapResult)> {
         self.groups[self.num_ancestor_groups()..]
             .iter()
             .flat_map(|group| group.cells.map_results())
-            .map(|(slot, _)| slot_to_position(*slot))
+            .map(|(slot, result)| (slot_to_position(*slot), *result))
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// What is left behind for each aggregator that the job's tasks can use, in ascending order of
+    /// the IDs, with [`None`] for those that don't add up maps.
+    #[must_use]
+    pub fn map_results(&self) -> Vec<Option<MapResult>> {
+        self.groups
+            .iter()
+            .flat_map(AggregatorGroup::slots)
+            .map(|(group, slot)| group.cells.map_result(slot))
             .collect()
     }
 
@@ -758,6 +758,7 @@ mod tests {
     use spider_core::job::submission::MAX_AGGREGATORS_PER_JOB;
     use spider_core::job::submission::MAX_NTH;
     use spider_core::job::submission::MAX_RANGES_PER_CONTRIBUTION;
+    use spider_core::task::AggregatorOperation;
     use spider_core::task::AggregatorValueType;
     use spider_tdl::r#std::RankedRange;
 

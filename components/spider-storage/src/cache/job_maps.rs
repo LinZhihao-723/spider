@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use spider_core::task::AggregatorId;
+use spider_core::task::MapResult;
 use spider_core::types::id::JobId;
+use spider_map_aggregator::result::Outcome;
 use spider_map_aggregator::store::JobMaps as ContributedMaps;
 use spider_map_aggregator::store::MapStore;
 use spider_map_aggregator::store::Prepared;
@@ -56,8 +58,31 @@ impl JobMaps {
             .into_iter()
             .map(|(owner_id, position)| (owner_id.get(), position))
             .collect();
-        let contributed = store.job(job_id.get(), maps, num_tasks as u64);
+        let results = aggregators
+            .map_results()
+            .into_iter()
+            .map(|result| result.unwrap_or(MapResult::AllPairs))
+            .collect();
+        let contributed = store.job_with_results(job_id.get(), maps, results, num_tasks as u64);
         Some(Self { store, contributed })
+    }
+
+    /// Makes the store keep all pairs, because the job's children can add to the same maps. To be
+    /// called before the maps of the report that creates the first child are applied.
+    pub(super) fn keep_pairs(&self) {
+        self.contributed.keep_pairs();
+    }
+
+    /// # Returns
+    ///
+    /// What the map at `position` among those that the job defines leaves behind, or [`None`] if
+    /// its pairs are stored. To be called once the job's regular tasks are stored.
+    pub(super) fn outcome(&self, position: u16) -> Option<&Outcome> {
+        let map_id = (self.contributed.core.id, position);
+        self.contributed
+            .outcomes()
+            .iter()
+            .find_map(|(id, outcome)| (*id == map_id).then_some(outcome))
     }
 
     /// Reserves memory for `serialized_maps`, the maps of a report, and decodes them. A large
@@ -71,7 +96,8 @@ impl JobMaps {
     ///
     /// ## Returned directly
     ///
-    /// * [`CacheError::Busy`] if there is no memory for a small report at the moment.
+    /// * [`CacheError::Busy`] if there is no memory for a small report at the moment, or if too many
+    ///   large ones wait already.
     /// * [`CacheError::ServiceStopping`] if the service stops.
     /// * [`StaleStateError::JobNoLongerRunning`], as [`CacheError::StaleState`], if the job stops
     ///   running while the report waits.

@@ -13,6 +13,7 @@ use crate::cache::CacheKey;
 use crate::channel::{Batch, Channel, Ended, Unit, Used, Work};
 use crate::config::{Broken, Config};
 use crate::db::{Backoff, DbError, check_fence, connect, largest_statement, push_key};
+use crate::deleter::Cleaner;
 use crate::job::JobCore;
 use crate::map::MAX_KEY;
 use crate::metrics::{Metrics, add};
@@ -88,7 +89,7 @@ pub struct Writer {
     pub metrics: Arc<Metrics>,
     pub events: UnboundedSender<Event>,
     pub stop: CancellationToken,
-    pub cleaner: Arc<tokio::sync::Notify>,
+    pub cleaner: Arc<Cleaner>,
     pub session: u64,
     /// The first writer is 0.
     number: usize,
@@ -118,7 +119,7 @@ impl Writer {
         metrics: Arc<Metrics>,
         events: UnboundedSender<Event>,
         stop: CancellationToken,
-        cleaner: Arc<tokio::sync::Notify>,
+        cleaner: Arc<Cleaner>,
         session: u64,
         number: usize,
     ) -> Self {
@@ -390,19 +391,19 @@ impl Writer {
                 }
             }
         }
-        let mut late = false;
+        let mut late = Vec::new();
         for (i, j) in std::mem::take(&mut self.rows.jobs).into_iter().enumerate() {
             drop(j.batches);
             if j.core.is_cancelled() {
-                late = true;
+                late.push(Some(j.core.id));
             } else if let Some(r) = refused.iter().find(|r| r.0 == i) {
                 let _ = self.events.send(Event::Refused(j.core.id, r.1.clone()));
             } else if j.finished > 0 && j.core.stored(j.finished) {
                 let _ = self.events.send(Event::Stored(j.core.id));
             }
         }
-        if late {
-            self.cleaner.notify_one();
+        if !late.is_empty() {
+            self.cleaner.look(late);
         }
         self.config.step("writer:stored").await;
         Ok(())

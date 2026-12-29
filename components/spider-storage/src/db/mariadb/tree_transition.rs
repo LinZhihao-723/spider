@@ -2,6 +2,8 @@ use const_format::formatcp;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::io::SerializedTaskOutputs;
+use spider_map_aggregator::result::Outcome;
+use spider_map_aggregator::result::pairs_to_bytes;
 use sqlx::Connection;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
@@ -16,6 +18,7 @@ use crate::db::mariadb::SELECT_MAX_ALLOWED_PACKET_QUERY;
 use crate::db::mariadb::fence::FencePredicate;
 use crate::db::mariadb::job::insert_map_aggregator_rows;
 use crate::db::mariadb::job::make_maps_final;
+use crate::db::mariadb::job::store_map_outcome;
 use crate::db::mariadb::mysql_error::is_connection_loss;
 use crate::db::mariadb::mysql_error::is_payload_rejection;
 use crate::db::mariadb::run_read_committed_tx;
@@ -26,7 +29,8 @@ use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
 impl MariaDbStorageConnector {
     /// Atomically writes job state updates guarded by their expected states and this connector's
     /// session fence, then inserts the transition's child jobs, and the rows of their aggregators
-    /// of maps, and makes the maps final that the updates name.
+    /// of maps, stores what maps leave behind instead of their pairs, and makes the maps final that
+    /// the updates name.
     ///
     /// A transition with maps runs under `READ COMMITTED`, because the gap locks of two concurrent
     /// transitions on the rows of their aggregators could deadlock otherwise.
@@ -37,6 +41,10 @@ impl MariaDbStorageConnector {
     /// success.
     ///
     /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::OutputsTooLarge`] if what a map leaves behind is too large for one statement.
     ///
     /// ## Forwarded from calls
     ///
@@ -61,7 +69,31 @@ impl MariaDbStorageConnector {
             .filter(|update| !update.final_map_positions.is_empty())
             .map(|update| (update.job_id, std::mem::take(&mut update.final_map_positions)))
             .collect();
+        let map_outcomes: Vec<(JobId, u16, Outcome)> = transition
+            .updates
+            .iter_mut()
+            .flat_map(|update| {
+                let job_id = update.job_id;
+                std::mem::take(&mut update.map_outcomes)
+                    .into_iter()
+                    .map(move |(position, outcome)| (job_id, position, outcome))
+            })
+            .collect();
+        for (job_id, _, outcome) in &map_outcomes {
+            let size = match outcome {
+                Outcome::KeyCount(_) => 0,
+                Outcome::Top(pairs) => pairs_to_bytes(pairs).len() as u64,
+            };
+            if size > self.max_row_payload {
+                return Err(DbError::OutputsTooLarge {
+                    job_id: *job_id,
+                    size,
+                    limit: self.max_row_payload,
+                });
+            }
+        }
         let has_maps = !final_maps.is_empty()
+            || !map_outcomes.is_empty()
             || transition.child_insertions.iter().any(|insertion| {
                 !insertion
                     .compressed_job_submission
@@ -89,13 +121,19 @@ impl MariaDbStorageConnector {
 
         let insertion_result = if has_maps {
             run_read_committed_tx(self.pool.clone(), async |connection| {
-                self.write_in_tx(connection, &statements, &insert_chunks, &final_maps)
-                    .await
+                self.write_in_tx(
+                    connection,
+                    &statements,
+                    &insert_chunks,
+                    &map_outcomes,
+                    &final_maps,
+                )
+                .await
             })
             .await?
         } else {
             let mut connection = self.pool.acquire().await?;
-            self.write_in_tx(&mut connection, &statements, &insert_chunks, &final_maps)
+            self.write_in_tx(&mut connection, &statements, &insert_chunks, &[], &[])
                 .await?
         };
         match insertion_result {
@@ -106,8 +144,13 @@ impl MariaDbStorageConnector {
         }
     }
 
-    /// Writes `statements`, the child jobs of `insert_chunks` and `final_maps`, the jobs whose maps
-    /// become final and the positions of their aggregators, in one transaction.
+    /// Writes the following in one transaction:
+    ///
+    /// * `statements`.
+    /// * The child jobs of `insert_chunks`.
+    /// * `map_outcomes`, what maps leave behind instead of their pairs, with the job that defines
+    ///   their aggregator and its position.
+    /// * `final_maps`, the jobs whose maps become final and the positions of their aggregators.
     ///
     /// # Returns
     ///
@@ -123,6 +166,7 @@ impl MariaDbStorageConnector {
     /// * [`Self::execute_update_statement`]'s errors.
     /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
     /// * [`insert_map_aggregator_rows`]'s errors.
+    /// * [`store_map_outcome`]'s errors.
     /// * [`make_maps_final`]'s errors.
     /// * [`sqlx::Transaction::commit`]'s errors.
     async fn write_in_tx(
@@ -130,6 +174,7 @@ impl MariaDbStorageConnector {
         connection: &mut MySqlConnection,
         statements: &[UpdateStatement],
         insert_chunks: &[&[ChildJobInsertion<'_>]],
+        map_outcomes: &[(JobId, u16, Outcome)],
         final_maps: &[(JobId, Vec<u16>)],
     ) -> Result<Result<Vec<JobId>, ChildInsertionFailure>, DbError> {
         let mut tx = connection.begin().await?;
@@ -156,10 +201,15 @@ impl MariaDbStorageConnector {
             })
             .collect();
         insert_map_aggregator_rows(&mut tx, &child_maps).await?;
+        for (job_id, position, outcome) in map_outcomes {
+            store_map_outcome(&mut tx, *job_id, *position, outcome).await?;
+        }
         for (job_id, positions) in final_maps {
             make_maps_final(&mut tx, *job_id, positions).await?;
         }
+        crate::test_hooks::step("transition:before-commit");
         tx.commit().await?;
+        crate::test_hooks::step("transition:committed");
         Ok(Ok(child_ids))
     }
 

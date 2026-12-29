@@ -3,7 +3,6 @@ use spider_core::compression::{self};
 pub use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorOperation;
-use spider_core::task::MapResult;
 use spider_core::task::TaskGraph;
 use spider_core::task::{self};
 use spider_core::types::io::TaskGraphInput;
@@ -49,17 +48,6 @@ pub enum JobSubmissionError {
     /// maps.
     #[error("a task is connected to aggregator {}, which adds up maps", aggregator.get())]
     ConnectedMapAggregator { aggregator: AggregatorId },
-
-    #[error(
-        "aggregator {} of the task graph leaves behind {result:?}, but aggregators of maps can only \
-         leave behind {:?} yet",
-        aggregator.get(),
-        MapResult::AllPairs
-    )]
-    UnsupportedMapResult {
-        aggregator: AggregatorId,
-        result: MapResult,
-    },
 }
 
 /// A validated wrapper around a task graph, its corresponding job inputs, and the compressed

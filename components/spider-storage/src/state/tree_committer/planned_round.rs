@@ -1,5 +1,6 @@
 //! A round's events bound to their outcomes in the round's plan.
 
+use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 
 use crate::cache::error::CacheError;
@@ -10,6 +11,7 @@ use crate::cache::tree::Pending;
 use crate::cache::tree::RoundOutcome;
 use crate::cache::tree::TreeEvent;
 use crate::cache::tree::TreeEventKind;
+use crate::cache::tree::TreeEventOutcome;
 use crate::db::DbError;
 
 /// The events of a round bound to their outcomes in the round's plan, one outcome per event, in
@@ -124,11 +126,13 @@ impl<'in_flight_lifetime> PlannedRound<'in_flight_lifetime> {
     }
 
     /// Turns an error of the round's write that one event of the round causes into a failure, on
-    /// the regular lane, of that event's job:
+    /// the event's lane, of that event's job:
     ///
     /// * A [`DbError::OutputsTooLarge`] fails the job whose outputs and aggregator state the
     ///   database rejects: the round's planned [`TreeEventKind::RegularTasksDone`] event of that
-    ///   job becomes that failure.
+    ///   job becomes that failure. Without such an event, the database rejects what a map of the
+    ///   job leaves behind after the job's last descendant succeeded: the round's last event with
+    ///   which a job succeeds becomes the failure of that job, and so of the whole tree.
     /// * A [`DbError::ChildTooLarge`] fails the child's parent if one of its events registers
     ///   children: that registering event becomes that failure.
     ///
@@ -142,17 +146,37 @@ impl<'in_flight_lifetime> PlannedRound<'in_flight_lifetime> {
         mut self,
         error: DbError,
     ) -> Result<(), CacheError> {
+        let is_completion_of = |job_id: JobId, pending: &Pending, outcome: &RoundOutcome| {
+            matches!(outcome, RoundOutcome::Planned { .. })
+                && pending.event.job_id == job_id
+                && matches!(pending.event.kind, TreeEventKind::RegularTasksDone { .. })
+        };
+        let is_success = |pending: &Pending, outcome: &RoundOutcome| {
+            matches!(
+                outcome,
+                RoundOutcome::Planned {
+                    outcome: TreeEventOutcome::Applied(JobState::Succeeded),
+                    ..
+                }
+            ) && matches!(
+                pending.event.kind,
+                TreeEventKind::RegularTasksDone { .. } | TreeEventKind::CommitDone
+            )
+        };
         let Some(event) = (match &error {
-            DbError::OutputsTooLarge { job_id, .. } => self
-                .in_flight
-                .iter_mut()
-                .zip(&self.outcomes)
-                .find_map(|(pending, outcome)| {
-                    (matches!(outcome, RoundOutcome::Planned { .. })
-                        && pending.event.job_id == *job_id
-                        && matches!(pending.event.kind, TreeEventKind::RegularTasksDone { .. }))
-                    .then_some(&mut pending.event)
-                }),
+            DbError::OutputsTooLarge { job_id, .. } => {
+                let events = || self.in_flight.iter().zip(&self.outcomes);
+                events()
+                    .position(|(pending, outcome)| is_completion_of(*job_id, pending, outcome))
+                    .or_else(|| {
+                        events()
+                            .enumerate()
+                            .filter(|(_, (pending, outcome))| is_success(pending, outcome))
+                            .map(|(index, _)| index)
+                            .last()
+                    })
+                    .map(|index| &mut self.in_flight[index].event)
+            }
             DbError::ChildTooLarge { parent_id, .. } => self
                 .registering_events_mut()
                 .find(|event| event.job_id == *parent_id),
@@ -167,8 +191,13 @@ impl<'in_flight_lifetime> PlannedRound<'in_flight_lifetime> {
             error = % error,
             "The database rejected the payload of a job's event. Failing the job."
         );
+        let lane = if matches!(event.kind, TreeEventKind::CommitDone) {
+            Lane::Commit
+        } else {
+            Lane::Regular
+        };
         event.kind = TreeEventKind::TerminalFailure {
-            lane: Lane::Regular,
+            lane,
             message: error.to_string(),
         };
         Ok(())
@@ -246,13 +275,11 @@ impl<'in_flight_lifetime> PlannedRound<'in_flight_lifetime> {
 
 #[cfg(test)]
 mod tests {
-    use spider_core::job::JobState;
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::cache::error::StaleStateError;
     use crate::cache::tree::TreeEvent;
-    use crate::cache::tree::TreeEventOutcome;
     use crate::state::test_utils::MOCK_MAX_CHILD_SIZE;
     use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
     use crate::state::test_utils::create_test_prepared_children;
@@ -491,6 +518,49 @@ mod tests {
             ),
             "the job's planned completion should become its failure"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_map_outcome_fails_the_last_job_that_succeeded() -> anyhow::Result<()> {
+        let applied = |state| RoundOutcome::Planned {
+            outcome: TreeEventOutcome::Applied(state),
+            has_child_registration: false,
+        };
+        for (last_kind, expected_lane) in [
+            (regular_tasks_done(), Lane::Regular),
+            (TreeEventKind::CommitDone, Lane::Commit),
+        ] {
+            let mut in_flight = vec![
+                pending(ROOT_ID.get() + 1, regular_tasks_done()),
+                pending(ROOT_ID.get() + 2, last_kind),
+                pending(ROOT_ID.get() + 3, regular_tasks_done()),
+                pending(ROOT_ID.get() + 4, regular_tasks_done()),
+            ];
+            let outcomes = vec![
+                applied(JobState::Succeeded),
+                applied(JobState::Succeeded),
+                applied(JobState::CommitReady),
+                RoundOutcome::Deferred,
+            ];
+            let error = DbError::OutputsTooLarge {
+                job_id: ROOT_ID,
+                size: MOCK_MAX_OUTPUTS_SIZE + 1,
+                limit: MOCK_MAX_OUTPUTS_SIZE,
+            };
+
+            PlannedRound::new(&mut in_flight, outcomes)?.fail_job_with_oversized_payload(error)?;
+            let failures: Vec<_> = in_flight
+                .iter()
+                .filter_map(|pending| match &pending.event.kind {
+                    TreeEventKind::TerminalFailure { lane, .. } => {
+                        Some((pending.event.job_id, *lane))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(failures, [(JobId::from(ROOT_ID.get() + 2), expected_lane)]);
+        }
         Ok(())
     }
 

@@ -32,7 +32,8 @@ use crate::test_hooks::TestHooks;
 #[serde(default)]
 pub struct MapAggregatorConfig {
     /// The memory for the maps of all jobs, in MiB. A sixteenth of it is the most that the maps of
-    /// one task can take, up to 10 MiB.
+    /// one task can take, up to 10 MiB. Requests that wait for a part of it can take half as much
+    /// besides.
     pub memory_limit_mib: usize,
 }
 
@@ -101,11 +102,11 @@ pub(super) async fn start_map_store(
         writer_port: None,
         tls: true,
     };
-    let store_config = Config {
+    let store_config = hooks.adjust_map_aggregator(Config {
         slots: None,
         hook: hooks.map_aggregator_hook(),
         ..Config::new(database, config.memory_limit_mib << 20)
-    };
+    });
     let to_error = |error| to_server_error(error, session_id);
     let (map_store, events) = MapStore::start(store_config, session_id, fence_id, shutdown)
         .await

@@ -470,12 +470,12 @@ impl<
         query
             .validate()
             .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
-        let position = self
+        let (position, result) = self
             .inner
             .db
             .get_aggregator_state(job_id)
             .await?
-            .and_then(|state| state.map_position(aggregator_id))
+            .and_then(|state| state.find_map(aggregator_id))
             .ok_or_else(|| {
                 StorageServerError::BadRequest(format!(
                     "job {job_id} doesn't define aggregator {} as one of maps",
@@ -485,7 +485,7 @@ impl<
         Ok(self
             .inner
             .db
-            .get_aggregator_map(job_id, position, query)
+            .get_aggregator_map(job_id, position, result, query)
             .await?)
     }
 

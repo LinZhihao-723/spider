@@ -12,6 +12,7 @@ use crate::db::DbError;
 use crate::db::ExecutionManagerLivenessManagement;
 use crate::db::ResourceGroupManagement;
 use crate::db::mariadb::MariaDbStorageConnector;
+use crate::db::mariadb::guarded_connection::GuardedConnection;
 use crate::db::mariadb::run_read_committed_tx;
 use crate::db::mariadb::schema::EXECUTION_MANAGERS_TABLE_NAME;
 use crate::db::mariadb::schema::RESOURCE_GROUPS_TABLE_NAME;
@@ -75,7 +76,8 @@ impl ExecutionManagerLivenessManagement for MariaDbStorageConnector {
             alive_state = ExecutionManagerState::Alive.as_str(),
         );
 
-        let mut tx = self.pool.begin().await?;
+        let mut connection = GuardedConnection::acquire(&self.pool).await?;
+        let mut tx = connection.begin().await?;
 
         let state = sqlx::query_scalar::<_, ExecutionManagerState>(SELECT_STATE_FOR_UPDATE_QUERY)
             .bind(execution_manager_id)
@@ -84,6 +86,8 @@ impl ExecutionManagerLivenessManagement for MariaDbStorageConnector {
             .ok_or(DbError::IllegalExecutionManagerId(execution_manager_id))?;
 
         if state == ExecutionManagerState::Dead {
+            tx.rollback().await?;
+            connection.release();
             return Err(DbError::ExecutionManagerAlreadyDead(execution_manager_id));
         }
 
@@ -93,6 +97,7 @@ impl ExecutionManagerLivenessManagement for MariaDbStorageConnector {
             .await?;
 
         tx.commit().await?;
+        connection.release();
         Ok(())
     }
 
@@ -124,7 +129,7 @@ impl ExecutionManagerLivenessManagement for MariaDbStorageConnector {
         stale_after_sec: u64,
     ) -> Result<Vec<ExecutionManagerId>, DbError> {
         run_read_committed_tx(self.pool.clone(), async move |connection| {
-            get_dead_execution_managers(connection, stale_after_sec).await
+            get_dead_execution_managers(self, connection, stale_after_sec).await
         })
         .await
     }
@@ -159,7 +164,9 @@ pub(super) enum ExecutionManagerState {
 /// * [`sqlx::query::QueryScalar::fetch_all`]'s errors.
 /// * [`sqlx::query::Query::execute`]'s errors.
 /// * [`sqlx::Transaction::commit`]'s errors.
+/// * [`MariaDbStorageConnector::check_fence`]'s errors.
 async fn get_dead_execution_managers(
+    connector: &MariaDbStorageConnector,
     conn: &mut sqlx::MySqlConnection,
     stale_after_sec: u64,
 ) -> Result<Vec<ExecutionManagerId>, DbError> {
@@ -173,6 +180,8 @@ async fn get_dead_execution_managers(
     );
 
     let mut tx = Connection::begin(conn).await?;
+    // Only one session gets to know of a death, so it must be the one that has the instances.
+    connector.check_fence(&mut tx).await?;
     let candidate_ids: Vec<ExecutionManagerId> = sqlx::query_scalar(SELECT_CANDIDATES_QUERY)
         .bind(stale_after_sec)
         .fetch_all(&mut *tx)

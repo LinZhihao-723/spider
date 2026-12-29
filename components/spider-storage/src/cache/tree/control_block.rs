@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use spider_core::types::id::JobId;
 use spider_map_aggregator::store::MapStore;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::sync::mpsc;
@@ -135,12 +136,13 @@ impl TreeControlBlock {
     }
 
     /// Wakes the cleaner of maps if the tree has some. To be called once the database knows that
-    /// a job of the tree has failed or was cancelled, and the job's maps in memory are dropped.
-    pub(crate) fn notify_map_cleaner(&self) {
+    /// `job_id`, a job of the tree, has failed or was cancelled, and its maps in memory are dropped,
+    /// or once the database knows what the maps of a job of the tree leave behind.
+    pub(crate) fn notify_map_cleaner(&self, job_id: JobId) {
         if self.has_maps.load(Ordering::Acquire)
             && let Some(map_store) = &self.map_store
         {
-            map_store.notify_cleaner();
+            map_store.clean_tree_of(job_id.get());
         }
     }
 }

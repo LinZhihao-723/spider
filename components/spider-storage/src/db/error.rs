@@ -1,6 +1,7 @@
 use std::fmt::Display;
 
 use spider_core::job::JobState;
+use spider_core::task::MapResult;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -91,6 +92,17 @@ pub enum DbError {
          fit in 64 bits"
     )]
     AggregatorMapOverflow { job_id: JobId, position: u16 },
+
+    #[error(
+        "aggregator {position} of those that job `{job_id}` defines leaves behind {result:?}, \
+         which can't answer the request: {reason}"
+    )]
+    AggregatorMapUnanswerable {
+        job_id: JobId,
+        position: u16,
+        result: MapResult,
+        reason: &'static str,
+    },
 
     #[error(transparent)]
     Sql(#[from] sqlx::error::Error),

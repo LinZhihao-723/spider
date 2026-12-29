@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorMapPage;
 use spider_core::task::AggregatorMapQuery;
+use spider_core::task::MapResult;
 use spider_core::task::TerminationTaskDescriptor;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
@@ -14,6 +15,7 @@ use spider_core::types::id::SessionId;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
+use spider_map_aggregator::result::Outcome;
 
 use crate::aggregator::JobAggregatorState;
 use crate::aggregator::StoredContribution;
@@ -283,6 +285,10 @@ pub struct JobStateUpdate {
     /// The positions of the aggregators of maps among those that the job defines, if the update
     /// makes their maps final.
     pub final_map_positions: Vec<u16>,
+
+    /// The positions of aggregators of maps among those that the job defines, and what their maps
+    /// leave behind instead of their pairs.
+    pub map_outcomes: Vec<(u16, Outcome)>,
 }
 
 impl JobStateUpdate {
@@ -302,6 +308,7 @@ impl JobStateUpdate {
             error_message: None,
             aggregator_state: None,
             final_map_positions: Vec::new(),
+            map_outcomes: Vec::new(),
         }
     }
 }
@@ -514,6 +521,7 @@ pub trait ExternalJobOrchestration {
     ///
     /// * `job_id` - The ID of the job that defines the aggregator.
     /// * `position` - The position of the aggregator among those that the job defines.
+    /// * `result` - What the job leaves behind for the aggregator.
     /// * `query` - Which pairs to get. It must be valid.
     ///
     /// # Returns
@@ -526,6 +534,8 @@ pub trait ExternalJobOrchestration {
     ///
     /// * [`DbError::AggregatorMapNotFinal`] if the job hasn't succeeded, if its tree failed later,
     ///   or if there is no such aggregator of maps.
+    /// * [`DbError::AggregatorMapUnanswerable`] if `result` can't answer `query`.
+    /// * [`DbError::CorruptedDbState`] if what is stored isn't `result`.
     /// * [`DbError::AggregatorMapOverflow`] if a sum among the pairs that are read doesn't fit in
     ///   [`i64`].
     /// * [`DbError::Sql`] if a DB operation fails.
@@ -533,6 +543,7 @@ pub trait ExternalJobOrchestration {
         &self,
         job_id: JobId,
         position: u16,
+        result: MapResult,
         query: &AggregatorMapQuery,
     ) -> Result<AggregatorMapPage, DbError>;
 
@@ -616,6 +627,33 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
         &self,
         transition: TreeTransition<'_>,
     ) -> Result<Vec<JobId>, DbError>;
+
+    /// Computes what a map leaves behind from its stored pairs. Nobody may add to the map any more.
+    ///
+    /// # Parameters
+    ///
+    /// * `job_id` - The ID of the job that defines the aggregator.
+    /// * `position` - The position of the aggregator among those that the job defines.
+    /// * `result` - What the job leaves behind for the aggregator, other than
+    ///   [`MapResult::AllPairs`].
+    ///
+    /// # Returns
+    ///
+    /// What the map leaves behind on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if `result` is [`MapResult::AllPairs`], or if a sum isn't a
+    ///   number.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn compute_map_outcome(
+        &self,
+        job_id: JobId,
+        position: u16,
+        result: MapResult,
+    ) -> Result<Outcome, DbError>;
 
     /// # Returns
     ///
@@ -904,6 +942,7 @@ pub trait ExecutionManagerLivenessManagement: Clone + Send + Sync {
     ///
     /// ## Returned directly
     ///
+    /// * [`DbError::Fenced`] if a newer storage session took over.
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn get_dead_execution_managers(
         &self,

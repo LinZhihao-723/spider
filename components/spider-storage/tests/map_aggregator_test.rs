@@ -1,7 +1,6 @@
 //! Aggregators that add up maps, on `MariaDB`: from the reports of tasks to the final pairs.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -73,7 +72,7 @@ pub const SUM: AggregatorDescriptor = AggregatorDescriptor {
     value_type: AggregatorValueType::Int64,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+pub const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub type Pairs = BTreeMap<Vec<u8>, i64>;
 
@@ -159,15 +158,15 @@ impl MapJob {
 
 /// What a task reports besides its output.
 #[derive(Clone, Default)]
-struct Report {
-    maps: Vec<u8>,
-    updates: Vec<u8>,
-    children: Vec<CompressedJobSubmission>,
-    output: Vec<u8>,
+pub struct Report {
+    pub maps: Vec<u8>,
+    pub updates: Vec<u8>,
+    pub children: Vec<CompressedJobSubmission>,
+    pub output: Vec<u8>,
 }
 
 impl Report {
-    fn of(maps: &[(u32, &[(&[u8], i64)])]) -> Self {
+    pub fn of(maps: &[(u32, &[(&[u8], i64)])]) -> Self {
         let mut serialized_maps = AggregatorMaps::default();
         for (aggregator, pairs) in maps {
             let mut map = AggregatorMap::new();
@@ -187,7 +186,7 @@ impl Report {
     /// # Returns
     ///
     /// A report of `num_keys` keys of 8 bytes from `first_key` on, each with the value 1.
-    fn of_range(aggregator: u32, first_key: u64, num_keys: u64) -> Self {
+    pub fn of_range(aggregator: u32, first_key: u64, num_keys: u64) -> Self {
         let keys: Vec<_> = (first_key..first_key + num_keys)
             .map(u64::to_be_bytes)
             .collect();
@@ -215,7 +214,7 @@ impl TestEnv {
         job_id
     }
 
-    fn report_maps(
+    pub fn report_maps(
         &self,
         job_id: JobId,
         task_index: TaskIndex,
@@ -240,7 +239,40 @@ impl TestEnv {
         }
     }
 
-    async fn run_map_task(&self, job_id: JobId, task_index: TaskIndex, report: &Report) {
+    /// Reports again as long as there is no memory for the report.
+    pub fn report_maps_until_answered(
+        &self,
+        job_id: JobId,
+        task_index: TaskIndex,
+        task_instance_id: TaskInstanceId,
+        report: Report,
+    ) -> impl Future<Output = JobResult> + Send + use<> {
+        let service = self.service.clone();
+        async move {
+            loop {
+                let report = report.clone();
+                let result = service
+                    .succeed_task_instance(
+                        service.session_id(),
+                        job_id,
+                        task_instance_id,
+                        task_index,
+                        TaskOutputsSerializer::from_tuple(&(report.output,))
+                            .expect("output serialization should succeed"),
+                        report.children,
+                        report.updates,
+                        report.maps,
+                    )
+                    .await;
+                let Err(StorageServerError::Cache(CacheError::Busy)) = result else {
+                    return result;
+                };
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    pub async fn run_map_task(&self, job_id: JobId, task_index: TaskIndex, report: &Report) {
         let instance_id = self.create_instance(job_id, TaskId::Index(task_index)).await;
         let result = self
             .report_maps(job_id, task_index, instance_id, report.clone())
@@ -260,7 +292,7 @@ impl TestEnv {
     }
 
     /// Reads a whole map page by page, and compares it with the rows of the view.
-    async fn final_pairs(&self, job_id: JobId, aggregator: u32, position: u16) -> Pairs {
+    pub async fn final_pairs(&self, job_id: JobId, aggregator: u32, position: u16) -> Pairs {
         let mut pairs = Vec::new();
         let mut query = all_keys();
         query.with_num_keys = true;
@@ -306,11 +338,11 @@ impl TestEnv {
             .expect("the count should be readable")
     }
 
-    async fn num_rows(&self) -> i64 {
+    pub async fn num_rows(&self) -> i64 {
         self.count("SELECT COUNT(*) FROM `unique_counts`;").await
     }
 
-    async fn wait_until_no_rows(&self, what: &str) {
+    pub async fn wait_until_no_rows(&self, what: &str) {
         let start = Instant::now();
         while self.num_rows().await != 0 {
             assert!(start.elapsed() < TIMEOUT, "{what}: rows are left");
@@ -319,7 +351,7 @@ impl TestEnv {
     }
 }
 
-fn all_keys() -> AggregatorMapQuery {
+pub fn all_keys() -> AggregatorMapQuery {
     AggregatorMapQuery {
         order: PairOrder::KeyAscending,
         limit: None,
@@ -328,11 +360,11 @@ fn all_keys() -> AggregatorMapQuery {
     }
 }
 
-fn pairs(pairs: &[(&[u8], i64)]) -> Pairs {
+pub fn pairs(pairs: &[(&[u8], i64)]) -> Pairs {
     pairs.iter().map(|(key, value)| (key.to_vec(), *value)).collect()
 }
 
-fn range(first_key: u64, num_keys: u64) -> Pairs {
+pub fn range(first_key: u64, num_keys: u64) -> Pairs {
     (first_key..first_key + num_keys)
         .map(|key| (key.to_be_bytes().to_vec(), 1))
         .collect()
@@ -980,7 +1012,7 @@ async fn waiting_reports_block_neither_a_cancel_nor_the_stop() -> anyhow::Result
             let first_key = 1_000_000 * job_id.get() + 25_000 * task_index as u64;
             handles.push((
                 job_id,
-                tokio::spawn(env.report_maps(
+                tokio::spawn(env.report_maps_until_answered(
                     job_id,
                     task_index,
                     instance_id,
@@ -1180,43 +1212,108 @@ async fn descendants_add_to_the_maps_of_their_ancestors() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The service doesn't know after a restart which maps the succeeded jobs of a tree have.
 #[tokio::test]
 #[ignore = "requires MariaDB"]
-async fn maps_can_only_leave_behind_all_pairs_yet() -> anyhow::Result<()> {
-    let env = TestEnv::start().await;
-    for result in [
-        MapResult::KeyCount,
-        MapResult::Top {
-            n: NonZeroU64::MIN,
-            by: PairOrder::ValueDescending,
-        },
-    ] {
-        let job = MapJob::new(1, &[MAP, AggregatorDescriptor::map_sum(result)]);
-        let (graph, inputs) = job.build();
-        let error = env
-            .service
-            .register_job(
-                env.resource_group_id,
-                compress_task_graph(&graph)?,
-                compress_job_inputs(&inputs)?,
-            )
-            .await
-            .expect_err("the result should be refused");
-        assert!(matches!(error, StorageServerError::BadRequest(_)));
-        assert!(error.to_string().contains("aggregator 1"), "{error}");
-
-        let job_id = env.start_map_job(&MapJob::new(1, &[])).await;
-        let instance_id = env.create_instance(job_id, TaskId::Index(0)).await;
+async fn a_tree_that_ends_badly_after_a_restart_loses_the_maps_of_its_succeeded_jobs()
+-> anyhow::Result<()> {
+    for is_cancelled in [true, false] {
+        let env = TestEnv::start().await;
+        let root = env.start_map_job(&MapJob::new(1, &[])).await;
+        let instance_id = env.create_instance(root, TaskId::Index(0)).await;
         let report = Report {
-            children: vec![job.child()],
+            children: vec![
+                MapJob::new(1, &[MAP]).child(),
+                MapJob::new(1, &[]).child(),
+            ],
             ..Report::default()
         };
-        let state = env.report_maps(job_id, 0, instance_id, report).await;
-        assert_job_result(&state, JobState::Failed, "a child");
-        let error = &env.tree_errors(job_id).await[&job_id];
-        assert!(error.contains("child job 0 is invalid"), "{error}");
+        env.report_maps(root, 0, instance_id, report).await?;
+        env.wait_for_job_state(root, JobState::BlockingOnChildren).await;
+        let children = env.children_of(root).await;
+        env.run_map_task(children[0], 0, &Report::of_range(0, 0, 10)).await;
+        env.wait_for_job_state(children[0], JobState::Succeeded).await;
+        let env = env.restart().await;
+        assert_eq!(env.final_pairs(children[0], 0, 0).await, range(0, 10));
+        if is_cancelled {
+            env.cancel(root).await?;
+        } else {
+            let instance_id = env.create_instance(children[1], TaskId::Index(0)).await;
+            env.task_failure(children[1], TaskId::Index(0), instance_id, "failure")
+                .await?;
+        }
+        env.wait_until_no_rows("a tree that ended badly").await;
+        assert!(matches!(
+            env.read_page(children[0], 0, &all_keys()).await,
+            Err(StorageServerError::Db(DbError::AggregatorMapNotFinal { .. }))
+        ));
+        env.finish().await;
     }
-    assert_eq!(env.count("SELECT COUNT(*) FROM `aggregators`;").await, 0);
+    Ok(())
+}
+
+/// Reads that take long, more than there are connections, disturb no job. Those whose client is
+/// gone leave their place to others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn slow_reads_leave_the_connections_to_the_jobs() -> anyhow::Result<()> {
+    let env = TestEnv::start().await;
+    let num_reads = 4 * env.config.db.max_connections as usize;
+    let final_id = env.start_map_job(&MapJob::new(1, &[MAP])).await;
+    env.run_map_task(final_id, 0, &Report::of_range(0, 0, 100)).await;
+    env.wait_for_job_state(final_id, JobState::Succeeded).await;
+    let spawn_reads = || -> Vec<_> {
+        (0..num_reads)
+            .map(|_| {
+                let service = env.service.clone();
+                tokio::spawn(async move {
+                    let query = AggregatorMapQuery {
+                        order: PairOrder::ValueDescending,
+                        limit: Some(7),
+                        ..all_keys()
+                    };
+                    service
+                        .get_job_aggregator_map(final_id, AggregatorId::new(0), &query)
+                        .await
+                })
+            })
+            .collect()
+    };
+    let run_and_cancel = async || -> anyhow::Result<()> {
+        let start = Instant::now();
+        for _ in 0..3 {
+            let cancelled_id = env.start_map_job(&MapJob::new(1, &[])).await;
+            assert_eq!(env.cancel(cancelled_id).await?, JobState::Cancelled);
+            let job_id = env.start_map_job(&MapJob::new(1, &[])).await;
+            let instance_id = env.create_instance(job_id, TaskId::Index(0)).await;
+            env.report_maps(job_id, 0, instance_id, Report::default()).await?;
+            env.wait_for_job_state(job_id, JobState::Succeeded).await;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        Ok(())
+    };
+
+    let mut lock = env.pool.acquire().await?;
+    sqlx::raw_sql("LOCK TABLES `unique_counts` WRITE;")
+        .execute(&mut *lock)
+        .await?;
+    let abandoned = spawn_reads();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    run_and_cancel().await?;
+    for read in abandoned {
+        assert!(!read.is_finished());
+        read.abort();
+    }
+    let reads = spawn_reads();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    run_and_cancel().await?;
+    sqlx::raw_sql("UNLOCK TABLES;").execute(&mut *lock).await?;
+    drop(lock);
+    for read in reads {
+        let page = join(read).await?;
+        assert_eq!(page.pairs, range(0, 7).into_iter().collect::<Vec<_>>());
+    }
+    assert!(!env.is_fatal());
     env.finish().await;
     Ok(())
 }

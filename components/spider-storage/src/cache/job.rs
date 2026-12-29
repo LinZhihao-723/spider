@@ -18,6 +18,7 @@ use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
+use spider_map_aggregator::result::Outcome;
 use tokio::sync::RwLockReadGuard;
 use tokio::sync::RwLockWriteGuard;
 
@@ -340,6 +341,20 @@ impl<
     #[must_use]
     pub fn depth(&self) -> u32 {
         self.inner.depth
+    }
+
+    /// # Returns
+    ///
+    /// What the map at `position` among those that the job defines leaves behind, or [`None`] if
+    /// its pairs are stored. To be called once the job's regular tasks are done.
+    pub(crate) fn map_outcome(&self, position: u16) -> Option<&Outcome> {
+        self.inner.maps.as_ref()?.outcome(position)
+    }
+
+    /// Wakes the cleaner of maps, because the database knows what a map leaves behind whose pairs
+    /// are stored.
+    pub(crate) fn notify_map_cleaner(&self) {
+        self.inner.tree.notify_map_cleaner(self.inner.id);
     }
 
     /// Gets the outputs of the job from the in-memory task graph.
@@ -995,7 +1010,7 @@ impl<
             if let Some(maps) = &jcb.maps {
                 maps.cancel();
             }
-            jcb.tree.notify_map_cleaner();
+            jcb.tree.notify_map_cleaner(jcb.id);
         }
         Ok(())
     }
@@ -1147,6 +1162,7 @@ impl<
         report: PreparedSuccessReport<'_>,
     ) -> Result<JobState, CacheError> {
         let jcb = &self.inner;
+        let has_children = report.prepared_children.is_some();
         let job = jcb.job_execution_state.read_running().await?;
         let SucceededTask {
             ready_child_indices: ready_task_indices,
@@ -1194,6 +1210,10 @@ impl<
             job.inbound_queue_sender
                 .send_task_ready(jcb.owner_id, jcb.id, ready_task_indices)
                 .await?;
+        }
+
+        if has_children && let Some(maps) = &jcb.maps {
+            maps.keep_pairs();
         }
 
         if let Some(raised_maps) = raised_maps {

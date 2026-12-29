@@ -16,6 +16,8 @@ pub struct Pool {
     used: AtomicUsize,
     small_used: AtomicUsize,
     peak: AtomicUsize,
+    /// The least cold bytes of a cache that got no memory, in this round and in the one before.
+    refused: [AtomicUsize; 2],
     region: Arc<Region>,
 }
 
@@ -34,6 +36,7 @@ impl Pool {
             used: AtomicUsize::new(0),
             small_used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            refused: [const { AtomicUsize::new(usize::MAX) }; 2],
             region,
         })
     }
@@ -67,6 +70,25 @@ impl Pool {
 
     fn free_for_large(&self) -> usize {
         self.cap.saturating_sub(self.used() + self.kept())
+    }
+
+    /// What large caches leave free unless their share is larger, so that others can begin at once.
+    fn spare(&self) -> usize {
+        self.cap / 8
+    }
+
+    fn least_refused(&self) -> usize {
+        self.refused[0].load(Relaxed).min(self.refused[1].load(Relaxed))
+    }
+
+    /// Whether a cache got no memory lately.
+    pub fn is_short(&self) -> bool {
+        self.least_refused() != usize::MAX
+    }
+
+    /// Forgets the caches that got no memory in the round before.
+    pub fn next_round(&self) {
+        self.refused[1].store(self.refused[0].swap(usize::MAX, Relaxed), Relaxed);
     }
 
     fn take(&self, bytes: usize, bound: usize) -> bool {
@@ -137,23 +159,31 @@ impl Account {
         self.pool.free_for_large() as f64 * (2.0 * hits).max(0.125)
     }
 
-    /// Whether the cache holds so much more than its share that it has to give memory back.
+    /// Whether the cache has to give memory back, because another one gets none and has less than
+    /// half as many cold bytes.
     pub fn must_shrink(&self) -> bool {
-        self.size() > SMALL && self.cold() as f64 > 2.0 * self.allowance()
+        self.size() > SMALL && self.cold() / 2 > self.pool.least_refused().min(1 << 62) as i64
     }
 
-    /// Takes `new` bytes for a block that replaces one of `old` bytes, which is given back later.
+    fn refuse(&self) -> bool {
+        self.pool.refused[0].fetch_min(self.cold().max(0) as usize, Relaxed);
+        false
+    }
+
+    /// Takes `new` bytes for a block that replaces one of `old` bytes, which is given back later. A
+    /// large cache gets them while more than the spare memory is free, or up to its share.
     pub fn take(&self, new: usize, old: usize) -> bool {
-        let after = self.size() + new - old.min(new);
-        let bound = if after <= SMALL {
+        let more = new - old.min(new);
+        let bound = if self.size() + more <= SMALL {
             self.pool.cap
         } else {
-            if self.cold() as f64 + (new - old.min(new)) as f64 > self.allowance() {
-                return false;
+            let is_ample = new + self.pool.spare() <= self.pool.free_for_large();
+            if !is_ample && self.cold() as f64 + more as f64 > self.allowance() {
+                return self.refuse();
             }
             self.pool.cap.saturating_sub(self.pool.kept())
         };
-        self.take_up_to(new, bound)
+        self.take_up_to(new, bound) || self.refuse()
     }
 
     /// Takes memory for a smaller copy of a block, whatever the share of the cache is.

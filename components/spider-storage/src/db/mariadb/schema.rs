@@ -220,7 +220,7 @@ CREATE TABLE IF NOT EXISTS `{AGGREGATORS_TABLE_NAME}` (
   `is_final` BOOLEAN NOT NULL,
   `int_value` BIGINT,
   `double_value` DOUBLE,
-  `state` BLOB,
+  `state` MEDIUMBLOB,
   PRIMARY KEY (`job_id`, `idx`)
 );"
     )
@@ -262,6 +262,6 @@ CREATE VIEW IF NOT EXISTS `{FINAL_UNIQUE_COUNTS_VIEW_NAME}` AS
   SELECT `u`.`job_id`, `u`.`idx`, `u`.`k`, `u`.`contributor_id`, `u`.`n`
   FROM `{UNIQUE_COUNTS_TABLE_NAME}` `u` JOIN `{AGGREGATORS_TABLE_NAME}` `a`
     ON `a`.`job_id` = `u`.`job_id` AND `a`.`idx` = `u`.`idx`
-  WHERE `a`.`is_final`;"
+  WHERE `a`.`is_final` AND `a`.`int_value` IS NULL AND `a`.`state` IS NULL;"
     )
 }

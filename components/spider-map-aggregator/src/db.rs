@@ -35,8 +35,8 @@ impl DbError {
                 Some(
                     3 | 1020 | 1021 | 1026 | 1030 | 1037 | 1038 | 1040 | 1041 | 1053 | 1077
                         | 1114 | 1129 | 1135 | 1152 | 1156..=1161 | 1180 | 1184
-                        | 1203 | 1205 | 1206 | 1213 | 1226 | 1290 | 1317 | 1792 | 1836 | 1927
-                        | 1969 | 3024
+                        | 1203 | 1205 | 1206 | 1213 | 1226 | 1290 | 1317 | 1461 | 1637 | 1792
+                        | 1836 | 1927 | 1969 | 3024
                 )
             ),
             Self::Sql(_) => true,
@@ -135,7 +135,7 @@ const STAND_INS: &[&str] = &[
 pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS aggregators (job_id BIGINT UNSIGNED NOT NULL, idx SMALLINT UNSIGNED \
      NOT NULL, operation VARCHAR(16) NOT NULL, value_type VARCHAR(16) NOT NULL, is_final BOOLEAN \
-     NOT NULL, int_value BIGINT, double_value DOUBLE, state BLOB, PRIMARY KEY (job_id, idx))",
+     NOT NULL, int_value BIGINT, double_value DOUBLE, state MEDIUMBLOB, PRIMARY KEY (job_id, idx))",
     "CREATE TABLE IF NOT EXISTS aggregator_contributions (job_id BIGINT UNSIGNED NOT NULL PRIMARY \
      KEY, state BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS unique_counts (job_id BIGINT UNSIGNED NOT NULL, idx SMALLINT \
@@ -145,7 +145,7 @@ pub const SCHEMA: &[&str] = &[
      SMALLINT UNSIGNED NOT NULL, seq BIGINT UNSIGNED NOT NULL, PRIMARY KEY (session_id, writer))",
     "CREATE OR REPLACE VIEW final_unique_counts AS SELECT u.job_id, u.idx, u.k, u.contributor_id, \
      u.n FROM unique_counts u JOIN aggregators a ON a.job_id = u.job_id AND a.idx = u.idx WHERE \
-     a.is_final",
+     a.is_final AND a.int_value IS NULL AND a.state IS NULL",
 ];
 
 /// Creates an empty database of the given name.

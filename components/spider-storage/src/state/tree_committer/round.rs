@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use spider_core::job::JobState;
+use spider_core::task::MapResult;
 use spider_core::types::id::JobId;
 
 use crate::cache::error::CacheError;
@@ -123,12 +124,16 @@ impl<
     /// * If the database rejected a job's outputs or a registered child job as too large, every
     ///   event of the round, with that job's event replaced by the job's failure (see
     ///   [`PlannedRound::fail_job_with_oversized_payload`]). Nothing was written.
+    /// * If a fast-forward event arrives in `receivers`, or the service shuts down, while the round
+    ///   computes what maps leave behind, every event of the round and that event. Nothing was
+    ///   written.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`TreeStructure::plan_events`]'s errors.
+    /// * [`Self::compute_map_outcomes`]'s errors.
     /// * [`PlannedRound::new`]'s errors.
     /// * [`PlannedRound::fail_job_with_oversized_payload`]'s errors.
     /// * [`TreeStructure::apply_num_active_children`]'s errors.
@@ -138,6 +143,7 @@ impl<
     pub(super) async fn run_round(
         &mut self,
         in_flight: &mut Vec<Pending>,
+        receivers: &mut EventReceivers,
     ) -> Result<(), CacheError> {
         let Plan {
             mut updates,
@@ -148,6 +154,22 @@ impl<
         } = self
             .structure
             .plan_events(in_flight.iter().map(|pending| &pending.event))?;
+        let mut has_stored_pairs = false;
+        for update in &mut updates {
+            let computed = tokio::select! {
+                biased;
+                computed = self.compute_map_outcomes(update) => Some(computed?),
+                Some(pending) = receivers.fast_forward.recv() => {
+                    in_flight.push(pending);
+                    None
+                }
+                () = self.env.shutdown_handle.cancelled() => None,
+            };
+            let Some(computed) = computed else {
+                return Ok(());
+            };
+            has_stored_pairs |= computed;
+        }
         let mut round = PlannedRound::new(in_flight, outcomes)?;
 
         if !updates.is_empty() {
@@ -173,6 +195,9 @@ impl<
                     return round.fail_job_with_oversized_payload(error);
                 }
             };
+            if has_stored_pairs {
+                self.jcb(self.structure.root_id()).notify_map_cleaner();
+            }
             self.hit_hook(HookPoint::CommitterRoundAfterDbWrite, &transitions)
                 .await;
             for (job_id, new_num_active_children) in num_active_children {
@@ -225,8 +250,61 @@ impl<
             update.aggregator_state = Some(aggregators.to_job_state());
         }
         if update.to == JobState::Succeeded {
-            update.final_map_positions = aggregators.owned_map_positions();
+            update.final_map_positions = aggregators
+                .owned_maps()
+                .into_iter()
+                .map(|(position, _)| position)
+                .collect();
         }
+    }
+
+    /// Adds what the job's maps leave behind instead of their pairs to `update`, if `update` is the
+    /// one after which nobody adds to them any more.
+    ///
+    /// # Returns
+    ///
+    /// Whether some of these maps have stored pairs, which nobody needs after the update, on
+    /// success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::compute_map_outcome`]'s errors, as [`CacheError::Internal`].
+    async fn compute_map_outcomes(&self, update: &mut JobStateUpdate) -> Result<bool, CacheError> {
+        let is_last_contribution =
+            matches!(update.from, JobState::Running | JobState::BlockingOnChildren)
+                && matches!(update.to, JobState::CommitReady | JobState::Succeeded);
+        if !is_last_contribution {
+            return Ok(false);
+        }
+        let jcb = self.jcb(update.job_id);
+        let mut has_stored_pairs = false;
+        for (position, result) in jcb.aggregators().owned_maps() {
+            if result == MapResult::AllPairs {
+                continue;
+            }
+            let outcome = if let Some(outcome) = jcb.map_outcome(position) {
+                outcome.clone()
+            } else {
+                // A pause that the service's shutdown ends lets the round go on, as the round would
+                // without the hook.
+                let _ = self
+                    .env
+                    .hooks
+                    .hit(HookPoint::CommitterBeforeMapOutcome, || {
+                        HookContext::job(update.job_id)
+                    })
+                    .await;
+                has_stored_pairs = true;
+                self.env
+                    .db
+                    .compute_map_outcome(update.job_id, position, result)
+                    .await?
+            };
+            update.map_outcomes.push((position, outcome));
+        }
+        Ok(has_stored_pairs)
     }
 
     /// Applies `transition`, which the round has written to the database, to its job's control

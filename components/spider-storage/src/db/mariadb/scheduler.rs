@@ -3,10 +3,12 @@ use const_format::formatcp;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::scheduler::RegisteredScheduler;
 use spider_utils::config::Host;
+use sqlx::Connection;
 
 use crate::db::DbError;
 use crate::db::SchedulerRegistrationManagement;
 use crate::db::mariadb::MariaDbStorageConnector;
+use crate::db::mariadb::guarded_connection::GuardedConnection;
 use crate::db::mariadb::schema::SCHEDULERS_TABLE_NAME;
 
 #[async_trait]
@@ -19,7 +21,8 @@ impl SchedulerRegistrationManagement for MariaDbStorageConnector {
             table = SCHEDULERS_TABLE_NAME,
         );
 
-        let mut tx = self.pool.begin().await?;
+        let mut connection = GuardedConnection::acquire(&self.pool).await?;
+        let mut tx = connection.begin().await?;
         sqlx::query(DELETE_QUERY).execute(&mut *tx).await?;
         let scheduler_id = sqlx::query(INSERT_QUERY)
             .bind(host)
@@ -28,6 +31,7 @@ impl SchedulerRegistrationManagement for MariaDbStorageConnector {
             .await?
             .last_insert_id();
         tx.commit().await?;
+        connection.release();
         Ok(SchedulerId::from(scheduler_id))
     }
 
