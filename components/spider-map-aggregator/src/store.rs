@@ -57,6 +57,8 @@ pub struct JobMaps {
     pub open: AtomicU64,
     /// For a job that is limited.
     pub one_grant: Arc<Semaphore>,
+    /// For its reports that wait for a part of `large`, so that they leave room for other jobs.
+    waiting: Semaphore,
 }
 
 impl JobMaps {
@@ -442,6 +444,7 @@ impl MapStore {
             outcomes: Mutex::default(),
             open: AtomicU64::new(tasks),
             one_grant: Arc::new(Semaphore::new(1)),
+            waiting: Semaphore::new(self.config.waiting_report_bytes / 64 / 4),
         });
         self.jobs.lock().push(Arc::downgrade(&job));
         job
@@ -625,7 +628,9 @@ impl MapStore {
             Memory::large(p)
         } else {
             let n = size.div_ceil(64) as u32;
-            let Ok(_waiting) = self.waiting.try_acquire_many(n) else {
+            let (Ok(_of_job), Ok(_waiting)) =
+                (job.waiting.try_acquire_many(n), self.waiting.try_acquire_many(n))
+            else {
                 add(&self.metrics.mine().busy, 1);
                 return Err(Refusal::Busy);
             };
