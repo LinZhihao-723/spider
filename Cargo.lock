@@ -2026,6 +2026,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "spider-map-aggregator"
+version = "0.1.0-dev"
+dependencies = [
+ "foldhash",
+ "libc",
+ "parking_lot",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "spider-proto-rust"
 version = "0.1.0-dev"
 dependencies = [
