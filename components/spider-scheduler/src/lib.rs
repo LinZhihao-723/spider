@@ -13,7 +13,8 @@
 //! ```text
 //!   storage  ── authoritative inbound queue (owned by the storage layer, not this crate)
 //!         │
-//!         │  poll_ready / poll_commit_ready / poll_cleanup_ready  (SchedulerStorageClient)
+//!         │  poll_inbound, or poll_ready / poll_commit_ready / poll_cleanup_ready
+//!         │  (SchedulerStorageClient)
 //!         ▼
 //!   ┌───────────────────────────────────────────────────┐
 //!   │ SchedulerCore                                     │
@@ -39,7 +40,9 @@ pub mod core_impl;
 pub mod dispatch_queue;
 pub mod error;
 pub mod execution_manager_registry;
+pub mod fleet;
 pub mod grpc;
+pub mod inbound_link;
 pub mod runtime;
 pub mod service;
 pub mod storage_client;
@@ -56,11 +59,17 @@ pub use crate::error::SchedulerError;
 pub use crate::error::SchedulerRuntimeError;
 pub use crate::error::SchedulerServiceError;
 pub use crate::error::StorageClientError;
+pub use crate::fleet::FleetTracker;
 pub use crate::runtime::Runtime;
 pub use crate::runtime::RuntimeConfig;
 pub use crate::runtime::create_runtime;
 pub use crate::service::SchedulerServiceState;
 pub use crate::storage_client::GrpcSchedulerStorageClient;
 pub use crate::storage_client::SchedulerStorageClient;
+pub use crate::types::InboundBatch;
+pub use crate::types::InboundBatchStream;
+pub use crate::types::InboundControl;
 pub use crate::types::InboundEntry;
+pub use crate::types::InboundUpdate;
+pub use crate::types::ReadyJobBatch;
 pub use crate::types::TaskAssignment;

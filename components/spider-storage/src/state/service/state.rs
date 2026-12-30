@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -44,6 +45,7 @@ use crate::db::DbError;
 use crate::db::DbStorage;
 use crate::inbound_queue::CleanupTaskMarker;
 use crate::inbound_queue::CommitTaskMarker;
+use crate::inbound_queue::InboundBatch;
 use crate::inbound_queue::InboundQueueEntry;
 use crate::inbound_queue::InboundQueueReceiverHandle;
 use crate::inbound_queue::InboundQueueSender;
@@ -55,6 +57,8 @@ use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
 use crate::state::StorageServerError;
 use crate::state::recovery::RecoveredJobTree;
+use crate::state::service::inbound_slot::InboundPoll;
+use crate::state::service::inbound_slot::InboundSlot;
 use crate::state::spawn_committer;
 use crate::state::tree_committer::spawn_recovered_committer;
 use crate::task_instance_pool::TaskInstancePoolConnector;
@@ -162,6 +166,7 @@ impl<
                 task_instance_pool_connector,
                 committer_env,
                 has_previous_scheduler_connection: tokio::sync::Mutex::new(false),
+                inbound_slot: InboundSlot::default(),
                 shutdown_handle,
                 task_tracker: TaskTracker::new(),
                 hooks,
@@ -961,6 +966,65 @@ impl<
             .map_err(|e| CacheError::Internal(e).into())
     }
 
+    /// Polls all lanes of the inbound queue.
+    ///
+    /// If this replaces an older scheduler, all ready tasks are re-enqueued as in
+    /// [`Self::register_scheduler`].
+    ///
+    /// # Returns
+    ///
+    /// The next batch on success, or an empty one if:
+    ///
+    /// * `session_id` is not the storage session.
+    /// * No entry arrives within the `wait` duration.
+    /// * The service is shutting down.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InboundSlot::begin_poll`]'s errors.
+    /// * [`InboundSlot::next_batch`]'s errors.
+    pub async fn poll_inbound(
+        &self,
+        scheduler_id: SchedulerId,
+        session_id: SessionId,
+        acked_seq: u64,
+        max_ready: usize,
+        wait: Duration,
+    ) -> Result<Arc<InboundBatch>, StorageServerError> {
+        let receiver = &self.inner.inbound_queue_receiver;
+        let slot = &self.inner.inbound_slot;
+        let InboundPoll {
+            generation,
+            has_replaced_owner,
+        } = slot.begin_poll(scheduler_id)?;
+        receiver.arrival().notify_waiters();
+        if has_replaced_owner {
+            self.spawn_ready_task_resend();
+        }
+        if session_id != self.inner.session_id {
+            return Ok(Arc::default());
+        }
+        let mut deadline = pin!(tokio::time::sleep(wait));
+        loop {
+            let mut arrived = pin!(receiver.arrival().notified());
+            arrived.as_mut().enable();
+            let batch = slot.next_batch(scheduler_id, generation, acked_seq, || {
+                receiver.try_drain(max_ready, MAX_TASKS_PER_BATCH, MAX_TERMINATIONS_PER_BATCH)
+            })?;
+            if let Some(batch) = batch {
+                return Ok(batch);
+            }
+            tokio::select! {
+                biased;
+                () = self.inner.shutdown_handle.cancelled() => return Ok(Arc::default()),
+                () = &mut deadline => return Ok(Arc::default()),
+                () = arrived => {}
+            }
+        }
+    }
+
     /// Registers an execution manager.
     ///
     /// # Returns
@@ -1021,8 +1085,9 @@ impl<
     /// Scheduler registration is mutually exclusive: only one registration request can be processed
     /// at a time. Registering a scheduler invalidates any scheduler that was previously registered.
     ///
-    /// If this replaces an existing scheduler, all ready tasks are re-enqueued in a background task
-    /// so they become visible in the inbound queue for the newly registered scheduler.
+    /// If this replaces an existing scheduler, including one that has polled this service without
+    /// registering with it, all ready tasks are re-enqueued in a background task so they become
+    /// visible in the inbound queue for the newly registered scheduler.
     ///
     /// # Returns
     ///
@@ -1051,23 +1116,10 @@ impl<
             port,
             "Scheduler registered.",
         );
-        if *has_previous_scheduler_connection {
-            tracing::info!(
-                "Previous scheduler connection has been invalidated. Resending all ready-tasks in \
-                 a background task."
-            );
-            let job_cache = self.inner.job_cache.clone();
-            let shutdown_handle = self.inner.shutdown_handle.clone();
-            tokio::spawn(async move {
-                if let Err(e) = job_cache.resend_ready_tasks().await {
-                    tracing::error!(
-                        error = % e,
-                        "Failed to resend ready-tasks after scheduler registration. Cancelling the \
-                         service."
-                    );
-                    shutdown_handle.shut_down_fatally();
-                }
-            });
+        let has_consumer = self.inner.inbound_slot.register(scheduler_id);
+        self.inner.inbound_queue_receiver.arrival().notify_waiters();
+        if *has_previous_scheduler_connection || has_consumer {
+            self.spawn_ready_task_resend();
         }
         *has_previous_scheduler_connection = true;
         drop(has_previous_scheduler_connection);
@@ -1334,6 +1386,27 @@ impl<
         Ok(state)
     }
 
+    /// Re-enqueues all ready tasks in a background task, which shuts the service down fatally if it
+    /// fails.
+    fn spawn_ready_task_resend(&self) {
+        tracing::info!(
+            "Previous scheduler connection has been invalidated. Resending all ready-tasks in a \
+             background task."
+        );
+        let job_cache = self.inner.job_cache.clone();
+        let shutdown_handle = self.inner.shutdown_handle.clone();
+        tokio::spawn(async move {
+            if let Err(e) = job_cache.resend_ready_tasks().await {
+                tracing::error!(
+                    error = % e,
+                    "Failed to resend ready-tasks after a scheduler was replaced. Cancelling the \
+                     service."
+                );
+                shutdown_handle.shut_down_fatally();
+            }
+        });
+    }
+
     /// # Returns
     ///
     /// The error of a handler that the service's shutdown stopped.
@@ -1363,11 +1436,16 @@ pub(in crate::state) struct ServiceStateInner<
     committer_env:
         Arc<CommitterEnv<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>>,
     has_previous_scheduler_connection: tokio::sync::Mutex<bool>,
+    inbound_slot: InboundSlot,
     pub(in crate::state) shutdown_handle: ShutdownHandle,
     pub(super) task_tracker: TaskTracker,
     pub(super) hooks: TestHooks,
     map_store: Option<Arc<MapStore>>,
 }
+
+const MAX_TASKS_PER_BATCH: usize = 8192;
+
+const MAX_TERMINATIONS_PER_BATCH: usize = 4096;
 
 /// The [`JoinHandle`] of a handler body spawned by [`ServiceState::spawn_body`], which resolves to
 /// the body's result.

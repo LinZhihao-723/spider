@@ -2074,6 +2074,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "clap",
+ "crossbeam-queue",
  "dashmap",
  "rand 0.9.5",
  "serde",
@@ -2083,9 +2084,28 @@ dependencies = [
  "spider-utils",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tonic",
  "tracing",
+]
+
+[[package]]
+name = "spider-scheduler-bench"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "async-trait",
+ "clap",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "spider-proto-rust",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2712,6 +2732,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

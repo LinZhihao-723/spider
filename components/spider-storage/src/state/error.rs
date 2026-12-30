@@ -1,4 +1,5 @@
 use spider_core::types::id::JobId;
+use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
 use spider_tdl::error::TdlError;
 
@@ -19,6 +20,15 @@ pub enum StorageServerError {
 
     #[error("current storage session is {0}")]
     StaleSession(SessionId),
+
+    #[error("scheduler {scheduler_id} has been replaced by scheduler {current}")]
+    SchedulerReplaced {
+        scheduler_id: SchedulerId,
+        current: SchedulerId,
+    },
+
+    #[error("the inbound poll has been superseded by a newer one of the same scheduler")]
+    InboundPollSuperseded,
 
     #[error("server is shutting down: {0}")]
     Stopping(String),

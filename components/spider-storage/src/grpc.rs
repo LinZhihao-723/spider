@@ -15,11 +15,14 @@ use spider_proto_rust::storage::SchedulerRegistrationService;
 use spider_proto_rust::storage::SessionManagementService;
 use spider_proto_rust::storage::TaskInstanceManagementService;
 use spider_proto_rust::storage::{self};
+use spider_proto_rust::unpack::PollInboundRequestPayload;
 use spider_proto_rust::unpack::RequestUnpack;
 use spider_utils::shutdown::ShutdownHandle;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::Streaming;
+use tonic::codegen::BoxStream;
 
 use crate::cache::error::CacheError;
 use crate::db::DbError;
@@ -264,8 +267,10 @@ impl<
     /// The [`Status`] to send to the client:
     ///
     /// * `UNAVAILABLE` if the service is shutting down.
-    /// * `INTERNAL` for any failure happened on the server side. This method should never fail
-    ///   under the service's assumption.
+    /// * `FAILED_PRECONDITION` if the polling scheduler has been replaced by a newer one.
+    /// * `ABORTED` if the poll has been superseded by a newer one of the same scheduler.
+    /// * `INTERNAL` for any other failure, which should never happen under the service's
+    ///   assumption.
     #[must_use]
     #[allow(clippy::needless_pass_by_value)]
     pub fn inbound_queue_service_error_handler(
@@ -274,7 +279,27 @@ impl<
         tag: &'static str,
     ) -> Status {
         const SERVICE_NAME: &str = "InboundQueue";
-        self.default_error_handler(SERVICE_NAME, tag, &error, false)
+        match error {
+            error @ StorageServerError::SchedulerReplaced { .. } => {
+                tracing::warn!(
+                    error = % error,
+                    service = SERVICE_NAME,
+                    tag,
+                    "Rejected a poll of a replaced scheduler."
+                );
+                Status::failed_precondition(error.to_string())
+            }
+            error @ StorageServerError::InboundPollSuperseded => {
+                tracing::debug!(
+                    error = % error,
+                    service = SERVICE_NAME,
+                    tag,
+                    "Ended a superseded poll."
+                );
+                Status::aborted(error.to_string())
+            }
+            error => self.default_error_handler(SERVICE_NAME, tag, &error, false),
+        }
     }
 
     /// Error handler for resource group management service errors.
@@ -861,6 +886,8 @@ impl<
 > InboundQueueService
     for GrpcServiceState<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>
 {
+    type StreamInboundStream = BoxStream<storage::InboundBatch>;
+
     async fn poll_ready_tasks(
         &self,
         request: Request<storage::PollReadyTasksRequest>,
@@ -913,6 +940,51 @@ impl<
         Ok(Response::new(storage::PollReadyTasksResponse {
             tasks: Some(self.build_ready_tasks(entries, |_| common::TaskId::from(TaskId::Cleanup))),
         }))
+    }
+
+    async fn poll_inbound(
+        &self,
+        request: Request<storage::PollInboundRequest>,
+    ) -> Result<Response<storage::InboundBatch>, Status> {
+        let PollInboundRequestPayload {
+            scheduler_id,
+            session_id,
+            acked_seq,
+            max_ready,
+            wait,
+        } = request.into_inner().unpack()?;
+        tracing::debug!(
+            scheduler_id = ? scheduler_id,
+            acked_seq,
+            max_ready,
+            "Poll inbound request received."
+        );
+        let batch = self
+            .inner
+            .poll_inbound(scheduler_id, session_id, acked_seq, max_ready, wait)
+            .await
+            .map_err(|error| self.inbound_queue_service_error_handler(error, "poll_inbound"))?;
+        Ok(Response::new(storage::InboundBatch {
+            session_id: self.inner.session_id(),
+            seq: batch.seq,
+            terminated_job_ids: batch.terminated_job_ids.iter().map(JobId::get).collect(),
+            tasks: batch
+                .tasks
+                .iter()
+                .map(|entry| storage::ReadyTask {
+                    resource_group_id: entry.resource_group_id.get(),
+                    job_id: entry.job_id.get(),
+                    task_id: Some(common::TaskId::from(entry.task_kind)),
+                })
+                .collect(),
+        }))
+    }
+
+    async fn stream_inbound(
+        &self,
+        _request: Request<Streaming<storage::InboundControl>>,
+    ) -> Result<Response<Self::StreamInboundStream>, Status> {
+        Err(Status::unimplemented("`StreamInbound` is not implemented"))
     }
 }
 
@@ -1116,6 +1188,8 @@ fn make_job_state_response(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use spider_core::job::JobState;
     use spider_core::task::AggregatorDescriptor;
     use spider_core::task::AggregatorOperation;
@@ -1134,16 +1208,22 @@ mod tests {
     use spider_core::types::io::TaskOutputsSerializer;
     use spider_proto_rust::common;
     use spider_proto_rust::storage;
+    use spider_proto_rust::storage::InboundQueueServiceClient;
+    use spider_proto_rust::storage::InboundQueueServiceServer;
     use spider_proto_rust::storage::JobOrchestrationService;
     use spider_proto_rust::storage::TaskInstanceManagementService;
     use spider_utils::shutdown::ShutdownHandle;
+    use tokio::net::TcpListener;
     use tonic::Code;
     use tonic::Request;
     use tonic::Response;
     use tonic::Status;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
 
     use super::GrpcServiceState;
     use crate::db::DbError;
+    use crate::inbound_queue::InboundQueueSender;
     use crate::inbound_queue::create_inbound_queue;
     use crate::job_submission::CompressedJobSubmission;
     use crate::job_submission::compress_job_inputs;
@@ -1582,6 +1662,111 @@ mod tests {
                 .map(JobId::from)
                 .collect()
         })
+    }
+
+    #[tokio::test]
+    async fn poll_inbound_survives_a_lost_client_and_reports_why_a_poll_ended() -> anyhow::Result<()>
+    {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const REQUEST: storage::PollInboundRequest = storage::PollInboundRequest {
+            scheduler_id: 2,
+            session_id: 3,
+            acked_seq: 0,
+            max_ready: 8,
+            wait_ms: 60_000,
+        };
+
+        let shutdown_handle = ShutdownHandle::new();
+        let (sender, receiver) = create_inbound_queue();
+        let service_state = ServiceState::new(ServiceStateParams {
+            db: MockDbConnector::default(),
+            session_id: REQUEST.session_id,
+            job_cache: JobCache::new(),
+            inbound_queue_sender: sender.clone(),
+            inbound_queue_receiver: receiver,
+            task_instance_pool_connector: MockTaskInstancePoolConnector,
+            job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+            shutdown_handle: shutdown_handle.clone(),
+            hooks: TestHooks::default(),
+            map_store: None,
+        });
+        let grpc = GrpcServiceState::new(service_state, shutdown_handle.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(
+            Server::builder()
+                .add_service(InboundQueueServiceServer::new(grpc))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+        let mut client = InboundQueueServiceClient::connect(address).await?;
+
+        let lost = tokio::time::timeout(Duration::from_millis(50), client.poll_inbound(REQUEST));
+        assert!(lost.await.is_err(), "the poll should wait for an entry");
+
+        let (resource_group_id, job_id) = (ResourceGroupId::from(5), JobId::from(7));
+        sender
+            .send_task_ready(resource_group_id, job_id, vec![9])
+            .await?;
+        sender.send_commit_ready(resource_group_id, job_id).await?;
+        sender.send_cleanup_ready(resource_group_id, job_id).await?;
+        sender.send_job_terminated(job_id).await?;
+        let batch = tokio::time::timeout(TIMEOUT, client.poll_inbound(REQUEST)).await??;
+        assert_eq!(
+            batch.into_inner(),
+            storage::InboundBatch {
+                session_id: REQUEST.session_id,
+                seq: 1,
+                terminated_job_ids: vec![job_id.get()],
+                tasks: [TaskId::Cleanup, TaskId::Commit, TaskId::Index(9)]
+                    .map(|task_id| storage::ReadyTask {
+                        resource_group_id: resource_group_id.get(),
+                        job_id: job_id.get(),
+                        task_id: Some(common::TaskId::from(task_id)),
+                    })
+                    .to_vec(),
+            }
+        );
+
+        let parked_poll = tokio::spawn({
+            let mut client = client.clone();
+            async move {
+                client
+                    .poll_inbound(storage::PollInboundRequest {
+                        acked_seq: 1,
+                        ..REQUEST
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let announcement = client
+            .poll_inbound(storage::PollInboundRequest {
+                session_id: 0,
+                ..REQUEST
+            })
+            .await?;
+        assert_eq!(
+            announcement.into_inner(),
+            storage::InboundBatch {
+                session_id: REQUEST.session_id,
+                ..Default::default()
+            }
+        );
+        let status = tokio::time::timeout(TIMEOUT, parked_poll)
+            .await??
+            .expect_err("a superseded poll should fail");
+        assert_eq!(status.code(), Code::Aborted);
+
+        let status = client
+            .poll_inbound(storage::PollInboundRequest {
+                scheduler_id: REQUEST.scheduler_id - 1,
+                ..REQUEST
+            })
+            .await
+            .expect_err("a poll of a replaced scheduler should fail");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(!shutdown_handle.is_cancelled());
+        Ok(())
     }
 
     /// # Returns

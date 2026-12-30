@@ -32,8 +32,10 @@ use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
 use crate::state::tree_committer::test_utils::ROOT_ID;
 use crate::state::tree_committer::test_utils::TIMEOUT;
 use crate::state::tree_committer::test_utils::TestTree;
+use crate::state::tree_committer::test_utils::failure;
 use crate::state::tree_committer::test_utils::payload_rejected;
 use crate::state::tree_committer::test_utils::registration;
+use crate::state::tree_committer::test_utils::regular_tasks_done;
 use crate::state::tree_committer::test_utils::reply;
 use crate::state::tree_committer::test_utils::start;
 use crate::state::tree_committer::test_utils::termination_task;
@@ -332,6 +334,80 @@ async fn a_cancel_deactivates_every_abortable_job_of_the_tree_and_publishes_thei
 }
 
 #[tokio::test]
+async fn only_failed_and_cancelled_jobs_are_announced_as_terminated_and_only_once()
+-> anyhow::Result<()> {
+    for (has_commit, has_cleanup, events) in [
+        (
+            false,
+            false,
+            vec![
+                (start(), JobState::Running, 0),
+                (regular_tasks_done(), JobState::Succeeded, 0),
+            ],
+        ),
+        (
+            true,
+            true,
+            vec![
+                (start(), JobState::Running, 0),
+                (regular_tasks_done(), JobState::CommitReady, 0),
+                (TreeEventKind::CommitDone, JobState::Succeeded, 0),
+            ],
+        ),
+        (
+            false,
+            true,
+            vec![
+                (start(), JobState::Running, 0),
+                (failure("failed"), JobState::Failed, 1),
+            ],
+        ),
+        (
+            false,
+            false,
+            vec![
+                (start(), JobState::Running, 0),
+                (TreeEventKind::CancelRoot, JobState::Cancelled, 1),
+            ],
+        ),
+        (
+            false,
+            true,
+            vec![
+                (start(), JobState::Running, 0),
+                (TreeEventKind::CancelRoot, JobState::CleanupReady, 0),
+                (TreeEventKind::CleanupDone, JobState::Cancelled, 1),
+            ],
+        ),
+    ] {
+        let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+        let tree = TestTree::spawn(has_commit, has_cleanup, inbound_queue_sender).await;
+        for (kind, state, num_terminations) in events {
+            let reply = reply(tree.submit(kind)).await;
+            assert!(
+                matches!(reply, Ok(TreeEventOutcome::Applied(actual)) if actual == state),
+                "an event that should lead to {state} gave {reply:?}"
+            );
+            assert_eq!(
+                inbound_queue_receiver
+                    .try_drain(0, 0, usize::MAX)?
+                    .terminated_job_ids,
+                vec![ROOT_ID; num_terminations],
+                "the terminations announced on reaching {state}"
+            );
+        }
+        tree.wait_for_exit().await;
+        assert_eq!(
+            inbound_queue_receiver
+                .try_drain(0, 0, usize::MAX)?
+                .terminated_job_ids,
+            []
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_rejected_payload_poisons_the_tree_with_or_without_a_registration() -> anyhow::Result<()>
 {
     for children in [Vec::new(), create_test_prepared_children(1).await] {
@@ -423,9 +499,7 @@ mod hooked {
     use crate::state::test_utils::MOCK_MAX_CHILD_SIZE;
     use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
     use crate::state::test_utils::create_test_incompressible_prepared_child;
-    use crate::state::tree_committer::test_utils::failure;
     use crate::state::tree_committer::test_utils::join_reply;
-    use crate::state::tree_committer::test_utils::regular_tasks_done;
     use crate::test_hooks::HookAction;
     use crate::test_hooks::HookCount;
     use crate::test_hooks::HookFilter;

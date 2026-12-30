@@ -10,6 +10,7 @@ use spider_core::task::PairOrder;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
@@ -22,6 +23,7 @@ use crate::storage::AggregatorPairOrder;
 use crate::storage::ExecutionManagerIdRequest;
 use crate::storage::JobAggregatorMapRequest;
 use crate::storage::JobIdRequest;
+use crate::storage::PollInboundRequest;
 use crate::storage::PollReadyTasksRequest;
 use crate::storage::RegisterExecutionManagerRequest;
 use crate::storage::RegisterJobRequest;
@@ -33,6 +35,16 @@ use crate::storage::VerifyResourceGroupRequest;
 use crate::unpack::RequestUnpack;
 use crate::unpack::UnpackError;
 use crate::unpack::common::unpack_task_id;
+
+/// The unpacked form of [`PollInboundRequest`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct PollInboundRequestPayload {
+    pub scheduler_id: SchedulerId,
+    pub session_id: SessionId,
+    pub acked_seq: u64,
+    pub max_ready: usize,
+    pub wait: Duration,
+}
 
 /// Unpacks [`RegisterJobRequest`] into a tuple containing:
 ///
@@ -290,6 +302,27 @@ impl RequestUnpack for PollReadyTasksRequest {
     }
 }
 
+/// Unpacks [`PollInboundRequest`] into a [`PollInboundRequestPayload`].
+impl RequestUnpack for PollInboundRequest {
+    type Unpacked = PollInboundRequestPayload;
+
+    fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
+        let max_ready = usize::try_from(self.max_ready).map_err(|_| {
+            invalid_argument(format!(
+                "max_ready does not fit in `usize`: {}",
+                self.max_ready
+            ))
+        })?;
+        Ok(PollInboundRequestPayload {
+            scheduler_id: SchedulerId::from(self.scheduler_id),
+            session_id: self.session_id,
+            acked_seq: self.acked_seq,
+            max_ready,
+            wait: Duration::from_millis(self.wait_ms),
+        })
+    }
+}
+
 /// Builds an [`UnpackError`] carrying [`Code::InvalidArgument`] and the given message.
 ///
 /// # Returns
@@ -334,6 +367,28 @@ mod tests {
             serialized_aggregator_updates,
             serialized_aggregator_maps,
         }
+    }
+
+    #[test]
+    fn poll_inbound_request_unpacks_every_field() -> Result<(), Status> {
+        let request = PollInboundRequest {
+            scheduler_id: 2,
+            session_id: 3,
+            acked_seq: 5,
+            max_ready: 7,
+            wait_ms: 11,
+        };
+        assert_eq!(
+            request.unpack()?,
+            PollInboundRequestPayload {
+                scheduler_id: SchedulerId::from(2),
+                session_id: 3,
+                acked_seq: 5,
+                max_ready: 7,
+                wait: Duration::from_millis(11),
+            }
+        );
+        Ok(())
     }
 
     #[test]

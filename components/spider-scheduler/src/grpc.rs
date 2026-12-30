@@ -122,7 +122,7 @@ impl SchedulerService for GrpcSchedulerService {
         request: Request<scheduler::NextTaskRequest>,
     ) -> Result<Response<NextTaskResponse>, Status> {
         let request = request.into_inner().unpack()?;
-        tracing::info!(
+        tracing::debug!(
             em_id = request.em_id.get(),
             rg_id = ? request.rg_id,
             "Task dispatching request received."
@@ -152,14 +152,20 @@ impl SchedulerService for GrpcSchedulerService {
         &self,
         request: Request<scheduler::HeartbeatRequest>,
     ) -> Result<Response<common::Void>, Status> {
-        let em_id = request.into_inner().unpack()?;
-        tracing::info!(
+        let request = request.into_inner();
+        let num_executors = request
+            .num_executors
+            .and_then(|num_executors| usize::try_from(num_executors).ok())
+            .unwrap_or(1)
+            .max(1);
+        let em_id = request.unpack()?;
+        tracing::debug!(
             em_id = em_id.get(),
             "Execution manager heartbeat request received."
         );
 
         self.inner
-            .heartbeat(em_id)
+            .heartbeat(em_id, num_executors)
             .await
             .map_err(|error| self.service_error_handler(error, "heartbeat"))?;
         Ok(Response::new(common::Void {}))

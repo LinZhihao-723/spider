@@ -7,6 +7,7 @@ use serde::Deserialize;
 use spider_utils::config::EndpointConfig;
 
 use crate::core::SchedulerCore;
+use crate::core_impl::AdaptiveRoundRobinConfig;
 use crate::core_impl::ResourceGroupRoundRobinConfig;
 use crate::core_impl::RoundRobinConfig;
 use crate::runtime::RuntimeConfig;
@@ -47,6 +48,9 @@ pub enum SchedulerConfig {
 
     /// The resource-group-aware round-robin scheduling algorithm.
     ResourceGroupRoundRobin(ResourceGroupRoundRobinConfig),
+
+    /// The adaptive round-robin scheduling algorithm.
+    AdaptiveRoundRobin(AdaptiveRoundRobinConfig),
 }
 
 impl SchedulerConfig {
@@ -66,6 +70,9 @@ impl SchedulerConfig {
         match self {
             Self::RoundRobin(config) => Box::new(config.make_core::<SchedulerStorageClientType>()),
             Self::ResourceGroupRoundRobin(config) => {
+                Box::new(config.make_core::<SchedulerStorageClientType>())
+            }
+            Self::AdaptiveRoundRobin(config) => {
                 Box::new(config.make_core::<SchedulerStorageClientType>())
             }
         }

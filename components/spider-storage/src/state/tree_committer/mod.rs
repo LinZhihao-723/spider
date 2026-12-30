@@ -13,7 +13,8 @@
 //! 1. Plans the events against the tree's structure.
 //! 2. Writes the plan, with the children that it registers, to the database in one transaction.
 //! 3. Applies the plan to the cached jobs and the structure, adds the registered children to the
-//!    tree and the job cache, and enqueues newly terminal jobs for cache GC.
+//!    tree and the job cache, enqueues newly terminal jobs for cache GC, and announces the failed
+//!    and cancelled ones to the inbound queue.
 //! 4. Replies to the planned events. The events that the plan defers go back to the front of the
 //!    pending queue for the next round.
 //! 5. Publishes the ready work.
