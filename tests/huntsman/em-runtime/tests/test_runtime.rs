@@ -580,6 +580,134 @@ async fn recoverable_storage_errors_drop_assignment() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn registration_without_an_answer_is_repeated() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_LOST: usize = 3;
+
+    let scheduler = MockScheduler::new();
+    let storage = MockStorage::new();
+    let liveness = MockLiveness::with_initial_session(SESSION_ID);
+
+    let (runtime, shutdown_handle) = Runtime::create(
+        scheduler.clone(),
+        storage.clone(),
+        Arc::new(liveness),
+        runtime_config(HEARTBEAT_INTERVAL),
+    )
+    .await?;
+
+    let lost = || StorageResponseError::Transport("connection lost".to_owned());
+    scheduler.push(Ok(assignment_with_session(SESSION_ID)));
+    for _ in 0..NUM_LOST {
+        storage.push_register_response(Err(lost()));
+    }
+    storage.push_register_response(Err(StorageResponseError::StaleSession(format!(
+        "storage now at {}",
+        SESSION_ID + 1
+    ))));
+    let response = assignment_with_session(SESSION_ID);
+    scheduler.push(Ok(response));
+    storage.push_register_response(Err(lost()));
+    storage.push_register_response(Ok(execution_context("fibonacci", single_input(&10_u64))));
+    let join = tokio::spawn(runtime.run());
+
+    assert!(
+        storage.wait_for_any_report(BOUNDED_WAIT).await,
+        "the runtime should survive lost registrations; finished = {}",
+        join.is_finished()
+    );
+    assert_eq!(storage.register_calls().len(), NUM_LOST + 3);
+    let reports = storage.success_reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].task_id, response.task_assignment.task_id);
+
+    shutdown_handle.shut_down_gracefully();
+    join.await??;
+    assert_eq!(scheduler.outstanding(), &[]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn repeated_registration_rejected_by_cache_ends_runtime() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+
+    let scheduler = MockScheduler::new();
+    let storage = MockStorage::new();
+    let liveness = MockLiveness::with_initial_session(SESSION_ID);
+
+    let (runtime, _shutdown_handle) = Runtime::create(
+        scheduler.clone(),
+        storage.clone(),
+        Arc::new(liveness),
+        runtime_config(HEARTBEAT_INTERVAL),
+    )
+    .await?;
+
+    // The lost answer may have been a success. Storage only gives that instance's task out again
+    // once the execution manager is dead.
+    let response = assignment_with_session(SESSION_ID);
+    scheduler.push(Ok(response));
+    storage.push_register_response(Err(StorageResponseError::Transport(
+        "connection lost".to_owned(),
+    )));
+    storage.push_register_response(Err(StorageResponseError::CacheStale(
+        "too many task instances".to_owned(),
+    )));
+
+    let result = tokio::time::timeout(BOUNDED_WAIT, runtime.run()).await?;
+    assert!(
+        matches!(
+            result,
+            Err(RuntimeError::StorageResponse(
+                StorageResponseError::CacheStale(_)
+            ))
+        ),
+        "unexpected result {result:?}"
+    );
+    assert_eq!(storage.register_calls().len(), 2);
+    let expected = TaskAssignmentRecord::new(response.task_assignment.id, response.scheduler_id);
+    assert_eq!(scheduler.outstanding(), &[expected]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn cancellation_between_repeated_registrations_returns_ok() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_LOST: usize = 1000;
+
+    let scheduler = MockScheduler::new();
+    let storage = MockStorage::new();
+    let liveness = MockLiveness::with_initial_session(SESSION_ID);
+
+    let (runtime, shutdown_handle) = Runtime::create(
+        scheduler.clone(),
+        storage.clone(),
+        Arc::new(liveness),
+        runtime_config(HEARTBEAT_INTERVAL),
+    )
+    .await?;
+
+    let response = assignment_with_session(SESSION_ID);
+    scheduler.push(Ok(response));
+    for _ in 0..NUM_LOST {
+        storage.push_register_response(Err(StorageResponseError::Transport(
+            "connection lost".to_owned(),
+        )));
+    }
+    let join = tokio::spawn(runtime.run());
+    assert!(wait_until(|| storage.register_calls().len() >= 3, BOUNDED_WAIT).await);
+
+    shutdown_handle.shut_down_gracefully();
+    tokio::time::timeout(BOUNDED_WAIT, join).await???;
+    let expected = TaskAssignmentRecord::new(response.task_assignment.id, response.scheduler_id);
+    assert_eq!(scheduler.outstanding(), &[expected]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn success_outcome_reports_outputs() -> anyhow::Result<()> {
     const SESSION_ID: SessionId = 5;
 

@@ -497,15 +497,34 @@ impl<
         &mut self,
         response: SchedulerResponse,
     ) -> Result<Option<ExecutionContext>, RuntimeError> {
-        let register_result = tokio::select! {
-            biased;
-            () = self.shutdown_handle.cancelled() => return Ok(None),
-            result = self.storage_client.register_task_instance(
-                response.task_assignment.job_id,
-                response.task_assignment.task_id,
-                self.em_id,
-                response.task_assignment.session_id,
-            ) => result,
+        let mut num_repeats = 0;
+        let register_result = loop {
+            let result = tokio::select! {
+                biased;
+                () = self.shutdown_handle.cancelled() => return Ok(None),
+                result = self.storage_client.register_task_instance(
+                    response.task_assignment.job_id,
+                    response.task_assignment.task_id,
+                    self.em_id,
+                    response.task_assignment.session_id,
+                ) => result,
+            };
+            let Err(StorageResponseError::Transport(message)) = result else {
+                break result;
+            };
+            tracing::warn!(
+                err = % message,
+                job_id = ? response.task_assignment.job_id,
+                task_id = ? response.task_assignment.task_id,
+                num_repeats,
+                "Storage gave no answer to a task registration. Retrying."
+            );
+            tokio::select! {
+                biased;
+                () = self.shutdown_handle.cancelled() => return Ok(None),
+                () = tokio::time::sleep(backoff(num_repeats, MAX_BACKOFF)) => {}
+            }
+            num_repeats += 1;
         };
 
         match register_result {
@@ -526,7 +545,7 @@ impl<
                     self.mark_consume(&response);
                     Ok(None)
                 }
-                StorageResponseError::CacheStale(_) => {
+                StorageResponseError::CacheStale(_) if num_repeats == 0 => {
                     tracing::warn!(
                         err = % err,
                         job_id = ? response.task_assignment.job_id,
@@ -558,6 +577,9 @@ impl<
         ));
     }
 }
+
+/// The longest delay before a request without an answer from storage is repeated.
+const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Identifies a single task-instance attempt that an outcome report belongs to.
 #[derive(Debug, Clone, Copy)]
@@ -725,8 +747,6 @@ impl Report {
         session_tracker: &SessionTracker,
         shutdown_handle: &ShutdownHandle,
     ) -> ReportEnd {
-        const MAX_BACKOFF: Duration = Duration::from_secs(1);
-
         let mut num_repeats = 0;
         loop {
             let result = tokio::select! {
