@@ -20,6 +20,7 @@ use spider_proto_rust::storage::InboundQueueServiceServer;
 use spider_proto_rust::storage::JobOrchestrationServiceServer;
 use spider_proto_rust::storage::SchedulerRegistrationServiceServer;
 use spider_scheduler::GrpcSchedulerStorageClient;
+use spider_scheduler::SchedulerRuntimeError;
 use spider_scheduler::SchedulerServiceState;
 use spider_storage::grpc::GrpcServiceState;
 use spider_storage::test_hooks::HookFilter;
@@ -331,7 +332,11 @@ async fn a_new_scheduler_gets_no_task_while_a_map_is_stored() -> anyhow::Result<
         times(range(0, 50), i64::try_from(NUM_TASKS)?)
     );
     assert!(!env.is_fatal());
-    old_scheduler.runtime.stop().await?;
+    let old_scheduler_result = old_scheduler.runtime.stop().await;
+    assert!(
+        matches!(old_scheduler_result, Err(SchedulerRuntimeError::Core(_))),
+        "{old_scheduler_result:?}"
+    );
     scheduler.runtime.stop().await?;
     env.finish().await;
     Ok(())
