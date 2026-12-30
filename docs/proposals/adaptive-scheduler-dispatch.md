@@ -5,7 +5,9 @@ Status: proposal with two working prototypes, both based on `fc50d33a`:
 - **Lanes**, on branch [`scheduler-adaptive-dispatch`](https://github.com/LinZhihao-723/spider/tree/scheduler-adaptive-dispatch). Requests take tasks from queues that are prepared in advance, without waiting for each other. This version is built to meet all requirements as they were given.
 - **Single lock**, on branch [`scheduler-single-lock-experiment`](https://github.com/LinZhihao-723/spider/tree/scheduler-single-lock-experiment). Requests pick their task directly from the buffer, one after the other behind a lock. This version is much simpler, but breaks one requirement.
 
-Both give out tasks in the same order and get their tasks from storage in the same way. This document explains the lanes first, because most of the design is there, and then what the single lock changes. Which one to implement is the one decision that is still open.
+A third change lets an EM run several executors ([section 6.14](#614-an-execution-manager-with-several-executors)). It is on branch [`em-process-pool`](https://github.com/LinZhihao-723/spider/tree/em-process-pool), and works with either version.
+
+Both versions give out tasks in the same order and get their tasks from storage in the same way. This document explains the lanes first, because most of the design is there, and then what the single lock changes. Which one to implement is the one decision that is still open.
 
 **How to read this.** The document explains the design from the ground up, and each section only uses terms that were introduced before it:
 
@@ -55,7 +57,7 @@ flowchart LR
 | Resource group, or *group* | A tenant. Every job belongs to one group. Groups with work take turns |
 | Regular task | One of the numbered tasks of a job |
 | Commit task, cleanup task | Optional special tasks at the end of a job: commit after its regular tasks have succeeded, cleanup after it was cancelled. A job that fails itself gets no cleanup task. No regular task of the job needs to run after them |
-| Executor | One task slot. An EM has one today, and can have several in the future. An executor has at most one request open |
+| Executor | One task slot. An EM has one today, and can have several with this proposal. An executor has at most one request open |
 | `E` | The number of connected executors |
 | General EM | Takes tasks of any group |
 | Pinned EM | Takes only tasks of its own group |
@@ -126,7 +128,7 @@ The capacity is [a constant](https://github.com/y-scope/spider/blob/fc50d33a0d08
 6. Requests are not serialized on a shared lock. The project owner asked for this, so that up to 1024 requests in parallel do not have to wait for each other. It is the reason for most of the complexity in section 6, and [section 10](#10-open-decision-lanes-or-a-single-lock) asks whether to keep it.
 7. Fair rotation over groups, then jobs, as today. A late job is served promptly, however deep the queue is.
 8. Each ready task is dispatched exactly once while the scheduler, storage, and EMs are healthy. Duplicates after a restart are tolerated, as today.
-9. An EM may run several executors. The heartbeat therefore carries `num_executors`.
+9. An EM may run several executors ([section 6.14](#614-an-execution-manager-with-several-executors)). The heartbeat therefore carries `num_executors`.
 
 Not in scope: weights and priorities, preemption of running tasks, and several active schedulers.
 
@@ -505,7 +507,7 @@ Since only the number of executors matters, one EM with 16 executors leads to th
 
 *Example:* 12 more EMs connect. The count changes from 4 to 16, which wakes the core. It computes the new target, 44, and fills the queue up to it.
 
-The prototype branch has the field, but its EM does not send it yet. An EM that runs several executors is developed on a separate branch, `em-process-pool`, which is not published yet. It was tested together with this prototype and one more commit that sends the field: the scheduler counted the executors and sized the queue for them. The results in [section 9](#9-results) are all from EMs with one executor.
+The field is part of the prototype branch. The EM that sends it is described in [section 6.14](#614-an-execution-manager-with-several-executors). The results in [section 9](#9-results) are all from EMs with one executor.
 
 ### 6.10 When a job ends
 
@@ -577,6 +579,64 @@ This table collects the parts of sections 6.2 to 6.10 by their scope:
 | Executors ([6.9](#69-counting-executors)) | Number of general executors | Number of pinned executors | - |
 | Wakeup signal ([6.7](#67-waking-the-core)) | One signal for the core | - | - |
 | End of a job ([6.10](#610-when-a-job-ends)) | - | - | Closed mark of the lane; tombstone |
+
+### 6.14 An execution manager with several executors
+
+**Today, an EM runs one task at a time.** To use 16 cores, a machine needs 16 EMs. Each of them registers at storage, sends its own heartbeats to storage and to the scheduler, keeps its own connections, and is a container of its own.
+
+**New: one EM runs a pool of executors.** The setting `task_executor.num_executors` says how many. The default is 1, which behaves like today. This is a separate change on branch [`em-process-pool`](https://github.com/LinZhihao-723/spider/tree/em-process-pool) ([changes](https://github.com/LinZhihao-723/spider/compare/y-scope:main...em-process-pool)). It does not need the new scheduler: today's scheduler and storage already accept several tasks for one EM. Branch [`em-process-pool-adaptive`](https://github.com/LinZhihao-723/spider/tree/em-process-pool-adaptive) combines it with the new scheduler, and also sends `num_executors`.
+
+```mermaid
+flowchart LR
+    SC["Scheduler"] -- "one request<br/>per main loop" --> LOOPS
+    subgraph EM["Execution manager: one ID, one heartbeat"]
+        LOOPS["Main loop 1<br/>...<br/>Main loop N"] --> POOL["Process pool"]
+        POOL --> P1["Executor process 1"]
+        POOL --> PN["Executor process N"]
+    end
+    LOOPS -- "register task,<br/>report result" --> ST[("Storage")]
+```
+
+**One main loop per executor.** An EM with `N` executors runs `N` copies of the main loop that it has today: ask the scheduler for a task, register it at storage, run it, report the result. So an executor still has at most one request open, which is what the levels of [section 6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target) assume. A loop reports its result in the background and asks for the next task at once, as today.
+
+**What the loops share, and what they don't:**
+
+| | One per EM | One per executor |
+|---|---|---|
+| Identity | EM ID, resource group | - |
+| Liveness | Heartbeats to storage and to the scheduler, session | - |
+| Connections | The pools of gRPC connections (`connection_pool_size`) | - |
+| Work | List of assignments to acknowledge | Main loop with its request; process that runs the task |
+
+**The process pool.** Each executor is a process of its own, as today, so a task that crashes does not take the EM or the other tasks down with it. The pool starts all processes at the beginning. To run a task, a loop takes an idle process and gives it back afterwards. If the process crashes, exceeds the hard timeout, or sends an invalid answer, the pool kills it and starts a new one, while the others keep running.
+
+**Acknowledging assignments.** The scheduler remembers which assignments an EM holds, so that it can schedule them again if the EM dies. An EM acknowledges an assignment with its next request. With several loops, the open acknowledgements go into one shared list, and each request of any loop takes one of them along. Every request brings at most one new assignment and takes one acknowledgement away, so the list stays short.
+
+**Shutdown.** This needs more care than with one executor, because some loops may be waiting for a task while others are running one:
+
+1. All loops stop asking for tasks. Tasks that already run continue.
+2. As soon as no loop is asking for or registering a task, the EM leaves the scheduler, together with the remaining acknowledgements. The scheduler does not have to wait for the running tasks, and does not hand them out again.
+3. The running tasks finish, and their results are reported. The heartbeats to storage continue until then, so that storage does not take the EM for dead.
+4. The EM waits up to 5 s for the last reports, and exits.
+
+**When something fails:**
+
+| Event | What happens |
+|---|---|
+| A task crashes, or exceeds its hard timeout | Only its process is replaced. The failure is reported to storage, as today |
+| A process cannot be started again | The EM stops. Its running tasks finish first |
+| Storage reports an error that the EM cannot handle, in one loop | The EM stops, as today. Its running tasks finish first |
+| Storage has restarted (new session) | All loops drop old assignments, and the results of all old tasks |
+| The EM dies | **All** of its tasks have to run again, not only one |
+
+**Configuration.** `task_executor.num_executors` in the configuration of the EM, `SPIDER_WORKER_NUM_EXECUTORS` for Docker Compose, and `num_executors` in the values of the Helm chart. `connection_pool_size` should grow with it.
+
+**What to consider when choosing the number:**
+
+- **For more executors per EM:** fewer registrations, heartbeats, connections, and containers for the same number of cores. It is also what makes several tasks per request possible ([section 14](#14-future-work)).
+- **For fewer executors per EM:** less work is lost when an EM dies, and a fleet can grow and shrink in smaller steps. Limits for CPU and memory of a container apply to all its executors together.
+
+All 993 tests pass on the combined branch. They cover tasks that overlap, crashes and timeouts next to running tasks, session changes, and shutdown under load.
 
 ## 7. Complete examples
 
@@ -893,7 +953,14 @@ PRs 1 to 4 do not depend on the open decision and can start now. The benchmark h
 
 - 5a: `CoreSignal`, the executor count, and the dispatch queue with claims and hints, not yet used.
 - 5b: the core with levels, reserve, lane share, and promotion limits, as an opt-in policy.
-- 5c: the `num_executors` field, together with the EM change that sends it. A prototype exists (see [section 6.9](#69-counting-executors)).
+- 5c: the `num_executors` field, together with the EM change that sends it (branch `em-process-pool-adaptive`, commit `fb6237ea`).
+
+**The EM with several executors** is a separate series of PRs ([section 6.14](#614-an-execution-manager-with-several-executors)). It does not depend on the open decision or on the new scheduler, and can start now:
+
+| PR | Scope |
+|---|---|
+| feat(spider-execution-manager): Support running several task executors per execution manager. | Process pool, main loops, shared acknowledgements, shutdown, tests |
+| feat(deployment): Expose the number of task executors per execution manager in the Helm chart and Compose. | Settings, default 1 |
 
 ### What to keep from the prototype
 
@@ -1170,7 +1237,7 @@ On the branch of the single lock, the policy is in `spider-scheduler/src/core_im
 
 | Term | Scope | Meaning |
 |---|---|---|
-| Executor | - | One task slot. An EM has one today, and may have several later. An executor has at most one request open. `E` is the number of connected executors. |
+| Executor | - | One task slot. An EM has one today, and can have several ([section 6.14](#614-an-execution-manager-with-several-executors)). An executor has at most one request open. `E` is the number of connected executors. |
 | General, pinned | EM | A general EM takes tasks of any resource group. A pinned EM takes only tasks of its own group. |
 | Core | Global | The one task of the scheduler that applies updates from storage and, with lanes, fills the queue. |
 | Session | Global | Storage's restart counter. A new session invalidates all older assignments. |
