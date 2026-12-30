@@ -454,6 +454,10 @@ impl JobPlan {
 struct Grpc {
     jobs: JobOrchestrationServiceClient<Channel>,
     tasks: TaskInstanceManagementServiceClient<Channel>,
+
+    /// For requests that are given up, on a connection of its own: the server closes a connection
+    /// with too many of them.
+    impatient_tasks: TaskInstanceManagementServiceClient<Channel>,
     server: JoinHandle<Result<(), tonic::transport::Error>>,
 
     /// Empties the lanes of the ready tasks, which the tests don't need.
@@ -475,6 +479,7 @@ impl Grpc {
                 .serve_with_incoming(TcpIncoming::from(listener)),
         );
         let channel = endpoint.connect().await?;
+        let impatient_channel = endpoint.connect().await?;
         let service = env.service.clone();
         let lanes = tokio::spawn(async move {
             const WAIT: Duration = Duration::from_millis(100);
@@ -492,6 +497,7 @@ impl Grpc {
         Ok(Self {
             jobs: JobOrchestrationServiceClient::new(channel.clone()),
             tasks: TaskInstanceManagementServiceClient::new(channel),
+            impatient_tasks: TaskInstanceManagementServiceClient::new(impatient_channel),
             server,
             lanes,
         })
@@ -660,7 +666,7 @@ impl Context {
             Script::RepeatedAfterLostAnswers => {
                 for _ in 0..3 {
                     let patience = Duration::from_micros(random.random_range(0..5_000));
-                    let mut tasks = self.grpc.tasks.clone();
+                    let mut tasks = self.grpc.impatient_tasks.clone();
                     let _ = tokio::time::timeout(
                         patience,
                         tasks.report_task_success(create_request(first)),

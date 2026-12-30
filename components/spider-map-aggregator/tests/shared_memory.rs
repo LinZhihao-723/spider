@@ -151,12 +151,12 @@ fn expected(result: MapResult, sums: &Sums) -> Option<Outcome> {
 }
 
 /// Every map is an outcome without rows, or has all of its rows. Returns how many are outcomes. Rows
-/// of the job `cancelled` may still come.
-async fn check(c: &Config, all: &[Work], cancelled: Option<u64>) -> (usize, usize) {
+/// of the jobs `cancelled` may still come.
+async fn check(c: &Config, all: &[Work], cancelled: &[u64]) -> (usize, usize) {
     let mut stored: BTreeMap<(u64, u16), Sums> = BTreeMap::new();
     for ((job, idx, k, by), n) in rows(&c.database, "unique_counts").await.unwrap() {
         assert_eq!(job, by);
-        if cancelled == Some(job) {
+        if cancelled.contains(&job) {
             continue;
         }
         *stored.entry((job, idx)).or_default().entry(k).or_default() += i128::from(n);
@@ -256,7 +256,7 @@ async fn random_jobs_share_eight_mebibytes() {
         }
         set.join_all().await;
         all_stored(&mut e, &all).await;
-        let (outcomes, evicted) = check(&c, &all, None).await;
+        let (outcomes, evicted) = check(&c, &all, &[]).await;
         println!(
             "seed {seed}: {large} large of {} jobs, {outcomes} outcomes in memory, {evicted} stored, \
              peak {} of {}",
@@ -312,7 +312,7 @@ async fn memory_is_taken_back_in_the_last_moment() {
         set.join_all().await;
         let all = [idle, others];
         all_stored(&mut e, &all).await;
-        check(&c, &all, None).await;
+        check(&c, &all, &[]).await;
         let way = match (early, all[0].job.outcomes().len()) {
             (true, _) => "evicted before",
             (false, 0) => "evicted at the end",
@@ -341,6 +341,7 @@ async fn a_job_ends_while_it_gives_memory_back() {
     let (s, mut e, mut k) = start(&c).await;
     let mut r = Rng(mix(number("SEED", 0) ^ 0xe4d));
     let mut ways = [0, 0];
+    let mut cancelled = Vec::new();
     for round in 0..number("ROUNDS", 150) {
         let mut idle = work(&s, &mut k, &mut r, vec![MapResult::KeyCount], 5, 1 << 30, 9000).await;
         // A task without pairs beside those of `work`.
@@ -371,6 +372,7 @@ async fn a_job_ends_while_it_gives_memory_back() {
         report(&s, &idle.job, b"").await;
         let all = [idle];
         s.cancel(&other.job);
+        cancelled.push(other.job.core.id);
         set.shutdown().await;
         loop {
             match tokio::time::timeout(Duration::from_secs(60), e.recv()).await {
@@ -385,7 +387,7 @@ async fn a_job_ends_while_it_gives_memory_back() {
             }
             ways[usize::from(all[0].job.outcomes().is_empty())] += 1;
         }
-        check(&c, &all, Some(other.job.core.id)).await;
+        check(&c, &all, &cancelled).await;
         let sql = format!("DELETE FROM unique_counts WHERE job_id = {id}");
         k.execute(sql.as_str()).await.unwrap();
         k.execute("DELETE FROM unique_counts WHERE job_id % 2 = 0 LIMIT 100000").await.unwrap();
