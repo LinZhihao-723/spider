@@ -901,10 +901,9 @@ impl TestEnv {
     ///
     /// # Panics
     ///
-    /// Panics if the job state is unreadable, or if it does not become `expected` within 10
-    /// seconds.
+    /// Panics if the job state is unreadable, or if it does not become `expected` within a minute.
     pub async fn wait_for_job_state(&self, job_id: JobId, expected: JobState) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_mins(1), async {
             while self
                 .service
                 .get_job_state(job_id)

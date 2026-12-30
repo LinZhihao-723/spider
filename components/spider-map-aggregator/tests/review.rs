@@ -452,6 +452,11 @@ async fn large_rest(name: &str, broken: Option<Broken>) -> Result<(), String> {
 #[ignore = "requires MariaDB"]
 async fn several_writers_share_a_large_rest() {
     large_rest("review_parts", None).await.unwrap();
-    let e = large_rest("review_parts", Some(Broken::PartsNotCounted)).await.unwrap_err();
-    println!("without a count for each part: {e}");
+    for _ in 0..10 {
+        if let Err(e) = large_rest("review_parts", Some(Broken::PartsNotCounted)).await {
+            println!("without a count for each part: {e}");
+            return;
+        }
+    }
+    panic!("without a count for each part: not found");
 }

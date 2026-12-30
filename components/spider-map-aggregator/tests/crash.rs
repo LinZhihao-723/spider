@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use spider_map_aggregator::config::{Broken, Database};
 use spider_map_aggregator::testkit::{
-    ALL, Rng, Trouble, check, database, life, mix, random_job, tight,
+    ALL, Rng, Stop, Trouble, check, database, life, mix, random_job, tight,
 };
 use spider_map_aggregator::{db, proxy};
-use sqlx::Executor;
+use sqlx::{Executor, Row};
 
 fn env(n: &str, d: u64) -> u64 {
     std::env::var(n).ok().and_then(|s| s.parse().ok()).unwrap_or(d)
@@ -104,9 +104,31 @@ async fn has_jobs(d: &Database) -> bool {
     c.fetch_optional("SELECT 1 FROM jobs LIMIT 1").await.is_ok_and(|r| r.is_some())
 }
 
+async fn count(d: &Database, table: &str) -> i64 {
+    let Ok(mut c) = db::connect(d, d.port, false).await else {
+        return 0;
+    };
+    let row = c.fetch_one(format!("SELECT COUNT(*) FROM {table}").as_str()).await;
+    row.map_or(0, |row| row.get(0))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    /// After some time, which can be before the first service has stored anything.
+    Anywhere,
+
+    /// After the first service has stored something.
+    WithRows,
+
+    /// The first service still runs while the second one starts.
+    Late,
+}
+
 /// Two services after each other in one process, the first cut off. The first one can still have a
 /// transaction under way when the second one starts.
-async fn cut_off(name: &str, seed: u64, broken: Option<Broken>, late: bool) -> Result<(), String> {
+///
+/// Returns the number of rows that the first one left.
+async fn cut_off(name: &str, seed: u64, broken: Option<Broken>, cut: Cut) -> Result<i64, String> {
     let d = database(name);
     db::recreate(&d).await.unwrap();
     let mut r = Rng(seed);
@@ -118,10 +140,10 @@ async fn cut_off(name: &str, seed: u64, broken: Option<Broken>, late: bool) -> R
     if broken == Some(Broken::LooksForRowsBeforeFence) {
         first.broken = None;
     }
-    // On a busy machine, the first service may need longer until rows are stored.
     let ms = 60 + r.below(250) + if broken.is_some() { 20 * seed } else { 0 };
     let mut old = None;
-    if late {
+    let mut left = 0;
+    if cut == Cut::Late {
         // The old writer stops for a while just before a COMMIT, while the new service starts.
         let n = AtomicU64::new(0);
         let at = 1 + r.below(12);
@@ -132,7 +154,7 @@ async fn cut_off(name: &str, seed: u64, broken: Option<Broken>, late: bool) -> R
             })
         }));
         let jobs = jobs.clone();
-        let running = tokio::spawn(life(first, jobs, calm, seed, Some(4000)));
+        let running = tokio::spawn(life(first, jobs, calm, seed, Some(Stop::AfterMillis(4000))));
         // The old service has to be the first one, however long its start takes.
         while !running.is_finished() && !has_jobs(&d).await {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -140,21 +162,34 @@ async fn cut_off(name: &str, seed: u64, broken: Option<Broken>, late: bool) -> R
         old = Some(running);
         tokio::time::sleep(Duration::from_millis(ms)).await;
     } else {
-        life(first, jobs, calm, seed, Some(ms)).await?;
+        let stop = match cut {
+            Cut::WithRows => Stop::AfterTransactions(1 + r.below(40)),
+            _ => Stop::AfterMillis(ms),
+        };
+        life(first, jobs, calm, seed, Some(stop)).await?;
+        left = count(&d, "unique_counts").await;
     }
     let r = life(c, Vec::new(), calm, seed + 1, None).await;
     if let Some(o) = old {
         let _ = o.await;
     }
     r?;
-    check(&d).await.map(|_| ())
+    check(&d).await.map(|_| left)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
 async fn cut_off_anywhere() {
-    for seed in 0..env("SEEDS", 15) {
-        cut_off("cut", seed, None, false).await.unwrap_or_else(|e| panic!("{seed}: {e}"));
+    for cut in [Cut::Anywhere, Cut::WithRows] {
+        let mut left = Vec::new();
+        for seed in 0..env("SEEDS", 15) {
+            let rows = cut_off("cut", seed, None, cut).await;
+            left.push(rows.unwrap_or_else(|e| panic!("{seed}: {e}")));
+        }
+        println!("rows left by the first service: {left:?}");
+        if cut == Cut::WithRows {
+            assert!(left.iter().filter(|n| **n > 0).count() * 2 > left.len(), "{left:?}");
+        }
     }
 }
 
@@ -162,7 +197,7 @@ async fn cut_off_anywhere() {
 #[ignore = "requires MariaDB"]
 async fn the_old_service_still_commits() {
     for seed in 0..env("SEEDS", 10) {
-        cut_off("late", seed, None, true).await.unwrap_or_else(|e| panic!("{seed}: {e}"));
+        cut_off("late", seed, None, Cut::Late).await.unwrap_or_else(|e| panic!("{seed}: {e}"));
     }
 }
 
@@ -225,9 +260,11 @@ async fn the_tests_find_mistakes() {
         for seed in 0..env("TRIES", 25) {
             let r = match b {
                 OldRowsKept | TasksBeforeDelete | OneRowPerKey | DeletesWholeMap => {
-                    cut_off("bug", seed, Some(b), false).await
+                    cut_off("bug", seed, Some(b), Cut::WithRows).await.map(|_| ())
                 }
-                NoFence | LooksForRowsBeforeFence => cut_off("bug", seed, Some(b), true).await,
+                NoFence | LooksForRowsBeforeFence => {
+                    cut_off("bug", seed, Some(b), Cut::Late).await.map(|_| ())
+                }
                 EndIgnoresWriter => slow_writer(seed, Some(b)).await,
                 NoBatchNumber => broken_connections("bug", seed, Some(b)).await.map(|_| ()),
                 _ => {

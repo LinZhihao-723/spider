@@ -6,7 +6,7 @@ macro_rules! metrics {
         #[derive(Default)]
         #[repr(align(128))]
         pub struct Shard { $(pub $f: AtomicU64,)* $(pub $g: AtomicU64),* }
-        #[derive(Clone, Copy, Debug, Default)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
         pub struct Snapshot { $(pub $f: u64,)* $(pub $g: u64),* }
         impl Metrics {
             pub fn snapshot(&self) -> Snapshot {

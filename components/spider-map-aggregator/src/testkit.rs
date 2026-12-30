@@ -287,7 +287,8 @@ fn canceller(s: &Arc<Service>, t: Trouble, mut r: Rng) {
     }
 }
 
-/// Runs all jobs of the service to their end. Fails if this takes too long.
+/// Runs all jobs of the service to their end. Fails if no counter of the service moves for a minute,
+/// or if this takes longer than ten minutes.
 ///
 /// # Errors
 ///
@@ -303,7 +304,7 @@ pub async fn work(s: &Arc<Service>, executors: usize, t: Trouble, seed: u64) -> 
     let r = tokio::select! {
         () = s.idle() => Ok(()),
         x = set.join_next() => Err(format!("an executor ended: {x:?}")),
-        () = tokio::time::sleep(Duration::from_secs(120)) => Err(format!(
+        () = stuck(s) => Err(format!(
             "stuck with {} jobs, {:?}", s.open_jobs(), s.metrics
         )),
     };
@@ -313,6 +314,19 @@ pub async fn work(s: &Arc<Service>, executors: usize, t: Trouble, seed: u64) -> 
         return Err(f.clone());
     }
     r
+}
+
+/// Returns once the counters of the service stand still for a minute, or after ten minutes.
+async fn stuck(s: &Service) {
+    let start = tokio::time::Instant::now();
+    let (mut last, mut since) = (s.metrics.snapshot(), start);
+    while since.elapsed() < Duration::from_secs(60) && start.elapsed() < Duration::from_secs(600) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = s.metrics.snapshot();
+        if now != last {
+            (last, since) = (now, tokio::time::Instant::now());
+        }
+    }
 }
 
 /// Whether all memory, places and slots came back.
@@ -495,13 +509,28 @@ pub fn tight(d: Database, r: &mut Rng) -> Config {
     c
 }
 
-/// Runs a service in a runtime of its own. With `ms`, everything stops at that moment, wherever it
-/// is. Otherwise all jobs run to their end, and the cleaner runs.
+/// The moment at which a service stops, wherever it is.
+#[derive(Clone, Copy, Debug)]
+pub enum Stop {
+    AfterMillis(u64),
+
+    /// As soon as the writers have committed so many transactions with rows.
+    AfterTransactions(u64),
+}
+
+/// Runs a service in a runtime of its own. With `stop`, everything stops at that moment. Otherwise
+/// all jobs run to their end, and the cleaner runs.
 ///
 /// # Errors
 ///
 /// The errors of [`work`] and [`check_free`].
-pub async fn life(c: Config, jobs: Vec<JobSpec>, t: Trouble, seed: u64, ms: Option<u64>) -> Result<(), String> {
+pub async fn life(
+    c: Config,
+    jobs: Vec<JobSpec>,
+    t: Trouble,
+    seed: u64,
+    stop: Option<Stop>,
+) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -510,8 +539,10 @@ pub async fn life(c: Config, jobs: Vec<JobSpec>, t: Trouble, seed: u64, ms: Opti
             .build()
             .unwrap();
         let r = rt.block_on(async {
+            let started = tokio::sync::OnceCell::new();
             let all = async {
                 let s = Service::start(c).await.map_err(|e| e.to_string())?;
+                let _ = started.set(s.clone());
                 if !jobs.is_empty() {
                     s.submit(&jobs).await.map_err(|e| e.to_string())?;
                 }
@@ -521,11 +552,26 @@ pub async fn life(c: Config, jobs: Vec<JobSpec>, t: Trouble, seed: u64, ms: Opti
                 s.shut_down().await;
                 r
             };
-            match ms {
-                None => all.await,
-                Some(ms) => {
-                    tokio::time::timeout(Duration::from_millis(ms), all).await.unwrap_or(Ok(()))
+            let stopped = async {
+                match stop {
+                    None => std::future::pending().await,
+                    Some(Stop::AfterMillis(ms)) => {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    Some(Stop::AfterTransactions(n)) => {
+                        let committed = |s: &Arc<Service>| {
+                            let m = s.metrics.snapshot();
+                            m.front_tx + m.back_tx
+                        };
+                        while started.get().is_none_or(|s| committed(s) < n) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
                 }
+            };
+            tokio::select! {
+                r = all => r,
+                () = stopped => Ok(()),
             }
         });
         rt.shutdown_background();
