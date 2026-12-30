@@ -5,7 +5,7 @@ Status: proposal with two working prototypes, both based on `fc50d33a`:
 - **Lanes**, on branch [`scheduler-adaptive-dispatch`](https://github.com/LinZhihao-723/spider/tree/scheduler-adaptive-dispatch). Requests take tasks from queues that are prepared in advance, without waiting for each other. This version is built to meet all requirements as they were given.
 - **Single lock**, on branch [`scheduler-single-lock-experiment`](https://github.com/LinZhihao-723/spider/tree/scheduler-single-lock-experiment). Requests pick their task directly from the buffer, one after the other behind a lock. This version is much simpler, but breaks one requirement.
 
-Both give out tasks in the same order and get their tasks from storage in the same way. This document explains the lanes first, because most of the design is there, and then what the single lock changes. Which one to implement is the main decision at the end.
+Both give out tasks in the same order and get their tasks from storage in the same way. This document explains the lanes first, because most of the design is there, and then what the single lock changes. Which one to implement is the one decision that is still open.
 
 **How to read this.** The document explains the design from the ground up, and each section only uses terms that were introduced before it:
 
@@ -17,7 +17,7 @@ Both give out tasks in the same order and get their tasks from storage in the sa
 | [7](#7-complete-examples) | How do the parts work together? |
 | [8](#8-the-single-lock-version) | What does the single lock change? |
 | [9](#9-results) | What did we measure? |
-| [10](#10-decisions-needed) | What has to be decided? **Best read after sections 5 to 8** |
+| [10](#10-open-decision-lanes-or-a-single-lock) | What has to be decided? **Best read after sections 5 to 8** |
 | [11](#11-known-limitations) to [13](#13-implementation-plan), appendices | Limits, alternatives, how to split this into PRs, reference material |
 
 ## 1. Summary
@@ -118,12 +118,12 @@ The capacity is [a constant](https://github.com/y-scope/spider/blob/fc50d33a0d08
 
 ## 4. Requirements
 
-1. **The dispatch queue holds at least 1.5 x executors, so that all executors polling at once get something.** One task per executor would be enough for that. The other half is a margin. The project owner chose the factor. The requirement applies as long as enough tasks are buffered, and separately to pinned EMs.
+1. **All executors polling at once get a task while enough tasks are buffered.** This applies separately to the pinned EMs of each group.
 2. The queue follows the number of connected executors without tuning.
 3. The scheduler reacts to events instead of timers. It never sleeps while there is work for it, and many requests cause only one wakeup.
 4. A ready task reaches the scheduler without waiting for a poll interval, and a lost response loses no task.
 5. The tasks of a terminated job leave the scheduler promptly.
-6. Requests are not serialized on a shared lock. The project owner asked for this, so that up to 1024 requests in parallel do not have to wait for each other. It is the reason for most of the complexity in section 6, and [decision 1](#decision-1-lanes-without-a-shared-request-lock-or-a-queue-behind-one-lock) asks whether to keep it.
+6. Requests are not serialized on a shared lock. The project owner asked for this, so that up to 1024 requests in parallel do not have to wait for each other. It is the reason for most of the complexity in section 6, and [section 10](#10-open-decision-lanes-or-a-single-lock) asks whether to keep it.
 7. Fair rotation over groups, then jobs, as today. A late job is served promptly, however deep the queue is.
 8. Each ready task is dispatched exactly once while the scheduler, storage, and EMs are healthy. Duplicates after a restart are tolerated, as today.
 9. An EM may run several executors. The heartbeat therefore carries `num_executors`.
@@ -239,7 +239,18 @@ sequenceDiagram
 | 20,000 single tasks/s | 0 / 1 / 5 ms | 13.8 / 15.9 / 16.8 ms | 0.41 / 1.94 / 6.47 ms |
 | Chain of 5 ms tasks, relative to ideal | 0 / 1 / 5 ms | 2.54x / 2.98x / 3.11x | 1.07x / 1.17x / 1.50x |
 
-With a large backlog, the delay hardly matters, because the scheduler already holds the next tasks. It matters most for chains of short tasks, since each step has to go through storage. A stream instead of polls would only help in the second row ([decision 2](#decision-2-long-poll-or-stream)). A real network between several machines was not tested.
+With a large backlog, the delay hardly matters, because the scheduler already holds the next tasks. It matters most for chains of short tasks, since each step has to go through storage. A real network between several machines was not tested.
+
+**Why a long poll and not a stream?** A *stream* is a connection that stays open, on which storage sends each entry as soon as it is ready, without a new poll for each batch. We built and measured both (medians, n=3):
+
+| | Round trip | Long poll | Stream |
+|---|---|---|---|
+| Lone task, p50 | 0 / 1 / 5 ms | 0.372 / 1.04 / 3.06 ms | 0.379 / 0.996 / 3.04 ms |
+| Chain, time relative to ideal | 0 / 1 / 5 ms | 1.07 / 1.17 / 1.50 | 1.07 / 1.17 / 1.50 |
+| 20,000 single tasks/s, p50 | 0 / 1 / 5 ms | 0.414 / 1.94 / 6.47 ms | 0.277 / 1.56 / 5.08 ms |
+| Same, storage CPU per task | 0 / 1 / 5 ms | 19.1 / 9.5 / 3.58 us | 78.2 / 36.9 / 30.1 us |
+
+Lone tasks and chains are equally fast, because the poll already waits in storage when a task becomes ready. The stream is only faster when single tasks arrive all the time, by 0.14 to 1.4 ms, and it costs storage 4 to 8 times the CPU per task. So we chose the long poll. The message format allows a stream later. The stream was measured against the mock storage of the benchmark; the real storage service does not implement it.
 
 [Appendix A](#appendix-a-protocol-messages) has the messages and all error codes.
 
@@ -250,7 +261,7 @@ The core is the only part that decides what is queued. It is a single loop, so i
 - **Job:** the list of its buffered task numbers, and a set of the same numbers. If a task arrives that is already in the set, it is ignored. Each job also points to its lane.
 - **Group:** the jobs that take turns now (*active*), and the jobs that wait for a place (*pending*). An active job that has run out of tasks, but has not ended, is *idle*. It keeps its place, but does not take turns ([section 6.6](#66-the-refill)).
 
-A new job starts as pending. The next refill makes it active, normally in the same run of the core that received it. Up to 256 jobs per group are active, instead of 16 today. The limit exists because a refill looks at every active job. If 256 older jobs of a group all have enough tasks, the 257th waits until one of them runs out ([decision 3](#decision-3-a-job-limit-of-256)). If the active jobs have too few tasks to fill the queue, more are added beyond the limit.
+A new job starts as pending. The next refill makes it active, normally in the same run of the core that received it. The number of active jobs per group is limited by `active_job_list_capacity`, which is configurable (default 256, today 16). If more jobs than that have enough tasks, the others wait until a place is free. If the active jobs have too few tasks to fill the queue, more are added beyond the limit.
 
 *Example:* the core now has the group with one active job, A, with 100 buffered tasks. Nothing is queued yet.
 
@@ -374,32 +385,32 @@ The rotation is exact while the set of lanes stays the same. Adding or removing 
 
 ### 6.5 How many tasks to queue: floor, trigger, and target
 
-The queue must be deep enough that every executor finds a task, even if all ask at the same moment. The core works with three levels for the shared depth. They are global, like the shared depth itself. The core computes them from the number of general executors. Without pinned executors, that is `E` ([`levels.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/levels.rs#L24-L32)):
+The queue must be deep enough that every executor finds a task, even if all ask at the same moment (requirement 1). The core works with three levels for the shared depth. They are global, like the shared depth itself. The core computes them from the number of general executors. Without pinned executors, that is `E` ([`levels.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/levels.rs#L24-L32)):
 
 | Level | Formula, rounded up | Meaning | `E` = 4 | `E` = 16 | `E` = 1024 |
 |---|---|---|---|---|---|
-| **Floor** | 1.5 `E` | The queue should not fall below this | 6 | 24 | 1,536 |
+| **Floor** | 1.5 `E` | The depth that refills try to keep | 6 | 24 | 1,536 |
 | **Trigger** | Floor + `E` | A refill starts when the shared depth is below this | 10 | 40 | 2,560 |
 | **Target** | Trigger + `E` / 4 | A refill stops here | 11 | 44 | 2,816 |
 
 ```mermaid
 flowchart TB
     T["Target 11<br/>a refill stops here"] --> G["Trigger 10<br/>a refill starts below this"]
-    G -- "4 tasks: every executor can ask once<br/>while the refill has not finished" --> F["Floor 6<br/>the queue should not fall below this"]
+    G -- "4 tasks: every executor can ask once<br/>while the refill has not finished" --> F["Floor 6<br/>the depth that refills try to keep"]
     F --> Z["0: requests have to wait"]
 ```
 
 *The levels for the 4 executors of the example.*
 
+**Why 1.5?** One task per executor is enough for one poll of the whole fleet. The rest is a margin. The factor is configurable (`dispatch_queue_floor_factor`). The floor is not a guarantee: what counts is that every request gets a task.
+
 **What if one group is empty while the others have enough?** The global depth does not show that. But each lane also has its own trigger ([section 6.6](#66-the-refill)). A request that leaves a lane short wakes the core, so a group with buffered tasks gets new ones although the total is still high enough.
 
-**Why start above the floor?** A refill takes a moment, and requests keep coming meanwhile. An executor has at most one request open, so one round of the whole fleet removes at most `E` tasks. If the refill starts at floor + `E`, the floor is still intact after such a round. With tasks that take almost no time, an executor can ask again before the refill has finished, and the queue can fall below the floor. [Section 9.3](#93-targets-that-were-missed) shows how often that happened.
+**Why start above the floor?** A refill takes a moment, and requests keep coming meanwhile. An executor has at most one request open, so one round of the whole fleet removes at most `E` tasks. If the refill starts at floor + `E`, the floor is still intact after such a round. With tasks that take almost no time, an executor can ask again before the refill has finished, and the queue can fall below the floor for a moment ([section 9.3](#93-targets-that-were-missed)).
 
 **Why a separate target?** If a refill stopped at the trigger, the very next dispatch would start another one. With a quarter of `E` in between, there is one refill for about every `E / 4` dispatches.
 
 *Example:* the 4 executors are waiting when job A arrives. The core queues 11 tasks for the target, and 4 more for the waiting requests, 15 in total. The 4 requests take theirs at once, and 11 remain. The next dispatch leaves 10, the one after that 9. That is below the trigger, so the request wakes the core, which adds 2 tasks. The other tasks of job A stay in the buffer of the core.
-
-If refills repeatedly come too late, the prototype raises the trigger and the target for a while. This is called *adaptive headroom* ([appendix C](#keeping-refills-short)). The numbers here are without it.
 
 If fewer tasks are ready than the levels ask for, all of them are queued, and the trigger is switched off until new tasks arrive.
 
@@ -421,14 +432,14 @@ Each run of the core is called a *pass*: it applies what has arrived, and then r
 
 | Event | What happens to the job |
 |---|---|
-| It has no buffered and no queued task left | Its lane leaves the rotation. The core keeps its record. It does not count towards the 256 active jobs, so a pending job can take turns meanwhile |
-| A new task arrives | Its lane joins the rotation again in the same pass, even if 256 jobs are active by then |
+| It has no buffered and no queued task left | Its lane leaves the rotation. The core keeps its record. It does not count towards the limit of active jobs, so a pending job can take turns meanwhile |
+| A new task arrives | Its lane joins the rotation again in the same pass, even if the limit is reached by then |
 | It ends ([6.10](#610-when-a-job-ends)) | Its record is removed |
 | It has been idle for 300 s | Its record is removed. If a task arrives later, the job starts again as pending |
 
 The last row is a safety net for the case that the message about the end of the job was lost. It can only cost the job its place, never a task. Refills do not visit idle jobs, so many of them cost memory, but no time.
 
-*This is not in the prototype.* The prototype removes a job as soon as it has no task left, and a job that comes back joins the end of the pending jobs. Nothing is lost by this, but with more than 256 busy jobs in a group, a job with many small steps waits behind the others after each step.
+*This is not in the prototype.* The prototype removes a job as soon as it has no task left, and a job that comes back joins the end of the pending jobs. Nothing is lost by this, but if a group has more busy jobs than the limit, a job with many small steps waits behind the others after each step.
 
 **Lanes have their own trigger.** The queue as a whole can be full while the lane of one job is empty, which would cost that job its turns. So a request also wakes the core when it leaves a lane below half its share, if that job has more tasks buffered.
 
@@ -476,7 +487,7 @@ A pinned request takes a reserved claim if there is one, and otherwise a shared 
 
 **The tasks themselves are not divided.** Both kinds of request take from the same lanes. This is another reason for having claims: the core can turn a reserved claim into a shared one, or back, without moving any task. It uses this so that nothing lies idle:
 
-- If a group has too few tasks for its reserve, the [missing amount](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L811-L824) is queued as shared claims of the groups that have tasks. The pinned executors cannot use those, but the total stays high enough for the whole fleet, which is how requirement 1 is written.
+- If a group has too few tasks for its reserve, the [missing amount](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L811-L824) is queued as shared claims of the groups that have tasks. The pinned executors cannot use those, but the total stays at the level of the whole fleet. Requirement 1 does not need this, see [section 13](#what-to-keep-from-the-prototype).
 - If a group has nothing buffered any more, its reserve [becomes shared](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L849-L860), except for pinned requests that already wait.
 
 Without the reserve, 31 to 57% of the pinned calls come back empty with 64 groups (all pinned EMs in one of them). With 4 groups there is no difference, probably because each group then has a much larger part of the shared claims.
@@ -561,7 +572,7 @@ This table collects the parts of sections 6.2 to 6.10 by their scope:
 | Hints | One semaphore for all | - | - |
 | Turns ([6.4](#64-answering-a-request)) | Counter that selects the group | Counter that selects the job | - |
 | Levels ([6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target), [6.8](#68-pinned-executors)) | Floor, trigger, and target of the shared depth | Floor, trigger, and target of the reserved depth | Lane trigger: half of the lane share |
-| Refill ([6.6](#66-the-refill)) | One core and one refill for everything | An equal part of the shared target; the lane share; active and pending jobs, at most 256 active | - |
+| Refill ([6.6](#66-the-refill)) | One core and one refill for everything | An equal part of the shared target; the lane share; active and pending jobs, and the limit of active jobs | - |
 | Waiting requests | General requests | Pinned requests | - |
 | Executors ([6.9](#69-counting-executors)) | Number of general executors | Number of pinned executors | - |
 | Wakeup signal ([6.7](#67-waking-the-core)) | One signal for the core | - | - |
@@ -657,12 +668,12 @@ A *ring* is a list whose first entry is next, and goes to the back after its tur
 **Is the lock a bottleneck?** The results are mixed:
 
 - In the plain throughput test with 1024 EMs and 0 ms tasks, there is no sign of it. The single lock reaches 322,515 tasks/s and the lanes 319,527. The limit of the gRPC service, measured with a FIFO queue without any policy, is about 329,183. On 4 CPUs, all of them reach about 123,000.
-- With 500,000 one-task jobs arriving, the single lock is 10% slower than the lanes. With 300,000 on top of a larger backlog, it is 8% faster. We did not examine why ([decision 1](#decision-1-lanes-without-a-shared-request-lock-or-a-queue-behind-one-lock)).
+- With 500,000 one-task jobs arriving, the single lock is 10% slower than the lanes. With 300,000 on top of a larger backlog, it is 8% faster. We did not examine why ([section 10](#10-open-decision-lanes-or-a-single-lock)).
 - Today's scheduler shows no clear sign of lock contention either. With a queue of 4096, it reaches 93% of the FIFO queue without a policy at 1024 EMs. Contention could be part of that gap. On 4 CPUs, its CPU time per task is the same (32.3 against 32.8 us).
 
 We took no lock profile and did not measure how long the lock is held, and larger machines could behave differently. But from what we measured, speed alone is not a reason to avoid a lock.
 
-How the two versions compare is the first decision in [section 10](#decision-1-lanes-without-a-shared-request-lock-or-a-queue-behind-one-lock).
+[Section 10](#10-open-decision-lanes-or-a-single-lock) compares the two versions.
 
 ## 9. Results
 
@@ -679,7 +690,7 @@ How the two versions compare is the first decision in [section 10](#decision-1-l
 
 In *lockstep*, all EMs start their tasks at the same moment. With *spread*, they start at different moments. Late jobs run in lockstep unless "spread" is stated.
 
-**Method.** The harness starts a real scheduler binary and connects it over gRPC to mock storage and mock EMs. All variants of a case ran back to back in rotating order, one run at a time. Cells are medians, with `[min, max]` where the spread matters. `RUST_LOG=warn` unless stated. n = 3, or 5 for the late-job and lone-task rows of 9.1, bursts, one-task jobs (decision 1), 4 CPUs, logging, and `nn`. Each harness run checks that every task is dispatched exactly once: this held in all of the 1,924 runs (417 million dispatches), except the 3 in which the current scheduler exits on the 1M backlog. Full tables: [`results/final`](https://github.com/LinZhihao-723/spider/blob/7af1db527963e054e372f4c00786d4090ef30b3f/components/spider-scheduler-bench/results/final/README.md).
+**Method.** The harness starts a real scheduler binary and connects it over gRPC to mock storage and mock EMs. All variants of a case ran back to back in rotating order, one run at a time. Cells are medians, with `[min, max]` where the spread matters. `RUST_LOG=warn` unless stated. n = 3, or 5 for the late-job and lone-task rows of 9.1, bursts, one-task jobs (section 10), 4 CPUs, logging, and `nn`. Each harness run checks that every task is dispatched exactly once: this held in all of the 1,924 runs (417 million dispatches), except the 3 in which the current scheduler exits on the 1M backlog. Full tables: [`results/final`](https://github.com/LinZhihao-723/spider/blob/7af1db527963e054e372f4c00786d4090ef30b3f/components/spider-scheduler-bench/results/final/README.md).
 
 **Caveats.**
 
@@ -745,12 +756,11 @@ The single lock and `tuned` were not run in this test. **The gain comes from the
 - **Throughput and the `nn` test.** Raising only `dispatch_queue_capacity` to 4096 gives nearly all of the gain. At the shipped log level, however, that setting stops at 47,137 tasks/s until per-request logging is reduced ([PR 2](#13-implementation-plan)). The lanes are 2 to 5% faster than it at 1024 EMs with 0 ms tasks and equal elsewhere, and use 9% more scheduler CPU in `nn`.
 - **CPU when single tasks trickle in.** At 20,000 single tasks/s without network delay, both prototypes use 129 us of scheduler CPU per task, against 83 us for a queue of 4096.
 - **1 s tasks in lockstep** (all executors start their tasks at the same moment). A late job waits about 889 ms at 1024 EMs, because no executor is free earlier. The shipped defaults need 16 ms, but only because they leave part of the fleet idle.
-- **More than 256 jobs with work in one group** (lanes only). The 257th job still starves.
-- **The queue does drop below 1.5 x executors at times** (lanes only), although no simultaneous call was turned away ([section 9.3](#93-targets-that-were-missed)).
+- **More busy jobs in one group than the limit of active jobs** (lanes only). The jobs beyond it have to wait.
 
 ### 9.3 Targets that were missed
 
-The targets were set before the final runs. The prototype missed these:
+Requirement 1 was met: in all runs with simultaneous calls, no call was turned away while tasks were buffered. Besides the requirements, we had set targets for the prototype before the final runs. It missed these:
 
 | Target | Measured |
 |---|---|
@@ -759,7 +769,8 @@ The targets were set before the final runs. The prototype missed these:
 | Late job starts within 50 ms, 256 EMs, 1 s tasks | 4.94 ms spread, but 889 ms in lockstep |
 | Single-task jobs start within 5 ms at 16 EMs, before the fleet grows to 1024 | 7.51 ms [3.95, 7.64]. After shrinking back to 16: 3.41 ms |
 
-The queue also fell below the floor in bursts of 1.5 calls per EM, by up to 16% of it without pinned EMs. With pinned EMs, the lowest margin was -33 entries (64 pinned, reserve floor 96) and -125 (256 pinned, reserve floor 384). The statistics do not record which part fell short. If it was the reserve, that is about a third of its floor, as expected: 1.5 calls per executor take 1.5 `E` tasks from a queue that holds 2.5 `E`, which leaves `E`, or 0.5 `E` below the floor. The queue was found empty once more while hundreds of thousands of one-task jobs arrived. No call was turned away in any burst run.
+The queue also fell below the floor in bursts of 1.5 calls per EM, by up to 16% of it without pinned EMs. With pinned EMs, the lowest margin was -33 entries (64 pinned, reserve floor 96) and -125 (256 pinned, reserve floor 384). The statistics do not record which part fell short. If it was the reserve, that is about a third of its floor, as expected: 1.5 calls per executor take 1.5 `E` tasks from a queue that holds 2.5 `E`, which leaves `E`, or 0.5 `E` below the floor. The queue was found empty once more while hundreds of thousands of one-task jobs arrived.
+The lanes prototype had one more mechanism against such dips, the *adaptive headroom*: it raised trigger and target for a while when refills came late. It is not part of the design. Without it, throughput changes by less than 2% and still no simultaneous call is turned away, but the queue ran empty for moments at 1024 EMs with 0 ms tasks.
 
 ### 9.4 What each part contributes
 
@@ -777,27 +788,13 @@ The original request was to fix the five problems of [section 3](#what-goes-wron
 
 - *Needed by the fixes:* the order chosen at dequeue; levels and a reserve per group; acknowledgement, fencing, and a separate connection for the long poll; waking the core on inbound updates and rescheduled tasks; batches of at most 8,192 tasks, which also fix the crash at 1M tasks; promotion limits and refills during updates (lanes only).
 - *Useful, but independent:* per-request events at `debug`, and 256 instead of 16 jobs that take turns.
-- *Not needed:* adaptive headroom (a queue that gets deeper when refills come late, see [appendix C](#keeping-refills-short)), the legacy fallback, statistics, and experiment switches.
+- *Not needed, and not part of the design:* adaptive headroom ([section 9.3](#93-targets-that-were-missed)), the fallback to the old polls, statistics, and experiment switches.
 
 ### 9.5 Not covered
 
 Several machines or a real network; real services with more than 16 EMs or with pinned EMs; multi-socket hosts; CPUs other than x86, which matters for the memory ordering of the lanes; the single lock and `tuned` in `nn`; EMs with several executors in this benchmark. We did not profile the core, so two causes remain open: why passes become slow when many jobs arrive, and why the queue ran empty at 16 and 64 EMs.
 
-## 10. Decisions needed
-
-There are five decisions. The first one matters most, because it decides which of the two versions is implemented. The others are smaller.
-
-**Our recommendation for the first one:** the single lock needs about a quarter of the code and performed about as well, so we recommend it *if* the requirement of no shared lock can be relaxed. Otherwise, we recommend the lanes in a reduced form.
-
-| | Decision | Recommendation | Background |
-|---|---|---|---|
-| 1 | Lanes without a shared request lock, or one queue behind a lock | The single lock, **if** the no-lock requirement can be relaxed. Otherwise lanes, in reduced form | [Section 8](#8-the-single-lock-version) |
-| 2 | Long poll or stream between storage and scheduler | Long poll | [Section 6.1](#61-receiving-tasks-from-storage) |
-| 3 | 256 jobs per group that take turns | Accept 256 for lanes. The single lock needs no limit | [Section 6.2](#62-buffering-tasks-in-the-core) |
-| 4 | Fallback to the three old polls | Drop it | See below |
-| 5 | Is "1.5x" a guarantee for the queue or for the callers | For the callers. Then one mechanism of the core can go too | [Section 6.5](#65-how-many-tasks-to-queue-floor-trigger-and-target) |
-
-### Decision 1: lanes without a shared request lock, or a queue behind one lock
+## 10. Open decision: lanes or a single lock
 
 [Requirement 6](#4-requirements) says that requests are not serialized on a shared lock. Lanes ([sections 6.3 to 6.9](#63-queueing-lanes-claims-and-hints)) meet it. The single lock ([section 8](#8-the-single-lock-version)) does not, but has the same order of tasks with a much simpler structure. Transport and termination are the same in both.
 
@@ -807,8 +804,8 @@ There are five decisions. The first one matters most, because it decides which o
 | Code, without tests, comments, and blank lines | 2,106 lines, plus 199 for executor counting. Includes statistics and experiment switches | 481 lines, plus 118 shared with the lanes version |
 | Parts that need care | Claims, reserve, hints, levels, wakeup signal, refill limits; correctness depends on memory ordering | Lock hold times; growth of the job map |
 | When a request gets no task | The core has not published yet, or nothing is buffered | Nothing is buffered for that request |
-| The 1.5x floor | Kept by levels, with short dips | No queue to keep filled: every buffered task can be taken at once |
-| Job limit per group | 256 | None |
+| All executors at once get a task (requirement 1) | Needs a queue that is always filled in advance. Met in all tests | Met by construction: every buffered task can be taken at once |
+| Limit of active jobs per group | Configurable, default 256 | None |
 | Closed job or ended session | Checked again when a request wakes up | **Not checked again**: a task already handed to a waiting request is still dispatched |
 
 Measured differences. In the other cases of the comparison the two are close, mostly with overlapping ranges.
@@ -825,61 +822,16 @@ Measured differences. In the other cases of the comparison the two are close, mo
 | 1024 EMs, 0 ms tasks, tasks/s | 319,527 | 322,515 |
 | Same, scheduler on 4 CPUs, tasks/s | 123,159 | 123,956 |
 | Standing backlog of 1M tasks, 256 EMs, tasks/s | 271,321 [267,933, 276,800] | 261,658 [252,728, 266,114] |
-| Late job behind 256 older jobs of its group, p50 | starved (over 20 s); 12.6 ms with the limit at 512 ([decision 3](#decision-3-a-job-limit-of-256)) | 23.1 ms |
+| Late job behind 256 older jobs of its group, p50 | waits until a place is free (over 20 s); 12.6 ms with the limit at 512 | 23.1 ms |
 | Empty answers in all burst cases | 0% | 0% |
 
 **For lanes:** they meet the requirement as written. They are 11% faster and have the lower median latency with 500,000 one-task jobs, and are 4% faster on the standing 1M backlog. They drop a task whose job closes while a request wakes up. They should depend less on contention on many-core or multi-socket machines, but their requests also share several atomic counters and two read locks; this was not measured for either version.
 
-**For the single lock:** about a quarter of the code, no job limit, no executor counting, and no floor that can be missed. It is 8% faster with 300,000 one-task jobs, and has the lower p99, p99.9, and maximum latency in both cases of the workload that we designed to hurt a lock.
+**For the single lock:** about a quarter of the code, no job limit, no executor counting, and no queue that must be kept filled. It is 8% faster with 300,000 one-task jobs, and has the lower p99, p99.9, and maximum latency in both cases of the workload that we designed to hurt a lock.
 
 **What is still open.** The single lock has not been measured with the check after a wakeup that it still needs. We did not measure how long the lock is held. The code sizes above are those of the prototypes: the lanes would shrink in the *reduced form*, which leaves out the parts that showed no benefit ([list](#what-to-keep-from-the-prototype)), and the single lock would grow a little. Neither has been built.
 
 **Recommendation.** If the project owner is willing to relax the no-lock requirement, implement the single lock, on three conditions: check the job and session again after a request wakes up ([section 8](#8-the-single-lock-version); two prototype tests are marked `#[ignore]` for this), test it in the `nn` test, and measure how long the lock is held after very many jobs close, because closed jobs are skipped while the lock is held. The single lock also makes requirement 2 unnecessary and does not use `num_executors` (requirement 9). Confirm that both can go, or add the field without using it. If the no-lock requirement stands, implement the lanes in the reduced form of [section 13](#13-implementation-plan). The first four PRs are the same either way.
-
-### Decision 2: long poll or stream
-
-A *stream* is a connection that stays open, on which storage sends each entry as soon as it is ready, without a new poll for each batch. Both were built. The scheduler side of the stream works against the benchmark's mock storage; the real storage service returns `UNIMPLEMENTED`.
-
-| Median (n=3) | Round trip | Long poll | Stream |
-|---|---|---|---|
-| Lone task, p50 | 0 / 1 / 5 ms | 0.372 / 1.04 / 3.06 ms | 0.379 / 0.996 / 3.04 ms |
-| Chain, time relative to ideal | 0 / 1 / 5 ms | 1.07 / 1.17 / 1.50 | 1.07 / 1.17 / 1.50 |
-| 20,000 single tasks/s, p50 | 0 / 1 / 5 ms | 0.414 / 1.94 / 6.47 ms | 0.277 / 1.56 / 5.08 ms |
-| Same, storage CPU per task | 0 / 1 / 5 ms | 19.1 / 9.5 / 3.58 us | 78.2 / 36.9 / 30.1 us |
-
-**Recommendation: long poll.** The stream only helps when tasks arrive one by one at a high rate, by 0.14 to 1.4 ms, and costs storage 4 to 8 times the CPU per task. The message format allows a stream later.
-
-### Decision 3: a job limit of 256
-
-At most `active_job_list_capacity` jobs with buffered tasks take turns in each group. The default is 16 today and 256 in the prototype. The limit bounds the time of a refill, which visits every active lane.
-
-- With 16, a late job starves behind 16 older jobs. With 256, it starts after 2.8 ms behind 16 older jobs and 3.4 ms behind 32, but starves behind 256.
-- With 512, it starts after 12.6 ms [3.65, 14.6] behind 256 older jobs. We measured nothing else at 512.
-- A higher limit changes behavior: 17 to 256 jobs of a group now share the fleet. Each starts sooner, but may finish later. If 16 was chosen to finish jobs early, keep it.
-
-- Idle jobs ([section 6.6](#66-the-refill)) keep their place, but this only helps jobs that have been active before. A *new* job still waits until fewer than 256 jobs are active, and jobs that return from idle go first.
-
-**If more than 256 busy jobs in one group are normal, 256 is too low.** There are three ways out:
-
-| Way | Effect | Open |
-|---|---|---|
-| A higher limit | New jobs start sooner. Every refill visits more lanes | Only 512 was measured, in one case |
-| Refills that visit only the lanes that need tasks | The main reason for the limit goes away | Not built. Adding and removing lanes must also become cheap, since the list of lanes is replaced as a whole today |
-| The single lock | No limit. The 257th job starts after 23.1 ms in our test | See decision 1 |
-
-**Recommendation:** 256 for lanes if fewer busy jobs are expected, configurable and documented. With the single lock, all jobs of a group always take turns, and there is no setting to finish a few jobs first. If that is wanted, a limit would have to be added.
-
-### Decision 4: drop the legacy fallback
-
-The prototype falls back to the three old polls if storage lacks the new RPC. It works, but loses most of the benefit: a lone task takes 5.71 instead of 0.37 ms, a chain 1.9x instead of 1.07x, and terminations do not arrive. It also keeps a second code path with weaker guarantees, since a lost response cannot be sent again.
-
-**Recommendation: drop it** and fail at startup with an error that names the required storage version. This requires that storage is always upgraded before, or together with, the scheduler.
-
-### Decision 5: what "1.5x" guarantees
-
-In the burst tests, the queue was not always at 1.5x when a refill started, but every call got a task. The prototype has one mechanism only for the stricter reading, the *adaptive headroom* ([appendix C](#keeping-refills-short)). Without it, throughput changes by less than 2% and still no call is turned away, but the queue ran empty at 1024 EMs with 0 ms tasks.
-
-**Recommendation:** define the requirement by its effect, "all executors polling at once get a task while enough tasks are buffered", test exactly that, and drop the headroom.
 
 ## 11. Known limitations
 
@@ -893,21 +845,22 @@ Pinned dispatches show the same effect between groups: they are not charged to t
 | A task handed to a waiting request is dispatched even if its job closes first | 0 [0, 7] tasks after a cancellation with a cleanup task. Lanes showed 0 [0, 0], and 3 [1, 10] in another block | Single lock |
 | Storage's ready lane is one FIFO for all jobs | Not measured. A job behind more than 1,048,576 undispatched tasks waits in storage | Both, as today |
 | If an EM disconnects between dequeue and `assign`, the assignment is not tracked | Not measured. [Same window as today](https://github.com/y-scope/spider/blob/fc50d33a0d08eceae6e877a0b84f03702550a034/components/spider-scheduler/src/service.rs#L96-L121) | Both, as today |
+| Jobs beyond the limit of active jobs wait until a place is free. Jobs that return from idle go first | A new job behind 256 busy ones had not started after 20 s | Lanes |
 | One active scheduler | The newest wins and the older one exits. If the older one is restarted, it registers again and replaces the newer one | Both |
 
-Described elsewhere: the limit of 256 jobs per group ([decision 3](#decision-3-a-job-limit-of-256)); dips below the floor and the 889 ms wait of a late job behind 1 s tasks, since running tasks are not preempted ([section 9.3](#93-targets-that-were-missed)); more scheduler CPU for a trickle of single tasks (129 against 83 us per task) and for the lanes in `nn` (22.9 against 21.1 s).
+Described elsewhere: the 889 ms wait of a late job behind 1 s tasks, since running tasks are not preempted ([section 9.3](#93-targets-that-were-missed)); more scheduler CPU for a trickle of single tasks (129 against 83 us per task) and for the lanes in `nn` (22.9 against 21.1 s).
 
 ## 12. Alternatives considered
 
 | Alternative | Why not |
 |---|---|
 | **Only change the configuration** (queue of 4096) | Gets all of the `nn` gain at `RUST_LOG=warn` and is a reasonable stopgap where late jobs do not matter. At the shipped log level it stops at 47,137 tasks/s without PR 2. Late jobs wait 48 to 2,746 ms with 20 ms tasks, polls and terminations are unchanged, and a 1M backlog still stops the scheduler |
-| **Queue behind one lock** | Open: [decision 1](#decision-1-lanes-without-a-shared-request-lock-or-a-queue-behind-one-lock) |
-| **Lanes with a fixed queue** | With a queue of 1024, late jobs still start within milliseconds (2.91 against 1.46 ms at 256 EMs, 11.5 against 5.7 ms at 16). But the constant must exceed 1.5 x the largest fleet: with 1024, 3.03% of the calls were empty at 1024 EMs. A larger constant was not measured. Only requirement 2 and the reserve for pinned EMs justify the executor count, not the latency of late jobs |
+| **Queue behind one lock** | Open: [section 10](#10-open-decision-lanes-or-a-single-lock) |
+| **Lanes with a fixed queue** | With a queue of 1024, late jobs still start within milliseconds (2.91 against 1.46 ms at 256 EMs, 11.5 against 5.7 ms at 16). But the constant must fit the largest fleet: with 1024, 3.03% of the calls were empty at 1024 EMs. A larger constant was not measured. Only requirement 2 and the reserve for pinned EMs justify the executor count, not the latency of late jobs |
 | **FIFO queue that follows the fleet** | Simplest way to keep the floor, but a late job waits about 60 ms with 20 ms tasks and 2.7 to 2.9 s with 1 s tasks ([section 6.4](#64-answering-a-request)) |
 | **Faster ticks** | `tuned` uses 1 ms ticks and polls: 727 idle polls/s and 4.01 ms for a lone task |
 | **Shorter waits after an empty poll** | Not needed once storage answers on the first entry. A longer wait then only reduces idle load |
-| **Stream from storage** | [Decision 2](#decision-2-long-poll-or-stream) |
+| **Stream from storage** | [Section 6.1](#61-receiving-tasks-from-storage) |
 | **Several cores that decide in parallel** | Not built. No measurement shows that making decisions is the bottleneck |
 
 Related systems support the main choices:
@@ -926,13 +879,13 @@ Each PR is useful, or at least harmless, on its own. The current policies stay t
 | 1 | fix(spider-scheduler): Limit the entries of one inbound poll so that its response fits the gRPC decoding limit. | Cap `max_items` at 65,536 in the shared inbound reader. Not in the prototype, which only caps its own polls | A backlog above the cap arrives over several polls; the largest response stays below 4 MiB | Fixes the crash at 1M tasks for the current policies |
 | 2 | refactor(spider-scheduler): Log per-request events at the debug level. | Five log calls | Existing suite | 47,137 to 316,522 tasks/s at `info`, once the queue is deep enough. Operators lose per-request lines at `info` |
 | 3 | feat(spider-storage): Add `PollInbound`, an acknowledged long poll over all inbound lanes. | RPC, `InboundSlot`, resend when the owner changes. No stream. Field 3 of `InboundBatch` stays reserved until PR 6 | [`inbound_tests.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-storage/src/state/service/inbound_tests.rs) without the termination cases, and the gRPC test | Additive; no effect until PR 5 |
-| 4 | feat(spider-scheduler): Add the inbound link over `PollInbound`. | Client method, own connection, retries. No legacy fallback: a missing RPC is a fatal error | Tests in [`inbound_link.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/inbound_link.rs) and [`storage_client/grpc.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/storage_client/grpc.rs), plus one against the real storage service | Error handling is reviewed by itself |
-| 5 | feat(spider-scheduler): Add the `adaptive_round_robin` policy. | Opt-in. Includes tombstones and `close_job`, driven by commit and cleanup tasks. With lanes, also idle jobs with their timeout ([section 6.6](#66-the-refill)), which need new tests. The rest depends on decision 1, see below | [Appendix D](#appendix-d-tests-to-carry-over), except what is marked PR 6 | No tuning, late jobs and lone tasks served in milliseconds. Switching and rollback need the [whole configuration block](#switching-and-rollback) |
+| 4 | feat(spider-scheduler): Add the inbound link over `PollInbound`. | Client method, own connection, retries. A missing RPC is a fatal error, so storage must be upgraded before, or together with, the scheduler | Tests in [`inbound_link.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/inbound_link.rs) and [`storage_client/grpc.rs`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/storage_client/grpc.rs), plus one against the real storage service | Error handling is reviewed by itself |
+| 5 | feat(spider-scheduler): Add the `adaptive_round_robin` policy. | Opt-in. Includes tombstones and `close_job`, driven by commit and cleanup tasks. With lanes, also idle jobs with their timeout ([section 6.6](#66-the-refill)), which need new tests. The rest depends on the open decision, see below | [Appendix D](#appendix-d-tests-to-carry-over), except what is marked PR 6 | No tuning, late jobs and lone tasks served in milliseconds. Switching and rollback need the [whole configuration block](#switching-and-rollback) |
 | 6 | feat(spider-scheduler,spider-storage): Stop dispatching tasks of failed and cancelled jobs. | Termination queue, announcement in the committer, `terminated_job_ids`, and the call of `close_job` for each of them. With lanes, also announcements of jobs that succeed without a commit task, in a list of their own | The parts of appendix D marked PR 6. Only `Failed` and `Cancelled` announce, once; a full termination queue does not block; a full buffer still receives terminations | 4,954 to 1 wasted dispatches in our test |
 | 7 | feat(deployment)!: Make `adaptive_round_robin` the default scheduler policy. | Helm, Compose, and configuration docs ([appendix B](#switching-and-rollback)), after a trial with real workloads | End-to-end jobs on the new default, including a restart of storage and of the scheduler | Everyone gets it; old policies stay selectable |
 | 8 | refactor(spider-scheduler,spider-storage)!: Remove the old policies and the three polls. | One release later | Remaining suites | One inbound path to maintain |
 
-PRs 1 and 2 do not depend on any decision and can start now. The benchmark harness is optional. If it is merged, keep the workloads and the exactly-once check, and drop the stream mock, the experiment variants, and the raw results.
+PRs 1 to 4 do not depend on the open decision and can start now. The benchmark harness is optional. If it is merged, keep the workloads and the exactly-once check, and drop the stream mock, the experiment variants, and the raw results.
 
 **PR 5 with the single lock** is one PR: the queue, tombstones, and a small event loop. It must also check the job and session after a request wakes up ([section 8](#8-the-single-lock-version)). A name that does not mention "adaptive" would fit better.
 
@@ -956,7 +909,8 @@ PRs 1 and 2 do not depend on any decision and can start now. The benchmark harne
 | Refills while an update is applied | Simplify | Drop | Try smaller batches first, for example 1,024 entries |
 | Fencing of schedulers that never registered here | Simplify | Simplify | Rejecting them and registering again would remove one of two resend paths. Not prototyped |
 | Statistics | Simplify | Drop | Keep depth and executor count at `debug` |
-| Adaptive headroom | Drop | Drop | No effect that a caller notices |
+| Adaptive headroom | Drop | Drop | No effect that a caller notices ([section 9.3](#93-targets-that-were-missed)) |
+| Missing part of a reserve, queued as shared claims | Drop, after repeating the tests with pinned EMs | Drop | It keeps the total at 1.5 x executors, which is no longer required. Not measured without it |
 | Publishing claims in steps of 256, reuse of lanes, sharded job maps, preallocated job table | Drop | Drop, but keep the preallocated job map | No test or benchmark shows a benefit for the lanes. With one lock, growing the map would block all requests; the memory use of the preallocated map was not measured |
 | Stream, legacy fallback, experiment switches, ticking core | Drop | Drop | Served the comparison |
 
@@ -1000,7 +954,7 @@ message InboundBatch {
 | `FAILED_PRECONDITION` | A newer scheduler owns the polls | Exits |
 | `ABORTED` | A newer poll of the same scheduler has begun | Retries |
 | `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`, or a local transport failure | Connection or deadline | Retries, fatal after 30 s without a response |
-| `UNIMPLEMENTED` | Old storage | Falls back in the prototype. Proposed: exits |
+| `UNIMPLEMENTED` | Old storage | Exits (the prototype falls back to the old polls) |
 | Other | Defect | Exits |
 
 With lanes only, [`scheduler.proto`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-proto/scheduler/scheduler.proto):
@@ -1023,7 +977,7 @@ message HeartbeatRequest {
 | `ready_task_capacity` | 1,048,576 | Same | Regular tasks buffered before the scheduler stops asking for more. Can be exceeded by the batches in flight, at most 3 x 8,192 |
 | `storage_poll_timeout_ms` | 1,000 | Same | Longest wait of an idle poll. Adds no latency |
 | `finalizing_job_expiration_timeout_sec` | 300 | Same | Lifetime of a tombstone since it was last needed |
-| `inbound_transport` | `auto` | Same | Drop with decisions 2 and 4 |
+| `inbound_transport` | `auto` | Same | Drop: there is only the long poll |
 | `stats_interval_ms` | 0 | - | Drop, or replace by gauges |
 | `ablation.*` | off | - | Drop |
 
@@ -1082,9 +1036,8 @@ This appendix completes [section 6](#6-the-design-step-by-step) for the lanes: w
 A refill must not take so long that the queue runs dry meanwhile:
 
 - **Lane share.** Each job keeps an equal share of its group's target queued, at least 2 tasks. A new job gets its share at once, even if that exceeds the target for a while.
-- **Promotion limits.** Jobs that do not take turns yet are *pending*. A refill [promotes](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L673-L706) only some of them, and at most 16,384 small jobs (up to 64 tasks) take turns over all groups. The 256-job limit is not hard: if the active jobs cannot fill the queue, more are promoted.
+- **Promotion limits.** Jobs that do not take turns yet are *pending*. A refill [promotes](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L673-L706) only some of them, and at most 16,384 small jobs (up to 64 tasks) take turns over all groups. The limit of active jobs is not hard: if the active jobs cannot fill the queue, more are promoted.
 - **Refills while an update is applied.** One batch can contain 8,192 one-task jobs. The core [refills between entries](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/core.rs#L575-L588) if needed, 0.2 to 1 ms apart, and yields after each such refill.
-- **Adaptive headroom.** If refills start late compared to how fast the queue is emptied, [trigger and target rise](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/core_impl/adaptive_round_robin/levels.rs#L81-L97) by up to 16 entries per executor and decay again. The floor does not move.
 
 ### Correctness
 
@@ -1185,7 +1138,7 @@ In the [prototype](https://github.com/LinZhihao-723/spider/tree/2c578c45fa80423e
 | Path | Content |
 |---|---|
 | `spider-scheduler/src/core_impl/adaptive_round_robin/` | The lanes |
-| - `core.rs`, `levels.rs` | Core loop, refill, applying updates; floor, trigger, target, headroom |
+| - `core.rs`, `levels.rs` | Core loop, refill, applying updates; floor, trigger, target |
 | - `dispatch_queue.rs` | Lanes, claims, hints, dequeue |
 | - `job_table.rs` | Buffered jobs and groups, tombstones, bitmap set. Shared with the single lock |
 | - `mod.rs`, `stats.rs` | Configuration, setup, experiment switches; statistics |
@@ -1213,7 +1166,7 @@ On the branch of the single lock, the policy is in `spider-scheduler/src/core_im
 | Reserve | Group | The claims of a group that only executors pinned to that group may use. |
 | Hint | Global | A token that wakes one general request. It says that some group probably has a shared claim, but not which. |
 | Depth | Shared: global. Reserved: group | The number of claims that no request holds yet. The *shared depth* is the sum over all groups, the *reserved depth* belongs to one group. |
-| Levels | Shared: global. Reserved: group | The three depths that control refills. *Floor*: the depth should not fall below it (1.5 x executors). *Trigger*: a refill starts below it (2.5x). *Target*: a refill stops there (2.75x). |
+| Levels | Shared: global. Reserved: group | The three depths that control refills. *Floor*: the depth that refills try to keep (1.5 x executors). *Trigger*: a refill starts below it (2.5x). *Target*: a refill stops there (2.75x). |
 | Pass | Global | One run of the core loop: apply what arrived, then refill the queue. |
 | Late job | Job | A job that arrives while older work keeps every executor busy. |
 | Pending, active, idle | Job, limit per group | A pending job is buffered but does not take turns yet. An active job has a lane in the rotation. An idle job has no task at the moment, but keeps its place |
@@ -1225,4 +1178,3 @@ On the branch of the single lock, the policy is in `spider-scheduler/src/core_im
 | Ring | One global (groups), one per group (jobs) | Single lock only: a list whose first entry is next, and goes to the back after its turn |
 | Termination queue | Global, in storage | The queue in which storage keeps the announcements of failed and cancelled jobs |
 | Phase | Job | How far a job has come: open, commit, cleanup, or terminated |
-| Adaptive headroom | Shared: global. Reserved: group | A temporary increase of trigger and target if refills come too late |
