@@ -287,8 +287,8 @@ fn canceller(s: &Arc<Service>, t: Trouble, mut r: Rng) {
     }
 }
 
-/// Runs all jobs of the service to their end. Fails if no counter of the service moves for a minute,
-/// or if this takes longer than ten minutes.
+/// Runs all jobs of the service to their end. Fails if the service commits nothing for a minute, or
+/// if this takes longer than ten minutes.
 ///
 /// # Errors
 ///
@@ -316,13 +316,17 @@ pub async fn work(s: &Arc<Service>, executors: usize, t: Trouble, seed: u64) -> 
     r
 }
 
-/// Returns once the counters of the service stand still for a minute, or after ten minutes.
+/// Returns once the service has committed nothing for a minute, or after ten minutes.
 async fn stuck(s: &Service) {
+    let committed = || {
+        let m = s.metrics.snapshot();
+        m.front_tx + m.back_tx + m.job_tx + m.deleted_rows
+    };
     let start = tokio::time::Instant::now();
-    let (mut last, mut since) = (s.metrics.snapshot(), start);
+    let (mut last, mut since) = (committed(), start);
     while since.elapsed() < Duration::from_secs(60) && start.elapsed() < Duration::from_secs(600) {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let now = s.metrics.snapshot();
+        let now = committed();
         if now != last {
             (last, since) = (now, tokio::time::Instant::now());
         }
