@@ -222,19 +222,7 @@ async fn run_scheduler(
         "runtime": {
             "advertised_endpoint": {"host": HOST, "port": port},
             "em_registry": {"dead_em_cutoff_sec": 4, "liveness_tracking_interval_ms": 500},
-            "scheduler": {
-                "policy": "round_robin",
-                "config": {
-                    "active_job_queue_capacity": 16,
-                    "cleanup_ready_task_capacity": 256,
-                    "commit_ready_task_capacity": 256,
-                    "dispatch_queue_capacity": 16,
-                    "finalizing_job_expiration_timeout_sec": 300,
-                    "ready_task_capacity": 1_048_576,
-                    "storage_poll_timeout_ms": 10,
-                    "tick_interval_ms": 5,
-                },
-            },
+            "scheduler": scheduler_policy(),
         },
         "storage_endpoint": {"host": HOST, "port": listener.local_addr().unwrap().port()},
     });
@@ -260,6 +248,28 @@ async fn run_scheduler(
         counts.schedulers_ended.fetch_add(1, SeqCst);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// # Returns
+///
+/// The policy that `POLICY` names, or `adaptive_round_robin`, with its configuration.
+fn scheduler_policy() -> serde_json::Value {
+    let policy = std::env::var("POLICY").unwrap_or_else(|_| "adaptive_round_robin".to_owned());
+    let config = if policy == "adaptive_round_robin" {
+        json!({"active_job_list_capacity": 1024, "storage_poll_timeout_ms": 1000})
+    } else {
+        json!({
+            "active_job_queue_capacity": 16,
+            "cleanup_ready_task_capacity": 256,
+            "commit_ready_task_capacity": 256,
+            "dispatch_queue_capacity": 16,
+            "finalizing_job_expiration_timeout_sec": 300,
+            "ready_task_capacity": 1_048_576,
+            "storage_poll_timeout_ms": 10,
+            "tick_interval_ms": 5,
+        })
+    };
+    json!({"policy": policy, "config": config})
 }
 
 /// The way of one execution manager to the storage service.

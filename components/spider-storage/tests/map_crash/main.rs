@@ -4,7 +4,8 @@
 //! They need `SPIDER_CRASH_DB_PORT`, a MariaDB server on which they may do anything as `root`, and
 //! `SPIDER_CRASH_KILL_DB`, the name of a container with another one, which is killed, and
 //! `SPIDER_CRASH_KILL_DB_PORT`. Without them, they do nothing. `SEED` and `SEEDS` choose other
-//! random runs.
+//! random runs, and `POLICY` the policy of the scheduler: `adaptive_round_robin` (the default) or
+//! `round_robin`.
 
 mod cluster;
 mod database;
