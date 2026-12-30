@@ -120,7 +120,13 @@ impl Cluster {
     ) {
         let scheduler_port = free_port();
         let mut set = JoinSet::new();
-        set.spawn(run_scheduler(scheduler_port, links.clone(), dir.clone(), counts.clone()));
+        set.spawn(run_scheduler(
+            scheduler_port,
+            world.clone(),
+            links.clone(),
+            dir.clone(),
+            counts.clone(),
+        ));
         for number in 0..self.num_managers {
             set.spawn(self.run_manager(
                 number,
@@ -210,6 +216,7 @@ async fn count_repeats(log: &Path, counts: &Counts) {
 
 async fn run_scheduler(
     port: u16,
+    world: Arc<World>,
     mut links: watch::Receiver<Option<Link>>,
     dir: PathBuf,
     counts: Arc<Counts>,
@@ -244,7 +251,9 @@ async fn run_scheduler(
     for life in 0.. {
         let _ = links.wait_for(Option::is_some).await;
         let (mut child, _) = spawn("spider-scheduler", &dir, &life.to_string(), &config);
-        let _ = child.wait().await;
+        if child.wait().await.unwrap().success() {
+            world.violated("the scheduler ended by itself with success".to_owned());
+        }
         counts.schedulers_ended.fetch_add(1, SeqCst);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

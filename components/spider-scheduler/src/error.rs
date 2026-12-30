@@ -67,6 +67,14 @@ pub enum SchedulerRuntimeError {
     /// A background task did not stop before the configured timeout.
     #[error("scheduler runtime stop timed out: {0}")]
     Stopping(String),
+
+    /// The scheduler core exited on an error.
+    #[error("scheduler core failed: {0}")]
+    Core(#[source] SchedulerError),
+
+    /// The scheduler core panicked.
+    #[error("scheduler core panicked: {0}")]
+    CorePanicked(#[source] tokio::task::JoinError),
 }
 
 /// Errors returned by [`crate::service::SchedulerServiceState`] operations.

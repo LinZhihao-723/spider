@@ -49,10 +49,14 @@ pub struct Runtime {
 impl Runtime {
     /// Stops the runtime.
     ///
-    /// The scheduler core coroutine is cancelled and joined. The core's error, if any, is logged
-    /// and will not be returned through this method.
+    /// The scheduler core coroutine is cancelled and joined.
     ///
     /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`SchedulerRuntimeError::Core`] if the scheduler core exited on an error.
+    /// * [`SchedulerRuntimeError::CorePanicked`] if the scheduler core panicked.
     ///
     /// ## Forwarded from calls
     ///
@@ -69,16 +73,17 @@ impl Runtime {
         match join_result {
             Ok(Ok(())) => {
                 tracing::info!("Scheduler core stopped.");
+                Ok(())
             }
             Ok(Err(e)) => {
                 tracing::error!(error = % e, "Scheduler core exited on error.");
+                Err(SchedulerRuntimeError::Core(e))
             }
             Err(e) => {
                 tracing::error!(error = % e, "Scheduler core exited on panic.");
+                Err(SchedulerRuntimeError::CorePanicked(e))
             }
         }
-
-        Ok(())
     }
 }
 
@@ -391,12 +396,27 @@ mod tests {
             tokio::spawn(async move { Err(SchedulerError::Internal("test failure".to_owned())) });
 
         let runtime = make_runtime(cancellation_token, core_task, 30);
+        let result = runtime.stop().await;
 
-        // A core error is logged during teardown, not forwarded through `stop`.
-        runtime
-            .stop()
-            .await
-            .expect("a core error should not be forwarded as a stop error");
+        assert!(
+            matches!(result, Err(SchedulerRuntimeError::Core(_))),
+            "a core error should be forwarded"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_runtime_on_core_panic() -> anyhow::Result<()> {
+        let cancellation_token = CancellationToken::new();
+        let core_task = tokio::spawn(async move { panic!("test panic") });
+
+        let runtime = make_runtime(cancellation_token, core_task, 30);
+        let result = runtime.stop().await;
+
+        assert!(
+            matches!(result, Err(SchedulerRuntimeError::CorePanicked(_))),
+            "a core panic should be forwarded"
+        );
         Ok(())
     }
 }
