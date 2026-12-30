@@ -5,6 +5,7 @@ mod runtime_infra;
 mod scheduling_infra;
 mod task_graph_builder;
 
+mod adaptive_scheduler_test;
 mod aggregator_executor_test;
 mod aggregator_test;
 mod fence_test;

@@ -59,6 +59,7 @@ rand = { workspace = true }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
 spider-execution-manager = { workspace = true }
+spider-scheduler = { workspace = true }
 tabled = { workspace = true }
 test-utils = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

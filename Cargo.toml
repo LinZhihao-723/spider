@@ -82,6 +82,7 @@ spider-derive = { path = "components/spider-derive" }
 spider-execution-manager = { path = "components/spider-execution-manager" }
 spider-map-aggregator = { path = "components/spider-map-aggregator" }
 spider-proto-rust = { path = "components/spider-proto-rust" }
+spider-scheduler = { path = "components/spider-scheduler" }
 spider-task-executor = { path = "components/spider-task-executor" }
 spider-tdl = { path = "components/spider-tdl" }
 spider-tdl-derive = { path = "components/spider-tdl-derive" }

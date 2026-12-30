@@ -2130,6 +2130,7 @@ dependencies = [
  "spider-execution-manager",
  "spider-map-aggregator",
  "spider-proto-rust",
+ "spider-scheduler",
  "spider-tdl",
  "spider-utils",
  "sqlx",
