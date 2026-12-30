@@ -18,7 +18,7 @@ Both give out tasks in the same order and get their tasks from storage in the sa
 | [8](#8-the-single-lock-version) | What does the single lock change? |
 | [9](#9-results) | What did we measure? |
 | [10](#10-open-decision-lanes-or-a-single-lock) | What has to be decided? **Best read after sections 5 to 8** |
-| [11](#11-known-limitations) to [13](#13-implementation-plan), appendices | Limits, alternatives, how to split this into PRs, reference material |
+| [11](#11-known-limitations) to [14](#14-future-work), appendices | Limits, alternatives, how to split this into PRs, future work, reference material |
 
 ## 1. Summary
 
@@ -915,6 +915,20 @@ PRs 1 to 4 do not depend on the open decision and can start now. The benchmark h
 | Stream, legacy fallback, experiment switches, ticking core | Drop | Drop | Served the comparison |
 
 The combination of simplifications has not been built or measured. Repeat the burst, late-job, and one-task-job cases after them.
+
+## 14. Future work
+
+These ideas are not part of this proposal. They matter for fleets that are much larger, or have much shorter tasks, than those measured here.
+
+**Where the limit is.** The load on the scheduler is about the number of executors divided by the duration of a task: 1,000 executors with 100 ms tasks need 10,000 tasks/s, and 10,000 executors with 10 ms tasks need 1,000,000. Every dispatch is one gRPC call, which costs about 35 us of CPU on the machine of the benchmark, nearly all of it outside the policy. On 4 CPUs, this machine reaches about 123,000 tasks/s. CPUs in a cloud are usually slower, and a real network adds a round trip to each call. Storage also handles several calls per task, and may be the first limit. This was not measured.
+
+| Idea | What it brings | What to consider |
+|---|---|---|
+| **Several tasks per request.** An EM with several executors asks for several tasks in one `NextTask` call | Fewer calls: up to 16 times fewer for an EM with 16 executors. With the single lock, the lock is also taken less often | The request needs a maximum number of tasks, and the response a list. The levels must cover the larger requests. An EM must not take more than it can start soon, or late jobs wait longer |
+| **Ask early.** An executor asks for its next task before the current one has finished | Hides the round trip and the time in the scheduler | A task that waits in an EM is no longer in the rotation, so a late job can wait for up to one more task per executor. If the EM dies, more tasks have to be scheduled again |
+| **Several schedulers.** Each scheduler serves some of the resource groups | Scales beyond one process | Storage must split the ready tasks by group, and accept one owner of the polls per part instead of one in total. General EMs must ask several schedulers |
+
+The first idea is best considered early: a list in the `NextTask` response is easy to add to the protocol now, and hard to add once EMs depend on single answers.
 
 ---
 
