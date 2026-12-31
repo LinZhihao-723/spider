@@ -2125,6 +2125,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "spider-client",
  "spider-core",
  "spider-derive",
  "spider-execution-manager",

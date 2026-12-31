@@ -32,6 +32,7 @@ use crate::storage::RegisterTaskInstanceRequest;
 use crate::storage::ReportTaskFailureRequest;
 use crate::storage::ReportTaskSuccessRequest;
 use crate::storage::VerifyResourceGroupRequest;
+use crate::storage::WaitJobRequest;
 use crate::unpack::RequestUnpack;
 use crate::unpack::UnpackError;
 use crate::unpack::common::unpack_task_id;
@@ -69,6 +70,17 @@ impl RequestUnpack for JobIdRequest {
 
     fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
         Ok(JobId::from(self.job_id))
+    }
+}
+
+impl RequestUnpack for WaitJobRequest {
+    type Unpacked = (JobId, Duration);
+
+    fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
+        Ok((
+            JobId::from(self.job_id),
+            Duration::from_millis(self.wait_ms),
+        ))
     }
 }
 

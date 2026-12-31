@@ -1,7 +1,9 @@
 //! gRPC client implementation wrapping [`JobOrchestrationServiceClient`].
 
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
+use spider_core::job::JobProgress;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorMapPage;
@@ -20,6 +22,7 @@ use spider_proto_rust::storage::{self};
 use spider_utils::grpc::client::ConnectionPool;
 use spider_utils::grpc::retry::RetryConfig;
 use spider_utils::grpc::retry::call_with_retry;
+use tokio::time::Instant;
 use tonic::Code;
 use tonic::Status;
 use tonic::transport::Channel;
@@ -426,6 +429,56 @@ impl JobOrchestrationClient {
         Ok(response.error_message)
     }
 
+    /// Waits until a root job has ended, but at most for `wait`, unless the storage server is
+    /// unavailable. If the storage server is too old for this, asks for the job's state again and
+    /// again.
+    ///
+    /// # Returns
+    ///
+    /// The job's state, with its outputs if it has succeeded, or its error message if it has
+    /// failed, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`wait_job_response_to_result`]'s errors.
+    /// * [`Self::poll_job`]'s errors.
+    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    pub async fn wait_job(
+        &self,
+        job_id: JobId,
+        wait: Duration,
+    ) -> Result<JobProgress, ClientError> {
+        let deadline = Instant::now().checked_add(wait);
+        loop {
+            let pool = self.connection_pool.clone();
+            let result = call_with_retry(self.retry_config, move || {
+                let mut client = pool.get_client();
+                let wait_ms = time_until(deadline).as_nanos().div_ceil(1_000_000);
+                let request = storage::WaitJobRequest {
+                    job_id: job_id.get(),
+                    wait_ms: u64::try_from(wait_ms).unwrap_or(u64::MAX),
+                };
+                async move { client.wait_job(request).await }
+            })
+            .await;
+            let progress = match result {
+                Ok(response) => wait_job_response_to_result(response.into_inner())?,
+                Err(status) if status.code() == Code::Unimplemented => {
+                    return self.poll_job(job_id, deadline).await;
+                }
+                Err(status) => return Err(job_status_to_error(&status)),
+            };
+            if progress.state.is_terminal() || time_until(deadline).is_zero() {
+                return Ok(progress);
+            }
+        }
+    }
+
     /// Gets the IDs of a job's direct children.
     ///
     /// # Returns
@@ -457,6 +510,33 @@ impl JobOrchestrationClient {
 
         Ok(response.job_ids.into_iter().map(JobId::from).collect())
     }
+
+    async fn poll_job(
+        &self,
+        job_id: JobId,
+        deadline: Option<Instant>,
+    ) -> Result<JobProgress, ClientError> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        loop {
+            let state = self.get_job_state(job_id).await?;
+            let rest = time_until(deadline);
+            if state.is_terminal() || rest.is_zero() {
+                return Ok(JobProgress {
+                    state,
+                    outputs: match state {
+                        JobState::Succeeded => Some(self.get_job_outputs(job_id).await?),
+                        _ => None,
+                    },
+                    error: match state {
+                        JobState::Failed => Some(self.get_job_error(job_id).await?),
+                        _ => None,
+                    },
+                });
+            }
+            tokio::time::sleep(rest.min(POLL_INTERVAL)).await;
+        }
+    }
 }
 
 /// Converts a [`storage::JobStateResponse`] into a [`JobState`].
@@ -482,6 +562,54 @@ fn job_state_response_to_result(
     JobState::try_from(proto_state).map_err(|error| match error {
         ProtoError::JobStateUnspecified => ClientError::UnspecifiedJobState,
         other => ClientError::Transport(other.to_string()),
+    })
+}
+
+/// Converts a [`storage::WaitJobResponse`] into a [`JobProgress`].
+///
+/// # Returns
+///
+/// The [`JobProgress`] carried by `response` on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`ClientError::Deserialization`] if the job has succeeded, but `response` has no outputs.
+///
+/// ## Forwarded from calls
+///
+/// * [`job_state_response_to_result`]'s errors.
+/// * [`SerializedTaskOutputs::deserialize_from_raw`]'s errors, as [`ClientError::Deserialization`].
+fn wait_job_response_to_result(
+    response: storage::WaitJobResponse,
+) -> Result<JobProgress, ClientError> {
+    let state = job_state_response_to_result(storage::JobStateResponse {
+        state: response.state,
+    })?;
+    let outputs = response
+        .serialized_outputs
+        .map(|serialized_outputs| SerializedTaskOutputs::deserialize_from_raw(&serialized_outputs))
+        .transpose()
+        .map_err(|error| ClientError::Deserialization(error.to_string()))?;
+    if state == JobState::Succeeded && outputs.is_none() {
+        return Err(ClientError::Deserialization(
+            "the job has succeeded, but its outputs are missing".to_owned(),
+        ));
+    }
+    Ok(JobProgress {
+        state,
+        outputs,
+        error: response.error_message,
+    })
+}
+
+/// # Returns
+///
+/// The time that is left until `deadline`, or [`Duration::MAX`] without one.
+fn time_until(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::MAX, |deadline| -> Duration {
+        deadline.saturating_duration_since(Instant::now())
     })
 }
 
@@ -546,19 +674,25 @@ fn job_status_to_error(status: &Status) -> ClientError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::num::NonZeroUsize;
     use std::ops::Bound;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use async_trait::async_trait;
+    use spider_core::job::JobProgress;
+    use spider_core::job::JobState;
     use spider_core::task::AggregatorId;
     use spider_core::task::AggregatorMapPage;
     use spider_core::task::AggregatorMapQuery;
     use spider_core::task::AggregatorValue;
     use spider_core::task::PairOrder;
     use spider_core::types::id::JobId;
+    use spider_core::types::io::SerializedTaskOutputs;
     use spider_proto_rust::storage;
     use spider_proto_rust::storage::JobIdRequest;
     use spider_proto_rust::storage::JobOrchestrationService;
@@ -583,9 +717,23 @@ mod tests {
         pairs: Arc<Vec<(Vec<u8>, i64)>>,
         num_requests: Arc<AtomicUsize>,
         is_stuck: bool,
+
+        /// What the next requests for the state of the job get, or for its progress if
+        /// `is_waiting_supported`.
+        states: Arc<Mutex<VecDeque<storage::JobState>>>,
+        is_waiting_supported: bool,
     }
 
     impl MapService {
+        fn next_state(&self, job_id: u64) -> Result<i32, Status> {
+            self.num_requests.fetch_add(1, Ordering::Relaxed);
+            if job_id != 7 {
+                return Err(Status::not_found("no such job"));
+            }
+            let mut states = self.states.lock().expect("the states should be readable");
+            Ok(states.pop_front().expect("a state should be left").into())
+        }
+
         async fn connect(self) -> anyhow::Result<JobOrchestrationClient> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
@@ -627,16 +775,21 @@ mod tests {
 
         async fn get_job_state(
             &self,
-            _request: Request<JobIdRequest>,
+            request: Request<JobIdRequest>,
         ) -> Result<Response<storage::JobStateResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            Ok(Response::new(storage::JobStateResponse {
+                state: self.next_state(request.into_inner().job_id)?,
+            }))
         }
 
         async fn get_job_outputs(
             &self,
-            _request: Request<JobIdRequest>,
+            request: Request<JobIdRequest>,
         ) -> Result<Response<storage::JobOutputsResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            assert_eq!(request.into_inner().job_id, 7);
+            Ok(Response::new(storage::JobOutputsResponse {
+                serialized_outputs: serialized_outputs(),
+            }))
         }
 
         async fn get_job_aggregator_values(
@@ -675,9 +828,12 @@ mod tests {
 
         async fn get_job_error(
             &self,
-            _request: Request<JobIdRequest>,
+            request: Request<JobIdRequest>,
         ) -> Result<Response<storage::JobErrorResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            assert_eq!(request.into_inner().job_id, 7);
+            Ok(Response::new(storage::JobErrorResponse {
+                error_message: "an error".to_owned(),
+            }))
         }
 
         async fn get_child_job_ids(
@@ -685,6 +841,25 @@ mod tests {
             _request: Request<JobIdRequest>,
         ) -> Result<Response<storage::JobIdsResponse>, Status> {
             Err(Status::unimplemented("unused"))
+        }
+
+        async fn wait_job(
+            &self,
+            request: Request<storage::WaitJobRequest>,
+        ) -> Result<Response<storage::WaitJobResponse>, Status> {
+            if !self.is_waiting_supported {
+                return Err(Status::unimplemented("too old"));
+            }
+            let request = request.into_inner();
+            assert!(request.wait_ms > 0);
+            let state = self.next_state(request.job_id)?;
+            Ok(Response::new(storage::WaitJobResponse {
+                state,
+                serialized_outputs: (state == storage::JobState::Succeeded as i32)
+                    .then(serialized_outputs),
+                error_message: (state == storage::JobState::Failed as i32)
+                    .then(|| "an error".to_owned()),
+            }))
         }
     }
 
@@ -808,6 +983,48 @@ mod tests {
                 .await,
             Err(ClientError::Deserialization(_))
         ));
+        Ok(())
+    }
+
+    fn serialized_outputs() -> Vec<u8> {
+        SerializedTaskOutputs::serialize_with_size_hint(&vec![vec![1, 2], vec![3]])
+            .expect("serialization should succeed")
+            .to_raw()
+    }
+
+    #[tokio::test]
+    async fn a_wait_goes_on_until_the_end_also_without_support_of_the_server() -> anyhow::Result<()>
+    {
+        const LONG: Duration = Duration::from_secs(600);
+
+        for is_waiting_supported in [true, false] {
+            for (end, outputs, error) in [
+                (JobState::Succeeded, Some(vec![vec![1, 2], vec![3]]), None),
+                (JobState::Failed, None, Some("an error".to_owned())),
+                (JobState::Cancelled, None, None),
+            ] {
+                let states = [JobState::Ready, JobState::Running, end];
+                let service = MapService {
+                    states: Arc::new(Mutex::new(states.map(storage::JobState::from).into())),
+                    is_waiting_supported,
+                    ..MapService::default()
+                };
+                let client = service.clone().connect().await?;
+                assert_eq!(
+                    client.wait_job(JobId::from(7), LONG).await?,
+                    JobProgress {
+                        state: end,
+                        outputs,
+                        error
+                    }
+                );
+                assert_eq!(service.num_requests.load(Ordering::Relaxed), states.len());
+                assert!(matches!(
+                    client.wait_job(JobId::from(8), LONG).await,
+                    Err(ClientError::JobNotFound)
+                ));
+            }
+        }
         Ok(())
     }
 

@@ -27,3 +27,4 @@ mod registration_test;
 mod runtime_recovery_test;
 mod task_inputs_limit_test;
 mod tree_transition_test;
+mod wait_job_test;

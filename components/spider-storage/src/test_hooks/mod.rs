@@ -121,6 +121,10 @@ pub enum HookPoint {
     /// In the apply of a tree's transition to a cached job, after the job's write lock is found
     /// held, before the apply waits for it.
     TreeStateApplyLockContended,
+
+    /// In a wait for the end of a cached job, after the job's state is read and isn't terminal,
+    /// before the wait for the next change.
+    JobWaitAfterStateRead,
 }
 
 /// What a hit of a hook point is about. A filter matches the fields that it sets.

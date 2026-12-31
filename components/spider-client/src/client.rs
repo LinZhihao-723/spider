@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+pub use spider_core::job::JobProgress;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorMapPage;
@@ -312,6 +313,39 @@ impl SpiderClient {
         self.job_orchestration.get_job_error(job_id).await
     }
 
+    /// Waits until a root job has ended, but at most for `wait`, unless the storage server is
+    /// unavailable.
+    ///
+    /// # Returns
+    ///
+    /// The job's state, with its outputs if it has succeeded, or its error message if it has
+    /// failed, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::JobNotFound`] if no job with `job_id` exists.
+    /// * [`ClientError::InvalidArgument`] if the storage server rejects the request as invalid,
+    ///   e.g., because the job is a child job.
+    /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
+    ///   unauthenticated.
+    /// * [`ClientError::Deserialization`] if the job has succeeded, but its outputs are missing or
+    ///   can't be deserialized (see [`Self::get_job_outputs`]).
+    /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
+    ///   the server is unavailable, or the server reports an unrecognized job state.
+    /// * [`ClientError::Server`] for any other error status, including a client-side transport
+    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
+    pub async fn wait_job(
+        &self,
+        job_id: JobId,
+        wait: Duration,
+    ) -> Result<JobProgress, ClientError> {
+        self.job_orchestration.wait_job(job_id, wait).await
+    }
+
     /// Gets the IDs of a job's direct children, for a root or a child job in any state.
     ///
     /// # Returns
@@ -543,6 +577,7 @@ fn assert_client_futures_send(
     assert_send(&client.get_job_aggregator_map(job_id, aggregator));
     assert_send(&client.get_child_job_ids(job_id));
     assert_send(&client.get_job_error(job_id));
+    assert_send(&client.wait_job(job_id, Duration::ZERO));
     assert_send(&client.add_resource_group(credentials.clone()));
     assert_send(&client.add_or_verify_resource_group(credentials));
     assert_send(&client.verify_resource_group(resource_group_id, Vec::new()));

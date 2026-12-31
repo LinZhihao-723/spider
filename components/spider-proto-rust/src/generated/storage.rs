@@ -103,6 +103,22 @@ pub struct JobIdsResponse {
     pub job_ids: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WaitJobRequest {
+    #[prost(uint64, tag = "1")]
+    pub job_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub wait_ms: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WaitJobResponse {
+    #[prost(enumeration = "JobState", tag = "1")]
+    pub state: i32,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub serialized_outputs: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(string, optional, tag = "3")]
+    pub error_message: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PollReadyTasksRequest {
     #[prost(uint64, tag = "1")]
     pub max_items: u64,
@@ -758,6 +774,30 @@ pub mod job_orchestration_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        pub async fn wait_job(
+            &mut self,
+            request: impl tonic::IntoRequest<super::WaitJobRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::WaitJobResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/storage.JobOrchestrationService/WaitJob",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("storage.JobOrchestrationService", "WaitJob"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -833,6 +873,10 @@ pub mod job_orchestration_service_server {
             &self,
             request: tonic::Request<super::JobIdRequest>,
         ) -> std::result::Result<tonic::Response<super::JobIdsResponse>, tonic::Status>;
+        async fn wait_job(
+            &self,
+            request: tonic::Request<super::WaitJobRequest>,
+        ) -> std::result::Result<tonic::Response<super::WaitJobResponse>, tonic::Status>;
     }
     #[derive(Debug)]
     pub struct JobOrchestrationServiceServer<T> {
@@ -1335,6 +1379,52 @@ pub mod job_orchestration_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = GetChildJobIdsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/storage.JobOrchestrationService/WaitJob" => {
+                    #[allow(non_camel_case_types)]
+                    struct WaitJobSvc<T: JobOrchestrationService>(pub Arc<T>);
+                    impl<
+                        T: JobOrchestrationService,
+                    > tonic::server::UnaryService<super::WaitJobRequest>
+                    for WaitJobSvc<T> {
+                        type Response = super::WaitJobResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::WaitJobRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as JobOrchestrationService>::wait_job(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = WaitJobSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

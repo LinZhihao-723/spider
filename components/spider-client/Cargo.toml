@@ -12,7 +12,7 @@ spider-core = { workspace = true }
 spider-proto-rust = { workspace = true }
 spider-utils = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "time"] }
 tonic = { workspace = true }
 
 [dev-dependencies]

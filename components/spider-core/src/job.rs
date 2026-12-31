@@ -2,6 +2,8 @@ pub mod submission;
 
 use spider_derive::MySqlEnum;
 
+use crate::types::io::TaskOutput;
+
 /// Represents a job in the Spider scheduling framework.
 pub struct Job {}
 
@@ -63,4 +65,15 @@ impl JobState {
     pub const fn is_running(&self) -> bool {
         matches!(self, Self::Running)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobProgress {
+    pub state: JobState,
+
+    /// The outputs, if the job has succeeded.
+    pub outputs: Option<Vec<TaskOutput>>,
+
+    /// The error message, if the job has failed.
+    pub error: Option<String>,
 }

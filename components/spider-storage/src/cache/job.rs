@@ -19,6 +19,7 @@ use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
 use spider_map_aggregator::result::Outcome;
+use tokio::sync::Notify;
 use tokio::sync::RwLockReadGuard;
 use tokio::sync::RwLockWriteGuard;
 
@@ -127,6 +128,7 @@ impl<
                 aggregators,
                 hooks,
                 tree,
+                ended: Notify::new(),
                 job_execution_state: JobExecutionStateHandle {
                     inner: tokio::sync::RwLock::new(job_execution_state),
                 },
@@ -175,6 +177,7 @@ impl<
                 aggregators,
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
+                ended: Notify::new(),
                 job_execution_state: JobExecutionStateHandle {
                     inner: tokio::sync::RwLock::new(job_execution_state),
                 },
@@ -291,6 +294,7 @@ impl<
                 aggregators,
                 hooks,
                 tree,
+                ended: Notify::new(),
                 job_execution_state: JobExecutionStateHandle {
                     inner: tokio::sync::RwLock::new(job_execution_state),
                 },
@@ -309,6 +313,31 @@ impl<
     /// The current job state.
     pub async fn state(&self) -> JobState {
         self.inner.job_execution_state.read_state().await
+    }
+
+    /// Waits until the job is in a terminal state.
+    ///
+    /// # Returns
+    ///
+    /// The terminal state.
+    pub async fn wait_for_end(&self) -> JobState {
+        loop {
+            let ended = self.inner.ended.notified();
+            let state = self.state().await;
+            if state.is_terminal() {
+                return state;
+            }
+            // A pause that the service's shutdown ends lets the wait go on, as it would without the
+            // hook.
+            let _ = self
+                .inner
+                .hooks
+                .hit(HookPoint::JobWaitAfterStateRead, || {
+                    self.inner.hook_context(None)
+                })
+                .await;
+            ended.await;
+        }
     }
 
     /// # Returns
@@ -1044,6 +1073,9 @@ impl<
             }
             jcb.tree.notify_map_cleaner(jcb.id);
         }
+        if to.is_terminal() {
+            jcb.ended.notify_waiters();
+        }
         Ok(())
     }
 
@@ -1562,6 +1594,10 @@ struct JobControlBlock<
     maps: Option<JobMaps>,
     hooks: TestHooks,
     tree: TreeControlBlock,
+
+    /// Notified when the job gets into a terminal state.
+    ended: Notify,
+
     job_execution_state:
         JobExecutionStateHandle<InboundQueueSenderType, TaskInstancePoolConnectorType>,
 }

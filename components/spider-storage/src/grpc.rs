@@ -1,10 +1,14 @@
 //! gRPC service adapters for the storage service.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
+use spider_core::job::JobProgress;
 use spider_core::job::submission::TaskSuccessOutcome;
 use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::SerializedTaskOutputs;
+use spider_core::types::io::TaskOutput;
 use spider_proto_rust::common;
 use spider_proto_rust::storage::ExecutionManagerLivenessService;
 use spider_proto_rust::storage::InboundQueueService;
@@ -526,6 +530,31 @@ impl<
         Status::internal("storage service internal error")
     }
 
+    /// Serializes the outputs of a job for the client. `tag` names the call for the error handler.
+    ///
+    /// # Returns
+    ///
+    /// The serialized outputs on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SerializedTaskOutputs::serialize_with_size_hint`]'s errors, as the [`Status`] of
+    ///   [`Self::job_orchestration_service_error_handler`].
+    fn serialize_job_outputs(
+        &self,
+        outputs: &Vec<TaskOutput>,
+        tag: &'static str,
+    ) -> Result<Vec<u8>, Status> {
+        SerializedTaskOutputs::serialize_with_size_hint(outputs)
+            .map(|serialized_outputs| serialized_outputs.to_raw())
+            .map_err(|error| {
+                let storage_error = StorageServerError::Serde(Box::new(error));
+                self.job_orchestration_service_error_handler(storage_error, tag)
+            })
+    }
+
     /// Builds a [`storage::ReadyTasks`] message from a batch of inbound-queue entries.
     ///
     /// # Type Parameters
@@ -649,14 +678,8 @@ impl<
             .await
             .map_err(|error| self.job_orchestration_service_error_handler(error, TAG))?;
 
-        let serialized_job_outputs = SerializedTaskOutputs::serialize_with_size_hint(&job_outputs)
-            .map_err(|error| {
-                let storage_error = StorageServerError::Serde(Box::new(error));
-                self.job_orchestration_service_error_handler(storage_error, TAG)
-            })?;
-
         Ok(Response::new(storage::JobOutputsResponse {
-            serialized_outputs: serialized_job_outputs.to_raw(),
+            serialized_outputs: self.serialize_job_outputs(&job_outputs, TAG)?,
         }))
     }
 
@@ -738,6 +761,34 @@ impl<
             Ok(error_message) => Ok(Response::new(storage::JobErrorResponse { error_message })),
             Err(error) => Err(self.job_orchestration_service_error_handler(error, "get_job_error")),
         }
+    }
+
+    async fn wait_job(
+        &self,
+        request: Request<storage::WaitJobRequest>,
+    ) -> Result<Response<storage::WaitJobResponse>, Status> {
+        const TAG: &str = "wait_job";
+
+        let (job_id, wait) = request.into_inner().unpack()?;
+        tracing::info!(job_id = job_id.get(), "Job wait request received.");
+
+        let JobProgress {
+            state,
+            outputs,
+            error,
+        } = self
+            .inner
+            .wait_job(job_id, wait.min(MAX_JOB_WAIT))
+            .await
+            .map_err(|error| self.job_orchestration_service_error_handler(error, TAG))?;
+
+        Ok(Response::new(storage::WaitJobResponse {
+            state: storage::JobState::from(state).into(),
+            serialized_outputs: outputs
+                .map(|outputs| self.serialize_job_outputs(&outputs, TAG))
+                .transpose()?,
+            error_message: error,
+        }))
     }
 }
 
@@ -1174,6 +1225,8 @@ impl<
         Ok(Response::new(storage::GetSessionResponse { session_id }))
     }
 }
+
+const MAX_JOB_WAIT: Duration = Duration::from_secs(60);
 
 /// # Returns
 ///

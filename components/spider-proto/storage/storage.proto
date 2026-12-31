@@ -14,6 +14,7 @@ service JobOrchestrationService {
   rpc GetJobAggregatorMap(JobAggregatorMapRequest) returns (JobAggregatorMapResponse);
   rpc GetJobError(JobIdRequest) returns (JobErrorResponse);
   rpc GetChildJobIds(JobIdRequest) returns (JobIdsResponse);
+  rpc WaitJob(WaitJobRequest) returns (WaitJobResponse);
 }
 
 service TaskInstanceManagementService {
@@ -128,6 +129,17 @@ message JobErrorResponse {
 
 message JobIdsResponse {
   repeated uint64 job_ids = 1;
+}
+
+message WaitJobRequest {
+  uint64 job_id = 1;
+  uint64 wait_ms = 2;
+}
+
+message WaitJobResponse {
+  JobState state = 1;
+  optional bytes serialized_outputs = 2;
+  optional string error_message = 3;
 }
 
 message PollReadyTasksRequest {

@@ -6,6 +6,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 
+use spider_core::job::JobProgress;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorMapPage;
@@ -522,6 +523,68 @@ impl<
     /// * [`ExternalJobOrchestration::get_error`]'s errors.
     pub async fn get_job_error(&self, job_id: JobId) -> Result<String, StorageServerError> {
         Ok(self.inner.db.get_error(job_id).await?)
+    }
+
+    /// Waits until a root job has ended, but at most for `wait`.
+    ///
+    /// # Returns
+    ///
+    /// The state of the job, with its outputs or its error message if it has ended, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::BadRequest`] if the job is a child job (cache path).
+    /// * [`StorageServerError::Stopping`] if the service shuts down first.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SharedJobControlBlock::get_outputs`]'s errors, if the job is in the cache.
+    /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
+    /// * [`ExternalJobOrchestration::get_outputs`]'s errors, if the job is not in the cache (DB
+    ///   fallback).
+    /// * [`ExternalJobOrchestration::get_error`]'s errors.
+    pub async fn wait_job(
+        &self,
+        job_id: JobId,
+        wait: Duration,
+    ) -> Result<JobProgress, StorageServerError> {
+        let jcb = self.inner.job_cache.get(job_id).await;
+        let end = async {
+            let Some(jcb) = &jcb else {
+                let state = self.uncached_root_state(job_id).await?;
+                if !state.is_terminal() {
+                    std::future::pending::<()>().await;
+                }
+                return Ok(state);
+            };
+            if !jcb.is_root() {
+                return Err(not_a_root_job(job_id));
+            }
+            Ok(jcb.wait_for_end().await)
+        };
+        let state = tokio::select! {
+            biased;
+            state = end => state?,
+            () = self.inner.shutdown_handle.cancelled() => return Err(Self::stopping_error()),
+            () = tokio::time::sleep(wait) => self.get_job_state(job_id).await?,
+        };
+        let outputs = match &jcb {
+            _ if state != JobState::Succeeded => None,
+            Some(jcb) => Some(jcb.get_outputs().await?),
+            None => Some(self.inner.db.get_outputs(job_id).await?),
+        };
+        let error = if state == JobState::Failed {
+            Some(self.inner.db.get_error(job_id).await?)
+        } else {
+            None
+        };
+        Ok(JobProgress {
+            state,
+            outputs,
+            error,
+        })
     }
 
     /// Resends ready tasks for all jobs in the cache to the inbound queue.
