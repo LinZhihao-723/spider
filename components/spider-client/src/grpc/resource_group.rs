@@ -9,6 +9,8 @@ use spider_proto_rust::storage::{self};
 use spider_utils::grpc::client::ConnectionPool;
 use spider_utils::grpc::retry::RetryConfig;
 use spider_utils::grpc::retry::call_with_retry;
+use spider_utils::grpc::retry::is_client_failure;
+use spider_utils::grpc::retry::read_with_retry;
 use tonic::Code;
 use tonic::Status;
 use tonic::transport::Channel;
@@ -142,7 +144,7 @@ impl ResourceGroupManagementClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::ResourceGroupAlreadyExists`], [`ClientError::Transport`] or
     ///   [`ClientError::Server`].
@@ -156,7 +158,7 @@ impl ResourceGroupManagementClient {
         password: Vec<u8>,
     ) -> Result<(), ClientError> {
         let pool = self.connection_pool.clone();
-        call_with_retry(self.retry_config, move || {
+        read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = storage::VerifyResourceGroupRequest {
                 resource_group_id: resource_group_id.get(),
@@ -182,11 +184,12 @@ impl ResourceGroupManagementClient {
 /// * [`ClientError::ResourceGroupAlreadyExists`] for `ALREADY_EXISTS` (a duplicate external
 ///   resource group ID).
 /// * [`ClientError::Transport`] for `UNAVAILABLE` (an unestablished connection or an unavailable
-///   server).
-/// * [`ClientError::Server`] for any other code, including `UNKNOWN`, which tonic uses for a
-///   client-side transport failure such as a dropped connection.
+///   server), and for any code if the failure is on the client's side, such as a dropped
+///   connection.
+/// * [`ClientError::Server`] for any other code.
 fn resource_group_status_to_error(status: &Status) -> ClientError {
     match status.code() {
+        _ if is_client_failure(status) => ClientError::Transport(status.message().to_owned()),
         Code::InvalidArgument => ClientError::InvalidArgument(status.message().to_owned()),
         Code::Unauthenticated => ClientError::Unauthenticated(status.message().to_owned()),
         Code::AlreadyExists => ClientError::ResourceGroupAlreadyExists,

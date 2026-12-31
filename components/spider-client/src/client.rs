@@ -35,11 +35,14 @@ impl SpiderClient {
     ///
     /// # Returns
     ///
-    /// A [`SpiderClientBuilder`] for `endpoint` with default pool size and retry configuration.
+    /// A [`SpiderClientBuilder`] for `endpoint` with default pool size, keep-alives and retry
+    /// configuration.
     pub fn builder(endpoint: Endpoint) -> SpiderClientBuilder {
         SpiderClientBuilder {
             endpoint,
             pool_size: DEFAULT_POOL_SIZE,
+            keep_alive_interval: DEFAULT_KEEP_ALIVE_INTERVAL,
+            keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
             retry_config: RetryConfig::default(),
         }
     }
@@ -63,10 +66,9 @@ impl SpiderClient {
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
     ///   graph input.
     /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn submit_job(
         &self,
@@ -100,10 +102,9 @@ impl SpiderClient {
     ///   graph input.
     /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn submit_and_start_job(
         &self,
@@ -133,10 +134,9 @@ impl SpiderClient {
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   the server is unavailable, or the server reports an unrecognized job state.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, the server is unavailable, or the server reports an unrecognized job state.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn start_job(&self, job_id: JobId) -> Result<JobState, ClientError> {
         self.job_orchestration.start_job(job_id).await
@@ -159,10 +159,9 @@ impl SpiderClient {
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   the server is unavailable, or the server reports an unrecognized job state.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, the server is unavailable, or the server reports an unrecognized job state.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn cancel_job(&self, job_id: JobId) -> Result<JobState, ClientError> {
         self.job_orchestration.cancel_job(job_id).await
@@ -185,10 +184,9 @@ impl SpiderClient {
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   the server is unavailable, or the server reports an unrecognized job state.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, the server is unavailable, or the server reports an unrecognized job state.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_job_state(&self, job_id: JobId) -> Result<JobState, ClientError> {
         self.job_orchestration.get_job_state(job_id).await
@@ -216,10 +214,11 @@ impl SpiderClient {
     ///     vector);
     ///   * has an unknown serialize option; or
     ///   * has a payload that can't be decompressed or unframed.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what a
+    ///   client can read.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_job_outputs(&self, job_id: JobId) -> Result<Vec<TaskOutput>, ClientError> {
         self.job_orchestration.get_job_outputs(job_id).await
@@ -245,10 +244,11 @@ impl SpiderClient {
     ///   unauthenticated.
     /// * [`ClientError::Deserialization`] if the server returned a kind of value that this client
     ///   doesn't know.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what a
+    ///   client can read.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_job_aggregator_values(
         &self,
@@ -277,10 +277,9 @@ impl SpiderClient {
     ///   request as invalid.
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_job_aggregator_map_page(
         &self,
@@ -311,10 +310,9 @@ impl SpiderClient {
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.
     /// * [`ClientError::Deserialization`] if a response doesn't get further than the one before it.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_job_aggregator_map(
         &self,
@@ -341,10 +339,9 @@ impl SpiderClient {
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the request as invalid.
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_job_error(&self, job_id: JobId) -> Result<String, ClientError> {
         self.job_orchestration.get_job_error(job_id).await
@@ -370,10 +367,11 @@ impl SpiderClient {
     /// * [`ClientError::Deserialization`] if the job has succeeded, but its outputs are missing or
     ///   can't be deserialized (see [`Self::get_job_outputs`]).
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   the server is unavailable, or the server reports an unrecognized job state.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what a
+    ///   client can read.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, the server is unavailable, or the server reports an unrecognized job state.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn wait_job(
         &self,
@@ -398,10 +396,9 @@ impl SpiderClient {
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the request as invalid.
     /// * [`ClientError::Unauthenticated`] if the storage server rejects the request as
     ///   unauthenticated.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn get_child_job_ids(&self, job_id: JobId) -> Result<Vec<JobId>, ClientError> {
         self.job_orchestration.get_child_job_ids(job_id).await
@@ -423,10 +420,9 @@ impl SpiderClient {
     ///   invalid.
     /// * [`ClientError::ResourceGroupAlreadyExists`] if a resource group with the given external
     ///   resource group ID already exists.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn add_resource_group(
         &self,
@@ -450,10 +446,9 @@ impl SpiderClient {
     /// * [`ClientError::Unauthenticated`] if the existing resource group's password is invalid.
     /// * [`ClientError::ResourceGroupAlreadyExists`] if the storage server reports that the
     ///   resource group already exists.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn add_or_verify_resource_group(
         &self,
@@ -479,10 +474,9 @@ impl SpiderClient {
     ///   invalid.
     /// * [`ClientError::ResourceGroupAlreadyExists`] if the storage server reports that the
     ///   resource group already exists.
-    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
-    ///   or the server is unavailable.
-    /// * [`ClientError::Server`] for any other error status, including a client-side transport
-    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
+    ///   is lost, or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn verify_resource_group(
         &self,
@@ -499,6 +493,8 @@ impl SpiderClient {
 pub struct SpiderClientBuilder {
     endpoint: Endpoint,
     pool_size: NonZeroUsize,
+    keep_alive_interval: Duration,
+    keep_alive_timeout: Duration,
     retry_config: RetryConfig,
 }
 
@@ -511,6 +507,21 @@ impl SpiderClientBuilder {
     #[must_use]
     pub const fn pool_size(mut self, pool_size: NonZeroUsize) -> Self {
         self.pool_size = pool_size;
+        self
+    }
+
+    /// Sets after which time without an answer a connection with open calls is checked, and how long
+    /// the storage server may take to answer this check, or an attempt to connect. Then the
+    /// connection is closed, and its calls are retried like after any lost connection. This replaces
+    /// the same settings of the endpoint.
+    ///
+    /// # Returns
+    ///
+    /// The builder with the keep-alives set.
+    #[must_use]
+    pub const fn keep_alive(mut self, interval: Duration, timeout: Duration) -> Self {
+        self.keep_alive_interval = interval;
+        self.keep_alive_timeout = timeout;
         self
     }
 
@@ -551,17 +562,14 @@ impl SpiderClientBuilder {
     /// * [`ResourceGroupManagementClient::connect`]'s errors, which are [`ClientError::Transport`]
     ///   if tonic cannot create or connect to the endpoint.
     pub async fn connect(self) -> Result<SpiderClient, ClientError> {
+        let endpoint = self
+            .endpoint
+            .http2_keep_alive_interval(self.keep_alive_interval)
+            .keep_alive_timeout(self.keep_alive_timeout)
+            .connect_timeout(self.keep_alive_timeout);
         let (job_orchestration, resource_group) = tokio::try_join!(
-            JobOrchestrationClient::connect(
-                self.endpoint.clone(),
-                self.pool_size,
-                self.retry_config
-            ),
-            ResourceGroupManagementClient::connect(
-                self.endpoint,
-                self.pool_size,
-                self.retry_config
-            ),
+            JobOrchestrationClient::connect(endpoint.clone(), self.pool_size, self.retry_config),
+            ResourceGroupManagementClient::connect(endpoint, self.pool_size, self.retry_config),
         )?;
 
         Ok(SpiderClient {
@@ -572,6 +580,10 @@ impl SpiderClientBuilder {
 }
 
 const DEFAULT_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Compile-time assertion that the public client handles are `Send + Sync`.
 const _: () = {
@@ -619,4 +631,58 @@ fn assert_client_futures_send(
     assert_send(&client.add_resource_group(credentials.clone()));
     assert_send(&client.add_or_verify_resource_group(credentials));
     assert_send(&client.verify_resource_group(resource_group_id, Vec::new()));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    use spider_core::types::id::JobId;
+    use tokio::net::TcpSocket;
+    use tokio::net::TcpStream;
+    use tonic::transport::Endpoint;
+
+    use super::SpiderClient;
+    use crate::error::ClientError;
+
+    #[tokio::test]
+    async fn a_server_that_answers_nothing_is_a_transport_error() -> anyhow::Result<()> {
+        const KEEP_ALIVE: Duration = Duration::from_millis(200);
+        const LONG: Duration = Duration::from_secs(600);
+
+        let socket = TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse()?)?;
+        let listener = socket.listen(1)?;
+        let address = listener.local_addr()?;
+        let endpoint = Endpoint::from_shared(format!("http://{address}"))?;
+        let connect = || {
+            SpiderClient::builder(endpoint.clone())
+                .pool_size(NonZeroUsize::MIN)
+                .max_retries(2)
+                .keep_alive(KEEP_ALIVE, KEEP_ALIVE)
+                .connect()
+        };
+        let (client, first, second) = tokio::join!(connect(), listener.accept(), listener.accept());
+        let _accepted = (first?, second?);
+
+        // Connections that nobody accepts, until the system ignores the next ones.
+        let mut waiting = Vec::new();
+        while let Ok(connection) =
+            tokio::time::timeout(KEEP_ALIVE, TcpStream::connect(address)).await
+        {
+            waiting.push(connection?);
+        }
+
+        let client = client?;
+        let wait = client.wait_job(JobId::from(7), LONG);
+        let result = tokio::time::timeout(Duration::from_secs(10), wait).await?;
+        assert!(
+            matches!(result, Err(ClientError::Transport(_))),
+            "{result:?}"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), connect()).await?;
+        assert!(matches!(result, Err(ClientError::Transport(_))));
+        Ok(())
+    }
 }

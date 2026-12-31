@@ -85,8 +85,8 @@ pub async fn execute_with_retry<
     }
 }
 
-/// Executes a gRPC call under the retry policy configured by `retry_config`, retrying only on
-/// [`Code::Unavailable`].
+/// Executes a gRPC call under the retry policy configured by `retry_config`, retrying only the
+/// errors that [`is_retriable_status`] accepts.
 ///
 /// # Type Parameters
 ///
@@ -120,10 +120,57 @@ pub async fn call_with_retry<
     .await
 }
 
+/// Like [`call_with_retry`], but for a gRPC call that changes nothing on the server, and so can also
+/// be retried after any other failure on the client's side, such as a lost connection.
+///
+/// # Type Parameters
+///
+/// * `ResponseType` - The success value produced by `grpc_call`.
+/// * `GrpcCall` - The closure performing the gRPC round-trip.
+/// * `FutureType` - The `Send` future returned by `grpc_call`.
+///
+/// # Returns
+///
+/// The first successful response returned by `grpc_call`.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`execute_with_retry`]'s errors.
+pub async fn read_with_retry<
+    ResponseType,
+    GrpcCall: FnMut() -> FutureType,
+    FutureType: Future<Output = Result<ResponseType, Status>> + Send,
+>(
+    retry_config: RetryConfig,
+    grpc_call: GrpcCall,
+) -> Result<ResponseType, Status> {
+    execute_with_retry(
+        retry_config.max_retries,
+        retry_config.max_backoff,
+        grpc_call,
+        |status| is_retriable_status(status) || is_client_failure(status),
+    )
+    .await
+}
+
+/// # Returns
+///
+/// Whether `status` was made on the client's side, since a status that comes from the server has no
+/// source.
+#[must_use]
+pub fn is_client_failure(status: &Status) -> bool {
+    status.source().is_some()
+}
+
 /// The default number of retries allowed after the initial attempt.
 const DEFAULT_MAX_RETRIES: usize = 10;
 /// The default upper bound on the exponential backoff between attempts.
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(3);
+
+/// The message of hyper's error for a request that was never sent.
+const NEVER_SENT_MESSAGE: &str = "operation was canceled";
 
 /// Classifies a gRPC [`Status`] as retriable.
 ///
@@ -131,12 +178,15 @@ const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(3);
 ///
 /// Whether `status` is retriable, which holds when its code is:
 ///
-/// * [`Code::Unavailable`], the server's signal that the request may be retried; or
+/// * [`Code::Unavailable`], the server's signal that the request may be retried;
+/// * [`Code::Cancelled`] made by hyper for a request that was never sent, since its connection was
+///   lost first; or
 /// * [`Code::Unknown`] carrying a [`tonic::transport::Error`] source, which is how tonic surfaces a
 ///   client-side transport failure (such as a dropped connection) that is worth retrying.
 fn is_retriable_status(status: &Status) -> bool {
     match status.code() {
         Code::Unavailable => true,
+        Code::Cancelled => is_client_failure(status) && status.message() == NEVER_SENT_MESSAGE,
         Code::Unknown => status
             .source()
             .is_some_and(|source| source.downcast_ref::<tonic::transport::Error>().is_some()),
@@ -169,6 +219,7 @@ pub fn backoff(retry: usize, max_backoff: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -180,6 +231,7 @@ mod tests {
     use super::backoff;
     use super::call_with_retry;
     use super::execute_with_retry;
+    use super::read_with_retry;
 
     /// A negligible cap so the tests never sleep for a meaningful amount of time.
     const TEST_MAX_BACKOFF: Duration = Duration::from_millis(1);
@@ -301,6 +353,50 @@ mod tests {
             Code::NotFound
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn only_reads_are_retried_after_every_failure_on_this_side() {
+        let config = RetryConfig {
+            max_retries: 1,
+            max_backoff: TEST_MAX_BACKOFF,
+        };
+        let failure = |code, message: &str, has_source| {
+            let mut status = Status::new(code, message);
+            if has_source {
+                status.set_source(Arc::new(std::io::Error::other("broken pipe")));
+            }
+            status
+        };
+        let never_sent = "operation was canceled";
+        for (code, message, has_source, expected_num_calls) in [
+            (Code::Cancelled, never_sent, true, [2, 2]),
+            (Code::Cancelled, never_sent, false, [1, 1]),
+            (Code::Cancelled, "Timeout expired", true, [1, 2]),
+            (Code::Internal, "h2 protocol error", true, [1, 2]),
+            (Code::ResourceExhausted, "h2 protocol error", true, [1, 2]),
+            (Code::Unknown, "broken pipe", true, [1, 2]),
+            (Code::Internal, "an error of the server", false, [1, 1]),
+            (Code::OutOfRange, "too large", false, [1, 1]),
+        ] {
+            let num_calls = [const { AtomicUsize::new(0) }; 2];
+            let call = |index: usize| {
+                num_calls[index].fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err::<(), _>(failure(code, message, has_source)))
+            };
+            let results = [
+                call_with_retry(config, || call(0)).await,
+                read_with_retry(config, || call(1)).await,
+            ];
+            for result in results {
+                assert_eq!(result.expect_err("every call should fail").code(), code);
+            }
+            assert_eq!(
+                num_calls.map(AtomicUsize::into_inner),
+                expected_num_calls,
+                "{code:?}, {message}, {has_source}"
+            );
+        }
     }
 
     #[test]

@@ -11,6 +11,10 @@ pub enum ClientError {
     #[error("storage server error: {0}")]
     Server(String),
 
+    /// The response, such as the outputs of a job, is larger than what a client can read.
+    #[error("response too large: {0}")]
+    ResponseTooLarge(String),
+
     /// No job with the requested identifier exists.
     #[error("job not found")]
     JobNotFound,

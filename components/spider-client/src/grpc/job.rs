@@ -22,6 +22,8 @@ use spider_proto_rust::storage::{self};
 use spider_utils::grpc::client::ConnectionPool;
 use spider_utils::grpc::retry::RetryConfig;
 use spider_utils::grpc::retry::call_with_retry;
+use spider_utils::grpc::retry::is_client_failure;
+use spider_utils::grpc::retry::read_with_retry;
 use tokio::time::Instant;
 use tonic::Code;
 use tonic::Response;
@@ -206,7 +208,7 @@ impl JobOrchestrationClient {
     /// ## Forwarded from calls
     ///
     /// * [`job_state_response_to_result`]'s errors.
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
@@ -216,7 +218,7 @@ impl JobOrchestrationClient {
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
     pub async fn get_job_state(&self, job_id: JobId) -> Result<JobState, ClientError> {
         let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
+        let response = read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = storage::JobIdRequest {
                 job_id: job_id.get(),
@@ -241,7 +243,7 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
@@ -253,7 +255,7 @@ impl JobOrchestrationClient {
     ///   [`ClientError::Deserialization`].
     pub async fn get_job_outputs(&self, job_id: JobId) -> Result<Vec<TaskOutput>, ClientError> {
         let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
+        let response = read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = storage::JobIdRequest {
                 job_id: job_id.get(),
@@ -280,7 +282,7 @@ impl JobOrchestrationClient {
     /// ## Forwarded from calls
     ///
     /// * [`job_aggregator_values_response_to_result`]'s errors.
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
@@ -293,7 +295,7 @@ impl JobOrchestrationClient {
         job_id: JobId,
     ) -> Result<Vec<(AggregatorId, AggregatorValue)>, ClientError> {
         let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
+        let response = read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = storage::JobIdRequest {
                 job_id: job_id.get(),
@@ -318,7 +320,7 @@ impl JobOrchestrationClient {
     /// ## Forwarded from calls
     ///
     /// * [`AggregatorMapQuery::validate`]'s errors, as [`ClientError::InvalidArgument`].
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
@@ -344,7 +346,7 @@ impl JobOrchestrationClient {
             with_num_keys: query.with_num_keys,
         };
         let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
+        let response = read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = request.clone();
             async move { client.get_job_aggregator_map(request).await }
@@ -412,7 +414,7 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
@@ -422,7 +424,7 @@ impl JobOrchestrationClient {
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
     pub async fn get_job_error(&self, job_id: JobId) -> Result<String, ClientError> {
         let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
+        let response = read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = storage::JobIdRequest {
                 job_id: job_id.get(),
@@ -451,7 +453,7 @@ impl JobOrchestrationClient {
     ///
     /// * [`wait_job_response_to_result`]'s errors.
     /// * [`Self::poll_job`]'s errors.
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
@@ -463,7 +465,7 @@ impl JobOrchestrationClient {
         let deadline = Instant::now().checked_add(wait);
         loop {
             let pool = self.connection_pool.clone();
-            let result = call_with_retry(self.retry_config, move || {
+            let result = read_with_retry(self.retry_config, move || {
                 let mut client = pool.get_client();
                 let wait_ms = time_until(deadline).as_nanos().div_ceil(1_000_000);
                 let request = storage::WaitJobRequest {
@@ -496,7 +498,7 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::JobNotFound`], [`ClientError::InvalidArgument`],
     ///   [`ClientError::Unauthenticated`], [`ClientError::Transport`] or [`ClientError::Server`].
     /// * [`JobOrchestrationServiceClient::get_child_job_ids`]'s errors, mapped by their gRPC status
@@ -504,7 +506,7 @@ impl JobOrchestrationClient {
     ///   [`ClientError::Unauthenticated`], [`ClientError::Transport`] or [`ClientError::Server`].
     pub async fn get_child_job_ids(&self, job_id: JobId) -> Result<Vec<JobId>, ClientError> {
         let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
+        let response = read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = storage::JobIdRequest {
                 job_id: job_id.get(),
@@ -716,16 +718,20 @@ fn job_aggregator_values_response_to_result(
 /// * [`ClientError::InvalidArgument`] for `INVALID_ARGUMENT`.
 /// * [`ClientError::Unauthenticated`] for `UNAUTHENTICATED`.
 /// * [`ClientError::Transport`] for `UNAVAILABLE` (an unestablished connection or an unavailable
-///   server).
-/// * [`ClientError::Server`] for any other code, including `UNKNOWN`, which tonic uses for a
-///   client-side transport failure such as a dropped connection.
+///   server), and for any code if the failure is on the client's side, such as a dropped
+///   connection.
+/// * [`ClientError::ResponseTooLarge`] for `OUT_OF_RANGE`, which tonic uses for a message above its
+///   limit.
+/// * [`ClientError::Server`] for any other code.
 fn job_status_to_error(status: &Status) -> ClientError {
     match status.code() {
+        _ if is_client_failure(status) => ClientError::Transport(status.message().to_owned()),
         Code::NotFound => ClientError::JobNotFound,
         Code::FailedPrecondition => ClientError::InvalidJobState(status.message().to_owned()),
         Code::InvalidArgument => ClientError::InvalidArgument(status.message().to_owned()),
         Code::Unauthenticated => ClientError::Unauthenticated(status.message().to_owned()),
         Code::Unavailable => ClientError::Transport(status.message().to_owned()),
+        Code::OutOfRange => ClientError::ResponseTooLarge(status.message().to_owned()),
         _ => ClientError::Server(status.message().to_owned()),
     }
 }
