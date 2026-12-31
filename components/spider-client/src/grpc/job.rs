@@ -26,6 +26,7 @@ use spider_utils::grpc::retry::RetryConfig;
 use spider_utils::grpc::retry::call_with_retry;
 use spider_utils::grpc::retry::is_client_failure;
 use spider_utils::grpc::retry::read_with_retry;
+use spider_utils::grpc::retry::send_once_with_retry;
 use spider_utils::grpc::retry::was_never_sent;
 use tokio::time::Instant;
 use tonic::Code;
@@ -101,7 +102,7 @@ impl JobOrchestrationClient {
     }
 
     /// Like [`Self::submit_job`], but also starts the job, with a second call if the storage server
-    /// is too old to do it in one.
+    /// is too old to do it in one. Never registers more than one job.
     ///
     /// # Returns
     ///
@@ -510,8 +511,8 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
-    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    /// * [`call_with_retry`]'s errors, and [`send_once_with_retry`]'s if `start`, mapped by their
+    ///   gRPC status code into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::Transport`] or [`ClientError::Server`].
     /// * [`JobOrchestrationServiceClient::register_job`]'s errors, mapped by their gRPC status code
@@ -534,7 +535,7 @@ impl JobOrchestrationClient {
             .to_zstd_compressed_bytes()
             .map_err(|error| ClientError::Serialization(error.to_string()))?;
         let pool = self.connection_pool.clone();
-        call_with_retry(self.retry_config, move || {
+        let register = move || {
             let mut client = pool.get_client();
             let request = storage::RegisterJobRequest {
                 resource_group_id: resource_group_id.get(),
@@ -544,15 +545,20 @@ impl JobOrchestrationClient {
                 start,
             };
             async move { client.register_job(request).await }
-        })
-        .await
-        .map(Response::into_inner)
-        .map_err(|status| match status.code() {
-            Code::OutOfRange if !is_client_failure(&status) => {
-                ClientError::InvalidArgument(status.message().to_owned())
-            }
-            _ => job_status_to_error(&status),
-        })
+        };
+        let result = if start {
+            send_once_with_retry(self.retry_config, register).await
+        } else {
+            call_with_retry(self.retry_config, register).await
+        };
+        result
+            .map(Response::into_inner)
+            .map_err(|status| match status.code() {
+                Code::OutOfRange if !is_client_failure(&status) => {
+                    ClientError::InvalidArgument(status.message().to_owned())
+                }
+                _ => job_status_to_error(&status),
+            })
     }
 
     /// Makes a call that changes the state of a job, until the storage server has answered it.

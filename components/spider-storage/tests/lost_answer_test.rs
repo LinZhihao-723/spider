@@ -13,6 +13,8 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_storage::test_hooks::HookFilter;
+use spider_storage::test_hooks::HookPoint;
 use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
 
@@ -20,6 +22,7 @@ use crate::runtime_infra::JobShape;
 use crate::runtime_infra::Lane;
 use crate::runtime_infra::TestEnv;
 use crate::runtime_infra::join;
+use crate::runtime_infra::reached;
 use crate::wait_job_test::BackgroundProxy;
 use crate::wait_job_test::Break;
 use crate::wait_job_test::connect;
@@ -95,6 +98,79 @@ async fn a_submission_on_a_silent_connection_makes_one_job() -> anyhow::Result<(
             "{result:?}"
         );
     }
+    server.abort();
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn only_a_job_that_is_not_started_is_submitted_again_after_a_lost_connection()
+-> anyhow::Result<()> {
+    let env = TestEnv::start().await;
+    let (port, server) = serve(&env, 0).await?;
+    let proxy = BackgroundProxy::start(port).await?;
+    let client = connect(proxy.port, 1).await?;
+    for (is_started, expected_states) in [
+        (true, &[JobState::Running] as &[_]),
+        (
+            false,
+            &[JobState::Running, JobState::Ready, JobState::Ready],
+        ),
+    ] {
+        let pause = env.pause(HookPoint::RegisterJobAfterInsert, HookFilter::default());
+        let submission = spawn_submission(&env, &client, is_started);
+        reached(&pause, 1).await;
+        proxy.break_connections(Break::Cut);
+        pause.release();
+        pause.release();
+        let result = tokio::time::timeout(TIMEOUT, join(submission)).await?;
+        assert_eq!(job_states(&env).await?, expected_states, "{result:?}");
+        if is_started {
+            assert!(
+                matches!(result, Err(ClientError::Transport(_))),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(client.get_job_state(result?).await?, JobState::Ready);
+        }
+    }
+    server.abort();
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn a_submission_makes_one_job_while_storage_stops() -> anyhow::Result<()> {
+    let env = TestEnv::start().await;
+    let (port, server) = serve(&env, 0).await?;
+    let client = connect(port, 1).await?;
+    let pause = env.pause(HookPoint::RegisterJobAfterInsert, HookFilter::default());
+    let submission = spawn_submission(&env, &client, true);
+    reached(&pause, 1).await;
+    env.runtime.get_shutdown_handle().shut_down_gracefully();
+    join(server).await?;
+    drop(pause);
+
+    // A submission to a storage server that is away goes on as soon as it is back.
+    let late = spawn_submission(&env, &client, true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!late.is_finished());
+    let env = env.restart().await;
+    let (_, server) = serve(&env, port).await?;
+    let late_id = tokio::time::timeout(TIMEOUT, join(late)).await??;
+    assert_eq!(client.get_job_state(late_id).await?, JobState::Running);
+    let result = tokio::time::timeout(TIMEOUT, join(submission)).await?;
+    assert_eq!(
+        job_states(&env).await?,
+        [JobState::Running, JobState::Running],
+        "{result:?}"
+    );
+    assert!(
+        matches!(result, Err(ClientError::Transport(_))),
+        "{result:?}"
+    );
     server.abort();
     env.finish().await;
     Ok(())

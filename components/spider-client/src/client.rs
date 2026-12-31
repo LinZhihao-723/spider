@@ -84,7 +84,8 @@ impl SpiderClient {
 
     /// Like [`Self::submit_job`], but also starts the job: the storage server stores it as started,
     /// so it runs even if the server crashes right afterwards. If the server is too old for this,
-    /// starts the job with a second call.
+    /// starts the job with a second call. Never makes more than one job, so this isn't repeated
+    /// once the server may have got it.
     ///
     /// # Returns
     ///
