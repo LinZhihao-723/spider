@@ -27,6 +27,7 @@ use tonic::Response;
 use tonic::Status;
 use tonic::Streaming;
 use tonic::codegen::BoxStream;
+use tonic::transport::Server;
 
 use crate::cache::error::CacheError;
 use crate::db::DbError;
@@ -36,6 +37,14 @@ use crate::inbound_queue::InboundQueueSender;
 use crate::state::ServiceState;
 use crate::state::StorageServerError;
 use crate::task_instance_pool::TaskInstancePoolConnector;
+
+/// # Returns
+///
+/// A gRPC server without services, which keeps a connection with up to `max_pending_reset_streams`
+/// calls that were given up before the server looked at them.
+pub fn create_server(max_pending_reset_streams: usize) -> Server {
+    Server::builder().http2_max_pending_accept_reset_streams(Some(max_pending_reset_streams))
+}
 
 /// gRPC adapter over a storage [`ServiceState`].
 ///

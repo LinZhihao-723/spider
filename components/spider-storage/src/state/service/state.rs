@@ -642,7 +642,10 @@ impl<
             biased;
             state = end => state?,
             () = self.inner.shutdown_handle.cancelled() => return Err(Self::stopping_error()),
-            () = tokio::time::sleep(wait) => self.get_job_state(job_id).await?,
+            () = tokio::time::sleep(wait) => match &jcb {
+                Some(jcb) => jcb.state().await,
+                None => self.uncached_root_state(job_id).await?,
+            },
         };
         let outputs = match &jcb {
             _ if state != JobState::Succeeded => None,

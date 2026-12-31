@@ -17,6 +17,7 @@ use spider_proto_rust::storage::SessionManagementServiceServer;
 use spider_proto_rust::storage::TaskInstanceManagementServiceServer;
 use spider_storage::ServerConfig;
 use spider_storage::grpc::GrpcServiceState;
+use spider_storage::grpc::create_server;
 use spider_storage::state::StorageServerError;
 use spider_storage::state::runtime::create_runtime;
 use spider_utils::config::YamlConfig;
@@ -27,7 +28,6 @@ use tokio::select;
 use tokio::signal::unix::SignalKind;
 use tokio::signal::unix::signal;
 use tokio::task::JoinHandle;
-use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
 /// How long the storage service may take to shut down once its cancellation token is cancelled. The
@@ -101,7 +101,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
     )?;
     let server_shutdown_handle = shutdown_handle.clone();
     let server = tokio::spawn(
-        Server::builder()
+        create_server(server_config.max_pending_reset_streams)
             .add_service(JobOrchestrationServiceServer::new(grpc_service.clone()))
             .add_service(
                 TaskInstanceManagementServiceServer::new(grpc_service.clone())

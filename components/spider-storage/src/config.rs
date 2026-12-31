@@ -25,9 +25,18 @@ pub struct ServerConfig {
     /// The port the gRPC server listens on.
     pub port: u16,
 
+    /// How many calls that were given up before the server looked at them each connection may have.
+    /// One more closes the connection, which breaks its other calls. Each of them takes memory until
+    /// the server looks at it.
+    #[serde(default = "default_max_pending_reset_streams")]
+    pub max_pending_reset_streams: usize,
+
     /// Configuration for the storage runtime.
     pub runtime: RuntimeConfig,
 }
+
+/// The default of [`ServerConfig::max_pending_reset_streams`].
+pub const DEFAULT_MAX_PENDING_RESET_STREAMS: usize = 16_384;
 
 /// Configuration parameters for connecting to the database.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -138,6 +147,10 @@ pub enum CredentialsError {
 struct RawCredentials {
     username: String,
     password: String,
+}
+
+const fn default_max_pending_reset_streams() -> usize {
+    DEFAULT_MAX_PENDING_RESET_STREAMS
 }
 
 #[cfg(test)]
@@ -349,6 +362,30 @@ mod tests {
             password_unset,
             Err(CredentialsError::MissingEnvVar(var)) if var == DB_PASSWORD_ENV
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_server_config_may_set_the_number_of_pending_reset_streams() -> anyhow::Result<()> {
+        let mut config = serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 50051,
+            "runtime": {
+                "db": {
+                    "host": "localhost",
+                    "port": 3306,
+                    "name": "spider-db",
+                    "max_connections": 1,
+                    "credentials": {"username": "a", "password": "b"},
+                },
+            },
+        });
+        let read = |config: &serde_json::Value| -> anyhow::Result<usize> {
+            Ok(serde_json::from_value::<ServerConfig>(config.clone())?.max_pending_reset_streams)
+        };
+        assert_eq!(read(&config)?, DEFAULT_MAX_PENDING_RESET_STREAMS);
+        config["max_pending_reset_streams"] = 20.into();
+        assert_eq!(read(&config)?, 20);
         Ok(())
     }
 }

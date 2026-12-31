@@ -16,6 +16,7 @@ pub mod test_hooks;
 pub mod mariadb_test_infra;
 
 pub use config::CredentialsError;
+pub use config::DEFAULT_MAX_PENDING_RESET_STREAMS;
 pub use config::DatabaseConfig;
 pub use config::DatabaseCredentials;
 pub use config::DatabasePoolConfig;

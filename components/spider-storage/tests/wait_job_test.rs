@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -18,7 +19,9 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
 use spider_proto_rust::storage::JobOrchestrationServiceServer;
 use spider_proto_rust::storage::ResourceGroupManagementServiceServer;
+use spider_storage::DEFAULT_MAX_PENDING_RESET_STREAMS;
 use spider_storage::grpc::GrpcServiceState;
+use spider_storage::grpc::create_server;
 use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
 use spider_storage::test_hooks::TestHooks;
@@ -28,7 +31,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tonic::transport::Endpoint;
-use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
 use crate::runtime_infra::JobShape;
@@ -63,7 +65,7 @@ pub async fn serve(env: &TestEnv, port: u16) -> anyhow::Result<(u16, ServerHandl
     let shutdown_handle = env.runtime.get_shutdown_handle();
     let grpc = GrpcServiceState::new(env.service.clone(), shutdown_handle.clone());
     let server = tokio::spawn(
-        Server::builder()
+        create_server(DEFAULT_MAX_PENDING_RESET_STREAMS)
             .add_service(JobOrchestrationServiceServer::new(grpc.clone()))
             .add_service(ResourceGroupManagementServiceServer::new(grpc))
             .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
@@ -140,6 +142,7 @@ enum Break {
 /// Forwards connections to a port in tasks of its own, until they are broken. New ones work.
 struct BackgroundProxy {
     port: u16,
+    num_connections: Arc<AtomicUsize>,
     breaks: watch::Sender<Break>,
     _tasks: JoinSet<()>,
 }
@@ -148,14 +151,16 @@ impl BackgroundProxy {
     async fn start(target: u16) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
+        let num_connections = Arc::<AtomicUsize>::default();
         let breaks = watch::Sender::new(Break::Cut);
         let mut tasks = JoinSet::new();
         tasks.spawn({
-            let breaks = breaks.clone();
+            let (num_connections, breaks) = (num_connections.clone(), breaks.clone());
             async move {
                 let mut connections = JoinSet::new();
                 loop {
                     let (mut client, _) = listener.accept().await.expect("the proxy should accept");
+                    num_connections.fetch_add(1, Ordering::Relaxed);
                     let mut breaks = breaks.subscribe();
                     connections.spawn(async move {
                         let Ok(mut server) = TcpStream::connect(("127.0.0.1", target)).await else {
@@ -174,6 +179,7 @@ impl BackgroundProxy {
         });
         Ok(Self {
             port,
+            num_connections,
             breaks,
             _tasks: tasks,
         })
@@ -336,6 +342,18 @@ async fn a_wait_ends_with_the_job_and_its_result() -> anyhow::Result<()> {
         client.wait_job(children[0], LONG).await,
         Err(ClientError::InvalidArgument(_))
     ));
+    let without_time: JoinSet<_> = (0..100)
+        .map(|_| {
+            let (client, child) = (client.clone(), children[0]);
+            async move { client.wait_job(child, Duration::ZERO).await }
+        })
+        .collect();
+    for result in without_time.join_all().await {
+        assert!(
+            matches!(result, Err(ClientError::InvalidArgument(_))),
+            "{result:?}"
+        );
+    }
     server.abort();
     env.finish().await;
     Ok(())
@@ -592,6 +610,48 @@ async fn a_submission_that_was_never_sent_is_repeated() -> anyhow::Result<()> {
             matches!(&error, ClientError::Transport(message) if !message.contains("canceled")),
             "{error:?}"
         );
+    }
+    server.abort();
+    env.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn waits_that_are_given_up_at_once_keep_the_connection() -> anyhow::Result<()> {
+    const NUM_BURSTS: usize = 20;
+    const BURST_SIZE: usize = 1000;
+    const NUM_WAITS: usize = 32;
+
+    let env = TestEnv::start().await;
+    let (port, server) = serve(&env, 0).await?;
+    let proxy = BackgroundProxy::start(port).await?;
+    let client = connect(proxy.port, 1).await?;
+    let num_connections = || proxy.num_connections.load(Ordering::Relaxed);
+    let num_connections_before = num_connections();
+    let output = value(1, 0);
+    let job_id = env.start_root(&JobShape::ONE_TASK).await;
+    let given_up = env.start_root(&JobShape::ONE_TASK).await;
+    let waits: Vec<Wait> = (0..NUM_WAITS)
+        .map(|_| spawn_wait(&client, job_id, LONG))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for burst in 0..NUM_BURSTS {
+        let time = Duration::from_millis((burst % 2) as u64);
+        let mut burst = JoinSet::new();
+        for _ in 0..BURST_SIZE {
+            let client = client.clone();
+            burst.spawn(async move {
+                let _ = tokio::time::timeout(time, client.wait_job(given_up, LONG)).await;
+            });
+        }
+        burst.join_all().await;
+        assert_eq!(client.get_job_state(given_up).await?, JobState::Running);
+    }
+    assert_eq!(num_connections(), num_connections_before);
+    env.run_task(job_id, 0, &output).await;
+    for wait in waits {
+        assert_eq!(end_of(wait, "success").await, succeeded(&output));
     }
     server.abort();
     env.finish().await;
