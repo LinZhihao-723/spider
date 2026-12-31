@@ -7,11 +7,15 @@ pub struct RegisterJobRequest {
     pub compressed_serialized_task_graph: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
     pub compressed_serialized_task_graph_input: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "4")]
+    pub start: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RegisterJobResponse {
     #[prost(uint64, tag = "1")]
     pub job_id: u64,
+    #[prost(bool, tag = "2")]
+    pub is_started: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct JobIdRequest {

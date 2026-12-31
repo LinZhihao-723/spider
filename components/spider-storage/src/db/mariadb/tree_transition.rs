@@ -1446,7 +1446,7 @@ mod fence_tests {
 
                 let result = match write {
                     StaleWrite::Register => holder
-                        .fenced_register_query(rg_id, job_submission.compressed())
+                        .fenced_register_query(rg_id, job_submission.compressed(), JobState::Ready)
                         .execute(&mut *raw_connection)
                         .await
                         .map(|result| result.rows_affected())

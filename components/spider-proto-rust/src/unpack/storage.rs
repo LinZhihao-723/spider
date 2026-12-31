@@ -52,14 +52,16 @@ pub struct PollInboundRequestPayload {
 /// * The resource group ID.
 /// * The zstd-compressed serialized task graph.
 /// * The zstd-compressed serialized task graph input.
+/// * Whether to start the job.
 impl RequestUnpack for RegisterJobRequest {
-    type Unpacked = (ResourceGroupId, Vec<u8>, Vec<u8>);
+    type Unpacked = (ResourceGroupId, Vec<u8>, Vec<u8>, bool);
 
     fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
         Ok((
             ResourceGroupId::from(self.resource_group_id),
             self.compressed_serialized_task_graph,
             self.compressed_serialized_task_graph_input,
+            self.start,
         ))
     }
 }

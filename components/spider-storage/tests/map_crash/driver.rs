@@ -509,6 +509,7 @@ pub async fn register_job(link: &Link, graph: Vec<u8>, inputs: Vec<u8>) -> Resul
         resource_group_id,
         compressed_serialized_task_graph: graph,
         compressed_serialized_task_graph_input: inputs,
+        start: false,
     };
     let response = JobOrchestrationServiceClient::new(link.channel.clone())
         .register_job(request)

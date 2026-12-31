@@ -608,17 +608,27 @@ impl<
         &self,
         request: Request<storage::RegisterJobRequest>,
     ) -> Result<Response<storage::RegisterJobResponse>, Status> {
-        let (rg_id, serialized_task_graph, serialized_task_graph_input) =
+        let (rg_id, serialized_task_graph, serialized_task_graph_input, start) =
             request.into_inner().unpack()?;
-        tracing::info!(rg_id = rg_id.get(), "Job submission request received.");
+        tracing::info!(
+            rg_id = rg_id.get(),
+            start,
+            "Job submission request received."
+        );
 
-        match self
-            .inner
-            .register_job(rg_id, serialized_task_graph, serialized_task_graph_input)
-            .await
-        {
+        let result = if start {
+            self.inner
+                .register_and_start_job(rg_id, serialized_task_graph, serialized_task_graph_input)
+                .await
+        } else {
+            self.inner
+                .register_job(rg_id, serialized_task_graph, serialized_task_graph_input)
+                .await
+        };
+        match result {
             Ok(job_id) => Ok(Response::new(storage::RegisterJobResponse {
                 job_id: job_id.get(),
+                is_started: start,
             })),
             Err(error) => Err(self.job_orchestration_service_error_handler(error, "register_job")),
         }
@@ -1628,6 +1638,7 @@ mod tests {
                 compressed_serialized_task_graph_input: compress_job_inputs(
                     &create_test_task_graph_input(),
                 ),
+                start: false,
             }))
             .await?
             .into_inner()

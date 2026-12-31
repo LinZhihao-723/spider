@@ -543,6 +543,7 @@ impl Context {
             resource_group_id: self.env.resource_group_id.get(),
             compressed_serialized_task_graph: compress_task_graph(&graph)?,
             compressed_serialized_task_graph_input: compress_job_inputs(&inputs)?,
+            start: false,
         };
         let mut jobs = self.grpc.jobs.clone();
         let job_id = jobs.register_job(request).await?.into_inner().job_id;

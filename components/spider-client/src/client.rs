@@ -79,6 +79,43 @@ impl SpiderClient {
             .await
     }
 
+    /// Like [`Self::submit_job`], but also starts the job: the storage server stores it as started,
+    /// so it runs even if the server crashes right afterwards. If the server is too old for this,
+    /// starts the job with a second call.
+    ///
+    /// # Returns
+    ///
+    /// The [`JobId`] the storage server assigned to the started job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ClientError::Serialization`] if the task graph or task graph input cannot be serialized
+    ///   or compressed.
+    /// * [`ClientError::JobNotFound`] if the storage server reports a missing job.
+    /// * [`ClientError::InvalidJobState`] if the storage server rejects the request on a failed
+    ///   precondition.
+    /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
+    ///   graph input.
+    /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
+    /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
+    /// * [`ClientError::Transport`] if the connection to the storage server can't be established,
+    ///   or the server is unavailable.
+    /// * [`ClientError::Server`] for any other error status, including a client-side transport
+    ///   failure (such as a dropped connection) that tonic reports as `UNKNOWN`.
+    // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
+    pub async fn submit_and_start_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        task_graph: &TaskGraph,
+        task_graph_input: &TaskGraphInput,
+    ) -> Result<JobId, ClientError> {
+        self.job_orchestration
+            .submit_and_start_job(resource_group_id, task_graph, task_graph_input)
+            .await
+    }
+
     /// Starts a registered job.
     ///
     /// # Returns
@@ -559,6 +596,7 @@ fn assert_client_futures_send(
 ) {
     const fn assert_send<FutureType: Send>(_: &FutureType) {}
     assert_send(&client.submit_job(resource_group_id, task_graph, task_graph_input));
+    assert_send(&client.submit_and_start_job(resource_group_id, task_graph, task_graph_input));
     assert_send(&client.start_job(job_id));
     assert_send(&client.cancel_job(job_id));
     assert_send(&client.get_job_state(job_id));

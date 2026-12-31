@@ -57,10 +57,12 @@ message RegisterJobRequest {
   uint64 resource_group_id = 1;
   bytes compressed_serialized_task_graph = 2;
   bytes compressed_serialized_task_graph_input = 3;
+  bool start = 4;
 }
 
 message RegisterJobResponse {
   uint64 job_id = 1;
+  bool is_started = 2;
 }
 
 message JobIdRequest {

@@ -195,19 +195,78 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::spawn_body`]'s errors.
-    /// * [`ExternalJobOrchestration::register`]'s errors.
-    /// * [`SharedJobControlBlock::create`]'s errors.
-    /// * [`Self::insert_tree`]'s errors.
-    /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
-    /// * [`JobAggregators::check_child`]'s errors, as [`StorageServerError::BadRequest`], if the
-    ///   task graph doesn't number its aggregators from 0.
-    /// * [`TestHooks::hit`]'s errors, as [`CacheError`].
+    /// * [`Self::create_root_job`]'s errors.
     pub async fn register_job(
         &self,
         resource_group_id: ResourceGroupId,
         compressed_serialized_task_graph: Vec<u8>,
         compressed_serialized_task_graph_input: Vec<u8>,
+    ) -> Result<JobId, StorageServerError> {
+        self.create_root_job(
+            resource_group_id,
+            compressed_serialized_task_graph,
+            compressed_serialized_task_graph_input,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Self::register_job`], but the job is written to the database and cached as started,
+    /// and its ready tasks are published.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the started job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::create_root_job`]'s errors.
+    pub async fn register_and_start_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_serialized_task_graph: Vec<u8>,
+        compressed_serialized_task_graph_input: Vec<u8>,
+    ) -> Result<JobId, StorageServerError> {
+        self.create_root_job(
+            resource_group_id,
+            compressed_serialized_task_graph,
+            compressed_serialized_task_graph_input,
+            true,
+        )
+        .await
+    }
+
+    /// Creates a root job for [`Self::register_job`], or for [`Self::register_and_start_job`] if
+    /// `is_started`.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::spawn_body`]'s errors.
+    /// * [`ExternalJobOrchestration::register`]'s errors.
+    /// * [`ExternalJobOrchestration::register_started`]'s errors.
+    /// * [`SharedJobControlBlock::create`]'s errors.
+    /// * [`SharedJobControlBlock::apply_tree_state`]'s errors.
+    /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
+    /// * [`Self::insert_tree`]'s errors.
+    /// * [`InboundQueueSender::send_task_ready`]'s errors, as [`CacheError`].
+    /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
+    /// * [`JobAggregators::check_child`]'s errors, as [`StorageServerError::BadRequest`], if the
+    ///   task graph doesn't number its aggregators from 0.
+    /// * [`TestHooks::hit`]'s errors, as [`CacheError`].
+    async fn create_root_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_serialized_task_graph: Vec<u8>,
+        compressed_serialized_task_graph_input: Vec<u8>,
+        is_started: bool,
     ) -> Result<JobId, StorageServerError> {
         let job_submission = ValidatedJobSubmission::create(CompressedJobSubmission {
             compressed_serialized_task_graph,
@@ -224,11 +283,13 @@ impl<
 
         let this = self.clone();
         self.spawn_body(async move {
-            let job_id = this
-                .inner
-                .db
-                .register(resource_group_id, job_submission.compressed())
-                .await?;
+            let db = &this.inner.db;
+            let submission = job_submission.compressed();
+            let job_id = if is_started {
+                db.register_started(resource_group_id, submission).await?
+            } else {
+                db.register(resource_group_id, submission).await?
+            };
 
             let partial_mutation_guard =
                 PartialMutationGuard::new(&this.inner.shutdown_handle, job_id);
@@ -259,11 +320,24 @@ impl<
             )
             .await?;
 
-            this.insert_tree(jcb, receivers).await?;
+            if is_started {
+                jcb.apply_tree_state(JobState::Ready, JobState::Running)
+                    .await?;
+                let ready_task_indices = jcb.get_ready_task_indices().await?;
+                this.insert_tree(jcb, receivers).await?;
+                this.inner
+                    .inbound_queue_sender
+                    .send_task_ready(resource_group_id, job_id, ready_task_indices)
+                    .await
+                    .map_err(CacheError::from)?;
+            } else {
+                this.insert_tree(jcb, receivers).await?;
+            }
             partial_mutation_guard.disarm();
             tracing::info!(
                 job_id = ? job_id,
                 rg_id = ? resource_group_id,
+                is_started,
                 "Job inserted in cache.",
             );
 

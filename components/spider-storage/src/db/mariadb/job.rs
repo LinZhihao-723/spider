@@ -62,17 +62,18 @@ impl MariaDbStorageConnector {
     ///
     /// # Returns
     ///
-    /// The insert, bound to register `compressed_job_submission` in `resource_group_id` while the
-    /// fence row holds this connector's session.
+    /// The insert, bound to register `compressed_job_submission` in `state` in `resource_group_id`
+    /// while the fence row holds this connector's session.
     pub(super) fn fenced_register_query<'submission_lifetime>(
         &self,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &'submission_lifetime ValidatedCompressedJobSubmission,
+        state: JobState,
     ) -> Query<'submission_lifetime, MySql, MySqlArguments> {
         const QUERY: &str = formatcp!(
             "INSERT INTO `{jobs_table}` (`resource_group_id`, `compressed_serialized_task_graph`, \
-             `compressed_serialized_job_inputs`) VALUES ((SELECT ? FROM `{fence_table}` WHERE \
-             `id` = ? AND `session_id` = ? LOCK IN SHARE MODE), ?, ?);",
+             `compressed_serialized_job_inputs`, `state`) VALUES ((SELECT ? FROM `{fence_table}` \
+             WHERE `id` = ? AND `session_id` = ? LOCK IN SHARE MODE), ?, ?, ?);",
             jobs_table = JOBS_TABLE_NAME,
             fence_table = STORAGE_FENCE_TABLE_NAME,
         );
@@ -83,10 +84,11 @@ impl MariaDbStorageConnector {
             .bind(self.session_id)
             .bind(compressed_job_submission.compressed_serialized_task_graph())
             .bind(compressed_job_submission.compressed_serialized_job_inputs())
+            .bind(state)
     }
 
-    /// Registers `compressed_job_submission` in `resource_group_id` with the fence in the `jobs`
-    /// insert.
+    /// Registers `compressed_job_submission` in `state` in `resource_group_id` with the fence in the
+    /// `jobs` insert.
     ///
     /// # Returns
     ///
@@ -110,9 +112,10 @@ impl MariaDbStorageConnector {
         connection: &mut MySqlConnection,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
+        state: JobState,
     ) -> Result<JobId, DbError> {
         match self
-            .fenced_register_query(resource_group_id, compressed_job_submission)
+            .fenced_register_query(resource_group_id, compressed_job_submission, state)
             .execute(&mut *connection)
             .await
         {
@@ -149,11 +152,12 @@ impl MariaDbStorageConnector {
         &self,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
+        state: JobState,
     ) -> Result<JobId, DbError> {
         run_read_committed_tx(self.pool.clone(), async |connection| {
             let mut tx = connection.begin().await?;
             let job_id = self
-                .insert_job_with_fence(&mut tx, resource_group_id, compressed_job_submission)
+                .insert_job_with_fence(&mut tx, resource_group_id, compressed_job_submission, state)
                 .await?;
             insert_map_aggregator_rows(
                 &mut tx,
@@ -163,6 +167,41 @@ impl MariaDbStorageConnector {
             tx.commit().await?;
             Ok(job_id)
         })
+        .await
+    }
+
+    /// Registers `compressed_job_submission` in `state` in `resource_group_id`, with the rows of the
+    /// job's aggregators of maps, if any.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the inserted job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::insert_job_with_maps`]'s errors.
+    /// * [`sqlx::Pool::acquire`]'s errors.
+    /// * [`Self::insert_job_with_fence`]'s errors.
+    async fn insert_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_job_submission: &ValidatedCompressedJobSubmission,
+        state: JobState,
+    ) -> Result<JobId, DbError> {
+        if !compressed_job_submission.map_positions().is_empty() {
+            return self
+                .insert_job_with_maps(resource_group_id, compressed_job_submission, state)
+                .await;
+        }
+        let mut connection = self.pool.acquire().await?;
+        self.insert_job_with_fence(
+            &mut connection,
+            resource_group_id,
+            compressed_job_submission,
+            state,
+        )
         .await
     }
 
@@ -308,16 +347,23 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
     ) -> Result<JobId, DbError> {
-        if !compressed_job_submission.map_positions().is_empty() {
-            return self
-                .insert_job_with_maps(resource_group_id, compressed_job_submission)
-                .await;
-        }
-        let mut connection = self.pool.acquire().await?;
-        self.insert_job_with_fence(
-            &mut connection,
+        self.insert_job(
             resource_group_id,
             compressed_job_submission,
+            JobState::Ready,
+        )
+        .await
+    }
+
+    async fn register_started(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_job_submission: &ValidatedCompressedJobSubmission,
+    ) -> Result<JobId, DbError> {
+        self.insert_job(
+            resource_group_id,
+            compressed_job_submission,
+            JobState::Running,
         )
         .await
     }

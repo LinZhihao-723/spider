@@ -24,6 +24,7 @@ use spider_utils::grpc::retry::RetryConfig;
 use spider_utils::grpc::retry::call_with_retry;
 use tokio::time::Instant;
 use tonic::Code;
+use tonic::Response;
 use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
@@ -78,44 +79,50 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
-    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
-    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
-    ///   [`ClientError::Transport`] or [`ClientError::Server`].
-    /// * [`JobOrchestrationServiceClient::register_job`]'s errors, mapped by their gRPC status code
-    ///   into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
-    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
-    ///   [`ClientError::Transport`] or [`ClientError::Server`].
-    /// * [`TaskGraph::to_zstd_compressed_json`]'s errors, as [`ClientError::Serialization`].
-    /// * [`TaskGraphInput::to_zstd_compressed_bytes`]'s errors, as [`ClientError::Serialization`].
+    /// * [`Self::register_job`]'s errors.
     pub async fn submit_job(
         &self,
         resource_group_id: ResourceGroupId,
         task_graph: &TaskGraph,
         task_graph_input: &TaskGraphInput,
     ) -> Result<JobId, ClientError> {
-        let compressed_serialized_task_graph = task_graph
-            .to_zstd_compressed_json()
-            .map_err(|error| ClientError::Serialization(error.to_string()))?;
-        let compressed_serialized_task_graph_input = task_graph_input
-            .to_zstd_compressed_bytes()
-            .map_err(|error| ClientError::Serialization(error.to_string()))?;
-        let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
-            let mut client = pool.get_client();
-            let request = storage::RegisterJobRequest {
-                resource_group_id: resource_group_id.get(),
-                compressed_serialized_task_graph: compressed_serialized_task_graph.clone(),
-                compressed_serialized_task_graph_input: compressed_serialized_task_graph_input
-                    .clone(),
-            };
-            async move { client.register_job(request).await }
-        })
-        .await
-        .map_err(|status| job_status_to_error(&status))?
-        .into_inner();
-
+        let response = self
+            .register_job(resource_group_id, task_graph, task_graph_input, false)
+            .await?;
         Ok(JobId::from(response.job_id))
+    }
+
+    /// Like [`Self::submit_job`], but also starts the job, with a second call if the storage server
+    /// is too old to do it in one.
+    ///
+    /// # Returns
+    ///
+    /// The [`JobId`] the storage server assigned to the started job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::register_job`]'s errors.
+    /// * [`Self::start_job`]'s errors, except [`ClientError::InvalidJobState`], which means that an
+    ///   earlier try has started the job.
+    pub async fn submit_and_start_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        task_graph: &TaskGraph,
+        task_graph_input: &TaskGraphInput,
+    ) -> Result<JobId, ClientError> {
+        let response = self
+            .register_job(resource_group_id, task_graph, task_graph_input, true)
+            .await?;
+        let job_id = JobId::from(response.job_id);
+        if response.is_started {
+            return Ok(job_id);
+        }
+        match self.start_job(job_id).await {
+            Ok(_) | Err(ClientError::InvalidJobState(_)) => Ok(job_id),
+            Err(error) => Err(error),
+        }
     }
 
     /// Starts a registered job.
@@ -511,6 +518,57 @@ impl JobOrchestrationClient {
         Ok(response.job_ids.into_iter().map(JobId::from).collect())
     }
 
+    /// Serializes and zstd-compresses the task graph and task graph input, and registers the job. If
+    /// `start`, asks the storage server to start it too.
+    ///
+    /// # Returns
+    ///
+    /// The storage server's response on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`JobOrchestrationServiceClient::register_job`]'s errors, mapped by their gRPC status code
+    ///   into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`TaskGraph::to_zstd_compressed_json`]'s errors, as [`ClientError::Serialization`].
+    /// * [`TaskGraphInput::to_zstd_compressed_bytes`]'s errors, as [`ClientError::Serialization`].
+    async fn register_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        task_graph: &TaskGraph,
+        task_graph_input: &TaskGraphInput,
+        start: bool,
+    ) -> Result<storage::RegisterJobResponse, ClientError> {
+        let compressed_serialized_task_graph = task_graph
+            .to_zstd_compressed_json()
+            .map_err(|error| ClientError::Serialization(error.to_string()))?;
+        let compressed_serialized_task_graph_input = task_graph_input
+            .to_zstd_compressed_bytes()
+            .map_err(|error| ClientError::Serialization(error.to_string()))?;
+        let pool = self.connection_pool.clone();
+        call_with_retry(self.retry_config, move || {
+            let mut client = pool.get_client();
+            let request = storage::RegisterJobRequest {
+                resource_group_id: resource_group_id.get(),
+                compressed_serialized_task_graph: compressed_serialized_task_graph.clone(),
+                compressed_serialized_task_graph_input: compressed_serialized_task_graph_input
+                    .clone(),
+                start,
+            };
+            async move { client.register_job(request).await }
+        })
+        .await
+        .map(Response::into_inner)
+        .map_err(|status| job_status_to_error(&status))
+    }
+
     async fn poll_job(
         &self,
         job_id: JobId,
@@ -691,8 +749,11 @@ mod tests {
     use spider_core::task::AggregatorMapQuery;
     use spider_core::task::AggregatorValue;
     use spider_core::task::PairOrder;
+    use spider_core::task::TaskGraph;
     use spider_core::types::id::JobId;
+    use spider_core::types::id::ResourceGroupId;
     use spider_core::types::io::SerializedTaskOutputs;
+    use spider_core::types::io::TaskGraphInputBuilder;
     use spider_proto_rust::storage;
     use spider_proto_rust::storage::JobIdRequest;
     use spider_proto_rust::storage::JobOrchestrationService;
@@ -722,6 +783,12 @@ mod tests {
         /// `is_waiting_supported`.
         states: Arc<Mutex<VecDeque<storage::JobState>>>,
         is_waiting_supported: bool,
+
+        /// How many jobs were registered with a wish to start them, and how many were started by a
+        /// call of their own.
+        num_start_wishes: Arc<AtomicUsize>,
+        num_starts: Arc<AtomicUsize>,
+        is_starting_supported: bool,
     }
 
     impl MapService {
@@ -754,16 +821,26 @@ mod tests {
     impl JobOrchestrationService for MapService {
         async fn register_job(
             &self,
-            _request: Request<storage::RegisterJobRequest>,
+            request: Request<storage::RegisterJobRequest>,
         ) -> Result<Response<storage::RegisterJobResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            let start = request.into_inner().start;
+            self.num_start_wishes
+                .fetch_add(usize::from(start), Ordering::Relaxed);
+            Ok(Response::new(storage::RegisterJobResponse {
+                job_id: 7,
+                is_started: start && self.is_starting_supported,
+            }))
         }
 
         async fn start_job(
             &self,
-            _request: Request<JobIdRequest>,
+            request: Request<JobIdRequest>,
         ) -> Result<Response<storage::JobStateResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            assert_eq!(request.into_inner().job_id, 7);
+            self.num_starts.fetch_add(1, Ordering::Relaxed);
+            Ok(Response::new(storage::JobStateResponse {
+                state: storage::JobState::Running.into(),
+            }))
         }
 
         async fn cancel_job(
@@ -990,6 +1067,31 @@ mod tests {
         SerializedTaskOutputs::serialize_with_size_hint(&vec![vec![1, 2], vec![3]])
             .expect("serialization should succeed")
             .to_raw()
+    }
+
+    #[tokio::test]
+    async fn a_job_is_started_once_by_old_and_new_servers() -> anyhow::Result<()> {
+        for (is_starting_supported, expected_num_starts) in [(true, 0), (false, 1)] {
+            let service = MapService {
+                is_starting_supported,
+                ..MapService::default()
+            };
+            let client = service.clone().connect().await?;
+            let (group, graph) = (ResourceGroupId::random(), TaskGraph::new(None, None)?);
+            let inputs = TaskGraphInputBuilder::new().build();
+            assert_eq!(
+                client.submit_and_start_job(group, &graph, &inputs).await?,
+                JobId::from(7)
+            );
+            let counts = || {
+                [&service.num_start_wishes, &service.num_starts]
+                    .map(|count| count.load(Ordering::Relaxed))
+            };
+            assert_eq!(counts(), [1, expected_num_starts]);
+            client.submit_job(group, &graph, &inputs).await?;
+            assert_eq!(counts(), [1, expected_num_starts]);
+        }
+        Ok(())
     }
 
     #[tokio::test]

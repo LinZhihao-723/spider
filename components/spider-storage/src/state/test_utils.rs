@@ -187,6 +187,16 @@ impl ExternalJobOrchestration for MockDbConnector {
         Ok(job_id)
     }
 
+    async fn register_started(
+        &self,
+        _resource_group_id: ResourceGroupId,
+        _compressed_job_submission: &ValidatedCompressedJobSubmission,
+    ) -> Result<JobId, DbError> {
+        let job_id = self.allocate_job_id();
+        self.states.insert(job_id, JobState::Running);
+        Ok(job_id)
+    }
+
     async fn get_state(&self, job_id: JobId) -> Result<JobState, DbError> {
         self.states
             .get(&job_id)

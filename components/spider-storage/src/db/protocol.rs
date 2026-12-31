@@ -425,6 +425,13 @@ pub trait ExternalJobOrchestration {
         compressed_job_submission: &ValidatedCompressedJobSubmission,
     ) -> Result<JobId, DbError>;
 
+    /// Like [`Self::register`], but the job is in [`JobState::Running`] from the beginning.
+    async fn register_started(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_job_submission: &ValidatedCompressedJobSubmission,
+    ) -> Result<JobId, DbError>;
+
     /// Gets the state of a job.
     ///
     /// # Parameters
