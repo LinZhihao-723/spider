@@ -207,6 +207,9 @@ pub enum StaleStateError {
     #[error("task already in terminal state {0:?}")]
     TaskAlreadyTerminated(TaskState),
 
+    #[error("task inputs of {size} bytes, at most {limit}")]
+    TaskInputsTooLarge { size: u64, limit: u64 },
+
     #[error("the task instance ID is not valid")]
     InvalidTaskInstanceId,
 

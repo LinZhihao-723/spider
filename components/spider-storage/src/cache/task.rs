@@ -42,6 +42,7 @@ use crate::cache::sync::SharedRw;
 use crate::cache::sync::Writer;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
+use crate::limits::MAX_TASK_INPUTS_SIZE;
 use crate::partial_mutation::PartialMutationGuard;
 use crate::test_hooks::HookContext;
 use crate::test_hooks::HookPoint;
@@ -456,6 +457,7 @@ impl SharedTaskControlBlock {
     ///
     /// * [`TaskControlBlockBase::ensure_registrable`]'s errors.
     /// * [`TaskControlBlock::fetch_inputs`]'s errors.
+    /// * [`TaskControlBlockBase::ensure_inputs_fit`]'s errors.
     pub async fn register_task_instance(
         &self,
         instance_id: TaskInstanceId,
@@ -464,6 +466,7 @@ impl SharedTaskControlBlock {
         let mut tcb = self.inner.lock().await;
         tcb.base.ensure_registrable()?;
         let serialized_task_io = tcb.fetch_inputs(aggregators).await?;
+        tcb.base.ensure_inputs_fit(&serialized_task_io)?;
         tcb.base.add_task_instance(instance_id);
         Ok(ExecutionContext {
             task_instance_id: instance_id,
@@ -826,13 +829,17 @@ impl SharedTerminationTaskControlBlock {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`TaskControlBlockBase::register_task_instance`]'s errors.
+    /// * [`TaskControlBlockBase::ensure_registrable`]'s errors.
+    /// * [`TaskControlBlockBase::ensure_inputs_fit`]'s errors.
     pub async fn register_task_instance(
         &self,
         instance_id: TaskInstanceId,
+        serialized_task_io: &[u8],
     ) -> Result<(TdlContext, TimeoutPolicy), CacheError> {
         let mut tcb = self.inner.lock().await;
-        tcb.base.register_task_instance(instance_id)?;
+        tcb.base.ensure_registrable()?;
+        tcb.base.ensure_inputs_fit(serialized_task_io)?;
+        tcb.base.add_task_instance(instance_id);
         Ok((
             tcb.base.tdl_context.clone(),
             tcb.base.timeout_policy.clone(),
@@ -1078,22 +1085,6 @@ struct TaskControlBlockBase {
 }
 
 impl TaskControlBlockBase {
-    /// Registers a new task instance to the control block.
-    ///
-    /// On success, the task instance ID will be added to the instance pool, and the task will be in
-    /// [`TaskState::Running`] state on return.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`Self::ensure_registrable`]'s errors.
-    fn register_task_instance(&mut self, instance_id: TaskInstanceId) -> Result<(), CacheError> {
-        self.ensure_registrable()?;
-        self.add_task_instance(instance_id);
-        Ok(())
-    }
-
     /// Ensures that a new task instance can be registered to the control block.
     ///
     /// # Errors
@@ -1117,6 +1108,25 @@ impl TaskControlBlockBase {
             return Err(StaleStateError::TaskInstanceLimitExceeded.into());
         }
         Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StaleStateError::TaskInputsTooLarge`], as [`CacheError::StaleState`], after moving the
+    ///   task to [`TaskState::Failed`].
+    fn ensure_inputs_fit(&mut self, serialized_task_io: &[u8]) -> Result<(), CacheError> {
+        let size = serialized_task_io.len() as u64;
+        if size <= MAX_TASK_INPUTS_SIZE {
+            return Ok(());
+        }
+        let error = StaleStateError::TaskInputsTooLarge {
+            size,
+            limit: MAX_TASK_INPUTS_SIZE,
+        };
+        self.state = TaskState::Failed(error.to_string());
+        Err(error.into())
     }
 
     /// Adds a task instance that [`Self::ensure_registrable`] admitted to the instance pool, and
@@ -2270,7 +2280,7 @@ mod tests {
         registration_test_suite! {
             build_tcb(max_instances, max_retry) =>
                 build_termination_tcb(max_instances, max_retry).await,
-            register(tcb, id) => tcb.register_task_instance(id).await,
+            register(tcb, id) => tcb.register_task_instance(id, &[]).await,
             succeed(tcb, id) => tcb.succeed_task_instance(id).await,
         }
     }

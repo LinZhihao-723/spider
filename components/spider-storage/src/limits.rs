@@ -34,6 +34,8 @@ use spider_proto_rust::storage::MAX_TASK_INSTANCE_MESSAGE_SIZE;
 /// The maximum number of bytes of the outputs of one success report.
 pub const MAX_REPORT_OUTPUTS_SIZE: u64 = 4 * 1024 * 1024;
 
+pub const MAX_TASK_INPUTS_SIZE: u64 = 4 * 1024 * 1024 - 64 * 1024;
+
 /// The maximum number of events that one round of a tree's committer plans.
 pub const MAX_EVENTS_PER_ROUND: usize = 256;
 

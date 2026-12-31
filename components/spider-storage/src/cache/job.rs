@@ -500,19 +500,42 @@ impl<
     /// * [`Self::create_regular_task_instance`]'s errors.
     /// * [`Self::create_commit_task_instance`]'s errors.
     /// * [`Self::create_cleanup_task_instance`]'s errors.
+    /// * [`JobControlBlock::hit_hook`]'s errors.
+    /// * [`Self::submit_event_and_wait_for_reply`]'s errors.
     pub async fn create_task_instance(
         &self,
         task_id: TaskId,
         execution_manager_id: ExecutionManagerId,
     ) -> Result<ExecutionContext, CacheError> {
         let jcb = &self.inner;
-        match task_id {
+        let result = match task_id {
             TaskId::Index(task_index) => {
                 Self::create_regular_task_instance(jcb, task_index, execution_manager_id).await
             }
             TaskId::Commit => Self::create_commit_task_instance(jcb, execution_manager_id).await,
             TaskId::Cleanup => Self::create_cleanup_task_instance(jcb, execution_manager_id).await,
+        };
+        if let Err(CacheError::StaleState(error @ StaleStateError::TaskInputsTooLarge { .. })) =
+            &result
+        {
+            let partial_mutation_guard =
+                PartialMutationGuard::new(jcb.tree.shutdown_handle(), jcb.id);
+            jcb.hit_hook(HookPoint::TaskFailureBeforeSubmit, None)
+                .await?;
+            self.submit_event_and_wait_for_reply(
+                TreeEventKind::TerminalFailure {
+                    lane: match task_id {
+                        TaskId::Index(_) => Lane::Regular,
+                        TaskId::Commit => Lane::Commit,
+                        TaskId::Cleanup => Lane::Cleanup,
+                    },
+                    message: error.to_string(),
+                },
+                Some(partial_mutation_guard),
+            )
+            .await?;
         }
+        result
     }
 
     /// Marks the task instance as succeeded with `report`, and stores the children that the report
@@ -1427,8 +1450,9 @@ impl<
         let task_instance_id = job
             .task_instance_pool_connector
             .get_next_available_task_instance_id();
-        let (tdl_context, timeout_policy) =
-            commit_tcb.register_task_instance(task_instance_id).await?;
+        let (tdl_context, timeout_policy) = commit_tcb
+            .register_task_instance(task_instance_id, &serialized_task_io)
+            .await?;
 
         let partial_mutation_guard = jcb.partial_mutation_guard(TaskId::Commit, task_instance_id);
         let registration = TaskInstanceMetadata {
@@ -1484,8 +1508,9 @@ impl<
         let task_instance_id = job
             .task_instance_pool_connector
             .get_next_available_task_instance_id();
-        let (tdl_context, timeout_policy) =
-            cleanup_tcb.register_task_instance(task_instance_id).await?;
+        let (tdl_context, timeout_policy) = cleanup_tcb
+            .register_task_instance(task_instance_id, &[])
+            .await?;
 
         let partial_mutation_guard = jcb.partial_mutation_guard(TaskId::Cleanup, task_instance_id);
         let registration = TaskInstanceMetadata {
