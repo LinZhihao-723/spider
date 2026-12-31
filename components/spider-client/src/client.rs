@@ -48,7 +48,8 @@ impl SpiderClient {
     }
 
     /// Serializes and zstd-compresses the task graph and task graph input, registers the job, and
-    /// returns its assigned job ID.
+    /// returns its assigned job ID. If the connection is lost before the answer, or the server
+    /// stops, registers the job again, which can leave behind another job that nobody starts.
     ///
     /// # Returns
     ///
@@ -64,10 +65,10 @@ impl SpiderClient {
     /// * [`ClientError::InvalidJobState`] if the storage server rejects the request on a failed
     ///   precondition.
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
-    ///   graph input.
+    ///   graph input, e.g., because they are too large.
     /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
     /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
-    ///   is lost, or the server is unavailable.
+    ///   is lost, or the server is unavailable or doesn't answer. The job may be registered anyway.
     /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn submit_job(
@@ -99,11 +100,11 @@ impl SpiderClient {
     /// * [`ClientError::InvalidJobState`] if the storage server rejects the request on a failed
     ///   precondition.
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
-    ///   graph input.
+    ///   graph input, e.g., because they are too large.
     /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
     /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
-    ///   is lost, or the server is unavailable.
+    ///   is lost, or the server is unavailable or doesn't answer. The job may run anyway.
     /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn submit_and_start_job(
@@ -214,8 +215,8 @@ impl SpiderClient {
     ///     vector);
     ///   * has an unknown serialize option; or
     ///   * has a payload that can't be decompressed or unframed.
-    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what a
-    ///   client can read.
+    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what
+    ///   a client can read.
     /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
     ///   is lost, or the server is unavailable.
     /// * [`ClientError::Server`] for any other error status.
@@ -244,8 +245,8 @@ impl SpiderClient {
     ///   unauthenticated.
     /// * [`ClientError::Deserialization`] if the server returned a kind of value that this client
     ///   doesn't know.
-    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what a
-    ///   client can read.
+    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what
+    ///   a client can read.
     /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
     ///   is lost, or the server is unavailable.
     /// * [`ClientError::Server`] for any other error status.
@@ -367,8 +368,8 @@ impl SpiderClient {
     /// * [`ClientError::Deserialization`] if the job has succeeded, but its outputs are missing or
     ///   can't be deserialized (see [`Self::get_job_outputs`]).
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
-    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what a
-    ///   client can read.
+    /// * [`ClientError::ResponseTooLarge`] if the job has ended, but its result is larger than what
+    ///   a client can read.
     /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
     ///   is lost, the server is unavailable, or the server reports an unrecognized job state.
     /// * [`ClientError::Server`] for any other error status.
@@ -510,10 +511,11 @@ impl SpiderClientBuilder {
         self
     }
 
-    /// Sets after which time without an answer a connection with open calls is checked, and how long
-    /// the storage server may take to answer this check, or an attempt to connect. Then the
-    /// connection is closed, and its calls are retried like after any lost connection. This replaces
-    /// the same settings of the endpoint.
+    /// Sets after which time without an answer a connection with open calls is checked, and how
+    /// long the storage server may take to answer this check, or an attempt to connect. Then the
+    /// connection is closed, and its calls are retried, except those that submit a job or add a
+    /// resource group, which the server may have got. This replaces the same settings of the
+    /// endpoint.
     ///
     /// # Returns
     ///

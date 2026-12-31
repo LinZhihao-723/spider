@@ -107,7 +107,7 @@ impl ResourceGroupManagementClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
     ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
     ///   [`ClientError::ResourceGroupAlreadyExists`], [`ClientError::Transport`] or
     ///   [`ClientError::Server`].
@@ -120,7 +120,7 @@ impl ResourceGroupManagementClient {
         credentials: ExternalResourceGroupCredentials,
     ) -> Result<ResourceGroupId, ClientError> {
         let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
+        let response = read_with_retry(self.retry_config, move || {
             let mut client = pool.get_client();
             let request = storage::AddResourceGroupRequest {
                 credentials: Some((&credentials).into()),

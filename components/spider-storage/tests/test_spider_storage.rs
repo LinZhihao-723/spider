@@ -16,6 +16,7 @@ mod job_tree_cancel_test;
 mod job_tree_completion_test;
 mod job_tree_ordering_test;
 mod job_tree_recovery_test;
+mod lost_answer_test;
 mod map_aggregator_random_test;
 mod map_aggregator_test;
 mod map_join_test;

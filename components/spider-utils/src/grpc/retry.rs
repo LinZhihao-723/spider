@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rand::Rng;
 use tonic::Code;
+use tonic::ConnectError;
 use tonic::Status;
 
 /// Tunable retry policy for transient gRPC call failures.
@@ -120,8 +121,10 @@ pub async fn call_with_retry<
     .await
 }
 
-/// Like [`call_with_retry`], but for a gRPC call that changes nothing on the server, and so can also
-/// be retried after any other failure on the client's side, such as a lost connection.
+/// Like [`call_with_retry`], but for a gRPC call that can be made again without harm.
+///
+/// Such a call changes nothing on the server, or nothing more if it is made again, and so can also
+/// be retried after any other failure on the client's side, such as a silent connection.
 ///
 /// # Type Parameters
 ///
@@ -157,6 +160,26 @@ pub async fn read_with_retry<
 
 /// # Returns
 ///
+/// Whether `status` was made for a request that was certainly never sent, since:
+///
+/// * the connection couldn't be established; or
+/// * the connection was lost first, for which hyper has an error.
+#[must_use]
+pub fn was_never_sent(status: &Status) -> bool {
+    let mut source = status.source();
+    while let Some(error) = source {
+        if error.is::<ConnectError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    status.code() == Code::Cancelled
+        && is_client_failure(status)
+        && status.message() == NEVER_SENT_MESSAGE
+}
+
+/// # Returns
+///
 /// Whether `status` was made on the client's side, since a status that comes from the server has no
 /// source.
 #[must_use]
@@ -176,17 +199,22 @@ const NEVER_SENT_MESSAGE: &str = "operation was canceled";
 ///
 /// # Returns
 ///
-/// Whether `status` is retriable, which holds when its code is:
+/// Whether `status` is retriable, which holds if:
 ///
-/// * [`Code::Unavailable`], the server's signal that the request may be retried;
-/// * [`Code::Cancelled`] made by hyper for a request that was never sent, since its connection was
-///   lost first; or
-/// * [`Code::Unknown`] carrying a [`tonic::transport::Error`] source, which is how tonic surfaces a
-///   client-side transport failure (such as a dropped connection) that is worth retrying.
+/// * the request was never sent;
+/// * its code is [`Code::Unavailable`] and it comes from the server, which signals that the request
+///   may be retried; or
+/// * its code is [`Code::Unknown`] and it carries a [`tonic::transport::Error`] source, which is
+///   how tonic surfaces a client-side transport failure (such as a dropped connection) that is
+///   worth retrying.
+///
+/// A connection that was closed because the server didn't answer keep-alives also gives
+/// [`Code::Unavailable`], but isn't retriable: the server may only be slow, and then gets the
+/// request again each time.
 fn is_retriable_status(status: &Status) -> bool {
     match status.code() {
-        Code::Unavailable => true,
-        Code::Cancelled => is_client_failure(status) && status.message() == NEVER_SENT_MESSAGE,
+        _ if was_never_sent(status) => true,
+        Code::Unavailable => !is_client_failure(status),
         Code::Unknown => status
             .source()
             .is_some_and(|source| source.downcast_ref::<tonic::transport::Error>().is_some()),
@@ -225,6 +253,7 @@ mod tests {
     use std::time::Duration;
 
     use tonic::Code;
+    use tonic::ConnectError;
     use tonic::Status;
 
     use super::RetryConfig;
@@ -356,33 +385,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_reads_are_retried_after_every_failure_on_this_side() {
+    async fn calls_are_retried_as_far_as_they_may_be_sent_twice() {
+        /// Who has made a status.
+        #[derive(Clone, Copy, Debug)]
+        enum Origin {
+            Server,
+            Client,
+            Connect,
+        }
+
         let config = RetryConfig {
             max_retries: 1,
             max_backoff: TEST_MAX_BACKOFF,
         };
-        let failure = |code, message: &str, has_source| {
+        let failure = |code, message: &str, origin| {
             let mut status = Status::new(code, message);
-            if has_source {
-                status.set_source(Arc::new(std::io::Error::other("broken pipe")));
+            match origin {
+                Origin::Server => {}
+                Origin::Client => {
+                    status.set_source(Arc::new(std::io::Error::other("broken pipe")));
+                }
+                Origin::Connect => {
+                    status.set_source(Arc::new(ConnectError("refused".into())));
+                }
             }
             status
         };
         let never_sent = "operation was canceled";
-        for (code, message, has_source, expected_num_calls) in [
-            (Code::Cancelled, never_sent, true, [2, 2]),
-            (Code::Cancelled, never_sent, false, [1, 1]),
-            (Code::Cancelled, "Timeout expired", true, [1, 2]),
-            (Code::Internal, "h2 protocol error", true, [1, 2]),
-            (Code::ResourceExhausted, "h2 protocol error", true, [1, 2]),
-            (Code::Unknown, "broken pipe", true, [1, 2]),
-            (Code::Internal, "an error of the server", false, [1, 1]),
-            (Code::OutOfRange, "too large", false, [1, 1]),
+        for (code, message, origin, expected_num_calls) in [
+            (Code::Cancelled, never_sent, Origin::Client, [2, 2]),
+            (Code::Cancelled, never_sent, Origin::Server, [1, 1]),
+            (Code::Unavailable, "refused", Origin::Connect, [2, 2]),
+            (Code::Unavailable, "stopping", Origin::Server, [2, 2]),
+            (Code::Unavailable, "http2 error", Origin::Client, [1, 2]),
+            (Code::Cancelled, "Timeout expired", Origin::Client, [1, 2]),
+            (Code::Internal, "h2 protocol error", Origin::Client, [1, 2]),
+            (
+                Code::ResourceExhausted,
+                "h2 protocol error",
+                Origin::Client,
+                [1, 2],
+            ),
+            (Code::Unknown, "broken pipe", Origin::Client, [1, 2]),
+            (Code::Internal, "a server error", Origin::Server, [1, 1]),
+            (Code::OutOfRange, "too large", Origin::Server, [1, 1]),
         ] {
             let num_calls = [const { AtomicUsize::new(0) }; 2];
             let call = |index: usize| {
                 num_calls[index].fetch_add(1, Ordering::Relaxed);
-                std::future::ready(Err::<(), _>(failure(code, message, has_source)))
+                std::future::ready(Err::<(), _>(failure(code, message, origin)))
             };
             let results = [
                 call_with_retry(config, || call(0)).await,
@@ -394,7 +445,7 @@ mod tests {
             assert_eq!(
                 num_calls.map(AtomicUsize::into_inner),
                 expected_num_calls,
-                "{code:?}, {message}, {has_source}"
+                "{code:?}, {message}, {origin:?}"
             );
         }
     }

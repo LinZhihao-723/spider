@@ -1,6 +1,8 @@
 //! gRPC client implementation wrapping [`JobOrchestrationServiceClient`].
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use spider_core::job::JobProgress;
@@ -24,6 +26,7 @@ use spider_utils::grpc::retry::RetryConfig;
 use spider_utils::grpc::retry::call_with_retry;
 use spider_utils::grpc::retry::is_client_failure;
 use spider_utils::grpc::retry::read_with_retry;
+use spider_utils::grpc::retry::was_never_sent;
 use tokio::time::Instant;
 use tonic::Code;
 use tonic::Response;
@@ -72,6 +75,9 @@ impl JobOrchestrationClient {
 
     /// Serializes and zstd-compresses the task graph and task graph input, registers the job, and
     /// returns its assigned job ID.
+    ///
+    /// If the connection is lost before the answer, or the storage server stops, registers the job
+    /// again, which can leave behind another job that nobody starts.
     ///
     /// # Returns
     ///
@@ -137,29 +143,18 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`job_state_response_to_result`]'s errors.
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
-    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
-    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
-    ///   [`ClientError::Transport`] or [`ClientError::Server`].
-    /// * [`JobOrchestrationServiceClient::start_job`]'s errors, mapped by their gRPC status code
-    ///   into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
-    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
-    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`Self::change_job_state`]'s errors.
     pub async fn start_job(&self, job_id: JobId) -> Result<JobState, ClientError> {
-        let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
-            let mut client = pool.get_client();
-            let request = storage::JobIdRequest {
-                job_id: job_id.get(),
-            };
-            async move { client.start_job(request).await }
-        })
-        .await
-        .map_err(|status| job_status_to_error(&status))?
-        .into_inner();
-
-        job_state_response_to_result(response)
+        let call = async |mut client: JobOrchestrationServiceClient<Channel>, request| {
+            client.start_job(request).await
+        };
+        let has_worked = |state| {
+            !matches!(
+                state,
+                JobState::Ready | JobState::CleanupReady | JobState::Cancelled
+            )
+        };
+        self.change_job_state(job_id, call, has_worked).await
     }
 
     /// Cancels a job.
@@ -172,29 +167,13 @@ impl JobOrchestrationClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`job_state_response_to_result`]'s errors.
-    /// * [`call_with_retry`]'s errors, mapped by their gRPC status code into
-    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
-    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
-    ///   [`ClientError::Transport`] or [`ClientError::Server`].
-    /// * [`JobOrchestrationServiceClient::cancel_job`]'s errors, mapped by their gRPC status code
-    ///   into [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
-    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
-    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    /// * [`Self::change_job_state`]'s errors.
     pub async fn cancel_job(&self, job_id: JobId) -> Result<JobState, ClientError> {
-        let pool = self.connection_pool.clone();
-        let response = call_with_retry(self.retry_config, move || {
-            let mut client = pool.get_client();
-            let request = storage::JobIdRequest {
-                job_id: job_id.get(),
-            };
-            async move { client.cancel_job(request).await }
-        })
-        .await
-        .map_err(|status| job_status_to_error(&status))?
-        .into_inner();
-
-        job_state_response_to_result(response)
+        let call = async |mut client: JobOrchestrationServiceClient<Channel>, request| {
+            client.cancel_job(request).await
+        };
+        let has_worked = |state| matches!(state, JobState::CleanupReady | JobState::Cancelled);
+        self.change_job_state(job_id, call, has_worked).await
     }
 
     /// Gets the current state of a job.
@@ -520,8 +499,8 @@ impl JobOrchestrationClient {
         Ok(response.job_ids.into_iter().map(JobId::from).collect())
     }
 
-    /// Serializes and zstd-compresses the task graph and task graph input, and registers the job. If
-    /// `start`, asks the storage server to start it too.
+    /// Serializes and zstd-compresses the task graph and task graph input, and registers the job.
+    /// If `start`, asks the storage server to start it too.
     ///
     /// # Returns
     ///
@@ -568,7 +547,76 @@ impl JobOrchestrationClient {
         })
         .await
         .map(Response::into_inner)
-        .map_err(|status| job_status_to_error(&status))
+        .map_err(|status| match status.code() {
+            Code::OutOfRange if !is_client_failure(&status) => {
+                ClientError::InvalidArgument(status.message().to_owned())
+            }
+            _ => job_status_to_error(&status),
+        })
+    }
+
+    /// Makes a call that changes the state of a job, until the storage server has answered it.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `FutureType` - The `Send` future returned by `call`.
+    ///
+    /// # Returns
+    ///
+    /// On success, the job's [`JobState`] after the call. If the storage server refuses the call
+    /// because of the job's state, but an earlier try may have arrived, this is the job's current
+    /// state, if it shows by `has_worked` that the job's state was changed.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`job_state_response_to_result`]'s errors.
+    /// * [`Self::get_job_state`]'s errors.
+    /// * [`read_with_retry`]'s errors, mapped by their gRPC status code into
+    ///   [`ClientError::JobNotFound`], [`ClientError::InvalidJobState`],
+    ///   [`ClientError::InvalidArgument`], [`ClientError::Unauthenticated`],
+    ///   [`ClientError::Transport`] or [`ClientError::Server`].
+    async fn change_job_state<
+        FutureType: Future<Output = Result<Response<storage::JobStateResponse>, Status>> + Send,
+    >(
+        &self,
+        job_id: JobId,
+        call: impl Fn(JobOrchestrationServiceClient<Channel>, storage::JobIdRequest) -> FutureType
+        + Send,
+        has_worked: impl Fn(JobState) -> bool + Send,
+    ) -> Result<JobState, ClientError> {
+        let may_have_arrived = &AtomicBool::new(false);
+        let pool = self.connection_pool.clone();
+        let result = read_with_retry(self.retry_config, move || {
+            let request = storage::JobIdRequest {
+                job_id: job_id.get(),
+            };
+            let response = call(pool.get_client(), request);
+            async move {
+                response.await.inspect_err(|status| {
+                    if status.code() != Code::FailedPrecondition && !was_never_sent(status) {
+                        may_have_arrived.store(true, Ordering::Relaxed);
+                    }
+                })
+            }
+        })
+        .await;
+        match result {
+            Ok(response) => job_state_response_to_result(response.into_inner()),
+            Err(status)
+                if status.code() == Code::FailedPrecondition
+                    && may_have_arrived.load(Ordering::Relaxed) =>
+            {
+                let state = self.get_job_state(job_id).await?;
+                if has_worked(state) {
+                    Ok(state)
+                } else {
+                    Err(job_status_to_error(&status))
+                }
+            }
+            Err(status) => Err(job_status_to_error(&status)),
+        }
     }
 
     async fn poll_job(

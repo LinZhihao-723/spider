@@ -131,24 +131,27 @@ impl Proxy {
 
 /// What a [`BackgroundProxy`] does with the connections that it has.
 #[derive(Clone, Copy)]
-enum Break {
+pub enum Break {
     /// Closes them.
     Cut,
+
+    /// Still forwards what the client sends, but nothing that it gets.
+    LoseAnswers,
 
     /// Forwards nothing more, but keeps them open, like a machine that has lost its power.
     Silence,
 }
 
 /// Forwards connections to a port in tasks of its own, until they are broken. New ones work.
-struct BackgroundProxy {
-    port: u16,
+pub struct BackgroundProxy {
+    pub port: u16,
     num_connections: Arc<AtomicUsize>,
     breaks: watch::Sender<Break>,
     _tasks: JoinSet<()>,
 }
 
 impl BackgroundProxy {
-    async fn start(target: u16) -> anyhow::Result<Self> {
+    pub async fn start(target: u16) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let num_connections = Arc::<AtomicUsize>::default();
@@ -170,7 +173,11 @@ impl BackgroundProxy {
                             _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
                             _ = breaks.changed() => {}
                         }
-                        if matches!(*breaks.borrow(), Break::Silence) {
+                        let how = *breaks.borrow();
+                        if matches!(how, Break::LoseAnswers) {
+                            let _ = tokio::io::copy(&mut client, &mut server).await;
+                        }
+                        if matches!(how, Break::Silence) {
                             std::future::pending::<()>().await;
                         }
                     });
@@ -185,7 +192,7 @@ impl BackgroundProxy {
         })
     }
 
-    fn break_connections(&self, how: Break) {
+    pub fn break_connections(&self, how: Break) {
         self.breaks.send_replace(how);
     }
 }
@@ -622,13 +629,13 @@ async fn waits_that_are_given_up_at_once_keep_the_connection() -> anyhow::Result
     const NUM_BURSTS: usize = 20;
     const BURST_SIZE: usize = 1000;
     const NUM_WAITS: usize = 32;
+    /// One for jobs and one for resource groups.
+    const NUM_CONNECTIONS: usize = 2;
 
     let env = TestEnv::start().await;
     let (port, server) = serve(&env, 0).await?;
     let proxy = BackgroundProxy::start(port).await?;
     let client = connect(proxy.port, 1).await?;
-    let num_connections = || proxy.num_connections.load(Ordering::Relaxed);
-    let num_connections_before = num_connections();
     let output = value(1, 0);
     let job_id = env.start_root(&JobShape::ONE_TASK).await;
     let given_up = env.start_root(&JobShape::ONE_TASK).await;
@@ -648,7 +655,10 @@ async fn waits_that_are_given_up_at_once_keep_the_connection() -> anyhow::Result
         burst.join_all().await;
         assert_eq!(client.get_job_state(given_up).await?, JobState::Running);
     }
-    assert_eq!(num_connections(), num_connections_before);
+    assert_eq!(
+        proxy.num_connections.load(Ordering::Relaxed),
+        NUM_CONNECTIONS
+    );
     env.run_task(job_id, 0, &output).await;
     for wait in waits {
         assert_eq!(end_of(wait, "success").await, succeeded(&output));
