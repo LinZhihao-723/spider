@@ -413,21 +413,31 @@ impl<'de> StreamDeserializer<'de> {
     }
 }
 
-/// Serde [`serde::Deserializer`] impl that drives struct deserialization from a wire-format byte
-/// stream.
+/// Serde [`serde::Deserializer`] impl that drives struct and sequence deserialization from a
+/// wire-format byte stream.
 ///
-/// Only [`Self::deserialize_struct`] is meaningful: it validates the payload count against the
-/// struct's field count, stores the struct name and field names for error reporting, and delegates
-/// to [`FieldSeqAccess`] to visit each field positionally. All other `deserialize_*` methods route
-/// through [`Self::deserialize_any`], which always returns [`WireError::Custom`] since the wire
-/// format only carries struct-shaped data.
+/// [`Self::deserialize_struct`] validates the payload count against the struct's field count, stores
+/// the struct name and field names for error reporting, and delegates to [`FieldSeqAccess`] to visit
+/// each field positionally. [`Self::deserialize_seq`] does the same for any number of payloads of
+/// one type. All other `deserialize_*` methods route through [`Self::deserialize_any`], which always
+/// returns [`WireError::Custom`] since the wire format carries nothing else.
 impl<'de> serde::Deserializer<'de> for &mut StreamDeserializer<'de> {
     type Error = WireError;
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        bytes byte_buf option unit unit_struct newtype_struct tuple
         tuple_struct map enum identifier ignored_any
+    }
+
+    fn deserialize_seq<VisitorType: Visitor<'de>>(
+        self,
+        visitor: VisitorType,
+    ) -> Result<VisitorType::Value, WireError> {
+        self.type_name = "sequence";
+        visitor.visit_seq(FieldSeqAccess {
+            stream_deserializer: self,
+        })
     }
 
     fn deserialize_struct<VisitorType: Visitor<'de>>(
@@ -455,7 +465,7 @@ impl<'de> serde::Deserializer<'de> for &mut StreamDeserializer<'de> {
         _: VisitorType,
     ) -> Result<VisitorType::Value, WireError> {
         Err(WireError::Custom(
-            "wire stream can only be deserialized into a struct".to_owned(),
+            "wire stream can only be deserialized into a struct or a sequence".to_owned(),
         ))
     }
 }

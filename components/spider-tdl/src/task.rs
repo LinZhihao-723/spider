@@ -445,6 +445,20 @@ mod tests {
         }
     }
 
+    /// A task with as many inputs as the graph gives it.
+    struct Sum;
+
+    impl Task for Sum {
+        type Params = Vec<int32>;
+        type Return = (int32,);
+
+        const NAME: &'static str = "sum";
+
+        fn execute(_ctx: TaskContext, numbers: Self::Params) -> Result<Self::Return, TdlError> {
+            Ok((numbers.iter().sum(),))
+        }
+    }
+
     #[derive(Deserialize)]
     struct EmptyParams {}
 
@@ -716,6 +730,31 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_can_take_any_number_of_inputs() -> anyhow::Result<()> {
+        let handler = TaskHandlerImpl::<Sum>::new();
+        for numbers in [vec![], vec![7], (1..=1000).collect::<Vec<int32>>()] {
+            let mut inputs = TaskInputsSerializer::new();
+            for number in &numbers {
+                inputs.append(TaskInput::ValuePayload(rmp_serde::to_vec(number)?))?;
+            }
+            let Ok(bytes) = handler.execute_raw(&make_encoded_ctx(), &inputs.release()) else {
+                panic!("the task failed with {} inputs", numbers.len());
+            };
+            assert_eq!(
+                ExecutionSuccessOutcome::from_wire(bytes)?.outputs,
+                TaskOutputsSerializer::from_tuple(&(numbers.iter().sum::<int32>(),))?
+            );
+        }
+
+        let mut inputs = TaskInputsSerializer::new();
+        inputs.append(TaskInput::ValuePayload(rmp_serde::to_vec("text")?))?;
+        assert_deserialization_failure(
+            handler.execute_raw(&make_encoded_ctx(), &inputs.release()),
+        );
         Ok(())
     }
 
