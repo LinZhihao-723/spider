@@ -16,6 +16,7 @@ mod tests;
 mod visibility_tests;
 
 pub use held_task::HeldTaskRequest;
+pub use held_task::MAX_START_DELAY;
 pub use state::ServiceState;
 pub use state::ServiceStateParams;
 pub use state::SubmittedJob;

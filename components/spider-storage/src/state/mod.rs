@@ -22,6 +22,7 @@ pub use runtime::Runtime;
 pub use runtime::create_runtime;
 pub use runtime::create_runtime_with_hooks;
 pub use service::HeldTaskRequest;
+pub use service::MAX_START_DELAY;
 pub use service::ServiceState;
 pub use service::ServiceStateParams;
 pub use service::SubmittedJob;

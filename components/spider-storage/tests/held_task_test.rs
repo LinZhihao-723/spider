@@ -18,6 +18,8 @@ use spider_execution_manager::client::StorageResponseError;
 use spider_execution_manager::client::TaskHold;
 use spider_proto_rust::storage::TaskInstanceManagementServiceServer;
 use spider_storage::grpc::GrpcServiceState;
+use spider_storage::state::HeldTaskRequest;
+use spider_storage::state::MAX_START_DELAY;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -169,7 +171,7 @@ async fn a_held_task_that_starts_is_an_ordinary_instance() -> anyhow::Result<()>
     assert!(held.start());
 
     // Longer than storage keeps a task that doesn't start.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(200) + MAX_START_DELAY).await;
     fixture.env.assert_lanes_empty().await;
     fixture.report(job_id, 0, &context).await?;
     fixture
@@ -192,6 +194,36 @@ async fn a_task_that_is_given_back_runs_elsewhere_at_once() -> anyhow::Result<()
     Ok(())
 }
 
+/// The execution manager starts the task in time, but storage hears of it much later.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MariaDB"]
+async fn a_task_with_a_late_start_message_runs_once() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let job_id = fixture.start_job(1, false).await;
+    let request = HeldTaskRequest {
+        session_id: fixture.env.service.session_id(),
+        job_id,
+        task_index: 0,
+        execution_manager_id: fixture.env.execution_manager_id,
+        max_wait: Duration::from_millis(10),
+    };
+    let start = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        true
+    };
+    let (context, _revoked) = fixture.env.service.hold_task_instance(request, start).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture.env.assert_lanes_empty().await;
+    fixture.report(job_id, 0, &context).await?;
+    fixture
+        .env
+        .wait_for_job_state(job_id, JobState::Succeeded)
+        .await;
+    fixture.env.assert_lanes_empty().await;
+    fixture.env.finish().await;
+    Ok(())
+}
+
 /// The execution manager neither starts the task nor gives it back.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires MariaDB"]
@@ -203,9 +235,9 @@ async fn a_task_that_waits_too_long_runs_elsewhere_and_cannot_start() -> anyhow:
     let start = Instant::now();
     let (context, held) = fixture.hold(job_id, 0, MAX_WAIT).await?;
     fixture
-        .assert_runs_elsewhere(job_id, &context, 2 * MAX_WAIT + SOON)
+        .assert_runs_elsewhere(job_id, &context, MAX_WAIT + MAX_START_DELAY + SOON)
         .await;
-    assert!(start.elapsed() >= 2 * MAX_WAIT);
+    assert!(start.elapsed() >= MAX_WAIT + MAX_START_DELAY);
     assert!(!held.start());
     fixture.env.finish().await;
     Ok(())
@@ -364,7 +396,7 @@ async fn cancel_with_a_hanging_execution_manager(
     );
     let elapsed = start.elapsed();
     assert!(
-        elapsed > MAX_WAIT && elapsed < 2 * MAX_WAIT + SOON,
+        elapsed > MAX_WAIT && elapsed < MAX_WAIT + MAX_START_DELAY + SOON,
         "the cancel took {elapsed:?}"
     );
     let (_client, (_, held)) = held;

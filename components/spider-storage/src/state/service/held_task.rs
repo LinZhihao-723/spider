@@ -16,6 +16,11 @@ use crate::state::ServiceState;
 use crate::state::StorageServerError;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 
+/// How much longer than its execution manager storage waits for the start of a held task. A task that
+/// has started in time isn't taken back because the message about it is late. Only a manager that
+/// neither starts the task nor gives it back makes storage wait for so long.
+pub const MAX_START_DELAY: Duration = Duration::from_secs(1);
+
 pub struct HeldTaskRequest {
     pub session_id: SessionId,
     pub job_id: JobId,
@@ -36,7 +41,7 @@ impl<
         start: impl Future<Output = bool> + Send + 'static,
     ) -> Result<(ExecutionContext, mpsc::Receiver<()>), StorageServerError> {
         self.validate_session(request.session_id)?;
-        let deadline = Instant::now() + 2 * request.max_wait;
+        let deadline = Instant::now() + request.max_wait + MAX_START_DELAY;
         let (held_sender, held_receiver) = oneshot::channel();
         let this = self.clone();
         let body = self.spawn_body(async move {
