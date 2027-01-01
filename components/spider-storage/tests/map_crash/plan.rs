@@ -231,7 +231,8 @@ pub async fn live(
             server.child.start_kill().unwrap();
         }
         let progress = world.progress.load(SeqCst);
-        if progress != last_progress.0 {
+        // Before it is up, the service may delete many old pairs in small steps.
+        if progress != last_progress.0 || !is_up {
             last_progress = (progress, Instant::now());
         }
         if last_progress.1.elapsed() > HANG || server.start.elapsed() > TOO_LONG {
