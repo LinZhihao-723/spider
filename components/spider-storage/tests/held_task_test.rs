@@ -211,7 +211,11 @@ async fn a_task_with_a_late_start_message_runs_once() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(200)).await;
         true
     };
-    let (context, _revoked) = fixture.env.service.hold_task_instance(request, start).await?;
+    let (context, _revoked) = fixture
+        .env
+        .service
+        .hold_task_instance(request, start)
+        .await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     fixture.env.assert_lanes_empty().await;
     fixture.report(job_id, 0, &context).await?;
@@ -274,8 +278,80 @@ async fn the_task_of_a_lost_execution_manager_runs_elsewhere_at_once() -> anyhow
     Ok(())
 }
 
-/// Execution managers ask for tasks of jobs that are cancelled at any moment after the first task is
-/// held. Once the cancel is answered, no task that waits can start, and the last task is refused.
+/// The manager has several executors, so it holds several tasks. Its running ones don't end because
+/// it lost the connections of those.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MariaDB"]
+async fn all_held_tasks_of_a_lost_execution_manager_run_elsewhere_at_once() -> anyhow::Result<()> {
+    const NUM_TASKS: usize = 8;
+
+    let fixture = Fixture::start().await?;
+    let job_id = fixture.start_job(NUM_TASKS, false).await;
+    let lost_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let endpoint = fixture.endpoint.clone();
+    let (em_id, session_id) = (
+        fixture.env.execution_manager_id,
+        fixture.env.service.session_id(),
+    );
+    let held = lost_runtime
+        .spawn(async move {
+            let client = GrpcStorageClient::connect(endpoint, NonZeroUsize::MIN).await?;
+            let holds = (0..NUM_TASKS).map(|task_index| {
+                let client = client.clone();
+                async move {
+                    client
+                        .hold_task_instance(job_id, task_index, em_id, session_id, LONG)
+                        .await
+                }
+            });
+            anyhow::Ok(futures_util::future::try_join_all(holds).await?)
+        })
+        .await??;
+    let (running, held): (Vec<_>, Vec<_>) = held
+        .into_iter()
+        .enumerate()
+        .partition(|(task_index, _)| task_index % 2 == 0);
+    let mut contexts = Vec::new();
+    for (task_index, (context, hold)) in running {
+        assert!(hold.start());
+        contexts.push((task_index, context));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    lost_runtime.shutdown_background();
+
+    let start = Instant::now();
+    let mut given_back = fixture.env.poll_ready_tasks(job_id, NUM_TASKS / 2).await;
+    assert!(start.elapsed() < SOON);
+    given_back.sort_unstable();
+    let expected: Vec<_> = held.iter().map(|(task_index, _)| *task_index).collect();
+    assert_eq!(given_back, expected);
+    for (_, (_, hold)) in held {
+        assert!(!hold.start());
+    }
+    fixture.env.assert_lanes_empty().await;
+    for (task_index, context) in contexts {
+        fixture.report(job_id, task_index, &context).await?;
+    }
+    for task_index in given_back {
+        fixture
+            .env
+            .run_task(job_id, task_index, &value(1, task_index))
+            .await;
+    }
+    fixture
+        .env
+        .wait_for_job_state(job_id, JobState::Succeeded)
+        .await;
+    fixture.env.finish().await;
+    Ok(())
+}
+
+/// Execution managers ask for tasks of jobs that are cancelled at any moment after the first task
+/// is held. Once the cancel is answered, no task that waits can start, and the last task is
+/// refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
 async fn no_held_task_starts_after_the_answer_to_a_cancel() -> anyhow::Result<()> {

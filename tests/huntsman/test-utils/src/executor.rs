@@ -14,6 +14,7 @@
 //! * `SPIDER_TDL_PACKAGE_DIR` — directory the binary searches for TDL packages; gets forwarded to
 //!   the child verbatim.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -167,6 +168,23 @@ impl ExecutorHandle {
             .expect("timed out waiting for executor to exit")
             .expect("wait for executor")
     }
+}
+
+/// # Returns
+///
+/// The number of executors of each execution manager that a test starts, read from
+/// `SPIDER_TEST_NUM_EXECUTORS`, or 1 if it is unset.
+///
+/// # Panics
+///
+/// Panics if `SPIDER_TEST_NUM_EXECUTORS` isn't a positive number.
+#[must_use]
+pub fn num_executors() -> NonZeroUsize {
+    std::env::var("SPIDER_TEST_NUM_EXECUTORS").map_or(NonZeroUsize::MIN, |num_executors| {
+        num_executors
+            .parse()
+            .expect("SPIDER_TEST_NUM_EXECUTORS should be a positive number")
+    })
 }
 
 /// # Returns

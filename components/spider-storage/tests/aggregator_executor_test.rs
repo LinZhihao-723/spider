@@ -45,6 +45,7 @@ use spider_proto_rust::storage::MAX_TASK_INSTANCE_MESSAGE_SIZE;
 use spider_proto_rust::storage::TaskInstanceManagementServiceServer;
 use spider_storage::grpc::GrpcServiceState;
 use test_utils::PACKAGE_NAME;
+use test_utils::num_executors;
 use test_utils::task_executor_bin;
 use test_utils::tdl_package_dir;
 use tokio::net::TcpListener;
@@ -589,7 +590,7 @@ async fn run_with_a_real_execution_manager(
             scheduler_heartbeat_interval: Duration::from_secs(1),
             scheduler_poll_wait_ms: 1000,
             next_task_max_wait: Duration::from_millis(50),
-            num_executors: NonZeroUsize::MIN,
+            num_executors: num_executors(),
             executor_binary_path: task_executor_bin(),
             package_dir: tdl_package_dir(),
             max_log_line_bytes: NonZeroUsize::MIN.saturating_add(64 * 1024),
