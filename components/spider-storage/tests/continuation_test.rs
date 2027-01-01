@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use spider_core::job::JobState;
 use spider_core::task::ExecutionPolicy;
+use spider_core::task::TaskClass;
 use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::JobId;
 use spider_core::types::id::SubmissionToken;
@@ -63,6 +64,7 @@ const NO_RETRY: ExecutionPolicy = ExecutionPolicy {
         soft_timeout_ms: 150_000,
         hard_timeout_ms: 300_000,
     },
+    class: TaskClass::Regular,
 };
 
 /// The inputs of a task of [`READER`]: its value, and the outputs of each sibling of its job.

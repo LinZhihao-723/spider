@@ -138,6 +138,23 @@ impl Default for TimeoutPolicy {
     }
 }
 
+/// How the scheduler treats a task.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum TaskClass {
+    #[default]
+    Regular,
+
+    /// A short task that other tasks wait for, such as one that plans or merges. It goes before
+    /// regular tasks, and some executors take only such tasks.
+    Control,
+}
+
+impl TaskClass {
+    fn is_regular(&self) -> bool {
+        *self == Self::Regular
+    }
+}
+
 /// Execution policy for a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionPolicy {
@@ -154,6 +171,12 @@ pub struct ExecutionPolicy {
     /// The timeout policy for task execution.
     #[serde(default)]
     pub timeout_policy: TimeoutPolicy,
+
+    /// The class of the task.
+    ///
+    /// Default to [`TaskClass::Regular`].
+    #[serde(default, skip_serializing_if = "TaskClass::is_regular")]
+    pub class: TaskClass,
 }
 
 impl ExecutionPolicy {
@@ -163,8 +186,10 @@ impl ExecutionPolicy {
     ///
     /// ## Returned directly
     ///
-    /// * [`Error::InvalidExecutionPolicy`] if `max_num_instances` is 0 (i.e., no task instance can
-    ///   be executed).
+    /// * [`Error::InvalidExecutionPolicy`] if:
+    ///   * `max_num_instances` is 0 (i.e., no task instance can be executed).
+    ///   * `class` is [`TaskClass::Control`] and the hard timeout is greater than
+    ///     [`MAX_CONTROL_TIMEOUT_MS`].
     ///
     /// ## Forwarded from calls
     ///
@@ -175,7 +200,34 @@ impl ExecutionPolicy {
                 "`max_num_instances` must be greater than 0".to_owned(),
             ));
         }
+        if self.class == TaskClass::Control
+            && self.timeout_policy.hard_timeout_ms > MAX_CONTROL_TIMEOUT_MS
+        {
+            return Err(Error::InvalidExecutionPolicy(format!(
+                "`hard_timeout_ms` of a control task must be <= {MAX_CONTROL_TIMEOUT_MS}ms"
+            )));
+        }
         self.timeout_policy.validate()
+    }
+
+    /// Validates the execution policy of a commit or cleanup task.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`Error::InvalidExecutionPolicy`] if `class` is [`TaskClass::Control`].
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::validate`]'s errors.
+    fn validate_termination(&self) -> Result<(), Error> {
+        if self.class == TaskClass::Control {
+            return Err(Error::InvalidExecutionPolicy(
+                "a commit or cleanup task can't be a control task".to_owned(),
+            ));
+        }
+        self.validate()
     }
 }
 
@@ -185,6 +237,7 @@ impl Default for ExecutionPolicy {
             max_num_retry: 0,
             max_num_instances: 1,
             timeout_policy: TimeoutPolicy::default(),
+            class: TaskClass::default(),
         }
     }
 }
@@ -595,7 +648,7 @@ impl TaskGraph {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`ExecutionPolicy::validate`]'s errors.
+    /// * [`ExecutionPolicy::validate_termination`]'s errors.
     pub fn new(
         commit_task: Option<TerminationTaskDescriptor>,
         cleanup_task: Option<TerminationTaskDescriptor>,
@@ -603,12 +656,12 @@ impl TaskGraph {
         if let Some(ref task) = commit_task
             && let Some(ref policy) = task.execution_policy
         {
-            policy.validate()?;
+            policy.validate_termination()?;
         }
         if let Some(ref task) = cleanup_task
             && let Some(ref policy) = task.execution_policy
         {
-            policy.validate()?;
+            policy.validate_termination()?;
         }
         Ok(Self {
             num_ancestor_aggregators: 0,
@@ -1453,6 +1506,9 @@ const MIN_TIMEOUT_MS: u64 = 100;
 
 /// The maximum allowed timeout value in milliseconds.
 const MAX_TIMEOUT_MS: u64 = 1000 * 60 * 60 * 24; // 24 hours
+
+/// The maximum allowed hard timeout of a control task in milliseconds.
+pub const MAX_CONTROL_TIMEOUT_MS: u64 = 1000 * 60;
 
 static TASK_GRAPH_SCHEMA_COMPATIBLE_VERSION_REQUIREMENT: std::sync::LazyLock<VersionReq> =
     std::sync::LazyLock::new(|| {
@@ -3151,6 +3207,36 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn a_control_task_needs_a_short_hard_timeout_and_is_no_termination_task() {
+        let policy = |class, hard_timeout_ms| ExecutionPolicy {
+            class,
+            timeout_policy: TimeoutPolicy {
+                soft_timeout_ms: MIN_TIMEOUT_MS,
+                hard_timeout_ms,
+            },
+            ..ExecutionPolicy::default()
+        };
+        let control = policy(TaskClass::Control, MAX_CONTROL_TIMEOUT_MS);
+        assert!(control.validate().is_ok());
+        assert!(control.validate_termination().is_err());
+        let too_long = MAX_CONTROL_TIMEOUT_MS + 1;
+        assert!(policy(TaskClass::Control, too_long).validate().is_err());
+        assert!(policy(TaskClass::Regular, too_long).validate().is_ok());
+
+        let json = |policy: &ExecutionPolicy| {
+            serde_json::to_string(policy).expect("a policy should serialize")
+        };
+        assert!(json(&control).contains(r#""class":"Control""#));
+        let regular = ExecutionPolicy::default();
+        assert!(!json(&regular).contains("class"));
+        for policy in [control, regular] {
+            let decoded: ExecutionPolicy =
+                serde_json::from_str(&json(&policy)).expect("a policy should deserialize");
+            assert_eq!(decoded, policy);
+        }
+    }
+
     /// Tests that [`TaskGraph::new`] validates the execution policy of termination tasks.
     #[test]
     fn test_new_invalid_termination_task_execution_policy() {
@@ -3158,6 +3244,7 @@ mod tests {
             max_num_retry: 0,
             max_num_instances: 0,
             timeout_policy: TimeoutPolicy::default(),
+            class: TaskClass::Regular,
         });
 
         // Invalid commit task execution policy
@@ -3202,6 +3289,7 @@ mod tests {
                         soft_timeout_ms: MIN_TIMEOUT_MS - 1,
                         hard_timeout_ms: 300_000,
                     },
+                    class: TaskClass::Regular,
                 }),
             }),
             None,
@@ -3222,6 +3310,7 @@ mod tests {
                         soft_timeout_ms: 150_000,
                         hard_timeout_ms: MIN_TIMEOUT_MS - 1,
                     },
+                    class: TaskClass::Regular,
                 }),
             }),
         ));
@@ -3240,6 +3329,7 @@ mod tests {
                         soft_timeout_ms: 1000,
                         hard_timeout_ms: 1000,
                     },
+                    class: TaskClass::Regular,
                 }),
             }),
             None,
@@ -3259,6 +3349,7 @@ mod tests {
                         soft_timeout_ms: 1000,
                         hard_timeout_ms: MAX_TIMEOUT_MS + 1,
                     },
+                    class: TaskClass::Regular,
                 }),
             }),
             None,
@@ -3280,6 +3371,7 @@ mod tests {
                 max_num_retry: 0,
                 max_num_instances: 0,
                 timeout_policy: TimeoutPolicy::default(),
+                class: TaskClass::Regular,
             }),
             inputs: vec![int32_type.clone()],
             outputs: vec![int32_type],
@@ -3306,6 +3398,7 @@ mod tests {
                     soft_timeout_ms: MIN_TIMEOUT_MS - 1,
                     hard_timeout_ms: 300_000,
                 },
+                class: TaskClass::Regular,
             }),
             inputs: vec![int32_type.clone()],
             outputs: vec![int32_type],
@@ -3614,11 +3707,7 @@ mod tests {
                 outputs,
                 ..new_task_descriptor("fn")
             });
-            assert_eq!(
-                result.is_ok(),
-                is_valid,
-                "unexpected result {result:?}"
-            );
+            assert_eq!(result.is_ok(), is_valid, "unexpected result {result:?}");
             assert!(is_valid || matches!(result, Err(Error::InvalidAggregatorConnection(_))));
         }
 
@@ -3968,12 +4057,11 @@ mod tests {
     {
         let int = || DataTypeDescriptor::Value(ValueTypeDescriptor::int64());
         let mut graph = TaskGraph::default();
-        let aggregator = DataTypeDescriptor::Aggregator(graph.insert_aggregator(
-            AggregatorDescriptor {
+        let aggregator =
+            DataTypeDescriptor::Aggregator(graph.insert_aggregator(AggregatorDescriptor {
                 operation: AggregatorOperation::Sum,
                 value_type: AggregatorValueType::Int64,
-            },
-        )?);
+            })?);
         let stage = graph.stage_result();
         let task = |inputs: Vec<_>, outputs: Vec<_>, input_sources| TaskDescriptor {
             tdl_context: TdlContext {
@@ -3995,13 +4083,22 @@ mod tests {
             (vec![int()], vec![stage.clone()]),
         ] {
             let result = graph.insert_task(task(inputs, outputs, None));
-            assert!(matches!(result, Err(Error::InvalidStageResult)), "{result:?}");
+            assert!(
+                matches!(result, Err(Error::InvalidStageResult)),
+                "{result:?}"
+            );
         }
         let result = graph.insert_task(task(vec![aggregator.clone(), stage.clone()], vec![], None));
-        assert!(matches!(result, Err(Error::InvalidAggregatorConnection(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::InvalidAggregatorConnection(_))),
+            "{result:?}"
+        );
 
         graph.insert_task(task(vec![stage.clone()], vec![int()], None))?;
-        let source = TaskInputOutputIndex { task_idx: 0, position: 0 };
+        let source = TaskInputOutputIndex {
+            task_idx: 0,
+            position: 0,
+        };
         graph.insert_task(task(
             vec![int(), stage, aggregator],
             vec![int()],
