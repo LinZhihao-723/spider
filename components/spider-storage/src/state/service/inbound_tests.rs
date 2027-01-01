@@ -69,6 +69,7 @@ async fn a_parked_poll_returns_on_the_first_entry_of_each_lane() -> anyhow::Resu
         InboundBatch {
             seq: 1,
             terminated_job_ids: vec![],
+            control_tasks: Vec::new(),
             tasks: vec![entry(TaskId::Index(3))],
         }
     );
@@ -80,6 +81,7 @@ async fn a_parked_poll_returns_on_the_first_entry_of_each_lane() -> anyhow::Resu
         InboundBatch {
             seq: 2,
             terminated_job_ids: vec![],
+            control_tasks: Vec::new(),
             tasks: vec![entry(TaskId::Commit)],
         }
     );
@@ -91,6 +93,7 @@ async fn a_parked_poll_returns_on_the_first_entry_of_each_lane() -> anyhow::Resu
         InboundBatch {
             seq: 3,
             terminated_job_ids: vec![],
+            control_tasks: Vec::new(),
             tasks: vec![entry(TaskId::Cleanup)],
         }
     );
@@ -102,6 +105,7 @@ async fn a_parked_poll_returns_on_the_first_entry_of_each_lane() -> anyhow::Resu
         InboundBatch {
             seq: 4,
             terminated_job_ids: vec![JOB_ID],
+            control_tasks: Vec::new(),
             tasks: vec![],
         }
     );
@@ -230,6 +234,7 @@ async fn an_unacknowledged_batch_is_returned_unchanged_until_it_is_acknowledged(
         InboundBatch {
             seq: 2,
             terminated_job_ids: vec![JOB_ID],
+            control_tasks: Vec::new(),
             tasks: vec![entry(TaskId::Index(2))],
         }
     );

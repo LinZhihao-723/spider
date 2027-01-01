@@ -180,6 +180,8 @@ message ReadyTask {
   uint64 resource_group_id = 1;
   uint64 job_id = 2;
   common.TaskId task_id = 3;
+  // Whether it is a regular task of the class `Control`. Only `PollInbound` tells.
+  bool is_control = 4;
 }
 
 message PollInboundRequest {

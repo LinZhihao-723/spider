@@ -155,15 +155,13 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`InboundQueueSender::send_task_ready`]'s errors.
+    /// * [`SharedJobControlBlock::send_tasks_ready`]'s errors.
     pub(super) async fn publish_created_root(
         &self,
         ready_task_indices: Vec<TaskIndex>,
     ) -> Result<(), CacheError> {
         let root = self.jcb(self.structure.root_id());
-        self.env
-            .inbound_queue_sender
-            .send_task_ready(root.owner_id(), root.id(), ready_task_indices)
+        root.send_tasks_ready(&self.env.inbound_queue_sender, ready_task_indices)
             .await?;
         tracing::info!(job_id = ? root.id(), "Job started.");
         Ok(())
@@ -387,8 +385,7 @@ impl<
                 .await;
             self.env.db.start_root_creation(pending).await
         };
-        let (started, unpublished_ready_task_indices) =
-            tokio::join!(biased; start, publication);
+        let (started, unpublished_ready_task_indices) = tokio::join!(biased; start, publication);
         // yscope-linter: allow(errors-doc-opaque): the start's and the publication's errors, which
         // `# Errors` lists
         Ok((started?, unpublished_ready_task_indices?))
@@ -494,8 +491,10 @@ impl<
     /// * [`InternalJobOrchestration::compute_map_outcome`]'s errors, as [`CacheError::Internal`].
     async fn compute_map_outcomes(&self, update: &mut JobStateUpdate) -> Result<bool, CacheError> {
         let is_last_contribution =
-            matches!(update.from, JobState::Running | JobState::BlockingOnChildren)
-                && matches!(update.to, JobState::CommitReady | JobState::Succeeded);
+            matches!(
+                update.from,
+                JobState::Running | JobState::BlockingOnChildren
+            ) && matches!(update.to, JobState::CommitReady | JobState::Succeeded);
         if !is_last_contribution {
             return Ok(false);
         }
@@ -716,7 +715,7 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s errors.
-    /// * [`InboundQueueSender::send_task_ready`]'s errors.
+    /// * [`SharedJobControlBlock::send_tasks_ready`]'s errors.
     async fn publish_registered_children(
         &self,
         child_sets: &mut [RegisteredChildSet<
@@ -739,13 +738,10 @@ impl<
                 if child.ready_task_indices.is_empty() {
                     continue;
                 }
-                self.env
-                    .inbound_queue_sender
-                    .send_task_ready(
-                        child.jcb.owner_id(),
-                        child.jcb.id(),
-                        std::mem::take(&mut child.ready_task_indices),
-                    )
+                let ready_task_indices = std::mem::take(&mut child.ready_task_indices);
+                child
+                    .jcb
+                    .send_tasks_ready(&self.env.inbound_queue_sender, ready_task_indices)
                     .await?;
             }
             tracing::info!(
@@ -810,7 +806,7 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::ready_tasks_to_publish`]'s errors.
-    /// * [`InboundQueueSender::send_task_ready`]'s errors.
+    /// * [`SharedJobControlBlock::send_tasks_ready`]'s errors.
     /// * [`InboundQueueSender::send_commit_ready`]'s errors.
     /// * [`InboundQueueSender::send_cleanup_ready`]'s errors.
     ///
@@ -825,8 +821,8 @@ impl<
                 job_id,
                 task_indices,
             } => {
-                inbound_queue_sender
-                    .send_task_ready(owner_id, job_id, task_indices)
+                self.jcb(job_id)
+                    .send_tasks_ready(inbound_queue_sender, task_indices)
                     .await?;
             }
             Publication::Continuation(job_id) => {
@@ -840,8 +836,8 @@ impl<
                         HookContext::job(job_id)
                     })
                     .await;
-                inbound_queue_sender
-                    .send_task_ready(owner_id, job_id, task_indices)
+                self.jcb(job_id)
+                    .send_tasks_ready(inbound_queue_sender, task_indices)
                     .await?;
                 tracing::info!(job_id = job_id.get(), "Continuation started.");
             }

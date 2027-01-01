@@ -170,6 +170,9 @@ pub struct ReadyTask {
     pub job_id: u64,
     #[prost(message, optional, tag = "3")]
     pub task_id: ::core::option::Option<super::common::TaskId>,
+    /// Whether it is a regular task of the class `Control`. Only `PollInbound` tells.
+    #[prost(bool, tag = "4")]
+    pub is_control: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PollInboundRequest {

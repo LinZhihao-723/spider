@@ -10,6 +10,7 @@ use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorUpdates;
 use spider_core::task::Task;
+use spider_core::task::TaskClass;
 use spider_core::task::TaskGraph as SubmittedTaskGraph;
 use spider_core::task::TaskIndex;
 use spider_core::task::TaskState;
@@ -116,6 +117,17 @@ impl TaskGraph {
 
     /// # Returns
     ///
+    /// The indices of the tasks of the class [`TaskClass::Control`], in ascending order.
+    pub fn control_task_indices(&self) -> Vec<TaskIndex> {
+        self.tasks
+            .iter()
+            .filter(|tcb| tcb.class == TaskClass::Control)
+            .map(|tcb| tcb.index)
+            .collect()
+    }
+
+    /// # Returns
+    ///
     /// The TCB of the given task index if it exists, `None` otherwise.
     #[must_use]
     pub fn get_task_control_block(&self, task_index: TaskIndex) -> Option<SharedTaskControlBlock> {
@@ -202,7 +214,9 @@ impl TaskGraph {
     /// Whether a task of the graph reads the stage result.
     #[must_use]
     pub fn reads_stage_result(&self) -> bool {
-        self.tasks.iter().any(SharedTaskControlBlock::reads_stage_result)
+        self.tasks
+            .iter()
+            .any(SharedTaskControlBlock::reads_stage_result)
     }
 
     /// Creates a new task graph from a submitted task graph and its job inputs, which must be
@@ -386,7 +400,12 @@ impl PreparedChild {
         let connected_aggregators = (0..num_tasks)
             .filter_map(|task_index| submitted_task_graph.get_task(task_index))
             .map(Task::get_aggregator_connections)
-            .flat_map(|connections| connections.get_inputs().iter().chain(connections.get_outputs()))
+            .flat_map(|connections| {
+                connections
+                    .get_inputs()
+                    .iter()
+                    .chain(connections.get_outputs())
+            })
             .copied()
             .collect();
         let graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
@@ -491,6 +510,7 @@ impl PreparedChild {
 #[derive(Clone)]
 pub struct SharedTaskControlBlock {
     index: TaskIndex,
+    class: TaskClass,
     reads_stage_result: bool,
     inner: Arc<tokio::sync::Mutex<TaskControlBlock>>,
 }
@@ -864,6 +884,7 @@ impl SharedTaskControlBlock {
 
         Ok(Self {
             index,
+            class: task.get_execution_policy().class,
             reads_stage_result: task.reads_stage_result(),
             inner: Arc::new(tokio::sync::Mutex::new(tcb)),
         })
@@ -2852,7 +2873,11 @@ mod tests {
             .collect();
         assert_eq!(
             taken_inputs,
-            vec![create_test_child_submission(1).job.compressed_serialized_job_inputs]
+            vec![
+                create_test_child_submission(1)
+                    .job
+                    .compressed_serialized_job_inputs
+            ]
         );
         Ok(())
     }
@@ -2895,7 +2920,9 @@ mod tests {
         let expected_inputs: Vec<_> = [0, 10, 20, 21]
             .into_iter()
             .map(|input_byte| {
-                create_test_child_submission(input_byte).job.compressed_serialized_job_inputs
+                create_test_child_submission(input_byte)
+                    .job
+                    .compressed_serialized_job_inputs
             })
             .collect();
         assert_eq!(taken_inputs, expected_inputs);

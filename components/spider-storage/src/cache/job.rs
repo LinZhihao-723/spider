@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorValue;
+use spider_core::task::TaskClass;
 use spider_core::task::TaskGraph as SubmittedTaskGraph;
 use spider_core::task::TaskIndex;
 use spider_core::task::TaskState;
@@ -124,14 +125,7 @@ impl<
         )
         .await?;
         Ok((
-            Self::new_provisional_root(
-                id,
-                owner_id,
-                aggregators,
-                hooks,
-                tree,
-                job_execution_state,
-            ),
+            Self::new_provisional_root(id, owner_id, aggregators, hooks, tree, job_execution_state),
             compressed_job_submission,
         ))
     }
@@ -172,14 +166,7 @@ impl<
         )
         .await?;
         Ok((
-            Self::new_provisional_root(
-                id,
-                owner_id,
-                aggregators,
-                hooks,
-                tree,
-                job_execution_state,
-            ),
+            Self::new_provisional_root(id, owner_id, aggregators, hooks, tree, job_execution_state),
             compressed_job_submission,
         ))
     }
@@ -209,6 +196,7 @@ impl<
         drop(parent_execution_state);
         let (task_graph, num_tasks, descriptors) = prepared_child.into_parts();
         let aggregators = JobAggregators::create(id, &descriptors, Some(&parent_jcb.aggregators));
+        let control_task_indices = task_graph.control_task_indices();
         let job_execution_state = JobExecutionState {
             state,
             task_graph,
@@ -227,6 +215,7 @@ impl<
                 continuation_id: OnceLock::new(),
                 stage_result: StageResult::default(),
                 maps: JobMaps::create(id, num_tasks, &aggregators, &parent_jcb.tree, visibility),
+                control_task_indices,
                 aggregators,
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
@@ -331,6 +320,7 @@ impl<
             }
         };
 
+        let control_task_indices = task_graph.control_task_indices();
         let job_execution_state = JobExecutionState {
             state,
             task_graph,
@@ -356,6 +346,7 @@ impl<
                     Visibility::Committed,
                 ),
                 aggregators,
+                control_task_indices,
                 hooks,
                 tree,
                 ended: Notify::new(),
@@ -626,6 +617,21 @@ impl<
         Ok(())
     }
 
+    /// Enqueues ready tasks of the job, each in the lane of its class.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobControlBlock::send_tasks_ready`]'s errors.
+    pub async fn send_tasks_ready(
+        &self,
+        sender: &InboundQueueSenderType,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        self.inner.send_tasks_ready(sender, task_indices).await
+    }
+
     /// Resends all ready tasks to the inbound queue.
     ///
     /// The method handles the following job states:
@@ -651,8 +657,7 @@ impl<
         if let Ok(job) = jcb.job_execution_state.read_running().await {
             let ready_task_indices = job.task_graph.get_all_ready_task_indices().await;
             if !ready_task_indices.is_empty() {
-                job.inbound_queue_sender
-                    .send_task_ready(jcb.owner_id, jcb.id, ready_task_indices)
+                jcb.send_tasks_ready(&job.inbound_queue_sender, ready_task_indices)
                     .await?;
             }
             return Ok(());
@@ -858,8 +863,7 @@ impl<
             ))
             .into());
         }
-        let partial_mutation_guard =
-            PartialMutationGuard::new(jcb.tree.shutdown_handle(), jcb.id);
+        let partial_mutation_guard = PartialMutationGuard::new(jcb.tree.shutdown_handle(), jcb.id);
         let outputs = job.task_graph.read_output_payloads().await?;
         let children = job.task_graph.take_prepared_children().await;
         drop(job);
@@ -1028,8 +1032,7 @@ impl<
 
                 let partial_mutation_guard = jcb.partial_mutation_guard(task_id, task_instance_id);
                 if matches!(task_state, TaskState::Ready | TaskState::Running) {
-                    job.inbound_queue_sender
-                        .send_task_ready(jcb.owner_id, jcb.id, vec![task_index])
+                    jcb.send_tasks_ready(&job.inbound_queue_sender, vec![task_index])
                         .await?;
                     partial_mutation_guard.disarm();
                     return Ok(job.state);
@@ -1278,6 +1281,7 @@ impl<
         let num_tasks = job_execution_state
             .num_incomplete_tasks
             .load(Ordering::Relaxed);
+        let control_task_indices = job_execution_state.task_graph.control_task_indices();
         let visibility = Visibility::Provisional;
         Self {
             inner: Arc::new(JobControlBlock {
@@ -1290,6 +1294,7 @@ impl<
                 continuation_id: OnceLock::new(),
                 stage_result: StageResult::default(),
                 maps: JobMaps::create(id, num_tasks, &aggregators, &tree, visibility),
+                control_task_indices,
                 aggregators,
                 hooks,
                 tree,
@@ -1494,8 +1499,7 @@ impl<
                 )
                 .into());
             }
-            job.inbound_queue_sender
-                .send_task_ready(jcb.owner_id, jcb.id, ready_task_indices)
+            jcb.send_tasks_ready(&job.inbound_queue_sender, ready_task_indices)
                 .await?;
         }
 
@@ -1658,6 +1662,7 @@ impl<
             soft_timeout_ddl: SystemTime::now().checked_add(Duration::from_millis(
                 execution_context.timeout_policy.soft_timeout_ms,
             )),
+            class: jcb.task_class(task_index),
         };
         job.task_instance_pool_connector
             .register_task_instance(tcb.clone(), registration)
@@ -1722,6 +1727,7 @@ impl<
             execution_manager_id,
             soft_timeout_ddl: SystemTime::now()
                 .checked_add(Duration::from_millis(timeout_policy.soft_timeout_ms)),
+            class: TaskClass::Regular,
         };
         job.task_instance_pool_connector
             .register_termination_task_instance(commit_tcb.clone(), registration)
@@ -1780,6 +1786,7 @@ impl<
             execution_manager_id,
             soft_timeout_ddl: SystemTime::now()
                 .checked_add(Duration::from_millis(timeout_policy.soft_timeout_ms)),
+            class: TaskClass::Regular,
         };
         job.task_instance_pool_connector
             .register_termination_task_instance(cleanup_tcb.clone(), registration)
@@ -1887,6 +1894,7 @@ struct JobControlBlock<
 
     aggregators: JobAggregators,
     maps: Option<JobMaps>,
+    control_task_indices: Vec<TaskIndex>,
     hooks: TestHooks,
     tree: TreeControlBlock,
 
@@ -1905,6 +1913,43 @@ impl<
     TaskInstancePoolConnectorType: TaskInstancePoolConnector,
 > JobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>
 {
+    /// Enqueues ready tasks of the job, each in the lane of its class.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InboundQueueSender::send_control_task_ready`]'s errors.
+    /// * [`InboundQueueSender::send_task_ready`]'s errors.
+    async fn send_tasks_ready(
+        &self,
+        sender: &InboundQueueSenderType,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        let (control, regular): (Vec<_>, Vec<_>) = task_indices
+            .into_iter()
+            .partition(|task_index| self.task_class(*task_index) == TaskClass::Control);
+        if !control.is_empty() {
+            sender
+                .send_control_task_ready(self.owner_id, self.id, control)
+                .await?;
+        }
+        if !regular.is_empty() {
+            sender
+                .send_task_ready(self.owner_id, self.id, regular)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn task_class(&self, task_index: TaskIndex) -> TaskClass {
+        if self.control_task_indices.binary_search(&task_index).is_ok() {
+            TaskClass::Control
+        } else {
+            TaskClass::Regular
+        }
+    }
+
     /// Fires the job's hooks at `point` for this job.
     ///
     /// # Errors

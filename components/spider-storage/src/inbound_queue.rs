@@ -1,15 +1,15 @@
 //! In-memory inbound queue for schedulable tasks.
 //!
-//! The queue is a set of four independent MPMC async channels — unbounded ones for regular tasks,
-//! commit tasks, and cleanup tasks, and a bounded one for the IDs of terminated jobs. Each task
-//! channel carries an [`InboundQueueEntry`] parameterized by the lane-specific task kind:
-//! [`TaskIndex`] for the regular lane, [`CommitTaskMarker`] for the commit lane, and
-//! [`CleanupTaskMarker`] for the cleanup lane.
+//! The queue is a set of five independent MPMC async channels — unbounded ones for regular tasks,
+//! control tasks, commit tasks, and cleanup tasks, and a bounded one for the IDs of terminated
+//! jobs. Each task channel carries an [`InboundQueueEntry`] parameterized by the lane-specific task
+//! kind: [`TaskIndex`] for the regular and the control lane, [`CommitTaskMarker`] for the commit
+//! lane, and [`CleanupTaskMarker`] for the cleanup lane.
 //!
 //! [`InboundQueueSender`] routes each send to the matching channel, and
 //! [`InboundQueueReceiverHandle`] exposes three `recv_*` methods that each read from one task
-//! channel with a `(max_items, wait_duration)` signature, and a `try_drain` method that reads from
-//! all channels without waiting.
+//! channel with a `(max_items, wait_duration)` signature, where the control tasks count as regular
+//! ones, and a `try_drain` method that reads from all channels without waiting.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use async_channel::Receiver;
 use async_channel::Sender;
 use async_channel::TryRecvError;
 use async_trait::async_trait;
+use futures_util::future::select_all;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -66,13 +67,14 @@ impl<TaskKind> InboundQueueEntry<TaskKind> {
 pub struct InboundBatch {
     pub seq: u64,
     pub terminated_job_ids: Vec<JobId>,
+    pub control_tasks: Vec<InboundQueueEntry<TaskIndex>>,
     pub tasks: Vec<InboundQueueEntry<TaskId>>,
 }
 
 impl InboundBatch {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.terminated_job_ids.is_empty() && self.tasks.is_empty()
+        self.terminated_job_ids.is_empty() && self.control_tasks.is_empty() && self.tasks.is_empty()
     }
 }
 
@@ -101,6 +103,18 @@ pub trait InboundQueueSender: Clone + Send + Sync {
         job_id: JobId,
         task_indices: Vec<TaskIndex>,
     ) -> Result<(), InternalError>;
+
+    /// Like [`Self::send_task_ready`], for tasks of the class
+    /// [`TaskClass::Control`](spider_core::task::TaskClass::Control).
+    async fn send_control_task_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        self.send_task_ready(resource_group_id, job_id, task_indices)
+            .await
+    }
 
     /// Enqueues a signal indicating that the commit task of the given job is ready to be scheduled.
     ///
@@ -155,10 +169,11 @@ pub trait InboundQueueSender: Clone + Send + Sync {
     }
 }
 
-/// A shareable inbound-queue sender backed by four MPMC channels.
+/// A shareable inbound-queue sender backed by five MPMC channels.
 #[derive(Clone)]
 pub struct InboundQueueSenderHandle {
     task: Sender<InboundQueueEntry<TaskIndex>>,
+    control: Sender<InboundQueueEntry<TaskIndex>>,
     commit: Sender<InboundQueueEntry<CommitTaskMarker>>,
     cleanup: Sender<InboundQueueEntry<CleanupTaskMarker>>,
     terminated: Sender<JobId>,
@@ -173,18 +188,16 @@ impl InboundQueueSender for InboundQueueSenderHandle {
         job_id: JobId,
         task_indices: Vec<TaskIndex>,
     ) -> Result<(), InternalError> {
-        for task_index in task_indices {
-            let entry = InboundQueueEntry {
-                resource_group_id,
-                job_id,
-                task_kind: task_index,
-            };
-            self.task
-                .try_send(entry)
-                .map_err(|_| InternalError::InboundQueueChannelClosed)?;
-        }
-        self.arrival.notify_waiters();
-        Ok(())
+        self.send_tasks(&self.task, resource_group_id, job_id, task_indices)
+    }
+
+    async fn send_control_task_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        self.send_tasks(&self.control, resource_group_id, job_id, task_indices)
     }
 
     async fn send_commit_ready(
@@ -230,13 +243,35 @@ impl InboundQueueSender for InboundQueueSenderHandle {
     }
 }
 
-/// A cloneable inbound-queue receiver that reads from all four lanes.
+impl InboundQueueSenderHandle {
+    fn send_tasks(
+        &self,
+        lane: &Sender<InboundQueueEntry<TaskIndex>>,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        for task_index in task_indices {
+            lane.try_send(InboundQueueEntry {
+                resource_group_id,
+                job_id,
+                task_kind: task_index,
+            })
+            .map_err(|_| InternalError::InboundQueueChannelClosed)?;
+        }
+        self.arrival.notify_waiters();
+        Ok(())
+    }
+}
+
+/// A cloneable inbound-queue receiver that reads from all five lanes.
 ///
 /// Multiple consumers can clone this handle and concurrently receive from any lane; each entry is
 /// delivered to exactly one consumer.
 #[derive(Clone)]
 pub struct InboundQueueReceiverHandle {
     task: Receiver<InboundQueueEntry<TaskIndex>>,
+    control: Receiver<InboundQueueEntry<TaskIndex>>,
     commit: Receiver<InboundQueueEntry<CommitTaskMarker>>,
     cleanup: Receiver<InboundQueueEntry<CleanupTaskMarker>>,
     terminated: Receiver<JobId>,
@@ -244,8 +279,8 @@ pub struct InboundQueueReceiverHandle {
 }
 
 impl InboundQueueReceiverHandle {
-    /// Receives up to `max_items` regular task entries within a total time interval specified by
-    /// `wait`.
+    /// Receives up to `max_items` regular task entries, those of control tasks first, within a
+    /// total time interval specified by `wait`.
     ///
     /// # Returns
     ///
@@ -261,7 +296,7 @@ impl InboundQueueReceiverHandle {
         max_items: usize,
         wait: Duration,
     ) -> Result<Vec<InboundQueueEntry<TaskIndex>>, InternalError> {
-        recv_batch(&self.task, max_items, wait).await
+        recv_batch([&self.control, &self.task], max_items, wait).await
     }
 
     /// Receives up to `max_items` commit task entries within a total time interval specified by
@@ -281,7 +316,7 @@ impl InboundQueueReceiverHandle {
         max_items: usize,
         wait: Duration,
     ) -> Result<Vec<InboundQueueEntry<CommitTaskMarker>>, InternalError> {
-        recv_batch(&self.commit, max_items, wait).await
+        recv_batch([&self.commit], max_items, wait).await
     }
 
     /// Receives up to `max_items` cleanup task entries within a total time interval specified by
@@ -301,7 +336,7 @@ impl InboundQueueReceiverHandle {
         max_items: usize,
         wait: Duration,
     ) -> Result<Vec<InboundQueueEntry<CleanupTaskMarker>>, InternalError> {
-        recv_batch(&self.cleanup, max_items, wait).await
+        recv_batch([&self.cleanup], max_items, wait).await
     }
 
     /// Receives the queued entries of all lanes without waiting.
@@ -309,7 +344,7 @@ impl InboundQueueReceiverHandle {
     /// # Returns
     ///
     /// Up to `max_terminations` terminated jobs and `max_entries` tasks, of which up to `max_ready`
-    /// are regular tasks, on success.
+    /// are regular tasks that aren't control tasks, on success.
     ///
     /// # Errors
     ///
@@ -332,14 +367,17 @@ impl InboundQueueReceiverHandle {
                 .into_iter()
                 .map(|entry| entry.with_task_id(TaskId::Commit)),
         );
+        let control_tasks = drain_lane(&self.control, max_entries - tasks.len())?;
+        let max_ready = max_ready.min(max_entries - tasks.len() - control_tasks.len());
         tasks.extend(
-            drain_lane(&self.task, max_ready.min(max_entries - tasks.len()))?
+            drain_lane(&self.task, max_ready)?
                 .into_iter()
                 .map(|entry| entry.with_task_id(TaskId::Index(entry.task_kind))),
         );
         Ok(InboundBatch {
             seq: 0,
             terminated_job_ids,
+            control_tasks,
             tasks,
         })
     }
@@ -363,6 +401,7 @@ impl InboundQueueReceiverHandle {
 #[must_use]
 pub fn create_inbound_queue() -> (InboundQueueSenderHandle, InboundQueueReceiverHandle) {
     let (task_tx, task_rx) = async_channel::unbounded();
+    let (control_tx, control_rx) = async_channel::unbounded();
     let (commit_tx, commit_rx) = async_channel::unbounded();
     let (cleanup_tx, cleanup_rx) = async_channel::unbounded();
     let (terminated_tx, terminated_rx) = async_channel::bounded(TERMINATION_LANE_CAPACITY);
@@ -370,6 +409,7 @@ pub fn create_inbound_queue() -> (InboundQueueSenderHandle, InboundQueueReceiver
 
     let sender = InboundQueueSenderHandle {
         task: task_tx,
+        control: control_tx,
         commit: commit_tx,
         cleanup: cleanup_tx,
         terminated: terminated_tx,
@@ -377,6 +417,7 @@ pub fn create_inbound_queue() -> (InboundQueueSenderHandle, InboundQueueReceiver
     };
     let receiver = InboundQueueReceiverHandle {
         task: task_rx,
+        control: control_rx,
         commit: commit_rx,
         cleanup: cleanup_rx,
         terminated: terminated_rx,
@@ -387,7 +428,8 @@ pub fn create_inbound_queue() -> (InboundQueueSenderHandle, InboundQueueReceiver
 
 const TERMINATION_LANE_CAPACITY: usize = 65_536;
 
-/// Receives up to `max_items` entries from a lane within a total time interval specified by `wait`.
+/// Receives up to `max_items` entries from `lanes` within a total time interval specified by
+/// `wait`. An entry of an earlier lane goes before those of later ones.
 ///
 /// The call collects entries until either `max_items` have been received or the `wait` budget
 /// elapses — whichever happens first. The budget is shared across all receives, not reset per
@@ -399,16 +441,16 @@ const TERMINATION_LANE_CAPACITY: usize = 65_536;
 ///
 /// # Returns
 ///
-/// The inbound queue entries received from the lane, up to `max_items`.
+/// The inbound queue entries received from the lanes, up to `max_items`.
 ///
 /// # Errors
 ///
 /// ## Returned directly
 ///
-/// * [`InternalError::InboundQueueChannelClosed`] if the channel is closed. In a healthy storage
-///   service, the channel should only be closed when the service is shutting down.
-async fn recv_batch<TaskKind>(
-    receiver: &Receiver<InboundQueueEntry<TaskKind>>,
+/// * [`InternalError::InboundQueueChannelClosed`] if a channel is closed and all are empty. In a
+///   healthy storage service, the channel should only be closed when the service is shutting down.
+async fn recv_batch<TaskKind, const NUM_LANES: usize>(
+    lanes: [&Receiver<InboundQueueEntry<TaskKind>>; NUM_LANES],
     max_items: usize,
     wait: Duration,
 ) -> Result<Vec<InboundQueueEntry<TaskKind>>, InternalError> {
@@ -419,13 +461,13 @@ async fn recv_batch<TaskKind>(
     let deadline = tokio::time::Instant::now() + wait;
     let mut entries = Vec::with_capacity(max_items);
     while entries.len() < max_items {
-        if let Ok(result) = tokio::time::timeout_at(deadline, receiver.recv()).await {
-            match result {
-                Ok(entry) => entries.push(entry),
-                Err(_) => {
-                    return Err(InternalError::InboundQueueChannelClosed);
-                }
-            }
+        let received = select_all(lanes.map(|lane| Box::pin(lane.recv())));
+        if let Ok((result, ..)) = tokio::time::timeout_at(deadline, received).await {
+            let entry = result
+                .ok()
+                .or_else(|| lanes.iter().find_map(|lane| lane.try_recv().ok()))
+                .ok_or(InternalError::InboundQueueChannelClosed)?;
+            entries.push(entry);
         } else {
             // Timeout
             break;
@@ -627,6 +669,45 @@ mod tests {
         assert_eq!(drain(1, 3, 1)?, (0, vec![TaskId::Index(2)]));
         assert_eq!(drain(4, 3, 1)?, (0, vec![TaskId::Index(3)]));
         assert_eq!(drain(4, 3, 1)?, (0, vec![]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_tasks_go_before_regular_ones_and_ignore_their_limit() -> anyhow::Result<()> {
+        let (sender, receiver) = create_inbound_queue();
+        let resource_group_id = ResourceGroupId::default();
+        let job_id = JobId::default();
+        let wait = Duration::from_millis(50);
+        let indices = |entries: &[InboundQueueEntry<TaskIndex>]| -> Vec<TaskIndex> {
+            entries.iter().map(|entry| entry.task_kind).collect()
+        };
+        for is_legacy in [true, false] {
+            sender
+                .send_task_ready(resource_group_id, job_id, (0..4).collect())
+                .await?;
+            sender
+                .send_control_task_ready(resource_group_id, job_id, vec![7, 8])
+                .await?;
+            if is_legacy {
+                assert_eq!(indices(&receiver.recv_tasks(3, wait).await?), [7, 8, 0]);
+                assert_eq!(indices(&receiver.recv_tasks(9, wait).await?), [1, 2, 3]);
+                continue;
+            }
+            let batch = receiver.try_drain(0, 9, 0)?;
+            assert_eq!(indices(&batch.control_tasks), [7, 8]);
+            assert!(batch.tasks.is_empty() && !batch.is_empty());
+            assert_eq!(receiver.try_drain(9, 9, 0)?.tasks.len(), 4);
+        }
+
+        let waiting = tokio::spawn({
+            let receiver = receiver.clone();
+            async move { receiver.recv_tasks(1, Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(wait).await;
+        sender
+            .send_control_task_ready(resource_group_id, job_id, vec![9])
+            .await?;
+        assert_eq!(indices(&waiting.await??), [9]);
         Ok(())
     }
 

@@ -764,6 +764,7 @@ impl Entry {
             resource_group_id: self.rg,
             job_id: self.job_id,
             task_id: Some(self.task.to_proto()),
+            is_control: false,
         }
     }
 }

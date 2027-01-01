@@ -613,6 +613,7 @@ impl<
                     resource_group_id,
                     job_id,
                     task_id: Some(task_id),
+                    is_control: false,
                 }
             })
             .collect();
@@ -897,6 +898,8 @@ impl<
 > TaskInstanceManagementService
     for GrpcServiceState<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>
 {
+    type HoldTaskInstanceStream = BoxStream<storage::HoldTaskInstanceResponse>;
+
     async fn register_task_instance(
         &self,
         request: Request<storage::RegisterTaskInstanceRequest>,
@@ -922,8 +925,6 @@ impl<
             execution_context: Some(make_execution_context(execution_context)),
         }))
     }
-
-    type HoldTaskInstanceStream = BoxStream<storage::HoldTaskInstanceResponse>;
 
     async fn hold_task_instance(
         &self,
@@ -1166,13 +1167,20 @@ impl<
             seq: batch.seq,
             terminated_job_ids: batch.terminated_job_ids.iter().map(JobId::get).collect(),
             tasks: batch
-                .tasks
+                .control_tasks
                 .iter()
                 .map(|entry| storage::ReadyTask {
                     resource_group_id: entry.resource_group_id.get(),
                     job_id: entry.job_id.get(),
-                    task_id: Some(common::TaskId::from(entry.task_kind)),
+                    task_id: Some(common::TaskId::from(TaskId::Index(entry.task_kind))),
+                    is_control: true,
                 })
+                .chain(batch.tasks.iter().map(|entry| storage::ReadyTask {
+                    resource_group_id: entry.resource_group_id.get(),
+                    job_id: entry.job_id.get(),
+                    task_id: Some(common::TaskId::from(entry.task_kind)),
+                    is_control: false,
+                }))
                 .collect(),
         }))
     }
@@ -2281,6 +2289,7 @@ mod tests {
                         resource_group_id: resource_group_id.get(),
                         job_id: job_id.get(),
                         task_id: Some(common::TaskId::from(task_id)),
+                        is_control: false,
                     })
                     .to_vec(),
             }

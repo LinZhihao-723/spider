@@ -22,6 +22,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use spider_core::task::TaskClass;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -101,6 +102,7 @@ pub struct TaskInstanceMetadata {
     pub task_instance_id: TaskInstanceId,
     pub execution_manager_id: ExecutionManagerId,
     pub soft_timeout_ddl: Option<SystemTime>,
+    pub class: TaskClass,
 }
 
 /// Connector for creating and registering task instances in the task instance pool.
@@ -554,10 +556,20 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`InboundQueueSender::send_task_ready`]'s errors.
+    /// * [`InboundQueueSender::send_control_task_ready`]'s errors.
     /// * [`InboundQueueSender::send_commit_ready`]'s errors.
     /// * [`InboundQueueSender::send_cleanup_ready`]'s errors.
     async fn re_enqueue_task(&self, metadata: &TaskInstanceMetadata) -> Result<(), InternalError> {
         match metadata.task_id {
+            TaskId::Index(task_index) if metadata.class == TaskClass::Control => {
+                self.inbound_queue_sender
+                    .send_control_task_ready(
+                        metadata.resource_group_id,
+                        metadata.job_id,
+                        vec![task_index],
+                    )
+                    .await
+            }
             TaskId::Index(task_index) => {
                 self.inbound_queue_sender
                     .send_task_ready(
@@ -826,6 +838,7 @@ mod tests {
             task_instance_id,
             execution_manager_id,
             soft_timeout_ddl: registered_at.checked_add(SOFT_TIMEOUT_MS),
+            class: TaskClass::Regular,
         }
     }
 

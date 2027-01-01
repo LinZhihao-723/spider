@@ -563,6 +563,7 @@ mod tests {
                         resource_group_id: RESOURCE_GROUP_ID,
                         job_id: JOB_ID,
                         task_id: Some(common::TaskId::from(task_id)),
+                        is_control: false,
                     })
                     .to_vec(),
             }))
@@ -848,6 +849,7 @@ mod tests {
                     resource_group_id: RESOURCE_GROUP_ID,
                     job_id: JOB_ID,
                     task_id: Some(common::TaskId::from(TaskId::Index(TASK_INDEX))),
+                    is_control: false,
                 }],
             }),
         };
@@ -877,6 +879,7 @@ mod tests {
                     resource_group_id: RESOURCE_GROUP_ID,
                     job_id: JOB_ID,
                     task_id: None,
+                    is_control: false,
                 }],
             }),
         };
