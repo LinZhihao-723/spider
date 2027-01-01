@@ -170,3 +170,41 @@ const fn default_max_log_line_bytes() -> NonZeroUsize {
 const fn default_num_executors() -> NonZeroUsize {
     NonZeroUsize::MIN
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn config(connection_pool_size: usize, task_executor: serde_json::Value) -> Config {
+        serde_json::from_value(json!({
+            "storage": {"host": "127.0.0.1", "port": 1},
+            "scheduler": {"host": "127.0.0.1", "port": 2},
+            "liveness": {
+                "storage_heartbeat_interval_sec": 1,
+                "scheduler_heartbeat_interval_sec": 1,
+            },
+            "task_executor": task_executor,
+            "connection_pool_size": connection_pool_size,
+            "scheduler_poll_wait_ms": 1000,
+        }))
+        .expect("the configuration should be valid")
+    }
+
+    #[test]
+    fn every_executor_has_a_connection_for_its_tasks() {
+        let one_executor = json!({"bin_path": "/bin", "package_dir": "/lib"});
+        let four_executors = json!({"bin_path": "/bin", "package_dir": "/lib", "num_executors": 4});
+        for (connection_pool_size, task_executor, num_executors, expected) in [
+            (1, &one_executor, 1, 1),
+            (8, &one_executor, 1, 8),
+            (1, &four_executors, 4, 4),
+            (8, &four_executors, 4, 8),
+        ] {
+            let config = config(connection_pool_size, task_executor.clone());
+            assert_eq!(config.runtime_config().num_executors.get(), num_executors);
+            assert_eq!(config.task_connection_pool_size().get(), expected);
+        }
+    }
+}

@@ -2028,6 +2028,7 @@ dependencies = [
  "prost",
  "rmp-serde",
  "serde",
+ "serde_json",
  "spider-core",
  "spider-proto-rust",
  "spider-task-executor",

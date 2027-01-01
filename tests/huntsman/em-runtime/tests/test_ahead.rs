@@ -465,8 +465,8 @@ async fn at_most_one_task_waits_for_each_executor() -> anyhow::Result<()> {
         env.scheduler.push_ahead(assign(job_id));
         env.push_hold_responses(vec![Ok(())]);
     }
-    for _ in 0..NUM_EXECUTORS {
-        env.push_task(job_id, 300, 5_000);
+    for millis in [300, 600, 900] {
+        env.push_task(job_id, millis, 5_000);
     }
     let mut held = Vec::new();
     for _ in 0..NUM_EXECUTORS {
@@ -475,6 +475,11 @@ async fn at_most_one_task_waits_for_each_executor() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(env.storage.pop_held_call().is_none());
     assert_eq!(env.scheduler.ahead_call_count(), 3);
+    (&mut held[0].start).await?;
+    for held in &mut held[1..] {
+        assert!(held.start.try_recv().is_err(), "the oldest task is first");
+    }
+    held.remove(0);
     for held in held {
         held.start.await?;
     }
