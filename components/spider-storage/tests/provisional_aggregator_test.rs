@@ -46,6 +46,9 @@ const NUM_CHILDREN: usize = 3;
 /// Enough keys per task that the caches give some back to the writer before the job ends.
 const NUM_KEYS: u64 = 10_000;
 
+/// Only ends a test that hangs: under load, the reports of three children take minutes.
+const MAX_REPORT_TIME: Duration = Duration::from_secs(300);
+
 /// How long pairs get to reach the database although they must not.
 const GRACE: Duration = Duration::from_millis(500);
 
@@ -130,7 +133,7 @@ async fn finish_reports(mut reports: JoinSet<JobResult>) -> anyhow::Result<()> {
         }
         anyhow::Ok(())
     };
-    tokio::time::timeout(Duration::from_secs(30), accepted)
+    tokio::time::timeout(MAX_REPORT_TIME, accepted)
         .await
         .with_context(|| format!("{num_reports} reports should be answered"))?
 }

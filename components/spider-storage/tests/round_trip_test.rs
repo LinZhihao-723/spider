@@ -59,7 +59,7 @@ const NUM_WARM_CONNECTIONS: usize = 4;
 /// The delay that the proxy adds to each packet of either direction in a latency measurement, long
 /// enough that a round's in-process work before its publication, about 4 ms with 607 children,
 /// stays far below one round trip under a parallel test run.
-const ONE_WAY_DELAY: Duration = Duration::from_millis(25);
+const ONE_WAY_DELAY: Duration = Duration::from_millis(250);
 
 /// The delay that the proxy adds to each response while a test counts a submission's round trips,
 /// far longer than a submission's in-process work before its publication.

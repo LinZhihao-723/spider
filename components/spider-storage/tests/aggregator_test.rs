@@ -1851,7 +1851,7 @@ async fn a_restart_keeps_the_contributions_below_more_parents_than_one_query_lis
     // One more than the database connector lists in one statement.
     const NUM_PARENTS: usize = 501;
 
-    let env = TestEnv::start().await;
+    let env = TestEnv::start_keeping_task_instances().await;
     let root_id = env
         .start_aggregator_root(&AggregatorJob::new(1, &[SUM]))
         .await;

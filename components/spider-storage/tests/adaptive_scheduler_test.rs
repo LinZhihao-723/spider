@@ -421,7 +421,16 @@ async fn a_tree_of_map_jobs_runs_or_stops_as_a_whole() -> anyhow::Result<()> {
         };
         let mut num_dispatches: HashMap<(JobId, TaskId), usize> = HashMap::new();
         let mut num_child_tasks = 0;
-        while let Some(assignment) = scheduler.next(QUIET_TIME).await? {
+        let mut last_assigned_at = Instant::now();
+        loop {
+            let Some(assignment) = scheduler.next(QUIET_TIME).await? else {
+                if env.service.get_job_state(root).await?.is_terminal() {
+                    break;
+                }
+                assert!(last_assigned_at.elapsed() < TIMEOUT, "the tree should end");
+                continue;
+            };
+            last_assigned_at = Instant::now();
             let TaskAssignment {
                 job_id, task_id, ..
             } = assignment;
