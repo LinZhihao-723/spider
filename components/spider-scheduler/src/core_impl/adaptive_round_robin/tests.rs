@@ -2056,3 +2056,227 @@ async fn a_cancelled_control_only_request_leaves_its_task_to_a_general_one() -> 
     }
     core.stop().await
 }
+
+#[tokio::test]
+async fn a_control_job_gets_as_many_turns_as_each_other_job_of_its_group() {
+    const NUM_REQUESTS: usize = 1_200;
+    const CONTROL_JOB: JobId = JobId::from(1_000);
+    const OTHER_JOB: JobId = JobId::from(2_000);
+    for (num_siblings, num_groups, rg_id) in [
+        (1, 1, None),
+        (1, 2, None),
+        (9, 1, None),
+        (9, 2, None),
+        (1, 1, Some(RG_A)),
+        (9, 1, Some(RG_A)),
+    ] {
+        let num_pinned = 16 * usize::from(rg_id.is_some());
+        let mut core = ManualCore::with_fleet(16 - num_pinned, &[(RG_A, num_pinned)]);
+        core.apply(ready_jobs(
+            (0..num_siblings).map(|sibling| (RG_A, JobId::from(sibling), 0..2_000)),
+        ));
+        if num_groups == 2 {
+            core.apply(ready(RG_B, OTHER_JOB, 0..2_000));
+        }
+        core.apply(control(RG_A, CONTROL_JOB, 0..2_000));
+        let jobs = next_jobs(&mut core, rg_id, NUM_REQUESTS).await;
+        let num_of = |job_id| {
+            jobs.iter()
+                .flatten()
+                .filter(|(taken, _)| *taken == job_id)
+                .count()
+        };
+        let num_per_group = NUM_REQUESTS / num_groups;
+        let num_per_job = num_per_group / usize::try_from(num_siblings + 1).expect("small value");
+        for job_id in (0..num_siblings).map(JobId::from).chain([CONTROL_JOB]) {
+            assert!(
+                num_of(job_id).abs_diff(num_per_job) <= MAX_TURNS_TAKEN,
+                "job {job_id} beside {num_siblings} in {num_groups} groups for {rg_id:?} got {} \
+                 instead of {num_per_job}",
+                num_of(job_id)
+            );
+        }
+        if num_groups == 2 {
+            assert!(num_of(OTHER_JOB).abs_diff(num_per_group) <= MAX_TURNS_TAKEN);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_busy_executor_gets_nothing_while_a_control_task_has_its_turn() {
+    for rg_id in [None, Some(RG_A)] {
+        let num_pinned = 4 * usize::from(rg_id.is_some());
+        let mut core = ManualCore::with_fleet(4 - num_pinned, &[(RG_A, num_pinned)]);
+        core.apply(ready(RG_A, JOB_A, 0..1_000));
+        core.apply(control(RG_A, JOB_B, 0..1));
+        for _ in 0..100 {
+            assert_eq!(poll_ahead(&core.queue, &core.fleet, rg_id).await, None);
+            core.run_pass();
+        }
+        assert_eq!(
+            next_jobs(&mut core, rg_id, 1).await,
+            [Some((JOB_B, TaskClass::Control))]
+        );
+        assert!(
+            poll_ahead(&core.queue, &core.fleet, rg_id)
+                .await
+                .is_some_and(|assignment| assignment.job_id == JOB_A)
+        );
+
+        core.apply(control(RG_A, JOB_B, 1..1_000));
+        let _ = next_jobs(&mut core, rg_id, 2 * MAX_TURNS_TAKEN).await;
+        let mut num_ahead = 0;
+        for _ in 0..100 {
+            num_ahead += usize::from(
+                poll_ahead(&core.queue, &core.fleet, rg_id)
+                    .await
+                    .is_some_and(|assignment| assignment.job_id == JOB_A),
+            );
+            let _ = next_jobs(&mut core, rg_id, 1).await;
+        }
+        assert!(num_ahead >= 99, "{num_ahead} of 100 for {rg_id:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_busy_executor_gets_a_task_if_a_control_only_request_will_take_the_control_task() {
+    let mut core = ManualCore::with_fleet(4, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..1_000));
+    let queue = core.queue.clone();
+    let mut request = pin!(dequeue_control(&queue, None, SERVED_WAIT));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut context).is_pending());
+    core.apply(control(RG_A, JOB_B, 0..1));
+    assert!(poll_ahead(&core.queue, &core.fleet, None).await.is_some());
+    assert!(matches!(
+        request.as_mut().poll(&mut context),
+        Poll::Ready(Some(assignment)) if assignment.job_id == JOB_B
+    ));
+}
+
+#[tokio::test]
+async fn a_regular_task_is_served_at_once_if_a_general_request_takes_the_control_task() {
+    let mut core = ManualCore::with_fleet(4, &[]);
+    let queue = core.queue.clone();
+    let mut context = Context::from_waker(Waker::noop());
+    let mut control_only = pin!(dequeue_control(&queue, None, SERVED_WAIT));
+    let mut first = pin!(dequeue(&queue, None, SERVED_WAIT));
+    let mut second = pin!(dequeue(&queue, None, SERVED_WAIT));
+    assert!(control_only.as_mut().poll(&mut context).is_pending());
+    assert!(first.as_mut().poll(&mut context).is_pending());
+    assert!(second.as_mut().poll(&mut context).is_pending());
+    core.apply(InboundUpdate {
+        control: control_entries(RG_A, JOB_A, 0..1),
+        ..ready(RG_B, JOB_B, 0..1)
+    });
+    while !queue.signal().is_armed() {
+        core.run_pass();
+    }
+    assert!(matches!(
+        first.as_mut().poll(&mut context),
+        Poll::Ready(Some(assignment)) if assignment.class == TaskClass::Control
+    ));
+    assert!(matches!(
+        second.as_mut().poll(&mut context),
+        Poll::Ready(Some(assignment)) if assignment.job_id == JOB_B
+    ));
+}
+
+#[tokio::test]
+async fn a_control_task_without_a_turn_is_served_if_nothing_else_waits() {
+    let mut core = ManualCore::with_fleet(4, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..100));
+    core.apply(control(RG_A, JOB_B, 0..MAX_TURNS_TAKEN));
+    let _ = next_jobs(&mut core, None, MAX_TURNS_TAKEN).await;
+    core.apply(terminated(JOB_A));
+    core.apply(control(RG_A, JOB_C, 0..1));
+    assert_eq!(
+        next_jobs(&mut core, None, 1).await,
+        [Some((JOB_C, TaskClass::Control))]
+    );
+}
+
+#[tokio::test]
+async fn a_control_task_of_another_job_doesnt_wait_for_one_that_used_its_turns() {
+    const NUM_SIBLINGS: u64 = 50;
+    for rg_id in [None, Some(RG_A)] {
+        let num_pinned = 16 * usize::from(rg_id.is_some());
+        let mut core = ManualCore::with_fleet(16 - num_pinned, &[(RG_A, num_pinned)]);
+        core.apply(ready_jobs(
+            (0..NUM_SIBLINGS).map(|sibling| (RG_A, JobId::from(sibling), 0..1_000)),
+        ));
+        core.apply(control(RG_A, JobId::from(1_000), 0..1_000));
+        let _ = next_jobs(&mut core, rg_id, 4 * MAX_TURNS_TAKEN).await;
+        for job_id in (2_000..2_020).map(JobId::from) {
+            core.apply(control(RG_A, job_id, 0..1));
+            assert_eq!(
+                next_jobs(&mut core, rg_id, 1).await,
+                [Some((job_id, TaskClass::Control))]
+            );
+            let _ = next_jobs(&mut core, rg_id, 3).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_job_whose_control_tasks_come_one_by_one_gets_no_more_turns() {
+    const NUM_SIBLINGS: u64 = 9;
+    const NUM_REQUESTS: usize = 1_000;
+    for (num_groups, rg_id) in [(1, None), (2, None), (1, Some(RG_A))] {
+        let num_pinned = 16 * usize::from(rg_id.is_some());
+        let mut core = ManualCore::with_fleet(16 - num_pinned, &[(RG_A, num_pinned)]);
+        core.apply(ready_jobs(
+            (0..NUM_SIBLINGS).map(|sibling| (RG_A, JobId::from(sibling), 0..2_000)),
+        ));
+        if num_groups == 2 {
+            core.apply(ready(RG_B, JobId::from(2_000), 0..2_000));
+        }
+        let mut num_control = 0;
+        let mut is_queued = false;
+        for task_index in 0..NUM_REQUESTS {
+            if !is_queued {
+                core.apply(control(
+                    RG_A,
+                    JobId::from(1_000),
+                    task_index..task_index + 1,
+                ));
+            }
+            let jobs = next_jobs(&mut core, rg_id, 1).await;
+            is_queued = !matches!(jobs[..], [Some((_, TaskClass::Control))]);
+            num_control += usize::from(!is_queued);
+        }
+        assert!(
+            num_control.abs_diff(NUM_REQUESTS / num_groups / 10) <= MAX_TURNS_TAKEN,
+            "{num_control} control tasks in {num_groups} groups for {rg_id:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_lanes_of_control_jobs_are_dropped_when_their_turns_have_passed() {
+    let mut core = ManualCore::with_fleet(4, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..1_000));
+    for job_id in (1_000..1_100).map(JobId::from) {
+        core.apply(control(RG_A, job_id, 0..1));
+        let _ = next_jobs(&mut core, None, 2).await;
+    }
+    assert!(core.queue.group(RG_A).num_control_lanes() <= 2);
+}
+
+#[tokio::test]
+async fn a_control_task_without_a_turn_needs_no_other_hint_if_nothing_else_waits() {
+    for first_rg_id in [RG_A, RG_B] {
+        let mut core = ManualCore::with_fleet(4, &[]);
+        core.apply(ready(first_rg_id, JOB_A, 0..1));
+        core.apply(ready(RG_B, JOB_B, 0..1));
+        core.apply(control(RG_A, JOB_C, 0..MAX_TURNS_TAKEN));
+        for _ in 0..MAX_TURNS_TAKEN + 2 {
+            assert!(core.poll(None).await.is_some());
+        }
+        core.apply(control(RG_A, JOB_C, 0..1));
+        assert_eq!(
+            core.poll(None).await.map(|assignment| assignment.job_id),
+            Some(JOB_C)
+        );
+    }
+}

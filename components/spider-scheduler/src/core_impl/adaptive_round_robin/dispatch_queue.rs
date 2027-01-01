@@ -33,6 +33,10 @@ pub(super) struct JobLane {
     pub(super) queue: SegQueue<TaskAssignment>,
     pub(super) is_closed: AtomicBool,
     pub(super) refill_below: AtomicUsize,
+
+    /// The value of [`GroupQueue::job_clock`] up to which the job's control tasks have taken its
+    /// turns.
+    turns_taken_until: AtomicUsize,
 }
 
 /// The queued assignments of one resource group.
@@ -57,9 +61,12 @@ pub(super) struct GroupQueue {
     /// The number of the group's next turns among general requests that control tasks have taken.
     num_turns_taken: AtomicUsize,
 
-    /// The number of the next turns of the group's regular tasks among pinned requests that
-    /// control tasks have taken.
-    num_pinned_turns_taken: AtomicUsize,
+    /// The number of the next turns of the group's regular tasks that control tasks have taken.
+    num_regular_turns_taken: AtomicUsize,
+
+    /// The number of turns that each job of the group has had, in units of which
+    /// [`NUM_UNITS_PER_TURN`] are one turn.
+    job_clock: AtomicUsize,
 }
 
 impl GroupQueue {
@@ -78,7 +85,8 @@ impl GroupQueue {
             control_arrival: Notify::new(),
             control_job_rotor: AtomicUsize::new(0),
             num_turns_taken: AtomicUsize::new(0),
-            num_pinned_turns_taken: AtomicUsize::new(0),
+            num_regular_turns_taken: AtomicUsize::new(0),
+            job_clock: AtomicUsize::new(0),
         }
     }
 
@@ -109,8 +117,58 @@ impl GroupQueue {
             .sum()
     }
 
+    #[cfg(test)]
+    pub(super) fn num_control_lanes(&self) -> usize {
+        read(&self.control_lanes).len()
+    }
+
     pub(super) fn num_control(&self) -> usize {
         self.num_control.load(Ordering::SeqCst)
+    }
+
+    /// # Returns
+    ///
+    /// Whether the job of a control lane has taken turns that it has not had yet, and whose number
+    /// still matters since the group has regular tasks.
+    pub(super) fn is_ahead(&self, lane: &JobLane) -> bool {
+        self.num_claims() > 0 && self.num_units_ahead(lane) > 0
+    }
+
+    fn num_units_ahead(&self, lane: &JobLane) -> usize {
+        lane.turns_taken_until
+            .load(Ordering::SeqCst)
+            .saturating_sub(self.job_clock.load(Ordering::SeqCst))
+    }
+
+    fn has_turn(&self, lane: &JobLane) -> bool {
+        self.num_units_ahead(lane) <= (MAX_TURNS_TAKEN - 1) * NUM_UNITS_PER_TURN
+    }
+
+    fn has_turn_for_control(&self) -> bool {
+        self.num_claims() == 0
+            || (self.num_regular_turns_taken.load(Ordering::SeqCst) < MAX_TURNS_TAKEN
+                && read(&self.control_lanes)
+                    .iter()
+                    .any(|lane| !lane.queue.is_empty() && self.has_turn(lane)))
+    }
+
+    fn has_general_turn_for_control(&self) -> bool {
+        self.num_turns_taken.load(Ordering::SeqCst) < MAX_TURNS_TAKEN && self.has_turn_for_control()
+    }
+
+    fn take_turn(&self, lane: &JobLane) {
+        self.num_regular_turns_taken.fetch_add(1, Ordering::SeqCst);
+        let clock = self.job_clock.load(Ordering::SeqCst);
+        update(&lane.turns_taken_until, |until| {
+            until.max(clock) + NUM_UNITS_PER_TURN
+        });
+    }
+
+    fn count_regular_task(&self) {
+        try_take(&self.num_regular_turns_taken);
+        let num_jobs = read(&self.lanes).len().max(1);
+        self.job_clock
+            .fetch_add(NUM_UNITS_PER_TURN.div_ceil(num_jobs), Ordering::SeqCst);
     }
 
     /// # Returns
@@ -277,20 +335,7 @@ impl DispatchQueue {
     /// Issues hints until there is at least one per shared claim, and per claim for a control task
     /// that no waiting control-only request will take.
     pub(super) fn cover_claims_with_hints(&self) {
-        // The claims must be sampled before the hints: a hint spent in between is then replaced.
-        let num_control = self.inner.num_control.load(Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-        let num_claims = self.num_shared()
-            + num_control.saturating_sub(self.inner.num_control_waiting.load(Ordering::SeqCst));
-        fence(Ordering::SeqCst);
-        let num_missing =
-            num_claims.saturating_sub(self.inner.num_living_hints.load(Ordering::SeqCst));
-        if num_missing > 0 {
-            self.inner
-                .num_living_hints
-                .fetch_add(num_missing, Ordering::SeqCst);
-            self.inner.hints.add_permits(num_missing);
-        }
+        self.inner.cover_claims_with_hints();
     }
 
     /// Removes everything queued in `groups`, which must be all the groups the core has published
@@ -392,6 +437,9 @@ impl DispatchQueueHandle for DispatchQueue {
 impl DispatchQueue {
     fn dequeue_ahead_general(&self, num_executors: usize) -> Option<TaskAssignment> {
         let inner = &self.inner;
+        if inner.has_control_to_serve(&read(&inner.groups)) {
+            return None;
+        }
         let _guard = WaitGuard::new(&inner.num_ahead);
         let num_needed = num_executors + inner.num_ahead.load(Ordering::SeqCst);
         if self.num_shared() < num_needed {
@@ -414,6 +462,9 @@ impl DispatchQueue {
         num_executors: usize,
     ) -> Option<TaskAssignment> {
         let group = self.group(rg_id);
+        if group.num_control() > 0 && group.has_turn_for_control() {
+            return None;
+        }
         let _guard = WaitGuard::new(&group.num_ahead);
         let num_needed = num_executors + group.num_ahead.load(Ordering::SeqCst);
         if group.reserved.available_permits() < num_needed {
@@ -431,6 +482,7 @@ impl DispatchQueue {
             group.reserved.add_permits(1);
             return None;
         };
+        group.count_regular_task();
         self.inner.check_live(assignment, is_dead)
     }
 
@@ -442,18 +494,13 @@ impl DispatchQueue {
         loop {
             let group = self.group(rg_id);
             let has_regular = group.num_claims() > 0;
-            let has_turn = group.num_pinned_turns_taken.load(Ordering::SeqCst) < MAX_TURNS_TAKEN;
-            if (has_turn || !has_regular) && self.inner.try_take_control(&group) {
-                if has_regular {
-                    group.num_pinned_turns_taken.fetch_add(1, Ordering::SeqCst);
-                }
-                if let Some(assignment) = self.inner.pop_live_control(&group) {
+            if group.has_turn_for_control() && self.inner.try_take_control(&group) {
+                if let Some(assignment) = self.inner.pop_live_control(&group, has_regular) {
                     return Some(assignment);
                 }
                 continue;
             }
 
-            try_take(&group.num_pinned_turns_taken);
             if let Ok(permit) = group.reserved.try_acquire() {
                 permit.forget();
             } else if try_take(&group.num_shared) {
@@ -479,6 +526,7 @@ impl DispatchQueue {
                 }
                 unclaimed.signal = None;
             }
+            group.count_regular_task();
 
             fence(Ordering::SeqCst);
             if group.reserved.available_permits()
@@ -502,7 +550,7 @@ impl DispatchQueue {
             let mut arrival = pin!(group.control_arrival.notified());
             arrival.as_mut().enable();
             if self.inner.try_take_control(&group) {
-                if let Some(assignment) = self.inner.pop_live_control(&group) {
+                if let Some(assignment) = self.inner.pop_live_control(&group, false) {
                     return Some(assignment);
                 }
             } else if !group.reserved.is_closed() {
@@ -515,8 +563,11 @@ impl DispatchQueue {
 /// The longest time a request may wait.
 const MAX_WAIT_TIME: Duration = Duration::from_hours(24);
 
-/// The number of turns that the control tasks of a group can take in advance.
+/// The number of turns that control tasks can take in advance from other groups, from other jobs of
+/// their group, and from its regular tasks.
 pub(super) const MAX_TURNS_TAKEN: usize = 8;
+
+const NUM_UNITS_PER_TURN: usize = 1 << 16;
 
 /// The number of rounds a claim holder rescans its group before it yields its thread.
 const NUM_ROUNDS_PER_YIELD: usize = 64;
@@ -588,7 +639,7 @@ impl DispatchQueueInner {
                 }
             }
             if let Some(group) = taken
-                && let Some(assignment) = self.pop_live_control(&group)
+                && let Some(assignment) = self.pop_live_control(&group, false)
             {
                 return Some(assignment);
             }
@@ -596,8 +647,9 @@ impl DispatchQueueInner {
     }
 
     /// Takes one claim of any of the groups and pops the assignment it stands for. A control task
-    /// goes first, for which its group gives up one of its next turns. A group that has already
-    /// given up [`MAX_TURNS_TAKEN`] has to wait for its turn.
+    /// goes first, for which its group, its job, and the regular tasks of its group give up one of
+    /// their next turns. If one of them has already given up [`MAX_TURNS_TAKEN`], the control task
+    /// has to wait for its turn.
     ///
     /// # Returns
     ///
@@ -608,13 +660,36 @@ impl DispatchQueueInner {
             if self.num_shared.load(Ordering::SeqCst) > 0 {
                 group.num_turns_taken.fetch_add(1, Ordering::SeqCst);
             }
-            return self.pop_live_control(&group);
+            self.cover_claims_with_hints();
+            return self.pop_live_control(&group, group.num_claims() > 0);
         }
         if let Some(group) = self.take_shared_of_any(groups) {
             return self.pop_live(&group);
         }
         self.take_control_of_any(groups, false)
-            .and_then(|group| self.pop_live_control(&group))
+            .and_then(|group| self.pop_live_control(&group, false))
+    }
+
+    fn cover_claims_with_hints(&self) {
+        // The claims must be sampled before the hints: a hint spent in between is then replaced.
+        let num_control = self.num_control.load(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let num_claims = self.num_shared.load(Ordering::SeqCst)
+            + num_control.saturating_sub(self.num_control_waiting.load(Ordering::SeqCst));
+        fence(Ordering::SeqCst);
+        let num_missing = num_claims.saturating_sub(self.num_living_hints.load(Ordering::SeqCst));
+        if num_missing > 0 {
+            self.num_living_hints
+                .fetch_add(num_missing, Ordering::SeqCst);
+            self.hints.add_permits(num_missing);
+        }
+    }
+
+    fn has_control_to_serve(&self, groups: &[Arc<GroupQueue>]) -> bool {
+        self.num_control_waiting.load(Ordering::SeqCst) < self.num_control.load(Ordering::SeqCst)
+            && groups
+                .iter()
+                .any(|group| group.num_control() > 0 && group.has_general_turn_for_control())
     }
 
     fn take_shared_of_any(&self, groups: &[Arc<GroupQueue>]) -> Option<Arc<GroupQueue>> {
@@ -624,7 +699,8 @@ impl DispatchQueueInner {
             }
             try_take(&group.num_shared).then(|| Arc::clone(group))
         });
-        if group.is_some() {
+        if let Some(group) = &group {
+            group.count_regular_task();
             self.after_shared_take();
         } else {
             self.num_empty_scans.fetch_add(1, Ordering::Relaxed);
@@ -641,7 +717,7 @@ impl DispatchQueueInner {
             return None;
         }
         take_turns(&self.control_group_rotor, groups, |group, _| {
-            if needs_turn && MAX_TURNS_TAKEN <= group.num_turns_taken.load(Ordering::SeqCst) {
+            if needs_turn && !group.has_general_turn_for_control() {
                 return None;
             }
             self.try_take_control(group).then(|| Arc::clone(group))
@@ -656,10 +732,21 @@ impl DispatchQueueInner {
         is_taken
     }
 
-    /// Like [`Self::pop_live`], for the claim of a control task.
-    fn pop_live_control(&self, group: &GroupQueue) -> Option<TaskAssignment> {
+    /// Like [`Self::pop_live`], for the claim of a control task, which takes a turn of its job if
+    /// `takes_turn`.
+    fn pop_live_control(&self, group: &GroupQueue, takes_turn: bool) -> Option<TaskAssignment> {
         let (assignment, is_dead) = retry_until_some(|| {
-            self.pop_from_lanes(&read(&group.control_lanes), &group.control_job_rotor)
+            let lanes = read(&group.control_lanes);
+            take_turns(&group.control_job_rotor, &lanes, |lane, is_in_turn| {
+                if takes_turn && is_in_turn && !group.has_turn(lane) {
+                    return None;
+                }
+                let popped = self.pop_from_lane(lane)?;
+                if takes_turn {
+                    group.take_turn(lane);
+                }
+                Some(popped)
+            })
         });
         self.check_live(assignment, is_dead)
     }
@@ -714,18 +801,20 @@ impl DispatchQueueInner {
         lanes: &[Arc<JobLane>],
         rotor: &AtomicUsize,
     ) -> Option<(TaskAssignment, bool)> {
-        take_turns(rotor, lanes, |lane, _| {
-            let assignment = lane.queue.pop()?;
-            #[cfg(test)]
-            if let Some(hook) = self.after_pop.get() {
-                (hook.callback)();
-            }
-            let refill_below = lane.refill_below.load(Ordering::SeqCst);
-            if refill_below > 0 && lane.queue.len() < refill_below {
-                self.signal.raise();
-            }
-            Some((assignment, lane.is_closed.load(Ordering::Acquire)))
-        })
+        take_turns(rotor, lanes, |lane, _| self.pop_from_lane(lane))
+    }
+
+    fn pop_from_lane(&self, lane: &JobLane) -> Option<(TaskAssignment, bool)> {
+        let assignment = lane.queue.pop()?;
+        #[cfg(test)]
+        if let Some(hook) = self.after_pop.get() {
+            (hook.callback)();
+        }
+        let refill_below = lane.refill_below.load(Ordering::SeqCst);
+        if refill_below > 0 && lane.queue.len() < refill_below {
+            self.signal.raise();
+        }
+        Some((assignment, lane.is_closed.load(Ordering::Acquire)))
     }
 }
 
@@ -857,4 +946,16 @@ fn try_take(counter: &AtomicUsize) -> bool {
         }
     }
     false
+}
+
+fn update(counter: &AtomicUsize, new_value_of: impl Fn(usize) -> usize) {
+    let mut current = counter.load(Ordering::SeqCst);
+    while let Err(actual) = counter.compare_exchange_weak(
+        current,
+        new_value_of(current),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        current = actual;
+    }
 }

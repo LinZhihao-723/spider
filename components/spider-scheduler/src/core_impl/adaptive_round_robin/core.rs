@@ -1132,7 +1132,8 @@ impl AdaptiveRoundRobin {
 
             let num_control_lanes = group.control_lanes.len();
             group.control_lanes.retain(|(job_id, lane)| {
-                let is_kept = !lane.queue.is_empty();
+                let is_kept = !lane.queue.is_empty()
+                    || (!lane.is_closed.load(Ordering::SeqCst) && group.queue.is_ahead(lane));
                 if !is_kept {
                     control_lanes.remove(job_id);
                 }
