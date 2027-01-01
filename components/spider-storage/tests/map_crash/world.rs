@@ -17,11 +17,14 @@ use spider_core::task::AggregatorOperation;
 use spider_core::task::AggregatorValueType;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
+use spider_core::task::MAX_CONTROL_TIMEOUT_MS;
 use spider_core::task::MapResult;
 use spider_core::task::PairOrder;
+use spider_core::task::TaskClass;
 use spider_core::task::TaskDescriptor;
 use spider_core::task::TaskGraph;
 use spider_core::task::TdlContext;
+use spider_core::task::TimeoutPolicy;
 use spider_core::task::TerminationTaskDescriptor;
 use spider_core::task::ValueTypeDescriptor;
 use spider_core::task::aggregator_map::FrameBuilder;
@@ -499,7 +502,7 @@ impl JobSpec {
                     execution_policy: Some(ExecutionPolicy {
                         max_num_retry: if self.ending == Ending::Refusal { 1 } else { 1000 },
                         max_num_instances: 1,
-                        ..ExecutionPolicy::default()
+                        ..if task_index % 3 == 1 { control_policy() } else { ExecutionPolicy::default() }
                     }),
                     inputs: [&[bytes.clone()][..], &vec![int64.clone(); 4]].concat(),
                     outputs: Vec::new(),
@@ -1062,4 +1065,15 @@ pub fn difference(truth: &Pairs, stored: &Pairs) -> Option<String> {
         extra.len(),
         examples.join("; ")
     ))
+}
+
+fn control_policy() -> ExecutionPolicy {
+    ExecutionPolicy {
+        timeout_policy: TimeoutPolicy {
+            soft_timeout_ms: MAX_CONTROL_TIMEOUT_MS - 1,
+            hard_timeout_ms: MAX_CONTROL_TIMEOUT_MS,
+        },
+        class: TaskClass::Control,
+        ..ExecutionPolicy::default()
+    }
 }

@@ -42,6 +42,9 @@ const REPORT: usize = 12 << 10;
 pub struct Cluster {
     pub num_managers: u64,
 
+    /// Execution managers beside those that take only control tasks.
+    pub num_control_only: u64,
+
     /// The execution manager gets a `SIGKILL` while it sends the report.
     pub killed: u64,
 
@@ -132,7 +135,7 @@ impl Cluster {
             dir.clone(),
             counts.clone(),
         ));
-        for number in 0..self.num_managers {
+        for number in 0..self.num_managers + self.num_control_only {
             set.spawn(self.run_manager(
                 number,
                 scheduler_port,
@@ -172,6 +175,7 @@ impl Cluster {
             };
             let config = json!({
                 "connection_pool_size": 1,
+                "is_control_only": number >= self.num_managers,
                 "liveness": {
                     "scheduler_heartbeat_interval_sec": 1,
                     "storage_heartbeat_interval_sec": 1,
@@ -563,6 +567,7 @@ async fn run_all(name: &str, cluster: Cluster, has_kills: bool) {
 async fn execution_managers_are_killed_with_a_report_on_its_way() {
     let cluster = Cluster {
         num_managers: 4,
+        num_control_only: 2,
         killed: 15,
         killed_before_answer: 15,
         broken: 0,
@@ -577,6 +582,7 @@ async fn execution_managers_are_killed_with_a_report_on_its_way() {
 async fn connections_break_before_the_answer() {
     let cluster = Cluster {
         num_managers: 4,
+        num_control_only: 2,
         killed: 0,
         killed_before_answer: 0,
         broken: 15,
@@ -591,6 +597,7 @@ async fn connections_break_before_the_answer() {
 async fn everything_is_killed_at_once() {
     let cluster = Cluster {
         num_managers: 4,
+        num_control_only: 2,
         killed: 5,
         killed_before_answer: 5,
         broken: 5,
@@ -605,6 +612,7 @@ async fn everything_is_killed_at_once() {
 async fn connections_to_the_scheduler_break_with_a_task_on_its_way() {
     let cluster = Cluster {
         num_managers: 4,
+        num_control_only: 2,
         killed: 0,
         killed_before_answer: 0,
         broken: 0,
