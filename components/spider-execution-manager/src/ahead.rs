@@ -43,6 +43,8 @@ pub struct AheadPlan {
 pub struct AheadPlanner {
     max_wait: Duration,
     last_task: Option<(JobId, Duration)>,
+    num_skips: u32,
+    last_num_skips: u32,
 }
 
 impl AheadPlanner {
@@ -50,6 +52,8 @@ impl AheadPlanner {
         Self {
             max_wait,
             last_task: None,
+            num_skips: 0,
+            last_num_skips: 0,
         }
     }
 
@@ -57,8 +61,26 @@ impl AheadPlanner {
         self.last_task = Some((job_id, duration));
     }
 
-    pub fn plan(&self, job_id: JobId) -> Option<AheadPlan> {
+    pub fn record_hold(&mut self, has_started: bool) {
+        self.last_num_skips = if has_started {
+            0
+        } else {
+            (2 * self.last_num_skips).clamp(1, MAX_NUM_SKIPS)
+        };
+        self.num_skips = self.last_num_skips;
+    }
+
+    pub fn plan(&mut self, job_id: JobId) -> Option<AheadPlan> {
         if self.max_wait.is_zero() {
+            return None;
+        }
+        if self
+            .last_task
+            .is_none_or(|(last_job_id, _)| last_job_id != job_id)
+        {
+            (self.num_skips, self.last_num_skips) = (0, 0);
+        } else if self.num_skips > 0 {
+            self.num_skips -= 1;
             return None;
         }
         match self.last_task {
@@ -78,6 +100,8 @@ impl AheadPlanner {
 const MIN_MARGIN: Duration = Duration::from_millis(3);
 
 const MIN_WAIT: Duration = Duration::from_millis(10);
+
+const MAX_NUM_SKIPS: u32 = 16;
 
 #[derive(Clone)]
 pub struct AheadFetcher<SchedulerClientType, StorageClientType> {
@@ -299,5 +323,25 @@ mod tests {
         assert_eq!(planner.plan(JobId::from(1)), None);
         assert_eq!(planner.plan(JobId::from(2)), unknown);
         assert_eq!(AheadPlanner::new(Duration::ZERO).plan(JobId::from(1)), None);
+    }
+
+    #[test]
+    fn a_job_whose_tasks_are_given_back_is_asked_for_less_often() {
+        let job_id = JobId::from(1);
+        let mut planner = AheadPlanner::new(ms(50));
+        planner.record(job_id, ms(40));
+        let num_skips = |planner: &mut AheadPlanner| {
+            (0..).take_while(|_| planner.plan(job_id).is_none()).count()
+        };
+        assert_eq!(num_skips(&mut planner), 0);
+        for expected in [1, 2, 4, 8, 16, 16] {
+            planner.record_hold(false);
+            assert_eq!(num_skips(&mut planner), expected);
+        }
+        planner.record_hold(true);
+        assert_eq!(num_skips(&mut planner), 0);
+        planner.record_hold(false);
+        assert!(planner.plan(JobId::from(2)).is_some());
+        assert_eq!(num_skips(&mut planner), 0);
     }
 }

@@ -390,7 +390,12 @@ impl<
             if self.shutdown_handle.is_cancelled() {
                 return Ok(());
             }
-            let task = match held.take().and_then(HeldTask::start) {
+            let started = held.take().and_then(|held| {
+                let started = held.start();
+                self.ahead_planner.record_hold(started.is_some());
+                started
+            });
+            let task = match started {
                 Some(task) => Some(task),
                 None => self.fetch_task().await?,
             };
@@ -429,6 +434,7 @@ impl<
                         if held_task(&ahead).is_some() =>
                     {
                         ahead = Ok(None);
+                        self.ahead_planner.record_hold(false);
                     }
                 }
             };
