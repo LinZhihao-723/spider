@@ -100,6 +100,23 @@ impl MockScheduler {
         lock(&self.inner.progress).clone()
     }
 
+    /// # Returns
+    ///
+    /// The number of ended requests according to the last call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more requests are open than there were.
+    #[must_use]
+    pub fn num_ended_requests(&self) -> u64 {
+        let requests = self.progress().requests;
+        let num_open = u64::try_from(requests.open_requests.len()).expect("too many requests");
+        requests
+            .num_requests
+            .checked_sub(num_open)
+            .expect("more open requests than requests")
+    }
+
     /// From now on, answers no heartbeat, shutdown notification or request for a task ahead.
     pub fn fall_silent(&self) {
         self.inner.is_silent.store(true, Ordering::Relaxed);

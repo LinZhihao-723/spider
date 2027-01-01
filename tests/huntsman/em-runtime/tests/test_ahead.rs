@@ -103,7 +103,8 @@ impl Env {
         held.expect("a task should be held")
     }
 
-    /// Waits until the execution manager has asked for a task `num_calls` times because it was idle.
+    /// Waits until the execution manager has asked for a task `num_calls` times because it was
+    /// idle.
     async fn wait_for_idle_calls(&self, num_calls: u64) {
         wait_until("the scheduler is asked", || {
             self.scheduler.call_count() == num_calls
@@ -295,7 +296,7 @@ async fn lost_answers_of_the_scheduler_are_told_to_it() -> anyhow::Result<()> {
     // The task takes long, so only a heartbeat can tell it.
     let start = Instant::now();
     wait_until("a heartbeat tells of both requests", || {
-        env.scheduler.progress().num_ended_requests == 2
+        env.scheduler.num_ended_requests() == 2
     })
     .await;
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -304,7 +305,7 @@ async fn lost_answers_of_the_scheduler_are_told_to_it() -> anyhow::Result<()> {
 
     env.scheduler.push(Err(lost()));
     env.wait_for_idle_calls(3).await;
-    assert_eq!(env.scheduler.progress().num_ended_requests, 3);
+    assert_eq!(env.scheduler.num_ended_requests(), 3);
     env.stop().await
 }
 
@@ -314,7 +315,7 @@ async fn lost_answers_of_the_scheduler_are_told_to_it() -> anyhow::Result<()> {
 async fn a_task_that_is_being_registered_is_not_reported_as_lost() -> anyhow::Result<()> {
     let env = Env::start(MAX_WAIT, 1, 5_000, Vec::new(), JobId::random()).await?;
     env.wait_for_idle_calls(2).await;
-    let num_ended_requests = env.scheduler.progress().num_ended_requests;
+    let num_ended_requests = env.scheduler.num_ended_requests();
     env.storage.block_register();
     env.scheduler.push(Ok(assign(JobId::random())));
     let num_heartbeats = env.scheduler.heartbeat_count();
@@ -322,10 +323,7 @@ async fn a_task_that_is_being_registered_is_not_reported_as_lost() -> anyhow::Re
         env.scheduler.heartbeat_count() >= num_heartbeats + 2
     })
     .await;
-    assert_eq!(
-        env.scheduler.progress().num_ended_requests,
-        num_ended_requests
-    );
+    assert_eq!(env.scheduler.num_ended_requests(), num_ended_requests);
     assert_eq!(env.scheduler.outstanding().len(), 1);
     env.shutdown_handle.shut_down_gracefully();
     env.join_handle.await??;
@@ -369,7 +367,7 @@ async fn a_task_ahead_is_taken_only_once_storage_holds_it() -> anyhow::Result<()
         env.scheduler.heartbeat_count() > num_heartbeats
     })
     .await;
-    assert_eq!(env.scheduler.progress().num_ended_requests, 1);
+    assert_eq!(env.scheduler.num_ended_requests(), 1);
     assert_eq!(env.scheduler.outstanding().len(), 1);
     env.shutdown_handle.shut_down_gracefully();
     env.join_handle.await??;

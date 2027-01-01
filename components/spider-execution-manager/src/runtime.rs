@@ -365,9 +365,9 @@ impl<
         result
     }
 
-    /// Iterates the main loop. Each iteration takes the task that was fetched during the last one, or
-    /// else pulls a task assignment from the scheduler, and runs it through the local pipeline.
-    /// Returns when the runtime is cancelled or a fatal error occurs.
+    /// Iterates the main loop. Each iteration takes the task that was fetched during the last one,
+    /// or else pulls a task assignment from the scheduler, and runs it through the local
+    /// pipeline. Returns when the runtime is cancelled or a fatal error occurs.
     ///
     /// # Returns
     ///
@@ -516,7 +516,7 @@ impl<
     async fn fetch_task(
         &mut self,
     ) -> Result<Option<(SchedulerResponse, ExecutionContext)>, RuntimeError> {
-        let progress = self.request_ledger.progress();
+        let (request, progress) = self.request_ledger.begin_request();
         let response = tokio::select! {
             biased;
             () = self.shutdown_handle.cancelled() => return Ok(None),
@@ -533,7 +533,7 @@ impl<
                     }
                     Err(e) => {
                         tracing::warn!(err = ? e, "Scheduler returned an error. Retrying.");
-                        self.request_ledger.end_request(None);
+                        self.request_ledger.end_request(request, None);
                         return Ok(None);
                     }
                 }
@@ -548,11 +548,11 @@ impl<
         );
 
         if !admit_session(&response, &self.session_tracker, &self.liveness_handle).await {
-            self.request_ledger.end_request(Some(&response));
+            self.request_ledger.end_request(request, Some(&response));
             return Ok(None);
         }
         Ok(self
-            .register_task_instance(response)
+            .register_task_instance(request, response)
             .await?
             .map(|execution_context| (response, execution_context)))
     }
@@ -579,6 +579,7 @@ impl<
     ///   handled by the runtime.
     async fn register_task_instance(
         &mut self,
+        request: u64,
         response: SchedulerResponse,
     ) -> Result<Option<ExecutionContext>, RuntimeError> {
         let mut num_repeats = 0;
@@ -613,7 +614,7 @@ impl<
 
         match register_result {
             Ok(execution_context) => {
-                self.request_ledger.end_request(Some(&response));
+                self.request_ledger.end_request(request, Some(&response));
                 Ok(Some(execution_context))
             }
             Err(err) => match &err {
@@ -626,7 +627,7 @@ impl<
                         "Storage rejected task registration as stale. Dropping the assignment."
                     );
                     self.liveness_handle.refresh().await;
-                    self.request_ledger.end_request(Some(&response));
+                    self.request_ledger.end_request(request, Some(&response));
                     Ok(None)
                 }
                 StorageResponseError::CacheStale(_) if num_repeats == 0 => {
@@ -636,7 +637,7 @@ impl<
                         task_id = ? response.task_assignment.task_id,
                         "Storage rejected task registration. Dropping the assignment."
                     );
-                    self.request_ledger.end_request(Some(&response));
+                    self.request_ledger.end_request(request, Some(&response));
                     Ok(None)
                 }
                 _ => {
@@ -1117,9 +1118,10 @@ mod tests {
         const NUM_REPEATS: usize = 1000;
 
         for is_success in [true, false] {
-            let storage = ScriptedStorage::new((0..NUM_REPEATS).map(|index| {
-                Reaction::Answer(Err(if index % 2 == 0 { lost() } else { busy() }))
-            }));
+            let storage =
+                ScriptedStorage::new((0..NUM_REPEATS).map(|index| {
+                    Reaction::Answer(Err(if index % 2 == 0 { lost() } else { busy() }))
+                }));
             let (report, expected) = if is_success {
                 (Report::Success(create_outcome()), Ok(create_outcome()))
             } else {
@@ -1181,10 +1183,8 @@ mod tests {
             StorageResponseError::Server("internal".to_owned()),
             StorageResponseError::InvalidInput("malformed".to_owned()),
         ] {
-            let storage = ScriptedStorage::new([
-                Reaction::Answer(Err(busy())),
-                Reaction::Answer(Err(error)),
-            ]);
+            let storage =
+                ScriptedStorage::new([Reaction::Answer(Err(busy())), Reaction::Answer(Err(error))]);
             let end = send_undisturbed(&storage, Report::Success(create_outcome())).await;
             assert!(
                 matches!(end, ReportEnd::Rejected(_)),

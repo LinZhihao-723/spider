@@ -16,9 +16,13 @@ message NextTaskRequest {
   uint64 wait_time_ms = 3;
   optional uint64 resource_group_id = 4;
   bool is_ahead = 5;
-  uint64 num_ended_requests = 6;
+  reserved 6;
   // Whether the execution manager takes only control tasks. All its requests and heartbeats say so.
   bool is_control_only = 7;
+  // The number of this request, counted from 1 among all requests of the execution manager.
+  uint64 num_requests = 8;
+  // The numbers of the requests up to this one that are under way, this one included.
+  repeated uint64 open_requests = 9;
 }
 
 message NextTaskResponse {
@@ -37,8 +41,12 @@ message HeartbeatRequest {
   uint64 execution_manager_id = 1;
   optional uint32 num_executors = 2;
   repeated TaskAssignmentRecord prev_assignments = 3;
-  uint64 num_ended_requests = 4;
+  reserved 4;
   bool is_control_only = 5;
+  // The number of requests for tasks so far.
+  uint64 num_requests = 6;
+  // The numbers of those that are under way.
+  repeated uint64 open_requests = 7;
 }
 
 message ShutdownRequest {

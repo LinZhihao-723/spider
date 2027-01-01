@@ -11,11 +11,15 @@ pub struct NextTaskRequest {
     pub resource_group_id: ::core::option::Option<u64>,
     #[prost(bool, tag = "5")]
     pub is_ahead: bool,
-    #[prost(uint64, tag = "6")]
-    pub num_ended_requests: u64,
     /// Whether the execution manager takes only control tasks. All its requests and heartbeats say so.
     #[prost(bool, tag = "7")]
     pub is_control_only: bool,
+    /// The number of this request, counted from 1 among all requests of the execution manager.
+    #[prost(uint64, tag = "8")]
+    pub num_requests: u64,
+    /// The numbers of the requests up to this one that are under way, this one included.
+    #[prost(uint64, repeated, tag = "9")]
+    pub open_requests: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NextTaskResponse {
@@ -47,10 +51,14 @@ pub struct HeartbeatRequest {
     pub num_executors: ::core::option::Option<u32>,
     #[prost(message, repeated, tag = "3")]
     pub prev_assignments: ::prost::alloc::vec::Vec<TaskAssignmentRecord>,
-    #[prost(uint64, tag = "4")]
-    pub num_ended_requests: u64,
     #[prost(bool, tag = "5")]
     pub is_control_only: bool,
+    /// The number of requests for tasks so far.
+    #[prost(uint64, tag = "6")]
+    pub num_requests: u64,
+    /// The numbers of those that are under way.
+    #[prost(uint64, repeated, tag = "7")]
+    pub open_requests: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ShutdownRequest {

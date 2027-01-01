@@ -121,7 +121,7 @@ impl SchedulerServiceState {
                     assignment_task_id = % assignment.task_id,
                     "Task dispatched to execution manager."
                 );
-                let request = progress.num_ended_requests.saturating_add(1);
+                let request = progress.requests.num_requests;
                 let is_assigned = registry.assign(em_id, request, assignment).await;
                 Ok(is_assigned.then_some(assignment))
             }
@@ -203,7 +203,7 @@ impl SchedulerServiceState {
             .collect();
         self.inner
             .registry
-            .update_progress(em_id, progress.num_ended_requests, &completed)
+            .update_progress(em_id, &progress.requests, &completed)
             .await;
     }
 
@@ -265,6 +265,7 @@ mod tests {
     use spider_core::types::id::SessionId;
     use spider_core::types::id::TaskAssignmentId;
     use spider_core::types::id::TaskId;
+    use spider_core::types::scheduler::RequestNumbers;
     use spider_core::types::scheduler::RequestProgress;
     use spider_core::types::scheduler::TaskAssignmentRecord;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -667,11 +668,18 @@ mod tests {
         Ok(())
     }
 
+    fn last_open(num_requests: u64) -> RequestNumbers {
+        RequestNumbers {
+            num_requests,
+            open_requests: vec![num_requests],
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_that_never_arrived_is_given_out_again() -> anyhow::Result<()> {
         let (service, mut reschedule_queue_receiver, _cancellation_token) = build_service(4);
         let em_id = ExecutionManagerId::from(EM_ID);
-        let mut ended = RequestProgress::default();
+        let mut progress = RequestProgress::default();
         let next = async |is_ahead: bool, progress: &RequestProgress| {
             service
                 .next_task(
@@ -686,26 +694,27 @@ mod tests {
                 .map(|assignment| assignment.map(|assignment| assignment.id))
         };
 
-        let consumed = next(false, &ended).await?.expect("a task");
-        ended.num_ended_requests = 1;
-        ended.prev_assignments = vec![
+        progress.requests = last_open(1);
+        let consumed = next(false, &progress).await?.expect("a task");
+        progress.requests = last_open(2);
+        progress.prev_assignments = vec![
             record(consumed),
             TaskAssignmentRecord::new(consumed, SchedulerId::from(SCHEDULER_ID + 1)),
         ];
-        let lost = next(false, &ended).await?.expect("a task");
+        let lost = next(false, &progress).await?.expect("a task");
         assert!(reschedule_queue_receiver.try_recv().is_err());
 
         // The next request or heartbeat, whichever comes first, tells that the answer was lost.
-        ended.num_ended_requests = 2;
-        let lost_too = next(false, &ended).await?.expect("a task");
+        progress.requests = last_open(3);
+        let lost_too = next(false, &progress).await?.expect("a task");
         assert_eq!(reschedule_queue_receiver.try_recv()?.id, lost);
-        ended.num_ended_requests = 3;
-        service.heartbeat(em_id, 1, ended.clone(), false).await?;
+        progress.requests.open_requests.clear();
+        service.heartbeat(em_id, 1, progress.clone(), false).await?;
         assert_eq!(reschedule_queue_receiver.try_recv()?.id, lost_too);
 
         // This request is from before the heartbeat.
-        ended.num_ended_requests = 2;
-        assert_eq!(next(false, &ended).await?, None);
+        progress.requests = last_open(3);
+        assert_eq!(next(false, &progress).await?, None);
         assert!(reschedule_queue_receiver.try_recv().is_ok());
         assert!(reschedule_queue_receiver.try_recv().is_err());
         Ok(())

@@ -143,7 +143,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
                 () = tokio::time::sleep(plan.delay) => {}
             }
         }
-        let progress = self.request_ledger.progress();
+        let (request, progress) = self.request_ledger.begin_request();
         let result = tokio::select! {
             biased;
             () = self.shutdown_handle.cancelled() => return Ok(None),
@@ -164,18 +164,19 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             }
         };
         let Some(response) = response else {
-            self.request_ledger.end_request(None);
+            self.request_ledger.end_request(request, None);
             return Ok(None);
         };
         if !admit_session(&response, &self.session_tracker, &self.liveness_handle).await {
-            self.request_ledger.end_request(Some(&response));
+            self.request_ledger.end_request(request, Some(&response));
             return Ok(None);
         }
-        self.hold(response, plan.max_wait).await
+        self.hold(request, response, plan.max_wait).await
     }
 
     async fn hold(
         &self,
+        request: u64,
         response: SchedulerResponse,
         max_wait: Duration,
     ) -> Result<Option<HeldTask>, StorageResponseError> {
@@ -200,7 +201,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             };
             match result {
                 Ok((execution_context, hold)) => {
-                    self.request_ledger.end_request(Some(&response));
+                    self.request_ledger.end_request(request, Some(&response));
                     return Ok(Some(HeldTask {
                         response,
                         execution_context,
@@ -236,7 +237,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             task_id = ? assignment.task_id,
             "Storage rejected a task hold. Dropping the assignment."
         );
-        self.request_ledger.end_request(Some(&response));
+        self.request_ledger.end_request(request, Some(&response));
         Ok(None)
     }
 }

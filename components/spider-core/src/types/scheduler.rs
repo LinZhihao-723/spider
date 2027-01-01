@@ -55,12 +55,46 @@ impl TaskAssignmentRecord {
     }
 }
 
+/// Which of an execution manager's requests for tasks have ended, which means that it has dealt
+/// with their answers or given up on them. The requests are numbered from 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestNumbers {
+    /// The number of requests so far, which is also the number of the last one.
+    pub num_requests: u64,
+
+    /// The requests among these that are under way.
+    pub open_requests: Vec<u64>,
+}
+
+impl RequestNumbers {
+    /// # Returns
+    ///
+    /// Whether the request with the given number has ended. A request without a number, which is 0,
+    /// never does.
+    #[must_use]
+    pub fn has_ended(&self, request: u64) -> bool {
+        (1..=self.num_requests).contains(&request) && !self.open_requests.contains(&request)
+    }
+
+    /// Adds what `other` knows, which may be older. A request that has ended stays ended.
+    pub fn update(&mut self, other: &Self) {
+        self.open_requests
+            .retain(|request| !other.has_ended(*request));
+        let known = 1..=self.num_requests;
+        self.open_requests.extend(
+            other
+                .open_requests
+                .iter()
+                .filter(|request| !known.contains(request)),
+        );
+        self.num_requests = self.num_requests.max(other.num_requests);
+    }
+}
+
 /// What an execution manager has done with the scheduler's answers so far.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestProgress {
-    /// The number of requests for tasks whose answers the execution manager has dealt with or
-    /// given up on. At most one more is under way.
-    pub num_ended_requests: u64,
+    pub requests: RequestNumbers,
 
     /// The assignments the execution manager has consumed, which may have been reported before.
     pub prev_assignments: Vec<TaskAssignmentRecord>,
@@ -77,4 +111,36 @@ pub struct SchedulerResponse {
 
     /// The scheduler that produced the assignment.
     pub scheduler_id: SchedulerId,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbers(num_requests: u64, open_requests: &[u64]) -> RequestNumbers {
+        RequestNumbers {
+            num_requests,
+            open_requests: open_requests.to_vec(),
+        }
+    }
+
+    #[test]
+    fn requests_end_one_by_one_in_any_order() {
+        let mut known = RequestNumbers::default();
+        for (update, ended) in [
+            (numbers(3, &[1, 3]), vec![2]),
+            (numbers(4, &[1, 4]), vec![2, 3]),
+            (numbers(2, &[1, 2]), vec![2, 3]),
+            (numbers(3, &[3]), vec![1, 2, 3]),
+            (numbers(6, &[6]), vec![1, 2, 3, 4, 5]),
+            (numbers(4, &[4]), vec![1, 2, 3, 4, 5]),
+            (RequestNumbers::default(), vec![1, 2, 3, 4, 5]),
+            (numbers(6, &[]), vec![1, 2, 3, 4, 5, 6]),
+        ] {
+            known.update(&update);
+            let has_ended: Vec<u64> = (0..10).filter(|n| known.has_ended(*n)).collect();
+            assert_eq!(has_ended, ended, "after {update:?}");
+        }
+        assert_eq!(known, numbers(6, &[]));
+    }
 }

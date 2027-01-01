@@ -10,6 +10,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::TaskAssignmentId;
+use spider_core::types::scheduler::RequestNumbers;
 use tokio::select;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
@@ -90,8 +91,7 @@ impl ExecutionManagerRegistry {
         &self.inner.fleet_tracker
     }
 
-    /// Assigns a task to an execution manager as the answer to its request number `request`,
-    /// counted from 1.
+    /// Assigns a task to an execution manager as the answer to its request number `request`.
     ///
     /// The execution manager will be added to the registry if it is not already present. The task
     /// is rescheduled if it isn't assigned, also if the returned future is dropped.
@@ -119,7 +119,7 @@ impl ExecutionManagerRegistry {
         self.upsert_em_state(
             em_id,
             |state| {
-                is_assigned = request > state.num_ended_requests;
+                is_assigned = !state.requests.has_ended(request);
                 if is_assigned {
                     state.task_assignments.insert(task_assignment.id, pending);
                 }
@@ -128,7 +128,7 @@ impl ExecutionManagerRegistry {
             || ExecutionManagerStateInner {
                 last_update: Instant::now(),
                 task_assignments: HashMap::from([(task_assignment.id, pending)]),
-                num_ended_requests: 0,
+                requests: RequestNumbers::default(),
             },
         )
         .await;
@@ -138,17 +138,16 @@ impl ExecutionManagerRegistry {
         is_assigned
     }
 
-    /// Takes over what an execution manager has done with the answers to its first
-    /// `num_ended_requests` requests, and refreshes its liveness.
+    /// Takes over which requests of an execution manager have ended, and refreshes its liveness.
     ///
-    /// Assignments in `completed` are completed. All others that were answers to these requests
+    /// Assignments in `completed` are completed. All others that were answers to ended requests
     /// never reached the execution manager, and are rescheduled.
     ///
     /// The execution manager will be added to the registry if it is not already present.
     pub async fn update_progress(
         &self,
         em_id: ExecutionManagerId,
-        num_ended_requests: u64,
+        requests: &RequestNumbers,
         completed: &[TaskAssignmentId],
     ) {
         self.upsert_em_state(
@@ -157,29 +156,26 @@ impl ExecutionManagerRegistry {
                 for task_assignment_id in completed {
                     state.task_assignments.remove(task_assignment_id);
                 }
-                if num_ended_requests > state.num_ended_requests {
-                    state.num_ended_requests = num_ended_requests;
-                    for (_, lost) in state
-                        .task_assignments
-                        .extract_if(|_, pending| pending.request <= num_ended_requests)
-                    {
-                        tracing::info!(
-                            em_id = % em_id,
-                            assignment_id = % lost.task_assignment.id,
-                            job_id = % lost.task_assignment.job_id,
-                            task_id = % lost.task_assignment.task_id,
-                            "A task assignment never reached the execution manager. Rescheduling \
-                             it."
-                        );
-                        self.reschedule(em_id, lost.task_assignment);
-                    }
+                state.requests.update(requests);
+                for (_, lost) in state
+                    .task_assignments
+                    .extract_if(|_, pending| state.requests.has_ended(pending.request))
+                {
+                    tracing::info!(
+                        em_id = % em_id,
+                        assignment_id = % lost.task_assignment.id,
+                        job_id = % lost.task_assignment.job_id,
+                        task_id = % lost.task_assignment.task_id,
+                        "A task assignment never reached the execution manager. Rescheduling it."
+                    );
+                    self.reschedule(em_id, lost.task_assignment);
                 }
                 state.refresh_liveness();
             },
             || ExecutionManagerStateInner {
                 last_update: Instant::now(),
                 task_assignments: HashMap::new(),
-                num_ended_requests,
+                requests: requests.clone(),
             },
         )
         .await;
@@ -452,8 +448,7 @@ struct ExecutionManagerStateInner {
     last_update: Instant,
     task_assignments: HashMap<TaskAssignmentId, PendingAssignment>,
 
-    /// The number of requests whose answers the execution manager no longer waits for.
-    num_ended_requests: u64,
+    requests: RequestNumbers,
 }
 
 /// A task assignment that the execution manager hasn't reported as consumed.
@@ -641,7 +636,9 @@ mod tests {
         let (registry, _reschedule_queue_receiver, _cancellation_token) = build_test_registry();
         let em_id = ExecutionManagerId::from(1);
 
-        registry.update_progress(em_id, 0, &[]).await;
+        registry
+            .update_progress(em_id, &RequestNumbers::default(), &[])
+            .await;
 
         assert!(is_registered(&registry, em_id).await);
         assert_eq!(assignment_ids(&registry, em_id).await, Some(HashSet::new()));
@@ -797,7 +794,9 @@ mod tests {
             build_registry(LIVENESS_CUTOFF_SEC, LIVENESS_INTERVAL_MS);
         let em_id = ExecutionManagerId::from(1);
 
-        registry.update_progress(em_id, 0, &[]).await;
+        registry
+            .update_progress(em_id, &RequestNumbers::default(), &[])
+            .await;
         assert!(is_registered(&registry, em_id).await);
         wait_until_unregistered(&registry, em_id, LIVENESS_TEST_TIMEOUT).await;
         assert!(reschedule_queue_receiver.try_recv().is_err());
@@ -814,7 +813,9 @@ mod tests {
         let em_id = ExecutionManagerId::from(1);
 
         for _ in 0..NUM_REFRESHES {
-            registry.update_progress(em_id, 0, &[]).await;
+            registry
+                .update_progress(em_id, &RequestNumbers::default(), &[])
+                .await;
             tokio::time::sleep(REFRESH_INTERVAL).await;
             assert!(is_registered(&registry, em_id).await);
         }
@@ -863,6 +864,13 @@ mod tests {
         ids
     }
 
+    fn numbers(num_requests: u64, open_requests: &[u64]) -> RequestNumbers {
+        RequestNumbers {
+            num_requests,
+            open_requests: open_requests.to_vec(),
+        }
+    }
+
     #[tokio::test]
     async fn answers_that_never_arrived_are_rescheduled() -> anyhow::Result<()> {
         let (registry, mut reschedule_queue, _cancellation_token) = build_test_registry();
@@ -870,19 +878,25 @@ mod tests {
         let [consumed, lost, current] = [1, 2, 3].map(build_assignment);
 
         assert!(registry.assign(em_id, 1, consumed).await);
-        registry.update_progress(em_id, 1, &[consumed.id]).await;
+        registry
+            .update_progress(em_id, &numbers(2, &[2]), &[consumed.id])
+            .await;
         assert!(registry.assign(em_id, 2, lost).await);
-        registry.update_progress(em_id, 1, &[]).await;
+        registry
+            .update_progress(em_id, &numbers(2, &[2]), &[])
+            .await;
         assert_eq!(drain(&mut reschedule_queue), []);
 
-        registry.update_progress(em_id, 2, &[consumed.id]).await;
+        registry
+            .update_progress(em_id, &numbers(3, &[3]), &[consumed.id])
+            .await;
         assert_eq!(drain(&mut reschedule_queue), [lost.id]);
         assert!(registry.assign(em_id, 3, current).await);
 
         // Progress that was sent earlier and arrives late changes nothing.
-        for num_ended_requests in [0, 1, 2] {
+        for num_requests in [1, 2, 3] {
             registry
-                .update_progress(em_id, num_ended_requests, &[])
+                .update_progress(em_id, &numbers(num_requests, &[num_requests]), &[])
                 .await;
         }
         assert_eq!(drain(&mut reschedule_queue), []);
@@ -899,13 +913,49 @@ mod tests {
         let em_id = ExecutionManagerId::from(1);
         let [late, current] = [1, 2].map(build_assignment);
 
-        registry.update_progress(em_id, 7, &[]).await;
+        registry.update_progress(em_id, &numbers(7, &[]), &[]).await;
         assert!(!registry.assign(em_id, 7, late).await);
         assert!(registry.assign(em_id, 8, current).await);
         assert_eq!(drain(&mut reschedule_queue), [late.id]);
         assert_eq!(
             assignment_ids(&registry, em_id).await,
             Some(HashSet::from([current.id]))
+        );
+        Ok(())
+    }
+
+    /// Request 1 is a long poll that stays open while the other executors of the same execution
+    /// manager ask for many tasks.
+    #[tokio::test]
+    async fn requests_of_one_execution_manager_end_independently() -> anyhow::Result<()> {
+        let (registry, mut reschedule_queue, _cancellation_token) = build_test_registry();
+        let em_id = ExecutionManagerId::from(1);
+        let [polled, consumed, lost, open, late] = [1, 2, 3, 4, 5].map(build_assignment);
+
+        registry
+            .update_progress(em_id, &numbers(4, &[1, 2, 3, 4]), &[])
+            .await;
+        assert!(registry.assign(em_id, 2, consumed).await);
+        assert!(registry.assign(em_id, 3, lost).await);
+        assert!(registry.assign(em_id, 4, open).await);
+        assert_eq!(drain(&mut reschedule_queue), []);
+
+        registry
+            .update_progress(em_id, &numbers(6, &[1, 4, 6]), &[consumed.id])
+            .await;
+        assert_eq!(drain(&mut reschedule_queue), [lost.id]);
+        assert!(!registry.assign(em_id, 5, late).await);
+        assert_eq!(drain(&mut reschedule_queue), [late.id]);
+
+        // The long poll of before is repeated with the numbers of its start.
+        registry
+            .update_progress(em_id, &numbers(1, &[1]), &[])
+            .await;
+        assert!(registry.assign(em_id, 1, polled).await);
+        assert_eq!(drain(&mut reschedule_queue), []);
+        assert_eq!(
+            assignment_ids(&registry, em_id).await,
+            Some(HashSet::from([polled.id, open.id]))
         );
         Ok(())
     }
@@ -935,7 +985,9 @@ mod tests {
         let (registry, mut reschedule_queue, _cancellation_token) = build_test_registry();
         let em_id = ExecutionManagerId::from(1);
         for id in 1..=3 {
-            registry.update_progress(em_id, 0, &[]).await;
+            registry
+                .update_progress(em_id, &RequestNumbers::default(), &[])
+                .await;
             assert!(registry.assign(em_id, 1, build_assignment(id)).await);
         }
         assert_eq!(drain(&mut reschedule_queue), []);

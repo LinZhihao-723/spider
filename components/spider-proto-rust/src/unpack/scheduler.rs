@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::scheduler::RequestNumbers;
 use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 
@@ -45,7 +46,10 @@ impl RequestUnpack for NextTaskRequest {
             rg_id: self.resource_group_id.map(ResourceGroupId::from),
             wait_time: Duration::from_millis(self.wait_time_ms),
             progress: RequestProgress {
-                num_ended_requests: self.num_ended_requests,
+                requests: RequestNumbers {
+                    num_requests: self.num_requests,
+                    open_requests: self.open_requests,
+                },
                 prev_assignments: self
                     .prev_assignments
                     .into_iter()
@@ -69,7 +73,10 @@ impl RequestUnpack for HeartbeatRequest {
         Ok((
             ExecutionManagerId::from(self.execution_manager_id),
             RequestProgress {
-                num_ended_requests: self.num_ended_requests,
+                requests: RequestNumbers {
+                    num_requests: self.num_requests,
+                    open_requests: self.open_requests,
+                },
                 prev_assignments: self
                     .prev_assignments
                     .into_iter()
@@ -117,8 +124,9 @@ mod tests {
             wait_time_ms: WAIT_TIME_MS,
             resource_group_id: Some(RESOURCE_GROUP_ID),
             is_ahead: true,
-            num_ended_requests: 4,
             is_control_only: true,
+            num_requests: 4,
+            open_requests: vec![2, 4],
         };
 
         let payload = request.unpack().expect("the request should unpack");
@@ -127,7 +135,10 @@ mod tests {
         assert_eq!(
             payload.progress,
             RequestProgress {
-                num_ended_requests: 4,
+                requests: RequestNumbers {
+                    num_requests: 4,
+                    open_requests: vec![2, 4],
+                },
                 prev_assignments: vec![TaskAssignmentRecord::new(
                     TaskAssignmentId::from(5),
                     SchedulerId::from(9)
@@ -151,8 +162,9 @@ mod tests {
             wait_time_ms: WAIT_TIME_MS,
             resource_group_id: None,
             is_ahead: false,
-            num_ended_requests: 0,
             is_control_only: false,
+            num_requests: 0,
+            open_requests: Vec::new(),
         };
 
         let payload = request.unpack().expect("the request should unpack");

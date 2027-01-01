@@ -69,7 +69,7 @@ impl SchedulerClient for GrpcSchedulerClient {
         wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError> {
         let RequestProgress {
-            num_ended_requests,
+            requests,
             prev_assignments,
         } = progress;
         let mut prev_assignments: Vec<_> = prev_assignments.into_iter().map(Into::into).collect();
@@ -85,8 +85,9 @@ impl SchedulerClient for GrpcSchedulerClient {
                     wait_time_ms,
                     resource_group_id: resource_group_id.map(|id| id.get()),
                     is_ahead: false,
-                    num_ended_requests,
                     is_control_only: self.is_control_only,
+                    num_requests: requests.num_requests,
+                    open_requests: requests.open_requests.clone(),
                 })
                 .await
                 .map_err(|status| status_to_error(&status))?
@@ -118,8 +119,9 @@ impl SchedulerClient for GrpcSchedulerClient {
                 wait_time_ms: 0,
                 resource_group_id: resource_group_id.map(|id| id.get()),
                 is_ahead: true,
-                num_ended_requests: progress.num_ended_requests,
                 is_control_only: self.is_control_only,
+                num_requests: progress.requests.num_requests,
+                open_requests: progress.requests.open_requests,
             })
             .await
             .map_err(|status| status_to_error(&status))?
@@ -143,8 +145,9 @@ impl SchedulerClient for GrpcSchedulerClient {
                     .into_iter()
                     .map(Into::into)
                     .collect(),
-                num_ended_requests: progress.num_ended_requests,
                 is_control_only: self.is_control_only,
+                num_requests: progress.requests.num_requests,
+                open_requests: progress.requests.open_requests,
             })
             .await
             .map_err(|status| status_to_error(&status))?;

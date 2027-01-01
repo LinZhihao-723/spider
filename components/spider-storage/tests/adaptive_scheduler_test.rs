@@ -87,6 +87,9 @@ impl Scheduler {
     }
 
     async fn next(&mut self, wait: Duration) -> anyhow::Result<Option<TaskAssignment>> {
+        let requests = &mut self.progress.requests;
+        requests.num_requests += 1;
+        requests.open_requests = vec![requests.num_requests];
         let assignment = self
             .service
             .next_task(
@@ -98,7 +101,7 @@ impl Scheduler {
                 self.is_control_only,
             )
             .await?;
-        self.progress.num_ended_requests += 1;
+        self.progress.requests.open_requests.clear();
         self.progress.prev_assignments = assignment
             .map(|assignment| TaskAssignmentRecord {
                 id: assignment.id,

@@ -75,8 +75,9 @@ impl ManualEm {
             wait_time_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
             resource_group_id: self.pinned_rg,
             is_ahead: false,
-            num_ended_requests: 0,
             is_control_only: false,
+            num_requests: 0,
+            open_requests: Vec::new(),
         };
         let mut client = self.client.clone();
         let requested_at = Instant::now();
@@ -349,8 +350,9 @@ impl ExecutionManager {
                     wait_time_ms: POLL_WAIT_MS,
                     resource_group_id: self.pinned_rg,
                     is_ahead: false,
-                    num_ended_requests: 0,
                     is_control_only: false,
+                    num_requests: 0,
+                    open_requests: Vec::new(),
                 })
                 .await;
             let received_at = Instant::now();
@@ -423,8 +425,9 @@ async fn send_heartbeats(execution_manager_id: u64, mut client: Client) {
                 execution_manager_id,
                 num_executors: None,
                 prev_assignments: Vec::new(),
-                num_ended_requests: 0,
                 is_control_only: false,
+                num_requests: 0,
+                open_requests: Vec::new(),
             })
             .await;
     }
