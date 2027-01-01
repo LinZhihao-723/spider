@@ -9,6 +9,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use spider_core::job::JobState;
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::ExecutionPolicy;
 use spider_core::task::MapResult;
@@ -17,6 +18,7 @@ use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::SchedulerId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignment;
@@ -28,6 +30,7 @@ use spider_scheduler::GrpcSchedulerStorageClient;
 use spider_scheduler::SchedulerRuntimeError;
 use spider_scheduler::SchedulerServiceState;
 use spider_storage::grpc::GrpcServiceState;
+use spider_storage::state::JobCreationConfig;
 use spider_storage::task_instance_pool::TaskInstancePoolConfig;
 use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
@@ -46,6 +49,7 @@ use crate::map_aggregator_test::all_keys;
 use crate::map_aggregator_test::range;
 use crate::runtime_infra::JobShape;
 use crate::runtime_infra::TestEnv;
+use crate::runtime_infra::TestRuntimeConfig;
 use crate::runtime_infra::assert_job_result;
 use crate::runtime_infra::reached;
 
@@ -342,6 +346,84 @@ async fn control_tasks_stay_control_tasks() -> anyhow::Result<()> {
     assert_eq!(next.class, TaskClass::Regular);
     scheduler.runtime.stop().await?;
     env.finish().await;
+    Ok(())
+}
+
+/// The control tasks of a submitted job, of its children, and of its continuation go to a request
+/// that takes only them, also if the continuation has to wait for its siblings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn control_tasks_of_all_jobs_of_a_tree_stay_control_tasks() -> anyhow::Result<()> {
+    const CONTROL: JobShape = JobShape {
+        execution_policy: Some(ExecutionPolicy {
+            max_num_retry: 5,
+            max_num_instances: 2,
+            timeout_policy: TimeoutPolicy {
+                soft_timeout_ms: 30_000,
+                hard_timeout_ms: 60_000,
+            },
+            class: TaskClass::Control,
+        }),
+        ..JobShape::ONE_TASK
+    };
+
+    for early_publication in [false, true] {
+        let env = TestEnv::start_with_config(TestRuntimeConfig {
+            job_creation: JobCreationConfig { early_publication },
+            ..TestRuntimeConfig::default()
+        })
+        .await;
+        let (port, _server) = serve(&env, 0).await?;
+        let mut scheduler = Scheduler::start(&env, port).await?;
+        scheduler.is_control_only = true;
+        let mut expect_control_task = async |job_id: JobId, what: &str| {
+            let assignment = scheduler.next(TIMEOUT).await.expect("a request succeeds");
+            assert_eq!(
+                assignment.map(|next| (next.job_id, next.task_id, next.class)),
+                Some((job_id, TaskId::Index(0), TaskClass::Control)),
+                "{what}"
+            );
+        };
+
+        let submitted = env
+            .submit_compressed_attempt(
+                env.resource_group_id,
+                CONTROL.child().job,
+                SubmissionToken::generate(),
+                true,
+            )
+            .await?;
+        let root_id = submitted.job_id;
+        expect_control_task(root_id, "the submitted job").await;
+
+        let continuation = ChildJobSubmission {
+            is_continuation: true,
+            ..CONTROL.child()
+        };
+        let instance_id = env.create_instance(root_id, TaskId::Index(0)).await;
+        env.task_success(
+            root_id,
+            0,
+            instance_id,
+            b"0",
+            vec![JobShape::ONE_TASK.child(), CONTROL.child(), continuation],
+        )
+        .await?;
+        let children = env.children_of(root_id).await;
+        let &[regular_id, control_id, continuation_id] = &children[..] else {
+            panic!("there should be three children");
+        };
+        expect_control_task(control_id, "a child").await;
+        for child_id in [control_id, regular_id] {
+            env.assert_job_state(continuation_id, JobState::Ready).await;
+            env.run_task(child_id, 0, b"0").await;
+        }
+        expect_control_task(continuation_id, "the continuation").await;
+        env.run_task(continuation_id, 0, b"0").await;
+        env.wait_for_job_state(root_id, JobState::Succeeded).await;
+        scheduler.runtime.stop().await?;
+        env.finish().await;
+    }
     Ok(())
 }
 

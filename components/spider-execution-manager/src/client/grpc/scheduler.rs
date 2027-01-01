@@ -311,41 +311,47 @@ mod tests {
 
     #[tokio::test]
     async fn every_message_tells_the_executors_and_the_open_requests() -> anyhow::Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
-        let server = RecordingScheduler::default();
-        tokio::spawn(
-            Server::builder()
-                .add_service(SchedulerServiceServer::new(server.clone()))
-                .serve_with_incoming(TcpIncoming::from(listener)),
-        );
-        let client = GrpcSchedulerClient::connect(endpoint, NonZeroUsize::MIN, true).await?;
-        let em_id = ExecutionManagerId::random();
-        let num_executors = NonZeroUsize::MIN.saturating_add(3);
-        let progress = RequestProgress {
-            requests: RequestNumbers {
-                num_requests: 5,
-                open_requests: vec![2, 5],
-            },
-            prev_assignments: Vec::new(),
-        };
-        assert!(
+        for is_control_only in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+            let server = RecordingScheduler::default();
+            tokio::spawn(
+                Server::builder()
+                    .add_service(SchedulerServiceServer::new(server.clone()))
+                    .serve_with_incoming(TcpIncoming::from(listener)),
+            );
+            let client =
+                GrpcSchedulerClient::connect(endpoint, NonZeroUsize::MIN, is_control_only).await?;
+            let em_id = ExecutionManagerId::random();
+            let num_executors = NonZeroUsize::MIN.saturating_add(3);
+            let progress = RequestProgress {
+                requests: RequestNumbers {
+                    num_requests: 5,
+                    open_requests: vec![2, 5],
+                },
+                prev_assignments: Vec::new(),
+            };
+            assert!(
+                client
+                    .next_task(em_id, None, num_executors, progress.clone(), 1)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                client
+                    .next_task_ahead(em_id, None, num_executors, progress.clone())
+                    .await?
+                    .is_none()
+            );
             client
-                .next_task(em_id, None, num_executors, progress.clone(), 1)
-                .await
-                .is_err()
-        );
-        assert!(
-            client
-                .next_task_ahead(em_id, None, num_executors, progress.clone())
-                .await?
-                .is_none()
-        );
-        client
-            .heartbeat(em_id, num_executors, progress.clone())
-            .await?;
-        let messages = server.messages.lock().expect("no test panics").clone();
-        assert_eq!(messages, vec![(progress.requests, Some(4), true); 3]);
+                .heartbeat(em_id, num_executors, progress.clone())
+                .await?;
+            let messages = server.messages.lock().expect("no test panics").clone();
+            assert_eq!(
+                messages,
+                vec![(progress.requests, Some(4), is_control_only); 3]
+            );
+        }
         Ok(())
     }
 
