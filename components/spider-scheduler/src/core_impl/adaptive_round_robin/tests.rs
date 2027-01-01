@@ -2078,6 +2078,7 @@ async fn a_control_job_gets_as_many_turns_as_each_other_job_of_its_group() {
         if num_groups == 2 {
             core.apply(ready(RG_B, OTHER_JOB, 0..2_000));
         }
+        let _ = next_jobs(&mut core, rg_id, 400).await;
         core.apply(control(RG_A, CONTROL_JOB, 0..2_000));
         let jobs = next_jobs(&mut core, rg_id, NUM_REQUESTS).await;
         let num_of = |job_id| {
@@ -2265,18 +2266,43 @@ async fn the_lanes_of_control_jobs_are_dropped_when_their_turns_have_passed() {
 
 #[tokio::test]
 async fn a_control_task_without_a_turn_needs_no_other_hint_if_nothing_else_waits() {
-    for first_rg_id in [RG_A, RG_B] {
+    for num_regular in 1..=2 {
         let mut core = ManualCore::with_fleet(4, &[]);
-        core.apply(ready(first_rg_id, JOB_A, 0..1));
-        core.apply(ready(RG_B, JOB_B, 0..1));
+        core.apply(ready(RG_B, JOB_B, 0..num_regular));
         core.apply(control(RG_A, JOB_C, 0..MAX_TURNS_TAKEN));
-        for _ in 0..MAX_TURNS_TAKEN + 2 {
+        for _ in 0..MAX_TURNS_TAKEN + num_regular {
             assert!(core.poll(None).await.is_some());
         }
         core.apply(control(RG_A, JOB_C, 0..1));
         assert_eq!(
             core.poll(None).await.map(|assignment| assignment.job_id),
             Some(JOB_C)
+        );
+    }
+}
+
+#[tokio::test]
+async fn regular_tasks_keep_every_other_turn_of_their_group_if_more_and_more_control_jobs_come() {
+    const NUM_REQUESTS: usize = 800;
+    const OTHER_JOB: JobId = JobId::from(20_000);
+    for (num_groups, rg_id) in [(1, None), (2, None), (1, Some(RG_A))] {
+        let num_pinned = 16 * usize::from(rg_id.is_some());
+        let mut core = ManualCore::with_fleet(16 - num_pinned, &[(RG_A, num_pinned)]);
+        core.apply(ready(RG_A, JOB_A, 0..2_000));
+        if num_groups == 2 {
+            core.apply(ready(RG_B, OTHER_JOB, 0..2_000));
+        }
+        for job_id in (1_000..2_000).map(JobId::from) {
+            core.apply(control(RG_A, job_id, 0..1));
+        }
+        let num_regular = next_jobs(&mut core, rg_id, NUM_REQUESTS)
+            .await
+            .into_iter()
+            .filter(|taken| *taken == Some((JOB_A, TaskClass::Regular)))
+            .count();
+        assert!(
+            num_regular.abs_diff(NUM_REQUESTS / num_groups / 2) <= MAX_TURNS_TAKEN,
+            "{num_regular} regular tasks in {num_groups} groups for {rg_id:?}"
         );
     }
 }
