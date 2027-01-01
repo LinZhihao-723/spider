@@ -111,8 +111,12 @@ async fn spawn_reports(
     let mut reports = JoinSet::new();
     for (task_index, number) in (0..num_tasks).zip(first_number..) {
         let instance_id = env.create_instance(job_id, TaskId::Index(task_index)).await;
-        let report = env.report_maps_until_answered(job_id, task_index, instance_id, report(number));
-        reports.spawn(report);
+        reports.spawn(env.report_maps_until_answered(
+            job_id,
+            task_index,
+            instance_id,
+            report(number),
+        ));
     }
     reports
 }
@@ -270,7 +274,8 @@ async fn children_add_nothing_to_the_maps_of_their_ancestors_before_their_rows()
         tokio::time::sleep(GRACE).await;
         assert_eq!(env.num_rows().await, num_rows_of_root(&env).await);
         for child_id in &child_ids {
-            env.assert_provisional(*child_id, "while its tasks run").await;
+            env.assert_provisional(*child_id, "while its tasks run")
+                .await;
         }
         assert!(env.service.get_child_job_ids(root_id).await?.is_empty());
 

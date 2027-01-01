@@ -108,11 +108,14 @@ async fn the_test_notices_pairs_that_are_stored_before_their_job() {
     };
     let run = async |seed: u64, settings: &str| {
         let (mut plan, mut random) = plan("provisional_mistake", port, seed).await;
+        plan.jobs = (0..6).map(|n| tree(seed * 100 + n)).collect();
         plan.setup.settings = format!("{};{settings}", plan.setup.settings);
-        plan.lives = (0..4).map(|_| Life::killed_after(100 + random.below(600))).collect();
-        for life in &mut plan.lives {
-            life.delays = late_writes(&mut random);
-        }
+        plan.lives = (0..4)
+            .map(|_| Life {
+                delays: "CommitterRoundBeforeDbWrite=150".to_owned(),
+                ..Life::killed_at("writer:committed", 1 + random.below(20))
+            })
+            .collect();
         plan.run().await
     };
     for seed in 0..crate::number("TRIES", 15) {
