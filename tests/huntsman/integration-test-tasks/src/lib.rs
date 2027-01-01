@@ -496,6 +496,43 @@ mod task_decl {
         )
     }
 
+    /// Adds `value` to `sum`. Unless `value` is 0, a continuation goes on with the value below it.
+    ///
+    /// # Returns
+    ///
+    /// The new sum on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskGraphInputBuilder::append_task_input`]'s errors, as [`TdlError::ExecutionError`].
+    /// * [`single_task_graph`]'s errors.
+    /// * [`TaskContext::create_continuation_submission`]'s errors.
+    #[task(name = "add_up_along_continuations")]
+    pub fn add_up_along_continuations(
+        ctx: TaskContext,
+        sum: int64,
+        value: int64,
+    ) -> Result<int64, TdlError> {
+        let sum = sum + value;
+        if value != 0 {
+            let mut inputs = TaskGraphInputBuilder::new();
+            inputs
+                .append_task_input(&sum)
+                .and_then(|()| inputs.append_task_input(&(value - 1)))
+                .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
+            let integer = DataTypeDescriptor::Value(ValueTypeDescriptor::int64());
+            let graph = single_task_graph(
+                "add_up_along_continuations",
+                vec![integer.clone(); 2],
+                vec![integer],
+            )?;
+            ctx.create_continuation_submission(&graph, &inputs.build())?;
+        }
+        Ok(sum)
+    }
+
     /// Succeeds only if the package's init hook set the [`INITIALIZED`] flag on load.
     ///
     /// # Errors
@@ -577,8 +614,8 @@ mod task_decl {
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`single_task_graph`]'s errors.
     /// * [`TaskContext::create_child_job_submission`]'s errors.
-    /// * [`TaskGraph::insert_task`]'s errors, as [`TdlError::ExecutionError`].
     fn submit_task(
         ctx: &TaskContext,
         task_func: &str,
@@ -586,6 +623,24 @@ mod task_decl {
         outputs: Vec<DataTypeDescriptor>,
         graph_input: &TaskGraphInput,
     ) -> Result<(), TdlError> {
+        let graph = single_task_graph(task_func, inputs, outputs)?;
+        ctx.create_child_job_submission(&graph, graph_input)
+    }
+
+    /// # Returns
+    ///
+    /// A graph of the single task `task_func` of this package on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskGraph::insert_task`]'s errors, as [`TdlError::ExecutionError`].
+    fn single_task_graph(
+        task_func: &str,
+        inputs: Vec<DataTypeDescriptor>,
+        outputs: Vec<DataTypeDescriptor>,
+    ) -> Result<TaskGraph, TdlError> {
         let mut graph = TaskGraph::default();
         graph
             .insert_task(TaskDescriptor {
@@ -600,7 +655,7 @@ mod task_decl {
                 wait_for: Vec::new(),
             })
             .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
-        ctx.create_child_job_submission(&graph, graph_input)
+        Ok(graph)
     }
 }
 
@@ -626,6 +681,7 @@ spider_tdl::register_tdl_package! {
         task_decl::update_aggregators,
         task_decl::update_aggregators_on_retry,
         task_decl::update_aggregators_along_a_chain,
+        task_decl::add_up_along_continuations,
         task_decl::add_maps,
         task_decl::add_maps_and_updates,
         task_decl::add_generated_map,

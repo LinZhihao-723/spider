@@ -14,6 +14,7 @@ use crate::driver::Driver;
 use crate::driver::Link;
 use crate::driver::Trouble;
 use crate::driver::check_answers;
+use crate::driver::check_results;
 use crate::service::Life;
 use crate::service::Server;
 use crate::service::Setup;
@@ -260,6 +261,7 @@ pub async fn watch_world(world: Arc<World>) {
 pub async fn finish(world: &World, link: &Link) -> Result<String, String> {
     let summary = world.check().await?;
     check_answers(link, world).await?;
+    check_results(link, world).await?;
     Ok(summary)
 }
 

@@ -125,6 +125,9 @@ pub struct JobSpec {
 
     /// Its children, each with the task that creates it, in ascending order of the tasks.
     pub children: Vec<(usize, JobSpec)>,
+
+    /// Whether it is the continuation of its parent, whose only child it is then.
+    pub is_continuation: bool,
 }
 
 const SHAPES: [Shape; 8] = [
@@ -172,6 +175,7 @@ impl JobSpec {
             num_inherited: 0,
             inherited: Vec::new(),
             children: Vec::new(),
+            is_continuation: false,
         };
         for result in &mut job.results {
             if random.chance(50) {
@@ -237,6 +241,7 @@ impl JobSpec {
             num_inherited: 0,
             inherited: Vec::new(),
             children: Vec::new(),
+            is_continuation: false,
         }
     }
 
@@ -344,6 +349,13 @@ impl JobSpec {
             );
         }
         if maps.is_empty() { Vec::new() } else { builder.finish() }
+    }
+
+    /// # Returns
+    ///
+    /// The output of `task_index` of the job at `index` in the world.
+    pub fn output(index: usize, task_index: usize) -> Vec<u8> {
+        format!("task {task_index} of job {index}").into_bytes()
     }
 
     /// The ID of the aggregator of a map. A sum comes first, so that IDs and positions differ.
@@ -647,6 +659,43 @@ impl World {
         Ok(())
     }
 
+    /// # Returns
+    ///
+    /// The place of the job whose outputs are the result of the job at `index`.
+    pub fn result_job(&self, mut index: usize) -> usize {
+        while let Some(continuation) = self.continuation(index) {
+            index = continuation;
+        }
+        index
+    }
+
+    fn continuation(&self, index: usize) -> Option<usize> {
+        let mut children = self.jobs[index].children.iter().copied();
+        children.find(|child| self.jobs[*child].spec.is_continuation)
+    }
+
+    /// Compares the continuations that the jobs' rows name with those that the jobs created.
+    async fn check_continuations(&self) -> Result<(), String> {
+        let rows: Vec<(u64, Option<u64>)> = sqlx::query_as("SELECT id, continuation_id FROM jobs")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let ids = self.ids();
+        for (id, continuation_id) in rows {
+            let Some(index) = ids.get(&id).copied() else {
+                continue;
+            };
+            let continuation = self.continuation(index);
+            let expected = continuation.and_then(|child| self.jobs[child].id.get().copied());
+            if continuation_id != expected {
+                return Err(format!(
+                    "job {id} has the continuation {continuation_id:?} instead of {expected:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_over(&self) -> bool {
         self.jobs.iter().all(|job| job.end.get().is_some())
     }
@@ -856,6 +905,7 @@ impl World {
                 return Err(format!("job {:?} is {end}: {:?}", job.id.get(), job.spec));
             }
         }
+        self.check_continuations().await?;
         let failing = |ending| self.jobs.iter().filter(move |job| job.spec.ending == ending);
         for (job, reason) in failing(Ending::Refusal)
             .map(|job| (job, "maps"))

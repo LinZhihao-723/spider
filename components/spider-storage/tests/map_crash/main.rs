@@ -9,6 +9,7 @@
 //! and their tasks are published before the jobs are stored.
 
 mod cluster;
+mod continuation;
 mod database;
 mod driver;
 mod large;

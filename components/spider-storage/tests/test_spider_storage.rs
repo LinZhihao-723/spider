@@ -18,6 +18,7 @@ mod task_graph_builder;
 mod adaptive_scheduler_test;
 mod aggregator_executor_test;
 mod aggregator_test;
+mod continuation_test;
 mod early_publication_test;
 mod fence_test;
 mod first_attempt_test;

@@ -396,6 +396,44 @@ async fn maps_of_real_tasks_reach_the_final_pairs() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires MariaDB, `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_chain_of_continuations_of_real_tasks_gives_the_result_of_the_last_one()
+-> anyhow::Result<()> {
+    const NUM_CONTINUATIONS: i64 = 8;
+
+    let env = TestEnv::start().await;
+    let integer = DataTypeDescriptor::Value(ValueTypeDescriptor::int64());
+    let mut graph = SubmittedTaskGraph::default();
+    graph.insert_task(TaskDescriptor {
+        tdl_context: TdlContext {
+            package: PACKAGE_NAME.to_owned(),
+            task_func: "add_up_along_continuations".to_owned(),
+        },
+        execution_policy: None,
+        inputs: vec![integer.clone(); 2],
+        outputs: vec![integer],
+        input_sources: None,
+        wait_for: Vec::new(),
+    })?;
+    let mut inputs = TaskGraphInputBuilder::new();
+    inputs.append_task_input(&100_i64)?;
+    inputs.append_task_input(&NUM_CONTINUATIONS)?;
+    let job_id = env.register_job(&graph, &inputs.build()).await;
+    assert_eq!(
+        run_with_a_real_execution_manager(&env, job_id).await?,
+        JobState::Succeeded,
+        "{:?}",
+        env.tree_errors(job_id).await
+    );
+    assert_eq!(
+        env.service.get_job_outputs(job_id).await?,
+        [rmp_serde::to_vec(&136_i64)?]
+    );
+    env.finish().await;
+    Ok(())
+}
+
 /// Starts `job_id` and runs its tree with a real execution manager that reports over gRPC.
 ///
 /// # Returns

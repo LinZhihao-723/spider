@@ -10,6 +10,7 @@ use spider_core::task::MapResult;
 use spider_core::task::PairOrder;
 use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
+use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_proto_rust::common;
 use spider_proto_rust::storage;
@@ -28,8 +29,10 @@ use tonic::transport::Endpoint;
 use crate::service::HOST;
 use crate::world::Ending;
 use crate::world::Job;
+use crate::world::JobSpec;
 use crate::world::Pairs;
 use crate::world::Random;
+use crate::world::Shape;
 use crate::world::World;
 use crate::world::difference;
 use crate::world::first_pairs;
@@ -335,7 +338,8 @@ impl Driver {
                 manager = self.manager().await;
                 continue;
             }
-            let outputs = TaskOutputsSerializer::from_tuple(&(vec![1_u8; 8],)).unwrap();
+            let outputs =
+                TaskOutputsSerializer::from_tuple(&(JobSpec::output(index, task_index),)).unwrap();
             let maps = job.spec.frame(task_index);
             let children: Vec<_> = job
                 .spec
@@ -345,9 +349,10 @@ impl Driver {
                 .filter(|((index, _), _)| *index == task_index)
                 .map(|((_, child), child_index)| {
                     let (graph, inputs) = child.submission(*child_index);
-                    storage::CompressedJobSubmission {
+                    storage::ChildJobSubmission {
                         compressed_serialized_task_graph: graph,
                         compressed_serialized_task_graph_input: inputs,
+                        is_continuation: child.is_continuation,
                     }
                 })
                 .collect();
@@ -484,7 +489,7 @@ fn success(
     execution_manager_id: u64,
     serialized_outputs: Vec<u8>,
     serialized_aggregator_maps: Vec<u8>,
-    children: Vec<storage::CompressedJobSubmission>,
+    children: Vec<storage::ChildJobSubmission>,
 ) -> storage::ReportTaskSuccessRequest {
     storage::ReportTaskSuccessRequest {
         job_id: task.job_id,
@@ -594,6 +599,49 @@ async fn read_outcome(
         .into_inner();
     let pairs = page.pairs.into_iter().map(|pair| (pair.key, pair.value)).collect();
     Ok((page.num_keys, pairs))
+}
+
+/// Reads the results of all root jobs as clients do, which are those of their last continuations.
+pub async fn check_results(link: &Link, world: &World) -> Result<(), String> {
+    let mut client = JobOrchestrationServiceClient::new(link.channel.clone());
+    for (index, job) in world.jobs.iter().enumerate() {
+        let Some(job_id) = job.id.get().copied().filter(|_| job.parent.is_none()) else {
+            continue;
+        };
+        let request = storage::WaitJobRequest {
+            job_id,
+            wait_ms: 1000,
+        };
+        let waited = client.wait_job(request).await.map_err(|status| status.to_string())?;
+        let waited = waited.into_inner().serialized_outputs;
+        let read = client.get_job_outputs(storage::JobIdRequest { job_id }).await;
+        if job.end.get().is_none_or(|end| end != "Succeeded") {
+            if waited.is_some()
+                || read.as_ref().err().map(Status::code) != Some(Code::FailedPrecondition)
+            {
+                return Err(format!("job {job_id} has a result: {:?}", job.end.get()));
+            }
+            continue;
+        }
+        let read = read.map_err(|status| status.to_string())?.into_inner().serialized_outputs;
+        if waited.as_ref() != Some(&read) {
+            return Err(format!("the results of job {job_id} differ between the calls"));
+        }
+        let result_index = world.result_job(index);
+        let spec = &world.jobs[result_index].spec;
+        let expected: Vec<_> = (0..spec.num_tasks)
+            .filter(|_| !matches!(spec.shapes.first(), Some(Shape::Generated(..))))
+            .map(|task_index| {
+                rmp_serde::to_vec(&JobSpec::output(result_index, task_index)).unwrap()
+            })
+            .collect();
+        if SerializedTaskOutputs::deserialize_from_raw(&read).map_err(|error| error.to_string())?
+            != expected
+        {
+            return Err(format!("job {job_id} has a wrong result, not that of job {result_index}"));
+        }
+    }
+    Ok(())
 }
 
 /// Reads the maps of all jobs as clients do. Only jobs that succeeded give an answer, and if their
