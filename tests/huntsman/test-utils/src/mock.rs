@@ -312,6 +312,8 @@ impl MockStorage {
                 failure_reports: Mutex::new(Vec::new()),
                 notify: Notify::new(),
                 block_register: AtomicBool::new(false),
+                num_blocked_holds: AtomicU64::new(0),
+                block_hold: AtomicBool::new(false),
             }),
         }
     }
@@ -339,6 +341,19 @@ impl MockStorage {
     /// registration is in flight.
     pub fn block_register(&self) {
         self.inner.block_register.store(true, Ordering::Relaxed);
+    }
+
+    /// Makes every subsequent `hold_task_instance` call park indefinitely instead of returning.
+    pub fn block_hold(&self) {
+        self.inner.block_hold.store(true, Ordering::Relaxed);
+    }
+
+    /// # Returns
+    ///
+    /// The number of `hold_task_instance` calls that were parked.
+    #[must_use]
+    pub fn num_blocked_holds(&self) -> u64 {
+        self.inner.num_blocked_holds.load(Ordering::Relaxed)
     }
 
     /// Queues `response` for the next `report_task_success` call.
@@ -436,6 +451,10 @@ impl StorageClient for MockStorage {
         _session_id: SessionId,
         max_wait: Duration,
     ) -> Result<(ExecutionContext, TaskHold), StorageResponseError> {
+        if self.inner.block_hold.load(Ordering::Relaxed) {
+            self.inner.num_blocked_holds.fetch_add(1, Ordering::Relaxed);
+            std::future::pending::<()>().await;
+        }
         let response = lock(&self.inner.hold_responses).pop_front();
         let execution_context = response.expect("mock storage exhausted hold responses")?;
         let held_at = Instant::now();
@@ -697,6 +716,8 @@ struct StorageInner {
     /// When set, `register_task_instance` parks forever (after recording the call) instead of
     /// returning. Lets a test cancel the runtime while a registration is in flight.
     block_register: AtomicBool,
+    num_blocked_holds: AtomicU64,
+    block_hold: AtomicBool,
 }
 
 /// Shared state behind [`MockLiveness`].

@@ -19,11 +19,13 @@ use spider_execution_manager::client::TaskHold;
 use spider_proto_rust::storage::TaskInstanceManagementServiceServer;
 use spider_storage::grpc::GrpcServiceState;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
+use crate::runtime_infra::JobShape;
 use crate::runtime_infra::TestEnv;
 use crate::runtime_infra::value;
 
@@ -240,29 +242,42 @@ async fn the_task_of_a_lost_execution_manager_runs_elsewhere_at_once() -> anyhow
     Ok(())
 }
 
-/// Execution managers ask for tasks of jobs that are cancelled at any moment. Once the cancel is
-/// answered, no task that waits can start.
+/// Execution managers ask for tasks of jobs that are cancelled at any moment after the first task is
+/// held. Once the cancel is answered, no task that waits can start, and the last task is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
 async fn no_held_task_starts_after_the_answer_to_a_cancel() -> anyhow::Result<()> {
     const NUM_JOBS: usize = 150;
     const NUM_TASKS: usize = 8;
+    const LAST_TASK: usize = NUM_TASKS - 1;
 
     let fixture = Fixture::start().await?;
     let (mut num_held, mut num_refused) = (0, 0);
     for index in 0..NUM_JOBS {
         let job_id = fixture.start_job(NUM_TASKS, index % 2 == 0).await;
+        let (is_first_held, is_cancelled) = (Notify::new(), Notify::new());
         let holds = futures_util::future::join_all((0..NUM_TASKS).map(|task_index| {
             let delay = Duration::from_micros(rand::rng().random_range(0..6_000));
-            let fixture = &fixture;
+            let (fixture, is_first_held, is_cancelled) = (&fixture, &is_first_held, &is_cancelled);
             async move {
-                tokio::time::sleep(delay).await;
+                match task_index {
+                    0 => {
+                        let held = fixture.hold(job_id, 0, LONG).await;
+                        is_first_held.notify_one();
+                        return held;
+                    }
+                    LAST_TASK => is_cancelled.notified().await,
+                    _ => tokio::time::sleep(delay).await,
+                }
                 fixture.hold(job_id, task_index, LONG).await
             }
         }));
         let cancel = async {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            fixture.env.service.cancel_job(job_id).await
+            is_first_held.notified().await;
+            tokio::time::sleep(Duration::from_millis(index as u64 % 4)).await;
+            let cancelled = fixture.env.service.cancel_job(job_id).await;
+            is_cancelled.notify_one();
+            cancelled
         };
         // A hold is only looked at after the cancel is answered.
         let (holds, cancelled) = tokio::join!(holds, cancel);
@@ -287,20 +302,40 @@ async fn no_held_task_starts_after_the_answer_to_a_cancel() -> anyhow::Result<()
         }
     }
     println!("{num_held} held, {num_refused} refused");
-    assert!(num_held > 0 && num_refused > 0);
+    assert!(num_held >= NUM_JOBS && num_refused >= NUM_JOBS);
     fixture.env.finish().await;
     Ok(())
 }
+
+const MAX_WAIT: Duration = Duration::from_millis(300);
 
 /// The execution manager hangs, so it can't be told about the cancel.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires MariaDB"]
 async fn a_cancel_waits_for_a_hanging_execution_manager_until_its_time_is_over()
 -> anyhow::Result<()> {
-    const MAX_WAIT: Duration = Duration::from_millis(300);
-
     let fixture = Fixture::start().await?;
-    let job_id = fixture.start_job(1, false).await;
+    for of_child in [false, true] {
+        cancel_with_a_hanging_execution_manager(&fixture, of_child).await?;
+    }
+    fixture.env.finish().await;
+    Ok(())
+}
+
+/// Cancels a root job whose only running task, or that of its child, is held.
+async fn cancel_with_a_hanging_execution_manager(
+    fixture: &Fixture,
+    of_child: bool,
+) -> anyhow::Result<()> {
+    let root_id = fixture.env.start_root(&JobShape::ONE_TASK).await;
+    let job_id = if of_child {
+        fixture
+            .env
+            .register_children(root_id, &value(1, 0), &[JobShape::ONE_TASK])
+            .await[0]
+    } else {
+        root_id
+    };
     let hanging_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -324,7 +359,7 @@ async fn a_cancel_waits_for_a_hanging_execution_manager_until_its_time_is_over()
 
     let start = Instant::now();
     assert_eq!(
-        fixture.env.service.cancel_job(job_id).await?,
+        fixture.env.service.cancel_job(root_id).await?,
         JobState::Cancelled
     );
     let elapsed = start.elapsed();
@@ -335,7 +370,6 @@ async fn a_cancel_waits_for_a_hanging_execution_manager_until_its_time_is_over()
     let (_client, (_, held)) = held;
     assert!(!held.start(), "a task of a cancelled job started");
     hanging_runtime.shutdown_background();
-    fixture.env.finish().await;
     Ok(())
 }
 

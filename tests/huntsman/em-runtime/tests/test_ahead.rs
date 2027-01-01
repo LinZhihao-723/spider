@@ -351,3 +351,26 @@ async fn a_silent_scheduler_does_not_keep_an_execution_manager() -> anyhow::Resu
     tokio::time::timeout(TIMEOUT, env.join_handle).await???;
     Ok(())
 }
+
+/// If the scheduler believed that the task is taken, nobody would give it to another execution
+/// manager.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_task_ahead_is_taken_only_once_storage_holds_it() -> anyhow::Result<()> {
+    let job_id = JobId::random();
+    let env = Env::start(MAX_WAIT, 1_500, 5_000, Vec::new(), job_id).await?;
+    env.storage.block_hold();
+    env.scheduler.push_ahead(assign(job_id));
+    wait_until("storage is asked", || env.storage.num_blocked_holds() == 1).await;
+    let num_heartbeats = env.scheduler.heartbeat_count();
+    wait_until("a heartbeat", || {
+        env.scheduler.heartbeat_count() > num_heartbeats
+    })
+    .await;
+    assert_eq!(env.scheduler.progress().num_ended_requests, 1);
+    assert_eq!(env.scheduler.outstanding().len(), 1);
+    env.shutdown_handle.shut_down_gracefully();
+    env.join_handle.await??;
+    assert_eq!(env.scheduler.outstanding().len(), 1);
+    Ok(())
+}

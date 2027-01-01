@@ -234,3 +234,33 @@ pub trait StorageClient: Send + Sync {
         error_message: String,
     ) -> Result<(), StorageResponseError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_hold_that_is_neither_revoked_nor_over_starts() {
+        const LONG: Duration = Duration::from_secs(60);
+
+        for (wait, is_revoked, is_lost, can_start) in [
+            (LONG, false, false, true),
+            (LONG, true, false, false),
+            (LONG, false, true, false),
+            (Duration::ZERO, false, false, false),
+        ] {
+            let (hold, revoker, start) = TaskHold::create(Instant::now() + wait);
+            let mut start = Some(start);
+            if is_revoked {
+                revoker.revoke();
+            }
+            if is_lost {
+                start = None;
+            }
+            assert_eq!(hold.start(), can_start);
+            if let Some(start) = start {
+                assert_eq!(start.await.is_ok(), can_start);
+            }
+        }
+    }
+}
