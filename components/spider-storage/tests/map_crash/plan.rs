@@ -58,6 +58,9 @@ pub struct Outcome {
     pub num_failures: usize,
     pub trouble: Arc<Counts>,
     pub summary: String,
+
+    /// How often a task got the right stage result.
+    pub num_stage_results: u64,
 }
 
 /// # Returns
@@ -153,12 +156,14 @@ impl Plan {
                     driver.shutdown().await;
                     outcome.trouble = trouble;
                     outcome.summary = format!(
-                        "{}; {} accepted, {} busy, {} refused",
+                        "{}; {} accepted, {} busy, {} refused, {} stage results",
                         result.map_err(|error| format!("{error}\n{}", server.errors()))?,
                         world.num_accepted.load(SeqCst),
                         world.num_busy.load(SeqCst),
                         world.num_refused.load(SeqCst),
+                        world.num_stage_results.load(SeqCst),
                     );
+                    outcome.num_stage_results = world.num_stage_results.load(SeqCst);
                     stop(server).await?;
                     return Ok(outcome);
                 }

@@ -11,6 +11,7 @@ use spider_core::task::PairOrder;
 use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::SerializedTaskOutputs;
+use spider_core::types::io::TaskInputsSerializer;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_proto_rust::common;
 use spider_proto_rust::storage;
@@ -414,7 +415,23 @@ impl Driver {
                 self.world.moved();
                 let context = response.into_inner().execution_context.unwrap();
                 let index = context.tdl_context.and_then(|tdl| World::index_of(&tdl.package));
-                Ok(Some((context.task_instance_id, index.expect("a job of the world should run"))))
+                let index = index.expect("a job of the world should run");
+                if matches!(task.task_id, TaskId::Index(_))
+                    && let Some(expected) = self.world.stage_result(index)
+                {
+                    let inputs: Result<StageInputs, _> =
+                        TaskInputsSerializer::deserialize(&context.serialized_task_io);
+                    match inputs {
+                        Ok(inputs) if inputs.stage_result == expected => {
+                            self.world.num_stage_results.fetch_add(1, SeqCst);
+                        }
+                        inputs => self.world.violated(format!(
+                            "a task of job {} reads {inputs:?} instead of {expected:?}",
+                            task.job_id
+                        )),
+                    }
+                }
+                Ok(Some((context.task_instance_id, index)))
             }
             Err(status) if [Code::NotFound, Code::FailedPrecondition].contains(&status.code()) => {
                 Ok(None)
@@ -481,6 +498,14 @@ impl Driver {
         }
         self.world.moved();
     }
+}
+
+/// The inputs of a task that reads the stage result.
+#[derive(Debug, serde::Deserialize)]
+struct StageInputs {
+    #[allow(dead_code)]
+    value: [u8; 4],
+    stage_result: Vec<Vec<Vec<u8>>>,
 }
 
 fn success(

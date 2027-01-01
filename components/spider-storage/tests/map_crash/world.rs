@@ -126,8 +126,11 @@ pub struct JobSpec {
     /// Its children, each with the task that creates it, in ascending order of the tasks.
     pub children: Vec<(usize, JobSpec)>,
 
-    /// Whether it is the continuation of its parent, whose only child it is then.
+    /// Whether it is the continuation of its parent.
     pub is_continuation: bool,
+
+    /// Whether its tasks read the stage result, which only a continuation can.
+    pub reads_stage_result: bool,
 }
 
 const SHAPES: [Shape; 8] = [
@@ -176,6 +179,7 @@ impl JobSpec {
             inherited: Vec::new(),
             children: Vec::new(),
             is_continuation: false,
+            reads_stage_result: false,
         };
         for result in &mut job.results {
             if random.chance(50) {
@@ -242,6 +246,7 @@ impl JobSpec {
             inherited: Vec::new(),
             children: Vec::new(),
             is_continuation: false,
+            reads_stage_result: false,
         }
     }
 
@@ -440,6 +445,10 @@ impl JobSpec {
             return self.generated_submission(graph, num_keys, key_size);
         }
         let bytes = vec![DataTypeDescriptor::Value(ValueTypeDescriptor::bytes())];
+        let mut task_inputs = bytes.clone();
+        if self.reads_stage_result {
+            task_inputs.push(graph.stage_result());
+        }
         let mut inputs = TaskGraphInputBuilder::new();
         for task_index in 0..self.num_tasks {
             let is_refused = self.ending == Ending::Refusal;
@@ -449,7 +458,7 @@ impl JobSpec {
                 .insert_task(TaskDescriptor {
                     tdl_context: tdl_context("task"),
                     execution_policy: policy(if is_failing { 1 } else { 1000 }),
-                    inputs: bytes.clone(),
+                    inputs: task_inputs.clone(),
                     outputs: bytes.clone(),
                     input_sources: None,
                     wait_for: if is_dependent { vec![0] } else { Vec::new() },
@@ -547,6 +556,9 @@ pub struct World {
     /// Counts everything that moves the jobs on.
     pub progress: AtomicU64,
     pub num_accepted: AtomicU64,
+
+    /// How often a task got the right stage result.
+    pub num_stage_results: AtomicU64,
     pub num_busy: AtomicU64,
     pub num_refused: AtomicU64,
     accepted: Mutex<HashSet<(u64, u64, u64)>>,
@@ -568,6 +580,7 @@ impl World {
             pool,
             progress: AtomicU64::new(0),
             num_accepted: AtomicU64::new(0),
+            num_stage_results: AtomicU64::new(0),
             num_busy: AtomicU64::new(0),
             num_refused: AtomicU64::new(0),
             accepted: Mutex::default(),
@@ -672,6 +685,26 @@ impl World {
     fn continuation(&self, index: usize) -> Option<usize> {
         let mut children = self.jobs[index].children.iter().copied();
         children.find(|child| self.jobs[*child].spec.is_continuation)
+    }
+
+    /// # Returns
+    ///
+    /// The stage result that the tasks of the job at `index` must get, if they read it: the outputs
+    /// of the jobs whose results are those of its siblings.
+    pub fn stage_result(&self, index: usize) -> Option<Vec<Vec<Vec<u8>>>> {
+        let job = &self.jobs[index];
+        let siblings = self.jobs[job.parent?].children.iter().copied();
+        job.spec.reads_stage_result.then(|| {
+            siblings
+                .filter(|sibling| *sibling != index)
+                .map(|sibling| self.result_job(sibling))
+                .map(|result| {
+                    (0..self.jobs[result].spec.num_tasks)
+                        .map(|task_index| JobSpec::output(result, task_index))
+                        .collect()
+                })
+                .collect()
+        })
     }
 
     /// Compares the continuations that the jobs' rows name with those that the jobs created.

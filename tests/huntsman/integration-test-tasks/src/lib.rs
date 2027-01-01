@@ -533,6 +533,82 @@ mod task_decl {
         Ok(sum)
     }
 
+    /// Submits one [`square`] per number below `num_siblings`, and [`add_up_squares`] as the
+    /// continuation that reads their results, as the first child.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskGraphInputBuilder::append_task_input`]'s errors, as [`TdlError::ExecutionError`].
+    /// * [`single_task_graph`]'s errors.
+    /// * [`TaskContext::create_continuation_submission`]'s errors.
+    /// * [`TaskContext::create_child_job_submission`]'s errors.
+    #[task(name = "add_up_squares_in_a_stage")]
+    pub fn add_up_squares_in_a_stage(
+        ctx: TaskContext,
+        num_siblings: int64,
+    ) -> Result<(), TdlError> {
+        let integer = DataTypeDescriptor::Value(ValueTypeDescriptor::int64());
+        let inputs_of = |value: int64| {
+            let mut inputs = TaskGraphInputBuilder::new();
+            inputs
+                .append_task_input(&value)
+                .map_err(|error| TdlError::ExecutionError(error.to_string()))?;
+            Ok::<_, TdlError>(inputs.build())
+        };
+        let continuation = single_task_graph(
+            "add_up_squares",
+            vec![integer.clone(), DataTypeDescriptor::StageResult],
+            vec![integer.clone(); 2],
+        )?;
+        ctx.create_continuation_submission(&continuation, &inputs_of(num_siblings)?)?;
+        for number in 0..num_siblings {
+            let graph =
+                single_task_graph("square", vec![integer.clone()], vec![integer.clone(); 2])?;
+            ctx.create_child_job_submission(&graph, &inputs_of(number)?)?;
+        }
+        Ok(())
+    }
+
+    /// # Returns
+    ///
+    /// `number` and its square.
+    #[task(name = "square")]
+    pub fn square(_ctx: TaskContext, number: int64) -> Result<(int64, int64), TdlError> {
+        Ok((number, number * number))
+    }
+
+    /// The result of a job of one [`square`].
+    #[derive(serde::Deserialize)]
+    pub struct Square {
+        number: int64,
+        square: int64,
+    }
+
+    /// # Returns
+    ///
+    /// The number of siblings and the sum of their squares on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::ExecutionError`] if `stage` isn't the results of `num_siblings` siblings in
+    ///   their order.
+    #[task(name = "add_up_squares")]
+    pub fn add_up_squares(
+        _ctx: TaskContext,
+        num_siblings: int64,
+        stage: List<Square>,
+    ) -> Result<(int64, int64), TdlError> {
+        let is_in_order = (0..num_siblings).eq(stage.iter().map(|sibling| sibling.number));
+        if !is_in_order {
+            return Err(TdlError::ExecutionError("the stage is out of order".to_owned()));
+        }
+        Ok((num_siblings, stage.iter().map(|sibling| sibling.square).sum()))
+    }
+
     /// Succeeds only if the package's init hook set the [`INITIALIZED`] flag on load.
     ///
     /// # Errors
@@ -682,6 +758,9 @@ spider_tdl::register_tdl_package! {
         task_decl::update_aggregators_on_retry,
         task_decl::update_aggregators_along_a_chain,
         task_decl::add_up_along_continuations,
+        task_decl::add_up_squares_in_a_stage,
+        task_decl::square,
+        task_decl::add_up_squares,
         task_decl::add_maps,
         task_decl::add_maps_and_updates,
         task_decl::add_generated_map,

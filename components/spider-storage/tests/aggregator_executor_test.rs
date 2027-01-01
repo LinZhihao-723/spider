@@ -503,6 +503,43 @@ async fn the_cleanup_task_of_a_cancelled_job_runs() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires MariaDB, `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_real_task_reads_the_results_of_the_siblings_of_its_job_in_order() -> anyhow::Result<()> {
+    for num_siblings in [0_i64, 3, 200] {
+        let env = TestEnv::start().await;
+        let mut graph = SubmittedTaskGraph::default();
+        graph.insert_task(TaskDescriptor {
+            tdl_context: TdlContext {
+                package: PACKAGE_NAME.to_owned(),
+                task_func: "add_up_squares_in_a_stage".to_owned(),
+            },
+            execution_policy: None,
+            inputs: vec![DataTypeDescriptor::Value(ValueTypeDescriptor::int64())],
+            outputs: Vec::new(),
+            input_sources: None,
+            wait_for: Vec::new(),
+        })?;
+        let mut inputs = TaskGraphInputBuilder::new();
+        inputs.append_task_input(&num_siblings)?;
+        let job_id = env.register_job(&graph, &inputs.build()).await;
+        assert_eq!(
+            run_with_a_real_execution_manager(&env, job_id).await?,
+            JobState::Succeeded,
+            "{:?}",
+            env.tree_errors(job_id).await
+        );
+        let sum: i64 = (0..num_siblings).map(|number| number * number).sum();
+        assert_eq!(
+            env.service.get_job_outputs(job_id).await?,
+            [rmp_serde::to_vec(&num_siblings)?, rmp_serde::to_vec(&sum)?]
+        );
+        env.audit().await;
+        env.finish().await;
+    }
+    Ok(())
+}
+
 /// Starts `job_id` and runs its tree with a real execution manager that reports over gRPC.
 ///
 /// # Returns
