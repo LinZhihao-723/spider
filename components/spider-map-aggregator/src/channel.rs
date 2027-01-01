@@ -76,6 +76,9 @@ struct Queues {
     /// `back`.
     turns: VecDeque<u64>,
     back: HashMap<u64, BackJob>,
+    /// Ended jobs that never wrote early and are held. Held jobs that wrote early are in `back`, but
+    /// not in `turns`.
+    held: HashMap<u64, Ended>,
     fronts_in_a_row: usize,
     back_from: Option<Instant>,
 }
@@ -192,7 +195,29 @@ impl Channel {
             return;
         }
         let mut q = self.queues.lock();
-        if !core.is_cancelled() {
+        if core.is_cancelled() {
+            return;
+        }
+        if core.held.load(SeqCst) {
+            q.held.insert(core.id, e);
+            return;
+        }
+        q.front_rows += e.left();
+        q.front.push_back(e);
+        self.wake(q);
+    }
+
+    /// Hands on what [`Self::back`] and [`Self::end`] kept for a held job, and from now on
+    /// everything at once.
+    pub fn release(&self, core: &JobCore) {
+        let mut q = self.queues.lock();
+        if !core.held.swap(false, SeqCst) {
+            return;
+        }
+        if q.back.contains_key(&core.id) {
+            q.turns.push_back(core.id);
+        }
+        if let Some(e) = q.held.remove(&core.id) {
             q.front_rows += e.left();
             q.front.push_back(e);
         }
@@ -216,8 +241,11 @@ impl Channel {
             return;
         }
         let q = &mut *guard;
+        let is_held = core.held.load(SeqCst);
         let j = q.back.entry(id).or_insert_with(|| {
-            q.turns.push_back(id);
+            if !is_held {
+                q.turns.push_back(id);
+            }
             BackJob::default()
         });
         f(j);
@@ -228,7 +256,7 @@ impl Channel {
     /// Drops what waits for a job, after its flag was set.
     pub fn remove(&self, id: u64) {
         let mut q = self.queues.lock();
-        let a = q.back.remove(&id);
+        let a = (q.back.remove(&id), q.held.remove(&id));
         q.turns.retain(|x| *x != id);
         let mut b = Vec::new();
         let mut i = 0;
@@ -382,6 +410,6 @@ impl Channel {
 
     pub fn is_empty(&self) -> bool {
         let q = self.queues.lock();
-        q.front.is_empty() && q.back.is_empty()
+        q.front.is_empty() && q.back.is_empty() && q.held.is_empty()
     }
 }

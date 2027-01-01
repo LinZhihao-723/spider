@@ -34,6 +34,7 @@ use spider_core::task::TdlContext;
 use spider_core::task::ValueTypeDescriptor;
 use spider_core::types::id::JobId;
 use spider_core::types::id::SchedulerId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::TaskGraphInputBuilder;
@@ -539,13 +540,25 @@ impl Context {
 
     async fn register_job(&self, job: &MapJob) -> anyhow::Result<JobId> {
         let (graph, inputs) = job.build();
-        let request = storage::RegisterJobRequest {
-            resource_group_id: self.env.resource_group_id.get(),
-            compressed_serialized_task_graph: compress_task_graph(&graph)?,
-            compressed_serialized_task_graph_input: compress_job_inputs(&inputs)?,
-            start: false,
-        };
+        let (graph, inputs) = (compress_task_graph(&graph)?, compress_job_inputs(&inputs)?);
+        let resource_group_id = self.env.resource_group_id.get();
         let mut jobs = self.grpc.jobs.clone();
+        if self.env.config.job_creation.early_publication {
+            let request = storage::SubmitJobRequest {
+                resource_group_id,
+                compressed_serialized_task_graph: graph,
+                compressed_serialized_task_graph_input: inputs,
+                submission_token: SubmissionToken::generate().as_bytes().to_vec(),
+                first_attempt: true,
+            };
+            let job_id = jobs.submit_job(request).await?.into_inner().job_id;
+            return Ok(JobId::from(job_id));
+        }
+        let request = storage::RegisterJobRequest {
+            resource_group_id,
+            compressed_serialized_task_graph: graph,
+            compressed_serialized_task_graph_input: inputs,
+        };
         let job_id = jobs.register_job(request).await?.into_inner().job_id;
         jobs.start_job(storage::JobIdRequest { job_id }).await?;
         Ok(JobId::from(job_id))

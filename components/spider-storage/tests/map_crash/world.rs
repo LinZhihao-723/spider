@@ -389,10 +389,13 @@ impl JobSpec {
         }
     }
 
-    /// The compressed task graph and its compressed inputs.
-    pub fn submission(&self) -> (Vec<u8>, Vec<u8>) {
+    /// # Returns
+    ///
+    /// The compressed task graph and its compressed inputs. The job's tasks carry `index`, its place
+    /// in the world.
+    pub fn submission(&self, index: usize) -> (Vec<u8>, Vec<u8>) {
         let tdl_context = |task_func: &str| TdlContext {
-            package: "test".to_owned(),
+            package: format!("{PACKAGE_PREFIX}{index}"),
             task_func: task_func.to_owned(),
         };
         let policy = |max_num_retry| {
@@ -510,6 +513,9 @@ pub struct Job {
     pub end: OnceLock<String>,
 }
 
+/// The package of a job's tasks, up to the job's place in the world.
+const PACKAGE_PREFIX: &str = "test-";
+
 /// The end of a job whose parent ended before it created the job.
 pub const UNBORN: &str = "Unborn";
 
@@ -602,17 +608,11 @@ impl World {
         self.jobs.iter().find(|job| job.id.get() == Some(&id))
     }
 
-    /// Like [`Self::job`], for a job that the service may have created just now.
-    pub async fn find(&self, id: u64) -> Option<&Job> {
-        for _ in 0..200 {
-            if let Some(job) = self.job(id) {
-                return Some(job);
-            }
-            if self.learn_children().await.is_err() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        None
+    /// # Returns
+    ///
+    /// The place of the job in [`Self::jobs`] whose tasks are of `package`.
+    pub fn index_of(package: &str) -> Option<usize> {
+        package.strip_prefix(PACKAGE_PREFIX)?.parse().ok()
     }
 
     fn ids(&self) -> HashMap<u64, usize> {

@@ -160,6 +160,9 @@ pub enum InternalError {
     #[error("invalid job cache GC config: {0}")]
     JobCacheGcInvalidConfig(&'static str),
 
+    #[error("invalid job ID allocator config: {0}")]
+    JobIdAllocatorInvalidConfig(&'static str),
+
     #[error("inbound queue channel is closed")]
     InboundQueueChannelClosed,
 

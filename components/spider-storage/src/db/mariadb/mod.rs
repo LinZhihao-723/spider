@@ -1,12 +1,22 @@
+mod batch;
+#[cfg(test)]
+mod batch_semantics_tests;
 mod execution_manager;
 mod fence;
 mod guarded_connection;
 mod job;
+mod job_id;
+#[cfg(any(test, feature = "test-hooks"))]
+mod leak_check;
+mod manual_transaction;
+mod merged_payload;
 mod map_query;
 mod mysql_error;
 mod resource_group;
+mod root_creation;
 mod scheduler;
 mod schema;
+mod slow_command;
 mod tree_transition;
 
 use std::time::Duration;
@@ -14,16 +24,24 @@ use std::time::Duration;
 use const_format::formatcp;
 use secrecy::ExposeSecret;
 use spider_core::types::id::SessionId;
-use sqlx::Connection;
+use sqlx::ConnectOptions;
+use sqlx::Executor;
 use sqlx::MySqlPool;
 use sqlx::mysql::MySqlPoolOptions;
 
 use crate::config::DatabaseConfig;
+use crate::config::PayloadTransport;
 use crate::db::DbError;
 use crate::db::DbStorage;
 use crate::db::SessionManagement;
 use crate::db::mariadb::fence::DEFAULT_FENCE_ID;
 use crate::db::mariadb::fence::bump_fence;
+use crate::db::mariadb::job_id::raise_job_id_counter;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use crate::db::mariadb::leak_check::LEAKED_TRANSACTION_CHECK_QUERY;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use crate::db::mariadb::leak_check::num_leaked_transactions;
+use crate::db::mariadb::resource_group::KnownResourceGroups;
 use crate::db::mariadb::guarded_connection::GuardedConnection;
 use crate::db::mariadb::map_query::MapQueryPermits;
 use crate::db::mariadb::schema::SESSIONS_TABLE_NAME;
@@ -41,13 +59,17 @@ pub struct MariaDbStorageConnector {
     fence_id: u64,
     max_statement_payload: u64,
     max_row_payload: u64,
+    payload_transport: PayloadTransport,
+    known_resource_groups: KnownResourceGroups,
 
     map_query_permits: MapQueryPermits,
 }
 
 impl MariaDbStorageConnector {
-    /// Connects to database, initializes tables, and fences off every storage session that
-    /// connected earlier with the same fence ID.
+    /// Connects to database, initializes tables, fences off every storage session that connected
+    /// earlier with the same fence ID, raises the job ID counter above every job ID handed out
+    /// before, and loads the IDs of the existing resource groups. The connector sends its payload
+    /// statements by `config`'s payload transport, which it logs.
     ///
     /// # Returns
     ///
@@ -57,15 +79,15 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::pool::PoolOptions::connect_with`]'s errors.
+    /// * [`Self::connect_pool`]'s errors.
     /// * [`create_tables`]'s errors.
     /// * [`sqlx::query::Query::execute`]'s errors.
     /// * [`bump_fence`]'s errors.
+    /// * [`raise_job_id_counter`]'s errors.
+    /// * [`KnownResourceGroups::load`]'s errors.
     /// * [`add_missing_columns`]'s errors.
     /// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
     pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
-        const SET_WAIT_TIMEOUT_QUERY: &str =
-            formatcp!("SET SESSION wait_timeout = {SESSION_WAIT_TIMEOUT_SEC};");
         const BUMP_SESSION_ID_QUERY: &str = formatcp!(
             "INSERT INTO `{table}` () VALUES ();",
             table = SESSIONS_TABLE_NAME,
@@ -75,25 +97,7 @@ impl MariaDbStorageConnector {
             table = STORAGE_FENCE_TABLE_NAME,
         );
 
-        let mysql_options = sqlx::mysql::MySqlConnectOptions::new()
-            .host(&config.host)
-            .port(config.port)
-            .database(&config.name)
-            .username(&config.credentials.username)
-            .password(config.credentials.password.expose_secret());
-
-        let pool = Self::pool_options(config)
-            .after_connect(|connection, _| {
-                Box::pin(async move {
-                    sqlx::query(SET_WAIT_TIMEOUT_QUERY)
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect_with(mysql_options)
-            .await?;
-
+        let pool = Self::connect_pool(config).await?;
         create_tables(&pool).await?;
 
         let fence_id = config.fence_id.unwrap_or(DEFAULT_FENCE_ID);
@@ -109,10 +113,16 @@ impl MariaDbStorageConnector {
                 .last_insert_id(),
         );
         bump_fence(&pool, fence_id, session_id).await?;
+        raise_job_id_counter(&pool).await?;
+        let known_resource_groups = KnownResourceGroups::load(&pool).await?;
         add_missing_columns(&pool).await?;
         let max_allowed_packet: u64 = sqlx::query_scalar(SELECT_MAX_ALLOWED_PACKET_QUERY)
             .fetch_one(&pool)
             .await?;
+        tracing::info!(
+            payload_transport = % config.payload_transport,
+            "Database payload transport configured."
+        );
 
         Ok(Self {
             pool,
@@ -120,8 +130,56 @@ impl MariaDbStorageConnector {
             fence_id,
             max_statement_payload: MAX_STATEMENT_PAYLOAD.min(max_allowed_packet / 2),
             max_row_payload: max_allowed_packet.saturating_sub(MAX_STATEMENT_OVERHEAD),
+            payload_transport: config.payload_transport,
+            known_resource_groups,
             map_query_permits: MapQueryPermits::new(config.max_connections),
         })
+    }
+
+    /// Connects a pool to the database of `config`, whose every new connection sets the session's
+    /// wait timeout in one round trip, and whose connections log no SQL text.
+    ///
+    /// # Returns
+    ///
+    /// The connected pool on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::pool::PoolOptions::connect_with`]'s errors.
+    async fn connect_pool(config: &DatabaseConfig) -> Result<MySqlPool, sqlx::Error> {
+        const SET_WAIT_TIMEOUT_QUERY: &str =
+            formatcp!("SET SESSION wait_timeout = {SESSION_WAIT_TIMEOUT_SEC};");
+
+        let mysql_options = sqlx::mysql::MySqlConnectOptions::new()
+            .host(&config.host)
+            .port(config.port)
+            .database(&config.name)
+            .username(&config.credentials.username)
+            .password(config.credentials.password.expose_secret())
+            .disable_statement_logging();
+        let pool_options = Self::pool_options(config).after_connect(|connection, _| {
+            Box::pin(async move {
+                connection
+                    .execute(sqlx::raw_sql(SET_WAIT_TIMEOUT_QUERY))
+                    .await?;
+                Ok(())
+            })
+        });
+        #[cfg(any(test, feature = "test-hooks"))]
+        let pool_options = if config.detects_leaked_transactions {
+            let database = config.name.clone();
+            pool_options.after_release(move |connection, _| {
+                let database = database.clone();
+                Box::pin(async move {
+                    leak_check::check_released_connection(connection, &database).await
+                })
+            })
+        } else {
+            pool_options
+        };
+        pool_options.connect_with(mysql_options).await
     }
 
     /// # Returns
@@ -231,6 +289,7 @@ mod tests {
     use crate::config::DatabaseConfig;
     use crate::config::DatabaseCredentials;
     use crate::config::DatabasePoolConfig;
+    use crate::config::PayloadTransport;
 
     /// # Returns
     ///
@@ -251,6 +310,7 @@ mod tests {
             name: std::env::var("MARIADB_DATABASE")?,
             fence_id: Some(rand::random()),
             credentials: DatabaseCredentials::from_env()?,
+            detects_leaked_transactions: true,
             ..base_config()
         })
     }
@@ -265,11 +325,13 @@ mod tests {
             name: "spider".to_owned(),
             max_connections: 8,
             fence_id: None,
+            detects_leaked_transactions: false,
             credentials: DatabaseCredentials {
                 username: "user".to_owned(),
                 password: SecretString::from("pass"),
             },
             pool: DatabasePoolConfig::default(),
+            payload_transport: PayloadTransport::default(),
         }
     }
 

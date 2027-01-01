@@ -18,6 +18,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
@@ -29,6 +30,7 @@ use spider_map_aggregator::store::MapStore;
 use spider_tdl::error::TdlError;
 use spider_utils::config::Host;
 use spider_utils::shutdown::ShutdownHandle;
+use tokio::sync::oneshot;
 use tokio::task::JoinError;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
@@ -40,10 +42,13 @@ use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
 use crate::cache::job::SharedJobControlBlock;
+use crate::cache::job::Visibility;
 use crate::cache::tree::EventReceivers;
 use crate::cache::tree::TreeControlBlock;
 use crate::db::DbError;
 use crate::db::DbStorage;
+use crate::db::RootJobInsertion;
+use crate::db::SubmissionLookup;
 use crate::inbound_queue::CleanupTaskMarker;
 use crate::inbound_queue::CommitTaskMarker;
 use crate::inbound_queue::InboundBatch;
@@ -56,12 +61,20 @@ use crate::partial_mutation::PartialMutationGuard;
 use crate::state::CommitterEnv;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobCreationConfig;
+use crate::state::JobIdAllocator;
+use crate::state::JobIdAllocatorConfig;
+use crate::state::JobLookup;
 use crate::state::StorageServerError;
 use crate::state::recovery::RecoveredJobTree;
 use crate::state::service::inbound_slot::InboundPoll;
 use crate::state::service::inbound_slot::InboundSlot;
+use crate::state::service::submission_claims::ClaimOutcome;
+use crate::state::service::submission_claims::SubmissionClaims;
 use crate::state::spawn_committer;
+use crate::state::tree_committer::RootCreation;
 use crate::state::tree_committer::spawn_recovered_committer;
+use crate::state::tree_committer::spawn_root_creation;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::HookContext;
 use crate::test_hooks::HookPoint;
@@ -88,11 +101,21 @@ pub struct ServiceStateParams<
     pub inbound_queue_receiver: InboundQueueReceiverHandle,
     pub task_instance_pool_connector: TaskInstancePoolConnectorType,
     pub job_cache_gc_handle: JobCacheGcHandle,
+    pub job_id_allocator_config: JobIdAllocatorConfig,
+    pub job_creation_config: JobCreationConfig,
     pub shutdown_handle: ShutdownHandle,
     pub hooks: TestHooks,
 
     /// Adds up the maps of the service's jobs. Without it, the service rejects reports with maps.
     pub map_store: Option<Arc<MapStore>>,
+}
+
+/// A job that a submission created, or found created for its submission token, and the job's state
+/// when the submission is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmittedJob {
+    pub job_id: JobId,
+    pub state: JobState,
 }
 
 /// Per-request service state providing access to the storage layer.
@@ -144,15 +167,26 @@ impl<
             inbound_queue_receiver,
             task_instance_pool_connector,
             job_cache_gc_handle,
+            job_id_allocator_config,
+            job_creation_config,
             shutdown_handle,
             hooks,
             map_store,
         } = params;
         hooks.register_runtime(&shutdown_handle);
+        let task_tracker = TaskTracker::new();
         let committer_env = Arc::new(CommitterEnv {
             db: db.clone(),
             job_cache: job_cache.clone(),
             job_cache_gc_handle,
+            job_id_allocator: JobIdAllocator::new(
+                db.clone(),
+                job_id_allocator_config,
+                task_tracker.clone(),
+                shutdown_handle.clone(),
+                hooks.clone(),
+            ),
+            job_creation: job_creation_config,
             inbound_queue_sender: inbound_queue_sender.clone(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: hooks.clone(),
@@ -166,10 +200,11 @@ impl<
                 inbound_queue_receiver,
                 task_instance_pool_connector,
                 committer_env,
+                submission_claims: SubmissionClaims::default(),
                 has_previous_scheduler_connection: tokio::sync::Mutex::new(false),
                 inbound_slot: InboundSlot::default(),
                 shutdown_handle,
-                task_tracker: TaskTracker::new(),
+                task_tracker,
                 hooks,
                 map_store,
             }),
@@ -184,8 +219,9 @@ impl<
         self.inner.session_id
     }
 
-    /// Registers a job in the database, inserts its control block into the cache and spawns its
-    /// tree's committer.
+    /// Allocates a job ID, caches the job's control block under it as provisional, registers the
+    /// job in the database, then makes the job visible and spawns its tree's committer. If the
+    /// registration fails, the job's control block leaves the cache.
     ///
     /// # Returns
     ///
@@ -195,102 +231,60 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::create_root_job`]'s errors.
+    /// * [`Self::spawn_body`]'s errors.
+    /// * [`JobIdAllocator::allocate_one`]'s errors.
+    /// * [`SharedJobControlBlock::create`]'s errors.
+    /// * [`JobCache::insert`]'s errors.
+    /// * [`validate_root_submission`]'s errors.
+    /// * [`ExternalJobOrchestration::register`]'s errors, as [`StorageServerError`].
+    /// * [`TestHooks::hit`]'s errors, as [`CacheError`].
     pub async fn register_job(
         &self,
         resource_group_id: ResourceGroupId,
         compressed_serialized_task_graph: Vec<u8>,
         compressed_serialized_task_graph_input: Vec<u8>,
     ) -> Result<JobId, StorageServerError> {
-        self.create_root_job(
-            resource_group_id,
+        let job_submission = validate_root_submission(
             compressed_serialized_task_graph,
             compressed_serialized_task_graph_input,
-            false,
-        )
-        .await
-    }
-
-    /// Like [`Self::register_job`], but the job is written to the database and cached as started,
-    /// and its ready tasks are published.
-    ///
-    /// # Returns
-    ///
-    /// The ID of the started job on success.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`Self::create_root_job`]'s errors.
-    pub async fn register_and_start_job(
-        &self,
-        resource_group_id: ResourceGroupId,
-        compressed_serialized_task_graph: Vec<u8>,
-        compressed_serialized_task_graph_input: Vec<u8>,
-    ) -> Result<JobId, StorageServerError> {
-        self.create_root_job(
-            resource_group_id,
-            compressed_serialized_task_graph,
-            compressed_serialized_task_graph_input,
-            true,
-        )
-        .await
-    }
-
-    /// Creates a root job for [`Self::register_job`], or for [`Self::register_and_start_job`] if
-    /// `is_started`.
-    ///
-    /// # Returns
-    ///
-    /// The ID of the job on success.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`Self::spawn_body`]'s errors.
-    /// * [`ExternalJobOrchestration::register`]'s errors.
-    /// * [`ExternalJobOrchestration::register_started`]'s errors.
-    /// * [`SharedJobControlBlock::create`]'s errors.
-    /// * [`SharedJobControlBlock::apply_tree_state`]'s errors.
-    /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
-    /// * [`Self::insert_tree`]'s errors.
-    /// * [`InboundQueueSender::send_task_ready`]'s errors, as [`CacheError`].
-    /// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
-    /// * [`JobAggregators::check_child`]'s errors, as [`StorageServerError::BadRequest`], if the
-    ///   task graph doesn't number its aggregators from 0.
-    /// * [`TestHooks::hit`]'s errors, as [`CacheError`].
-    async fn create_root_job(
-        &self,
-        resource_group_id: ResourceGroupId,
-        compressed_serialized_task_graph: Vec<u8>,
-        compressed_serialized_task_graph_input: Vec<u8>,
-        is_started: bool,
-    ) -> Result<JobId, StorageServerError> {
-        let job_submission = ValidatedJobSubmission::create(CompressedJobSubmission {
-            compressed_serialized_task_graph,
-            compressed_serialized_job_inputs: compressed_serialized_task_graph_input,
-        })
-        .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
-        let task_graph = job_submission.task_graph();
-        JobAggregators::default()
-            .check_child(
-                task_graph.get_first_aggregator_id(),
-                task_graph.get_aggregators(),
-            )
-            .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
+        )?;
 
         let this = self.clone();
         self.spawn_body(async move {
-            let db = &this.inner.db;
-            let submission = job_submission.compressed();
-            let job_id = if is_started {
-                db.register_started(resource_group_id, submission).await?
-            } else {
-                db.register(resource_group_id, submission).await?
-            };
+            let job_id = this
+                .inner
+                .committer_env
+                .job_id_allocator
+                .allocate_one()
+                .await?;
+            let (tree, receivers) = TreeControlBlock::new(this.inner.shutdown_handle.clone());
+            let tree = tree.with_map_store(this.inner.map_store.clone());
+            let (jcb, compressed_job_submission) = SharedJobControlBlock::create(
+                job_id,
+                resource_group_id,
+                job_submission,
+                this.inner.inbound_queue_sender.clone(),
+                this.inner.task_instance_pool_connector.clone(),
+                this.inner.hooks.clone(),
+                tree,
+            )
+            .await?;
+            this.inner.job_cache.insert(jcb.clone()).await?;
+            tracing::info!(
+                job_id = ? job_id,
+                rg_id = ? resource_group_id,
+                "Job inserted in cache.",
+            );
 
+            if let Err(error) = this
+                .inner
+                .db
+                .register(job_id, resource_group_id, &compressed_job_submission)
+                .await
+            {
+                this.inner.job_cache.remove(job_id).await;
+                return Err(error.into());
+            }
             let partial_mutation_guard =
                 PartialMutationGuard::new(&this.inner.shutdown_handle, job_id);
             tracing::info!(
@@ -307,9 +301,110 @@ impl<
                 .await
                 .map_err(CacheError::from)?;
 
+            this.spawn_tree_committer(jcb.clone(), receivers);
+            partial_mutation_guard.disarm();
+            debug_assert_eq!(
+                jcb.visibility(),
+                Visibility::Committed,
+                "a registered job should be visible once its registration returns"
+            );
+
+            Ok(job_id)
+        })
+        .await
+    }
+
+    /// Submits a job: registers it and starts it, creating at most one job per `submission_token`
+    /// unless the submission is a `first_attempt`.
+    ///
+    /// A new job is created [`JobState::Running`] and handed to its tree's committer, whose
+    /// creation round caches it as provisional, publishes its ready tasks if early publication is
+    /// enabled, inserts it with `submission_token` and marks it committed. The submission is
+    /// answered once the job is committed; without early publication, the job's ready tasks are
+    /// published once the submission is answered. A submission whose token names a job of a
+    /// concurrent submission of the token creates nothing and is answered with that job. A
+    /// submission that is not a `first_attempt` whose token names a job created by this process or
+    /// an earlier one creates nothing and is answered with the job of the lowest ID. A
+    /// `first_attempt` doesn't look its token up: with early publication, its job is inserted, with
+    /// its token, in one fenced statement in the creation round while the job's ready tasks are
+    /// published. If a job of its token exists, another job carrying the same token is created, and
+    /// repeats are answered with the job of the lowest ID.
+    ///
+    /// # Returns
+    ///
+    /// The submitted job, in its current state, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::BadRequest`] if:
+    ///   * The job's submission is larger than one row of the database can hold.
+    ///   * The job has no ready task.
+    ///   * `submission_token` names a job of another resource group.
+    /// * [`StorageServerError::Stopping`] if the service is shutting down before the job is handed
+    ///   to its committer.
+    /// * [`CacheError::Internal`] if the job's creation round fails, with
+    ///   [`InternalError::TreePoisoned`] as its cause.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::spawn_body_to_completion`]'s errors.
+    /// * [`Self::answer_with_submitted_job`]'s errors.
+    /// * [`InternalJobOrchestration::ensure_resource_group_exists`]'s errors.
+    /// * [`JobIdAllocator::allocate_one`]'s errors.
+    /// * [`SharedJobControlBlock::create_started`]'s errors.
+    /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
+    /// * [`Self::open_or_defer_root_creation`]'s errors.
+    /// * [`validate_root_submission`]'s errors.
+    pub async fn submit_job(
+        &self,
+        resource_group_id: ResourceGroupId,
+        compressed_serialized_task_graph: Vec<u8>,
+        compressed_serialized_task_graph_input: Vec<u8>,
+        submission_token: SubmissionToken,
+        first_attempt: bool,
+    ) -> Result<SubmittedJob, StorageServerError> {
+        let job_submission = validate_root_submission(
+            compressed_serialized_task_graph,
+            compressed_serialized_task_graph_input,
+        )?;
+        let submission_size = job_submission.compressed().merged_len();
+        let max_row_payload = self.inner.db.max_row_payload();
+        if submission_size > max_row_payload {
+            return Err(StorageServerError::BadRequest(format!(
+                "the job submission of {submission_size} bytes exceeds the limit of \
+                 {max_row_payload} bytes"
+            )));
+        }
+
+        let this = self.clone();
+        self.spawn_body_to_completion(async move {
+            let claim = match this
+                .inner
+                .submission_claims
+                .claim(submission_token, resource_group_id)
+                .await
+            {
+                ClaimOutcome::Claimed(claim) => claim,
+                ClaimOutcome::Submitted(job_id) => {
+                    return this.answer_with_submitted_job(job_id).await;
+                }
+                ClaimOutcome::SubmittedInAnotherResourceGroup => {
+                    return Err(token_of_another_resource_group());
+                }
+            };
+            if this.inner.shutdown_handle.is_cancelled() {
+                return Err(Self::stopping_error());
+            }
+            this.inner
+                .db
+                .ensure_resource_group_exists(resource_group_id)
+                .await?;
+            let job_id = this.job_id_allocator().allocate_one().await?;
             let (tree, receivers) = TreeControlBlock::new(this.inner.shutdown_handle.clone());
             let tree = tree.with_map_store(this.inner.map_store.clone());
-            let jcb = SharedJobControlBlock::create(
+            let (jcb, compressed_job_submission) = SharedJobControlBlock::create_started(
                 job_id,
                 resource_group_id,
                 job_submission,
@@ -319,41 +414,66 @@ impl<
                 tree,
             )
             .await?;
-
-            if is_started {
-                jcb.apply_tree_state(JobState::Ready, JobState::Running)
-                    .await?;
-                let ready_task_indices = jcb.get_ready_task_indices().await?;
-                this.insert_tree(jcb, receivers).await?;
-                this.inner
-                    .inbound_queue_sender
-                    .send_task_ready(resource_group_id, job_id, ready_task_indices)
-                    .await
-                    .map_err(CacheError::from)?;
-            } else {
-                this.insert_tree(jcb, receivers).await?;
+            let ready_task_indices = jcb.get_ready_task_indices().await?;
+            if ready_task_indices.is_empty() {
+                return Err(StorageServerError::BadRequest(
+                    "the job has no ready task".to_owned(),
+                ));
             }
-            partial_mutation_guard.disarm();
-            tracing::info!(
-                job_id = ? job_id,
-                rg_id = ? resource_group_id,
-                is_started,
-                "Job inserted in cache.",
-            );
 
-            Ok(job_id)
+            let lookup = this
+                .open_or_defer_root_creation(RootJobInsertion {
+                    job_id,
+                    resource_group_id,
+                    compressed_job_submission,
+                    submission_token,
+                    first_attempt,
+                })
+                .await?;
+            let pending = match lookup {
+                SubmissionLookup::Unsubmitted(pending) => pending,
+                SubmissionLookup::Submitted {
+                    job_id: submitted_job_id,
+                    resource_group_id: submitted_resource_group_id,
+                } => {
+                    if submitted_resource_group_id != resource_group_id {
+                        return Err(token_of_another_resource_group());
+                    }
+                    return this.answer_with_submitted_job(submitted_job_id).await;
+                }
+            };
+            if this.inner.shutdown_handle.is_cancelled() {
+                return Err(Self::stopping_error());
+            }
+            let (creation_reply, creation_outcome) = oneshot::channel();
+            spawn_root_creation(
+                &this.inner.task_tracker,
+                Arc::clone(&this.inner.committer_env),
+                jcb,
+                receivers,
+                RootCreation {
+                    ready_task_indices,
+                    pending,
+                },
+                creation_reply,
+            );
+            let state = creation_outcome
+                .await
+                .map_err(|_| CacheError::Internal(InternalError::TreePoisoned))?;
+            claim.succeed(job_id);
+            Ok(SubmittedJob { job_id, state })
         })
         .await
     }
 
     /// Starts a root job for execution.
     ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
+    ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`StorageServerError::Cache`] if the job is a root that is not in a terminal state, but it
-    ///   is not in the cache, with [`InternalError::JobNotFound`] as its cause.
     /// * [`StorageServerError::Cache`] if the job is not in the cache and is in a terminal state in
     ///   the database, with [`StaleStateError::JobAlreadyTerminated`] as its cause.
     /// * [`StorageServerError::BadRequest`] if the job is a child job (cache path).
@@ -361,28 +481,33 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::spawn_body`]'s errors.
+    /// * [`Self::look_up_for_client`]'s errors, with [`Self::uncached_root_state`] as its read.
     /// * [`SharedJobControlBlock::start`]'s errors, if the job is in the cache.
-    /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
+    /// * [`Self::reread_non_terminal_uncached_root`]'s errors, if the job is not in the cache (DB
+    ///   fallback).
     pub async fn start_job(&self, job_id: JobId) -> Result<(), StorageServerError> {
         let this = self.clone();
         self.spawn_body(async move {
-            if let Some(jcb) = this.inner.job_cache.get(job_id).await {
-                if !jcb.is_root() {
-                    return Err(not_a_root_job(job_id));
+            let state = match this
+                .look_up_for_client(job_id, this.uncached_root_state(job_id))
+                .await?
+            {
+                ClientLookup::Cached(jcb) => {
+                    if !jcb.is_root() {
+                        return Err(not_a_root_job(job_id));
+                    }
+                    jcb.start().await?;
+                    tracing::info!(
+                        job_id = ? job_id,
+                        "Job started.",
+                    );
+                    return Ok(());
                 }
-                jcb.start().await?;
-                tracing::info!(
-                    job_id = ? job_id,
-                    "Job started.",
-                );
-                return Ok(());
-            }
-            let state = this.uncached_root_state(job_id).await?;
-            if !state.is_terminal() {
-                return Err(StorageServerError::Cache(CacheError::Internal(
-                    InternalError::JobNotFound(job_id),
-                )));
-            }
+                ClientLookup::Uncached(state) => state,
+            };
+            let state = this
+                .reread_non_terminal_uncached_root(job_id, state)
+                .await?;
             Err(StorageServerError::Cache(CacheError::StaleState(
                 StaleStateError::JobAlreadyTerminated(state),
             )))
@@ -392,6 +517,8 @@ impl<
 
     /// Cancels a root job and the rest of its tree.
     ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
+    ///
     /// # Returns
     ///
     /// The job state after the cancellation operation on success.
@@ -400,8 +527,6 @@ impl<
     ///
     /// ## Returned directly
     ///
-    /// * [`StorageServerError::Cache`] if the job is a root that is not in a terminal state, but it
-    ///   is not in the cache, with [`InternalError::JobNotFound`] as its cause.
     /// * [`StorageServerError::JobNotFound`] if the job is not in the cache and not in the
     ///   database.
     /// * [`StorageServerError::BadRequest`] if the job is a child job (cache path).
@@ -409,42 +534,46 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::spawn_body`]'s errors.
+    /// * [`Self::look_up_for_client`]'s errors, with [`Self::uncached_root_state`] as its read,
+    ///   except [`DbError::JobNotFound`].
     /// * [`SharedJobControlBlock::cancel`]'s errors, if the job is in the cache.
-    /// * [`Self::uncached_root_state`]'s errors, except [`DbError::JobNotFound`], if the job is not
-    ///   in the cache (DB fallback).
+    /// * [`Self::reread_non_terminal_uncached_root`]'s errors, if the job is not in the cache (DB
+    ///   fallback).
     pub async fn cancel_job(&self, job_id: JobId) -> Result<JobState, StorageServerError> {
         let this = self.clone();
         self.spawn_body(async move {
-            if let Some(jcb) = this.inner.job_cache.get(job_id).await {
-                if !jcb.is_root() {
-                    return Err(not_a_root_job(job_id));
-                }
-                let state = jcb.cancel().await?;
-                tracing::info!(
-                    job_id = ? job_id,
-                    "Job cancelled.",
-                );
-                return Ok(state);
-            }
-            let state = match this.uncached_root_state(job_id).await {
-                Ok(state) => state,
+            let lookup = match this
+                .look_up_for_client(job_id, this.uncached_root_state(job_id))
+                .await
+            {
                 Err(StorageServerError::Db(DbError::JobNotFound(_))) => {
                     return Err(StorageServerError::JobNotFound(job_id));
                 }
-                Err(error) => return Err(error),
+                lookup => lookup?,
             };
-            if !state.is_terminal() {
-                // If the job is not terminated, it should always exist in the cache.
-                return Err(StorageServerError::Cache(CacheError::Internal(
-                    InternalError::JobNotFound(job_id),
-                )));
+            match lookup {
+                ClientLookup::Cached(jcb) => {
+                    if !jcb.is_root() {
+                        return Err(not_a_root_job(job_id));
+                    }
+                    let state = jcb.cancel().await?;
+                    tracing::info!(
+                        job_id = ? job_id,
+                        "Job cancelled.",
+                    );
+                    Ok(state)
+                }
+                ClientLookup::Uncached(state) => {
+                    this.reread_non_terminal_uncached_root(job_id, state).await
+                }
             }
-            Ok(state)
         })
         .await
     }
 
     /// Gets the state of a job.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -454,16 +583,20 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`ExternalJobOrchestration::get_state`]'s errors, if the job is not in the cache (DB
     ///   fallback).
     pub async fn get_job_state(&self, job_id: JobId) -> Result<JobState, StorageServerError> {
-        if let Some(jcb) = self.inner.job_cache.get(job_id).await {
-            return Ok(jcb.state().await);
+        let db_read = async { Ok(self.inner.db.get_state(job_id).await?) };
+        match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(jcb) => Ok(jcb.state().await),
+            ClientLookup::Uncached(state) => Ok(state),
         }
-        Ok(self.inner.db.get_state(job_id).await?)
     }
 
     /// Gets the outputs of a root job.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -477,6 +610,7 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`SharedJobControlBlock::get_outputs`]'s errors, if the job is in the cache.
     /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
     /// * [`ExternalJobOrchestration::get_outputs`]'s errors, if the job is not in the cache (DB
@@ -485,17 +619,24 @@ impl<
         &self,
         job_id: JobId,
     ) -> Result<Vec<TaskOutput>, StorageServerError> {
-        if let Some(jcb) = self.inner.job_cache.get(job_id).await {
-            if !jcb.is_root() {
-                return Err(not_a_root_job(job_id));
+        let db_read = async {
+            self.uncached_root_state(job_id).await?;
+            Ok(self.inner.db.get_outputs(job_id).await?)
+        };
+        match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(jcb) => {
+                if !jcb.is_root() {
+                    return Err(not_a_root_job(job_id));
+                }
+                Ok(jcb.get_outputs().await?)
             }
-            return Ok(jcb.get_outputs().await?);
+            ClientLookup::Uncached(outputs) => Ok(outputs),
         }
-        self.uncached_root_state(job_id).await?;
-        Ok(self.inner.db.get_outputs(job_id).await?)
     }
 
     /// Gets the values of the aggregators that a succeeded job, a root or a child, defines.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -506,6 +647,7 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`SharedJobControlBlock::get_aggregator_values`]'s errors, if the job is in the cache.
     /// * [`ExternalJobOrchestration::get_aggregator_state`]'s errors, if the job is not in the
     ///   cache (DB fallback).
@@ -513,18 +655,18 @@ impl<
         &self,
         job_id: JobId,
     ) -> Result<Vec<(AggregatorId, AggregatorValue)>, StorageServerError> {
-        if let Some(jcb) = self.inner.job_cache.get(job_id).await {
-            return Ok(jcb.get_aggregator_values().await?);
+        let db_read = async { Ok(self.inner.db.get_aggregator_state(job_id).await?) };
+        match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(jcb) => Ok(jcb.get_aggregator_values().await?),
+            ClientLookup::Uncached(state) => {
+                Ok(state.map_or_else(Vec::new, |state| state.owned_values()))
+            }
         }
-        Ok(self
-            .inner
-            .db
-            .get_aggregator_state(job_id)
-            .await?
-            .map_or_else(Vec::new, |state| state.owned_values()))
     }
 
     /// Gets pairs of the map of an aggregator that a succeeded job defines.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -539,6 +681,7 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`crate::db::ExternalJobOrchestration::get_aggregator_state`]'s errors.
     /// * [`crate::db::ExternalJobOrchestration::get_aggregator_map`]'s errors.
     pub async fn get_job_aggregator_map(
@@ -550,11 +693,12 @@ impl<
         query
             .validate()
             .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
-        let (position, result) = self
-            .inner
-            .db
-            .get_aggregator_state(job_id)
-            .await?
+        let db_read = async { Ok(self.inner.db.get_aggregator_state(job_id).await?) };
+        let state = match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(_) => self.inner.db.get_aggregator_state(job_id).await?,
+            ClientLookup::Uncached(state) => state,
+        };
+        let (position, result) = state
             .and_then(|state| state.find_map(aggregator_id))
             .ok_or_else(|| {
                 StorageServerError::BadRequest(format!(
@@ -569,7 +713,7 @@ impl<
             .await?)
     }
 
-    /// Gets the direct children of a job.
+    /// Gets the direct children of a job, without provisional ones.
     ///
     /// # Returns
     ///
@@ -581,10 +725,21 @@ impl<
     ///
     /// * [`ExternalJobOrchestration::get_child_ids`]'s errors.
     pub async fn get_child_job_ids(&self, job_id: JobId) -> Result<Vec<JobId>, StorageServerError> {
-        Ok(self.inner.db.get_child_ids(job_id).await?)
+        let mut child_ids = Vec::new();
+        for child_id in self.inner.db.get_child_ids(job_id).await? {
+            if !matches!(
+                self.inner.job_cache.get_visible(child_id).await,
+                JobLookup::Provisional
+            ) {
+                child_ids.push(child_id);
+            }
+        }
+        Ok(child_ids)
     }
 
-    /// Gets the error message of a job.
+    /// Gets the error message of a job from the database.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -594,12 +749,19 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors.
     /// * [`ExternalJobOrchestration::get_error`]'s errors.
     pub async fn get_job_error(&self, job_id: JobId) -> Result<String, StorageServerError> {
-        Ok(self.inner.db.get_error(job_id).await?)
+        let db_read = async { Ok(self.inner.db.get_error(job_id).await?) };
+        match self.look_up_for_client(job_id, db_read).await? {
+            ClientLookup::Cached(_) => Ok(self.inner.db.get_error(job_id).await?),
+            ClientLookup::Uncached(error_message) => Ok(error_message),
+        }
     }
 
     /// Waits until a root job has ended, but at most for `wait`.
+    ///
+    /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
@@ -614,6 +776,7 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::look_up_for_client`]'s errors, with [`Self::uncached_root_state`] as its read.
     /// * [`SharedJobControlBlock::get_outputs`]'s errors, if the job is in the cache.
     /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
     /// * [`ExternalJobOrchestration::get_outputs`]'s errors, if the job is not in the cache (DB
@@ -624,33 +787,30 @@ impl<
         job_id: JobId,
         wait: Duration,
     ) -> Result<JobProgress, StorageServerError> {
-        let jcb = self.inner.job_cache.get(job_id).await;
+        let lookup = self
+            .look_up_for_client(job_id, self.uncached_root_state(job_id))
+            .await?;
         let end = async {
-            let Some(jcb) = &jcb else {
-                let state = self.uncached_root_state(job_id).await?;
-                if !state.is_terminal() {
-                    std::future::pending::<()>().await;
-                }
-                return Ok(state);
-            };
-            if !jcb.is_root() {
-                return Err(not_a_root_job(job_id));
+            match &lookup {
+                ClientLookup::Uncached(state) if state.is_terminal() => Ok(*state),
+                ClientLookup::Uncached(_) => std::future::pending().await,
+                ClientLookup::Cached(jcb) if !jcb.is_root() => Err(not_a_root_job(job_id)),
+                ClientLookup::Cached(jcb) => Ok(jcb.wait_for_end().await),
             }
-            Ok(jcb.wait_for_end().await)
         };
         let state = tokio::select! {
             biased;
             state = end => state?,
             () = self.inner.shutdown_handle.cancelled() => return Err(Self::stopping_error()),
-            () = tokio::time::sleep(wait) => match &jcb {
-                Some(jcb) => jcb.state().await,
-                None => self.uncached_root_state(job_id).await?,
+            () = tokio::time::sleep(wait) => match &lookup {
+                ClientLookup::Cached(jcb) => jcb.state().await,
+                ClientLookup::Uncached(_) => self.uncached_root_state(job_id).await?,
             },
         };
-        let outputs = match &jcb {
+        let outputs = match &lookup {
             _ if state != JobState::Succeeded => None,
-            Some(jcb) => Some(jcb.get_outputs().await?),
-            None => Some(self.inner.db.get_outputs(job_id).await?),
+            ClientLookup::Cached(jcb) => Some(jcb.get_outputs().await?),
+            ClientLookup::Uncached(_) => Some(self.inner.db.get_outputs(job_id).await?),
         };
         let error = if state == JobState::Failed {
             Some(self.inner.db.get_error(job_id).await?)
@@ -664,7 +824,8 @@ impl<
         })
     }
 
-    /// Resends ready tasks for all jobs in the cache to the inbound queue.
+    /// Resends ready tasks for all jobs in the cache to the inbound queue, provisional jobs
+    /// included only if early publication is enabled.
     ///
     /// # Errors
     ///
@@ -672,7 +833,10 @@ impl<
     ///
     /// * [`JobCache::resend_ready_tasks`]'s errors.
     pub async fn resend_ready_tasks(&self) -> Result<(), StorageServerError> {
-        self.inner.job_cache.resend_ready_tasks().await
+        self.inner
+            .job_cache
+            .resend_ready_tasks(self.includes_provisional_jobs_in_resends())
+            .await
     }
 
     /// Creates a task instance for the given task and registers it in the task instance pool.
@@ -1227,7 +1391,8 @@ impl<
     ///
     /// If this replaces an existing scheduler, including one that has polled this service without
     /// registering with it, all ready tasks are re-enqueued in a background task so they become
-    /// visible in the inbound queue for the newly registered scheduler.
+    /// visible in the inbound queue for the newly registered scheduler, as
+    /// [`Self::resend_ready_tasks`] does.
     ///
     /// # Returns
     ///
@@ -1287,37 +1452,48 @@ impl<
 
     /// # Returns
     ///
-    /// The tracker of the service's spawned handler bodies.
+    /// A snapshot of the control blocks of the cached jobs (see [`JobCache::snapshot`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn cached_jobs(
+        &self,
+    ) -> Vec<SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>> {
+        self.inner.job_cache.snapshot().await
+    }
+
+    /// # Returns
+    ///
+    /// The tracker of the service's spawned handler bodies, tree committers and job ID range
+    /// reservations.
     #[must_use]
     pub(crate) fn task_tracker(&self) -> &TaskTracker {
         &self.inner.task_tracker
     }
 
-    /// Inserts `root`, the root job of a new one-job tree, into the cache, and spawns into the
-    /// service's task tracker the tree's committer, which receives the tree's events from
-    /// `receivers`.
+    /// # Returns
+    ///
+    /// The allocator of the service's job IDs.
+    #[must_use]
+    pub(crate) fn job_id_allocator(&self) -> &JobIdAllocator<DbConnectorType> {
+        &self.inner.committer_env.job_id_allocator
+    }
+
+    /// Makes `root`, the cached provisional root job of a new one-job tree whose row has committed,
+    /// visible, and spawns into the service's task tracker the tree's committer, which receives the
+    /// tree's events from `receivers`.
     ///
     /// The caller must run in a task of the service's task tracker, or before the service serves
     /// requests, so that [`crate::state::Runtime::stop`] cannot miss the committer.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`JobCache::insert`]'s errors.
-    pub(crate) async fn insert_tree(
+    pub(crate) fn spawn_tree_committer(
         &self,
         root: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
         receivers: EventReceivers,
-    ) -> Result<(), StorageServerError> {
-        self.inner.job_cache.insert(root.clone()).await?;
+    ) {
         spawn_committer(
             &self.inner.task_tracker,
             Arc::clone(&self.inner.committer_env),
             root,
             receivers,
         );
-        Ok(())
     }
 
     /// Runs a handler body as a task in the service's task tracker, so that dropping the caller's
@@ -1340,54 +1516,47 @@ impl<
     ///
     /// ## Returned directly
     ///
-    /// * [`StorageServerError::Stopping`] if:
-    ///   * The service is already shutting down when called, in which case the body is not run.
-    ///   * The service is shutting down before the body finishes.
-    ///   * The body fails while the service is shutting down without a fatal error.
-    /// * [`CacheError::Internal`], as [`StorageServerError`], if the body panicked, with
-    ///   [`InternalError::HandlerBodyFailed`] as its cause.
+    /// * [`StorageServerError::Stopping`] if the service is shutting down before the body finishes.
     ///
-    /// ## Forwarded from values
+    /// ## Forwarded from calls
     ///
-    /// * `body`'s errors, which the joined task yields, unless the body fails while the service is
-    ///   shutting down without a fatal error.
+    /// * [`Self::spawn_tracked_body`]'s errors.
+    /// * [`Self::handler_body_result`]'s errors.
     pub(super) async fn spawn_body<ReturnType: Send + 'static>(
         &self,
         body: impl Future<Output = Result<ReturnType, StorageServerError>> + Send + 'static,
     ) -> Result<ReturnType, StorageServerError> {
-        let shutdown_handle = &self.inner.shutdown_handle;
-        // Keeps the tracker non-empty between the shutdown check and the spawn, so that
-        // `Runtime::stop`'s `wait()` cannot return in that gap and miss the body.
-        let task_tracker_token = self.inner.task_tracker.token();
-        if shutdown_handle.is_cancelled() {
-            return Err(Self::stopping_error());
-        }
-        let join_handle = self.inner.task_tracker.spawn(body);
-        drop(task_tracker_token);
-        let mut handler_body_join_guard = HandlerBodyJoinGuard {
-            join_handle: Some(join_handle),
-            task_tracker: self.inner.task_tracker.clone(),
-            shutdown_handle: shutdown_handle.clone(),
-        };
+        let mut handler_body_join_guard = self.spawn_tracked_body(body)?;
         tokio::select! {
             biased;
-            result = &mut handler_body_join_guard => match result {
-                Ok(Err(e)) if shutdown_handle.is_cancelled() && !shutdown_handle.is_fatal() => {
-                    tracing::warn!(
-                        error = % e,
-                        "Handler body failed while the service is shutting down."
-                    );
-                    Err(Self::stopping_error())
-                }
-                // yscope-linter: allow(errors-doc-opaque): the body's own result, documented as
-                // `body`'s errors
-                Ok(result) => result,
-                Err(e) => Err(
-                    CacheError::Internal(InternalError::HandlerBodyFailed(e.to_string())).into()
-                ),
-            },
-            () = shutdown_handle.cancelled() => Err(Self::stopping_error()),
+            result = &mut handler_body_join_guard => self.handler_body_result(result),
+            () = self.inner.shutdown_handle.cancelled() => Err(Self::stopping_error()),
         }
+    }
+
+    /// Runs a handler body as [`Self::spawn_body`] does, but waits for its result even while the
+    /// service shuts down, for a body that must report what it did once it has mutated anything.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ReturnType` - The type of the value that the body returns on success.
+    ///
+    /// # Returns
+    ///
+    /// The body's result on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::spawn_tracked_body`]'s errors.
+    /// * [`Self::handler_body_result`]'s errors.
+    pub(super) async fn spawn_body_to_completion<ReturnType: Send + 'static>(
+        &self,
+        body: impl Future<Output = Result<ReturnType, StorageServerError>> + Send + 'static,
+    ) -> Result<ReturnType, StorageServerError> {
+        let handler_body_join_guard = self.spawn_tracked_body(body)?;
+        self.handler_body_result(handler_body_join_guard.await)
     }
 
     /// Factory function.
@@ -1444,6 +1613,107 @@ impl<
             return Err(not_a_root_job(job_id));
         }
         Ok(state)
+    }
+
+    /// Looks a job up for a client job request, which must treat a provisional job as absent:
+    ///
+    /// * A visible job is answered from the cache, without `db_read`.
+    /// * A provisional job is answered as absent, without `db_read`.
+    /// * An uncached job is read with `db_read`. Unless the read finds no row, the job is looked up
+    ///   in the cache again, since it may have been cached and committed since the first lookup: a
+    ///   job visible now is answered from the cache, a job provisional now as absent, and a job
+    ///   still not cached with the read's answer.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `DbAnswerType` - The type of what `db_read` answers.
+    ///
+    /// # Returns
+    ///
+    /// The source to answer the request from on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::JobNotFound`] if the job is provisional.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * `db_read`'s errors, if the job is not cached when it is read and not cached after the
+    ///   read.
+    async fn look_up_for_client<DbAnswerType>(
+        &self,
+        job_id: JobId,
+        db_read: impl Future<Output = Result<DbAnswerType, StorageServerError>>,
+    ) -> Result<
+        ClientLookup<DbAnswerType, InboundQueueSenderType, TaskInstancePoolConnectorType>,
+        StorageServerError,
+    > {
+        match self.inner.job_cache.get_visible(job_id).await {
+            JobLookup::Visible(jcb) => return Ok(ClientLookup::Cached(jcb)),
+            JobLookup::Provisional => return Err(StorageServerError::JobNotFound(job_id)),
+            JobLookup::Absent => {}
+        }
+        let db_answer = db_read.await;
+        if matches!(
+            db_answer,
+            Err(StorageServerError::Db(DbError::JobNotFound(_)))
+        ) {
+            // yscope-linter: allow(errors-doc-opaque): the read's own answer, documented as
+            // `db_read`'s errors
+            return db_answer.map(ClientLookup::Uncached);
+        }
+        match self.inner.job_cache.get_visible(job_id).await {
+            JobLookup::Visible(jcb) => Ok(ClientLookup::Cached(jcb)),
+            JobLookup::Provisional => Err(StorageServerError::JobNotFound(job_id)),
+            // yscope-linter: allow(errors-doc-opaque): the read's own answer, documented as
+            // `db_read`'s errors
+            JobLookup::Absent => db_answer.map(ClientLookup::Uncached),
+        }
+    }
+
+    /// Checks `state`, the state of the root job `job_id` that the database fallback of a client
+    /// job request read while the job is not cached. A non-terminal state is read once more, since
+    /// the job may have terminated and left the cache in between.
+    ///
+    /// # Returns
+    ///
+    /// The job's terminal state on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Cache`] if the job's state is not terminal in either read, with
+    ///   [`InternalError::JobNotFound`] as its cause: a non-terminal root job must be cached.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::uncached_root_state`]'s errors.
+    async fn reread_non_terminal_uncached_root(
+        &self,
+        job_id: JobId,
+        state: JobState,
+    ) -> Result<JobState, StorageServerError> {
+        if state.is_terminal() {
+            return Ok(state);
+        }
+        let state = self.uncached_root_state(job_id).await?;
+        if !state.is_terminal() {
+            return Err(StorageServerError::Cache(CacheError::Internal(
+                InternalError::JobNotFound(job_id),
+            )));
+        }
+        Ok(state)
+    }
+
+    /// # Returns
+    ///
+    /// Whether the cache-wide resends of ready tasks include provisional jobs, which is the case
+    /// only if early publication is enabled.
+    fn includes_provisional_jobs_in_resends(&self) -> bool {
+        self.inner.committer_env.job_creation.early_publication
     }
 
     /// Inserts the control blocks of the non-terminal jobs of `tree`, a recovered tree, into the
@@ -1527,7 +1797,7 @@ impl<
     }
 
     /// Re-enqueues all ready tasks in a background task, which shuts the service down fatally if it
-    /// fails.
+    /// fails, as [`Self::resend_ready_tasks`] does.
     fn spawn_ready_task_resend(&self) {
         tracing::info!(
             "Previous scheduler connection has been invalidated. Resending all ready-tasks in a \
@@ -1535,8 +1805,12 @@ impl<
         );
         let job_cache = self.inner.job_cache.clone();
         let shutdown_handle = self.inner.shutdown_handle.clone();
+        let includes_provisional_jobs = self.includes_provisional_jobs_in_resends();
         tokio::spawn(async move {
-            if let Err(e) = job_cache.resend_ready_tasks().await {
+            if let Err(e) = job_cache
+                .resend_ready_tasks(includes_provisional_jobs)
+                .await
+            {
                 tracing::error!(
                     error = % e,
                     "Failed to resend ready-tasks after a scheduler was replaced. Cancelling the \
@@ -1547,11 +1821,156 @@ impl<
         });
     }
 
+    /// Spawns a handler body as a task in the service's task tracker, unless the service is
+    /// shutting down.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ReturnType` - The type of the value that the body returns on success.
+    ///
+    /// # Returns
+    ///
+    /// The guard of the spawned body's join handle on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Stopping`] if the service is already shutting down, in which case
+    ///   the body is not run.
+    fn spawn_tracked_body<ReturnType: Send + 'static>(
+        &self,
+        body: impl Future<Output = Result<ReturnType, StorageServerError>> + Send + 'static,
+    ) -> Result<HandlerBodyJoinGuard<ReturnType>, StorageServerError> {
+        let shutdown_handle = &self.inner.shutdown_handle;
+        // Keeps the tracker non-empty between the shutdown check and the spawn, so that
+        // `Runtime::stop`'s `wait()` cannot return in that gap and miss the body.
+        let task_tracker_token = self.inner.task_tracker.token();
+        if shutdown_handle.is_cancelled() {
+            return Err(Self::stopping_error());
+        }
+        let join_handle = self.inner.task_tracker.spawn(body);
+        drop(task_tracker_token);
+        Ok(HandlerBodyJoinGuard {
+            join_handle: Some(join_handle),
+            task_tracker: self.inner.task_tracker.clone(),
+            shutdown_handle: shutdown_handle.clone(),
+        })
+    }
+
+    /// Converts `result`, a joined handler body's result, into the handler's result.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ReturnType` - The type of the value that the body returns on success.
+    ///
+    /// # Returns
+    ///
+    /// The body's result on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Stopping`] if the body failed while the service is shutting down
+    ///   without a fatal error.
+    /// * [`CacheError::Internal`], as [`StorageServerError`], if the body panicked, with
+    ///   [`InternalError::HandlerBodyFailed`] as its cause.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The body's errors, which `result` holds, unless the body failed while the service is
+    ///   shutting down without a fatal error.
+    fn handler_body_result<ReturnType>(
+        &self,
+        result: Result<Result<ReturnType, StorageServerError>, JoinError>,
+    ) -> Result<ReturnType, StorageServerError> {
+        let shutdown_handle = &self.inner.shutdown_handle;
+        match result {
+            Ok(Err(e)) if shutdown_handle.is_cancelled() && !shutdown_handle.is_fatal() => {
+                tracing::warn!(
+                    error = % e,
+                    "Handler body failed while the service is shutting down."
+                );
+                Err(Self::stopping_error())
+            }
+            // yscope-linter: allow(errors-doc-opaque): the body's own result, documented as the
+            // body's errors
+            Ok(result) => result,
+            Err(e) => {
+                Err(CacheError::Internal(InternalError::HandlerBodyFailed(e.to_string())).into())
+            }
+        }
+    }
+
+    /// Answers a job submission with `job_id`, the committed job that a submission of the same
+    /// token created, in its current state.
+    ///
+    /// # Returns
+    ///
+    /// The job, in its state as a client job request reads it, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`StorageServerError::Stopping`] if the job is cached as provisional: its creation round
+    ///   failed after its commit, and the service is shutting down.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ExternalJobOrchestration::get_state`]'s errors, if the job is not cached.
+    async fn answer_with_submitted_job(
+        &self,
+        job_id: JobId,
+    ) -> Result<SubmittedJob, StorageServerError> {
+        let state = match self.inner.job_cache.get_visible(job_id).await {
+            JobLookup::Visible(jcb) => jcb.state().await,
+            JobLookup::Provisional => {
+                return Err(StorageServerError::Stopping(format!(
+                    "the job {job_id} of the submission is still being created"
+                )));
+            }
+            JobLookup::Absent => self.inner.db.get_state(job_id).await?,
+        };
+        tracing::info!(
+            job_id = ? job_id,
+            job_state = ? state,
+            "Job submission answered with the job of its submission token."
+        );
+        Ok(SubmittedJob { job_id, state })
+    }
     /// # Returns
     ///
     /// The error of a handler that the service's shutdown stopped.
     fn stopping_error() -> StorageServerError {
         StorageServerError::Stopping("storage is shutting down".to_owned())
+    }
+
+    /// Opens the creation transaction of `insertion`, a submitted root job, unless `insertion` is a
+    /// first attempt and early publication is enabled, in which case the creation, one fenced
+    /// insert, is deferred to the job's creation round.
+    ///
+    /// # Returns
+    ///
+    /// The pending creation, or the job that the opened transaction finds for the submission's
+    /// token, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::open_root_creation`]'s errors.
+    async fn open_or_defer_root_creation(
+        &self,
+        insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<DbConnectorType::PendingRootCreation>, DbError> {
+        if insertion.first_attempt && self.inner.committer_env.job_creation.early_publication {
+            return Ok(SubmissionLookup::Unsubmitted(
+                self.inner.db.defer_root_creation(insertion),
+            ));
+        }
+        self.inner.db.open_root_creation(insertion).await
     }
 }
 
@@ -1575,6 +1994,7 @@ pub(in crate::state) struct ServiceStateInner<
     task_instance_pool_connector: TaskInstancePoolConnectorType,
     committer_env:
         Arc<CommitterEnv<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>>,
+    submission_claims: SubmissionClaims,
     has_previous_scheduler_connection: tokio::sync::Mutex<bool>,
     inbound_slot: InboundSlot,
     pub(in crate::state) shutdown_handle: ShutdownHandle,
@@ -1586,6 +2006,56 @@ pub(in crate::state) struct ServiceStateInner<
 const MAX_TASKS_PER_BATCH: usize = 8192;
 
 const MAX_TERMINATIONS_PER_BATCH: usize = 4096;
+
+/// # Returns
+///
+/// The validated submission of a root job on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`ValidatedJobSubmission::create`]'s errors, as [`StorageServerError::BadRequest`].
+/// * [`JobAggregators::check_child`]'s errors, as [`StorageServerError::BadRequest`], if the task
+///   graph doesn't number its aggregators from 0.
+fn validate_root_submission(
+    compressed_serialized_task_graph: Vec<u8>,
+    compressed_serialized_task_graph_input: Vec<u8>,
+) -> Result<ValidatedJobSubmission, StorageServerError> {
+    let job_submission = ValidatedJobSubmission::create(CompressedJobSubmission {
+        compressed_serialized_task_graph,
+        compressed_serialized_job_inputs: compressed_serialized_task_graph_input,
+    })
+    .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
+    let task_graph = job_submission.task_graph();
+    JobAggregators::default()
+        .check_child(
+            task_graph.get_first_aggregator_id(),
+            task_graph.get_aggregators(),
+        )
+        .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
+    Ok(job_submission)
+}
+
+/// Where a client job request finds the job it answers about (see
+/// [`ServiceState::look_up_for_client`]).
+///
+/// # Type Parameters
+///
+/// * `DbAnswerType` - The type of the answer that the request reads from the database.
+/// * `InboundQueueSenderType` - The type of the inbound queue sender.
+/// * `TaskInstancePoolConnectorType` - The type of the task instance pool connector.
+enum ClientLookup<
+    DbAnswerType,
+    InboundQueueSenderType: InboundQueueSender,
+    TaskInstancePoolConnectorType: TaskInstancePoolConnector,
+> {
+    /// The job is cached and visible: the request answers from its control block.
+    Cached(SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>),
+
+    /// The job is not cached: the request answers with what it read from the database.
+    Uncached(DbAnswerType),
+}
 
 /// The [`JoinHandle`] of a handler body spawned by [`ServiceState::spawn_body`], which resolves to
 /// the body's result.
@@ -1650,6 +2120,16 @@ impl<ReturnType: Send + 'static> Drop for HandlerBodyJoinGuard<ReturnType> {
             }
         });
     }
+}
+
+/// # Returns
+///
+/// The [`StorageServerError::BadRequest`] that rejects a job submission whose submission token
+/// names a job of another resource group.
+fn token_of_another_resource_group() -> StorageServerError {
+    StorageServerError::BadRequest(
+        "the submission token names a job of another resource group".to_owned(),
+    )
 }
 
 /// # Returns

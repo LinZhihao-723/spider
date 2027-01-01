@@ -75,6 +75,9 @@ pub struct Setup {
 
     /// Settings of the map aggregator as in `SPIDER_TEST_MAP_AGGREGATOR`.
     pub settings: String,
+
+    /// Whether the tasks of new jobs are published before the jobs are stored.
+    pub early_publication: bool,
     pub dir: PathBuf,
 }
 
@@ -145,6 +148,7 @@ impl Server {
                     "max_connections": 8,
                     "credentials": {"username": "root", "password": password()},
                 },
+                "job_creation": {"early_publication": setup.early_publication},
                 "map_aggregator": {"memory_limit_mib": setup.memory_limit_mib},
                 "task_instance_pool": {"execution_manager_stale_cutoff_sec": 4, "gc_interval_sec": 1},
             },

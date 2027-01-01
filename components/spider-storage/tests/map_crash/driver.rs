@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use spider_core::task::MapResult;
 use spider_core::task::PairOrder;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_proto_rust::common;
@@ -93,6 +94,9 @@ pub struct Driver {
 
     /// Whether the service may answer with internal errors, since its database fails.
     pub is_lenient: bool,
+
+    /// Whether clients submit and start a job in one call, instead of two.
+    pub submits_at_once: bool,
     pub num_workers: u64,
     pub seed: u64,
 }
@@ -164,10 +168,11 @@ impl Driver {
 
     async fn submit(self: Arc<Self>, index: usize) {
         let job = &self.world.jobs[index];
-        let (graph, inputs) = job.spec.submission();
+        let (graph, inputs) = job.spec.submission(index);
+        let mut token = self.submits_at_once.then(SubmissionToken::generate);
         let id = loop {
             let link = self.link().await;
-            match register_job(&link, graph.clone(), inputs.clone()).await {
+            match register_job(&link, graph.clone(), inputs.clone(), token.as_mut()).await {
                 Ok(id) => break id,
                 Err(status) if is_lost(&status) => {}
                 Err(status) => self.unexpected("registration", &status),
@@ -176,7 +181,7 @@ impl Driver {
         };
         job.id.set(id).unwrap();
         let request = storage::JobIdRequest { job_id: id };
-        loop {
+        while !self.submits_at_once {
             let link = self.link().await;
             match JobOrchestrationServiceClient::new(link.channel).start_job(request).await {
                 // It was started before if the answer was lost.
@@ -302,8 +307,8 @@ impl Driver {
                 tokio::time::sleep(Duration::from_micros(slow)).await;
             }
             let link = self.link().await;
-            let instance_id = match self.create_instance(&link, task, manager.id).await {
-                Ok(Some(instance_id)) => instance_id,
+            let (instance_id, index) = match self.create_instance(&link, task, manager.id).await {
+                Ok(Some(instance)) => instance,
                 Ok(None) => continue,
                 Err(()) => {
                     // The instance may exist, and nobody would report it.
@@ -312,10 +317,7 @@ impl Driver {
                     continue;
                 }
             };
-            let Some(job) = self.world.find(task.job_id).await else {
-                self.world.violated(format!("unknown job {} runs", task.job_id));
-                continue;
-            };
+            let job = &self.world.jobs[index];
             let task_index = match task.task_id {
                 TaskId::Index(task_index) => task_index,
                 TaskId::Commit | TaskId::Cleanup => {
@@ -339,9 +341,10 @@ impl Driver {
                 .spec
                 .children
                 .iter()
-                .filter(|(index, _)| *index == task_index)
-                .map(|(_, child)| {
-                    let (graph, inputs) = child.submission();
+                .zip(&job.children)
+                .filter(|((index, _), _)| *index == task_index)
+                .map(|((_, child), child_index)| {
+                    let (graph, inputs) = child.submission(*child_index);
                     storage::CompressedJobSubmission {
                         compressed_serialized_task_graph: graph,
                         compressed_serialized_task_graph_input: inputs,
@@ -359,7 +362,7 @@ impl Driver {
                 answer == Answer::Accepted
             };
             if random.chance(trouble.second) {
-                if let Ok(Some(second)) = self.create_instance(&link, task, manager.id).await {
+                if let Ok(Some((second, _))) = self.create_instance(&link, task, manager.id).await {
                     let (first, second) = tokio::join!(
                         self.report(report(instance_id)),
                         self.report(report(second))
@@ -386,13 +389,14 @@ impl Driver {
 
     /// # Returns
     ///
-    /// The new instance, or `None` if the task needs none, on success.
+    /// The new instance and the place of its job in the world, or `None` if the task needs none, on
+    /// success.
     async fn create_instance(
         &self,
         link: &Link,
         task: Task,
         manager_id: u64,
-    ) -> Result<Option<u64>, ()> {
+    ) -> Result<Option<(u64, usize)>, ()> {
         let request = storage::RegisterTaskInstanceRequest {
             job_id: task.job_id,
             task_id: Some(common::TaskId::from(task.task_id)),
@@ -403,7 +407,9 @@ impl Driver {
         match client.register_task_instance(request).await {
             Ok(response) => {
                 self.world.moved();
-                Ok(Some(response.into_inner().execution_context.unwrap().task_instance_id))
+                let context = response.into_inner().execution_context.unwrap();
+                let index = context.tdl_context.and_then(|tdl| World::index_of(&tdl.package));
+                Ok(Some((context.task_instance_id, index.expect("a job of the world should run"))))
             }
             Err(status) if [Code::NotFound, Code::FailedPrecondition].contains(&status.code()) => {
                 Ok(None)
@@ -493,7 +499,13 @@ fn success(
     }
 }
 
-pub async fn register_job(link: &Link, graph: Vec<u8>, inputs: Vec<u8>) -> Result<u64, Status> {
+/// Registers a job, and also starts it if there is a `token`.
+pub async fn register_job(
+    link: &Link,
+    graph: Vec<u8>,
+    inputs: Vec<u8>,
+    token: Option<&mut SubmissionToken>,
+) -> Result<u64, Status> {
     let credentials = storage::ExternalResourceGroupCredentials {
         external_resource_group_id: "crash".to_owned(),
         password: b"crash".to_vec(),
@@ -505,11 +517,25 @@ pub async fn register_job(link: &Link, graph: Vec<u8>, inputs: Vec<u8>) -> Resul
         .await?
         .into_inner()
         .resource_group_id;
+    if let Some(token) = token {
+        let first_attempt = token.is_fresh();
+        *token = token.repeated();
+        let request = storage::SubmitJobRequest {
+            resource_group_id,
+            compressed_serialized_task_graph: graph,
+            compressed_serialized_task_graph_input: inputs,
+            submission_token: token.as_bytes().to_vec(),
+            first_attempt,
+        };
+        let response = JobOrchestrationServiceClient::new(link.channel.clone())
+            .submit_job(request)
+            .await?;
+        return Ok(response.into_inner().job_id);
+    }
     let request = storage::RegisterJobRequest {
         resource_group_id,
         compressed_serialized_task_graph: graph,
         compressed_serialized_task_graph_input: inputs,
-        start: false,
     };
     let response = JobOrchestrationServiceClient::new(link.channel.clone())
         .register_job(request)

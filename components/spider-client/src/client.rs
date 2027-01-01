@@ -13,6 +13,7 @@ use spider_core::task::PairOrder;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
@@ -22,6 +23,7 @@ use tonic::transport::Endpoint;
 use crate::error::ClientError;
 use crate::grpc::job::JobOrchestrationClient;
 use crate::grpc::resource_group::ResourceGroupManagementClient;
+use crate::job::SubmittedJob;
 
 /// User-facing client for the Spider storage gRPC services.
 #[derive(Debug, Clone)]
@@ -82,14 +84,22 @@ impl SpiderClient {
             .await
     }
 
-    /// Like [`Self::submit_job`], but also starts the job: the storage server stores it as started,
-    /// so it runs even if the server crashes right afterwards. If the server is too old for this,
-    /// starts the job with a second call. Never makes more than one job, so this isn't repeated
-    /// once the server may have got it.
+    /// Registers and starts a job in one RPC.
+    ///
+    /// The caller keeps one `submission_token` variable per logical submission, created with
+    /// [`SubmissionToken::generate`] or, for a token it stored, with
+    /// [`SubmissionToken::from_bytes`], and passes it to every call for that submission. The first
+    /// call with a generated token sends its first attempt, which the storage server creates
+    /// without looking the token up, and marks the token as no longer fresh before it sends
+    /// anything; every later call and every automatic retry is a repeat. So the caller can repeat
+    /// the call with the same variable after any error: the storage server then creates at most one
+    /// job for the token, and answers an already created job with its current state. A copy of a
+    /// generated token, taken before the first call and passed to another call, sends a first
+    /// attempt again and may create a second job.
     ///
     /// # Returns
     ///
-    /// The [`JobId`] the storage server assigned to the started job on success.
+    /// The [`SubmittedJob`] on success.
     ///
     /// # Errors
     ///
@@ -97,15 +107,15 @@ impl SpiderClient {
     ///
     /// * [`ClientError::Serialization`] if the task graph or task graph input cannot be serialized
     ///   or compressed.
-    /// * [`ClientError::JobNotFound`] if the storage server reports a missing job.
-    /// * [`ClientError::InvalidJobState`] if the storage server rejects the request on a failed
-    ///   precondition.
     /// * [`ClientError::InvalidArgument`] if the storage server rejects the task graph or task
-    ///   graph input, e.g., because they are too large.
+    ///   graph input, e.g., because they are too large, or if `submission_token` already names a
+    ///   submission of another resource group.
     /// * [`ClientError::Unauthenticated`] if the resource group is unknown or unauthorized.
     /// * [`ClientError::UnspecifiedJobState`] if the server reports an unspecified job state.
     /// * [`ClientError::Transport`] if the connection to the storage server can't be established or
-    ///   is lost, or the server is unavailable or doesn't answer. The job may run anyway.
+    ///   is lost, the server is unavailable or doesn't answer (including an unconfirmed submission
+    ///   after the retries ran out), or the server reports an unrecognized job state. The job may
+    ///   run anyway.
     /// * [`ClientError::Server`] for any other error status.
     // yscope-linter: allow-item(DOC002): callers can't see the crate-private gRPC client
     pub async fn submit_and_start_job(
@@ -113,12 +123,17 @@ impl SpiderClient {
         resource_group_id: ResourceGroupId,
         task_graph: &TaskGraph,
         task_graph_input: &TaskGraphInput,
-    ) -> Result<JobId, ClientError> {
+        submission_token: &mut SubmissionToken,
+    ) -> Result<SubmittedJob, ClientError> {
         self.job_orchestration
-            .submit_and_start_job(resource_group_id, task_graph, task_graph_input)
+            .submit_and_start_job(
+                resource_group_id,
+                task_graph,
+                task_graph_input,
+                submission_token,
+            )
             .await
     }
-
     /// Starts a registered job.
     ///
     /// # Returns
@@ -604,6 +619,7 @@ fn assert_client_futures_send(
     client: &SpiderClient,
     resource_group_id: ResourceGroupId,
     job_id: JobId,
+    submission_token: &mut SubmissionToken,
     aggregator: AggregatorId,
     task_graph: &TaskGraph,
     task_graph_input: &TaskGraphInput,
@@ -611,7 +627,12 @@ fn assert_client_futures_send(
 ) {
     const fn assert_send<FutureType: Send>(_: &FutureType) {}
     assert_send(&client.submit_job(resource_group_id, task_graph, task_graph_input));
-    assert_send(&client.submit_and_start_job(resource_group_id, task_graph, task_graph_input));
+    assert_send(&client.submit_and_start_job(
+        resource_group_id,
+        task_graph,
+        task_graph_input,
+        submission_token,
+    ));
     assert_send(&client.start_job(job_id));
     assert_send(&client.cancel_job(job_id));
     assert_send(&client.get_job_state(job_id));

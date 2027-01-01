@@ -19,6 +19,9 @@ pub struct JobCore {
     cancelled: AtomicBool,
     pub token: CancellationToken,
     pub wrote_early: AtomicBool,
+    /// Whether its pairs must not reach the database yet. It changes to `false` under the lock of
+    /// the channel's queues.
+    pub(crate) held: AtomicBool,
     /// Set when one of its reports had to wait for the writer.
     slowed: AtomicBool,
     /// Slots that its tasks have.
@@ -47,6 +50,7 @@ impl JobCore {
             cancelled: AtomicBool::new(false),
             token: parent.child_token(),
             wrote_early: AtomicBool::new(false),
+            held: AtomicBool::new(false),
             slowed: AtomicBool::new(false),
             slots: AtomicUsize::new(0),
             new_keys: AtomicU32::new(1f32.to_bits()),

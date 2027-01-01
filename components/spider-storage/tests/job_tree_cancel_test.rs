@@ -1212,7 +1212,8 @@ impl TestEnv {
     ///
     /// * The children's rows exist and are `Running` under the `BlockingOnChildren` registering
     ///   job.
-    /// * The cache doesn't know the children yet.
+    /// * The cache doesn't know the children yet, or, with early publication, hides them from
+    ///   clients.
     ///
     /// # Panics
     ///
@@ -1228,7 +1229,11 @@ impl TestEnv {
         written.insert(tree.registrar_id, JobState::BlockingOnChildren);
         for grandchild_id in &grandchild_ids {
             written.insert(*grandchild_id, JobState::Running);
-            self.assert_not_cached(*grandchild_id, what).await;
+            if self.config.job_creation.early_publication {
+                self.assert_provisional(*grandchild_id, what).await;
+            } else {
+                self.assert_not_cached(*grandchild_id, what).await;
+            }
         }
         self.assert_tree_rows(tree.root_id, &written, what).await;
         if tree.registrar_id == tree.root_id {
@@ -1958,6 +1963,7 @@ async fn a_cancel_deactivates_a_commit_ready_root() -> anyhow::Result<()> {
                 .await?;
         }
     }
+    env.audit().await;
     env.finish().await;
     Ok(())
 }
@@ -1978,6 +1984,7 @@ async fn a_root_cancel_racing_a_registration_never_leaves_a_live_child() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -1992,6 +1999,7 @@ async fn a_root_cancel_racing_two_registrations_never_leaves_a_live_child() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -2010,6 +2018,7 @@ async fn a_cancel_aborts_a_commit_ready_non_root_job_unless_its_commit_is_planne
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -2028,6 +2037,7 @@ async fn a_root_cancel_racing_a_leaf_failure_lets_the_first_planned_win() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 

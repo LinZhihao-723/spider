@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::job::SharedJobControlBlock;
+use crate::cache::job::Visibility;
 use crate::inbound_queue::InboundQueueSender;
 use crate::state::StorageServerError;
 use crate::task_instance_pool::TaskInstancePoolConnector;
@@ -106,6 +107,33 @@ impl<
         self.jobs.read().await.get(&job_id).cloned()
     }
 
+    /// Looks a job up for a client job request, which must treat a provisional job as absent.
+    ///
+    /// # Returns
+    ///
+    /// * [`JobLookup::Visible`] with the job's control block if it is cached and committed.
+    /// * [`JobLookup::Provisional`] if it is cached and provisional.
+    /// * [`JobLookup::Absent`] if it is not cached.
+    pub async fn get_visible(
+        &self,
+        job_id: JobId,
+    ) -> JobLookup<InboundQueueSenderType, TaskInstancePoolConnectorType> {
+        match self.get(job_id).await {
+            Some(jcb) if jcb.visibility() == Visibility::Committed => JobLookup::Visible(jcb),
+            Some(_) => JobLookup::Provisional,
+            None => JobLookup::Absent,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The job control blocks that the cache holds at one instant, in no particular order.
+    pub async fn snapshot(
+        &self,
+    ) -> Vec<SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>> {
+        self.jobs.read().await.values().cloned().collect()
+    }
+
     /// Removes a job control block from the cache.
     ///
     /// # Returns
@@ -131,16 +159,23 @@ impl<
             .count()
     }
 
-    /// Resends all ready tasks for every job in the cache to the inbound queue.
+    /// Resends all ready tasks of every job of a [snapshot](Self::snapshot) of the cache to the
+    /// inbound queue, skipping the jobs that are provisional at the time of their resend unless
+    /// `includes_provisional_jobs`.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`SharedJobControlBlock::resend_ready_tasks`]'s errors.
-    pub async fn resend_ready_tasks(&self) -> Result<(), StorageServerError> {
-        for jcb in self.jobs.read().await.values() {
-            jcb.resend_ready_tasks().await?;
+    pub async fn resend_ready_tasks(
+        &self,
+        includes_provisional_jobs: bool,
+    ) -> Result<(), StorageServerError> {
+        for jcb in self.snapshot().await {
+            if includes_provisional_jobs || jcb.visibility() == Visibility::Committed {
+                jcb.resend_ready_tasks().await?;
+            }
         }
         Ok(())
     }
@@ -156,6 +191,26 @@ impl<
     }
 }
 
+/// The outcome of looking a job up in a [`JobCache`] for a client job request.
+///
+/// # Type Parameters
+///
+/// * `InboundQueueSenderType` - The type of the inbound queue sender.
+/// * `TaskInstancePoolConnectorType` - The type of the task instance pool connector.
+pub enum JobLookup<
+    InboundQueueSenderType: InboundQueueSender,
+    TaskInstancePoolConnectorType: TaskInstancePoolConnector,
+> {
+    /// The job is cached and committed.
+    Visible(SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>),
+
+    /// The job is cached and provisional, so a client job request treats it as absent.
+    Provisional,
+
+    /// The job is not cached.
+    Absent,
+}
+
 type JobMap<InboundQueueSenderType, TaskInstancePoolConnectorType> =
     HashMap<JobId, SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>>;
 
@@ -165,6 +220,7 @@ type SharedJobMap<InboundQueueSenderType, TaskInstancePoolConnectorType> =
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use spider_core::job::JobState;
     use spider_core::task::DataTypeDescriptor;
@@ -174,8 +230,11 @@ mod tests {
     use spider_core::task::TdlContext;
     use spider_core::task::ValueTypeDescriptor;
     use spider_core::types::id::JobId;
+    use spider_core::types::id::ResourceGroupId;
     use spider_core::types::io::TaskGraphInputBuilder;
     use spider_utils::shutdown::ShutdownHandle;
+    use tokio::sync::Semaphore;
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::cache::error::InternalError;
@@ -185,48 +244,119 @@ mod tests {
     use crate::job_submission::create_validated_submission;
     use crate::state::test_utils::MockInboundQueueSender;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
+    use crate::state::test_utils::create_test_task_graph;
+    use crate::state::test_utils::create_test_task_graph_input;
     use crate::test_hooks::TestHooks;
 
     type TestJcb = SharedJobControlBlock<MockInboundQueueSender, MockTaskInstancePoolConnector>;
 
-    /// A tracking inbound queue sender that records the number of calls.
-    #[derive(Clone, Default)]
-    struct TrackingInboundQueueSender {
-        call_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// An inbound queue sender that reports the job of each ready-task send to `sent_job_ids`, then
+    /// waits for a permit of `gate` before it returns. Its commit-ready and cleanup-ready sends are
+    /// unexpected.
+    #[derive(Clone)]
+    struct GatedInboundQueueSender {
+        sent_job_ids: mpsc::UnboundedSender<JobId>,
+        gate: Arc<Semaphore>,
     }
 
     #[async_trait::async_trait]
-    impl InboundQueueSender for TrackingInboundQueueSender {
+    impl InboundQueueSender for GatedInboundQueueSender {
         async fn send_task_ready(
             &self,
-            _rg_id: spider_core::types::id::ResourceGroupId,
-            _job_id: JobId,
+            _rg_id: ResourceGroupId,
+            job_id: JobId,
             _task_indices: Vec<usize>,
         ) -> Result<(), InternalError> {
-            self.call_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.sent_job_ids
+                .send(job_id)
+                .expect("the test should receive the sent job IDs");
+            self.gate
+                .acquire()
+                .await
+                .expect("the gate should not be closed")
+                .forget();
             Ok(())
         }
 
         async fn send_commit_ready(
             &self,
-            _rg_id: spider_core::types::id::ResourceGroupId,
+            _rg_id: ResourceGroupId,
             _job_id: JobId,
         ) -> Result<(), InternalError> {
-            self.call_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
+            unreachable!("the test's jobs have no commit task")
         }
 
         async fn send_cleanup_ready(
             &self,
-            _rg_id: spider_core::types::id::ResourceGroupId,
+            _rg_id: ResourceGroupId,
             _job_id: JobId,
         ) -> Result<(), InternalError> {
-            self.call_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
+            unreachable!("the test's jobs have no cleanup task")
         }
+    }
+
+    type GatedJcb = SharedJobControlBlock<GatedInboundQueueSender, MockTaskInstancePoolConnector>;
+
+    /// # Returns
+    ///
+    /// The control block of a [`JobState::Running`] job of `job_id` with one ready task, which
+    /// publishes through `sender`, committed if `is_committed`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the job's creation or start fails.
+    async fn create_running_jcb(
+        job_id: JobId,
+        sender: GatedInboundQueueSender,
+        is_committed: bool,
+    ) -> GatedJcb {
+        let (jcb, _) = SharedJobControlBlock::create(
+            job_id,
+            ResourceGroupId::random(),
+            create_validated_submission(create_test_task_graph(), create_test_task_graph_input()),
+            sender,
+            MockTaskInstancePoolConnector,
+            TestHooks::default(),
+            TreeControlBlock::new(ShutdownHandle::new()).0,
+        )
+        .await
+        .expect("JCB creation should succeed");
+        jcb.apply_tree_state(JobState::Ready, JobState::Running)
+            .await
+            .expect("the job should start");
+        if is_committed {
+            jcb.mark_committed();
+        }
+        jcb
+    }
+
+    /// # Returns
+    ///
+    /// A tuple containing:
+    ///
+    /// * A gated sender whose gate has `num_permits` permits.
+    /// * The receiver of its sent job IDs.
+    fn create_gated_sender(
+        num_permits: usize,
+    ) -> (GatedInboundQueueSender, mpsc::UnboundedReceiver<JobId>) {
+        let (sent_job_ids, receiver) = mpsc::unbounded_channel();
+        let sender = GatedInboundQueueSender {
+            sent_job_ids,
+            gate: Arc::new(Semaphore::new(num_permits)),
+        };
+        (sender, receiver)
+    }
+
+    /// # Returns
+    ///
+    /// The job IDs that `receiver` holds, sorted.
+    fn drain_sorted(receiver: &mut mpsc::UnboundedReceiver<JobId>) -> Vec<JobId> {
+        let mut job_ids = Vec::new();
+        while let Ok(job_id) = receiver.try_recv() {
+            job_ids.push(job_id);
+        }
+        job_ids.sort_unstable_by_key(spider_core::types::id::Id::get);
+        job_ids
     }
 
     async fn create_test_jcb(job_id: JobId) -> TestJcb {
@@ -255,7 +385,7 @@ mod tests {
             create_validated_submission(submitted, task_graph_input_builder.build());
         SharedJobControlBlock::create(
             job_id,
-            spider_core::types::id::ResourceGroupId::random(),
+            ResourceGroupId::random(),
             job_submission,
             MockInboundQueueSender,
             MockTaskInstancePoolConnector,
@@ -264,6 +394,7 @@ mod tests {
         )
         .await
         .expect("JCB creation should succeed")
+        .0
     }
 
     #[tokio::test]
@@ -446,60 +577,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_cache_resend_ready_tasks_sends_for_running_job() -> anyhow::Result<()> {
-        let call_count: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
-        let sender = TrackingInboundQueueSender {
-            call_count: Arc::clone(&call_count),
-        };
-
-        let bytes_type = DataTypeDescriptor::Value(ValueTypeDescriptor::bytes());
-        let mut submitted =
-            SubmittedTaskGraph::new(None, None).expect("task graph creation should succeed");
-        submitted
-            .insert_task(TaskDescriptor {
-                tdl_context: TdlContext {
-                    package: "test_pkg".to_owned(),
-                    task_func: "test_fn".to_owned(),
-                },
-                execution_policy: Some(ExecutionPolicy::default()),
-                inputs: vec![bytes_type.clone()],
-                outputs: vec![bytes_type],
-                input_sources: None,
-                wait_for: Vec::new(),
-            })
-            .expect("task insertion should succeed");
-
+    async fn get_visible_answers_a_cached_job_by_its_visibility() -> anyhow::Result<()> {
+        let cache: JobCache<MockInboundQueueSender, MockTaskInstancePoolConnector> =
+            JobCache::new();
         let job_id = JobId::random();
-        let mut task_graph_input_builder = TaskGraphInputBuilder::new();
-        task_graph_input_builder
-            .append_task_input(&[0u8; 4])
-            .expect("task input appending should succeed");
-        let job_submission =
-            create_validated_submission(submitted, task_graph_input_builder.build());
-        let jcb = SharedJobControlBlock::create(
-            job_id,
-            spider_core::types::id::ResourceGroupId::random(),
-            job_submission,
-            sender,
-            MockTaskInstancePoolConnector,
-            TestHooks::default(),
-            TreeControlBlock::new(ShutdownHandle::new()).0,
-        )
-        .await
-        .expect("JCB creation should succeed");
-        jcb.apply_tree_state(JobState::Ready, JobState::Running)
+        assert!(matches!(cache.get_visible(job_id).await, JobLookup::Absent));
+
+        let jcb = create_test_jcb(job_id).await;
+        cache.insert(jcb.clone()).await?;
+        assert!(matches!(
+            cache.get_visible(job_id).await,
+            JobLookup::Provisional
+        ));
+
+        jcb.mark_committed();
+        assert!(matches!(
+            cache.get_visible(job_id).await,
+            JobLookup::Visible(visible) if visible.id() == job_id
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resend_ready_tasks_resends_a_provisional_job_only_if_provisional_jobs_are_included()
+    -> anyhow::Result<()> {
+        let (sender, mut sent_job_ids) = create_gated_sender(Semaphore::MAX_PERMITS);
+        let committed_job_id = JobId::from(1);
+        let provisional_job_id = JobId::from(2);
+        let cache = JobCache::new();
+        cache
+            .insert(create_running_jcb(committed_job_id, sender.clone(), true).await)
+            .await?;
+        cache
+            .insert(create_running_jcb(provisional_job_id, sender, false).await)
             .await?;
 
-        let cache: JobCache<TrackingInboundQueueSender, MockTaskInstancePoolConnector> =
-            JobCache::new();
-        cache.insert(jcb).await?;
+        cache.resend_ready_tasks(false).await?;
+        assert_eq!(drain_sorted(&mut sent_job_ids), vec![committed_job_id]);
 
-        cache.resend_ready_tasks().await?;
-
+        cache.resend_ready_tasks(true).await?;
         assert_eq!(
-            call_count.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "resend_ready_tasks should send one call"
+            drain_sorted(&mut sent_job_ids),
+            vec![committed_job_id, provisional_job_id]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resend_ready_tasks_lets_the_cache_change_while_it_sends() -> anyhow::Result<()> {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let (sender, mut sent_job_ids) = create_gated_sender(0);
+        let resent_job_id = JobId::from(1);
+        let cache = JobCache::new();
+        cache
+            .insert(create_running_jcb(resent_job_id, sender.clone(), true).await)
+            .await?;
+        let gate = Arc::clone(&sender.gate);
+
+        let resend = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.resend_ready_tasks(true).await }
+        });
+        let first_sent_job_id = tokio::time::timeout(TIMEOUT, sent_job_ids.recv()).await?;
+        assert_eq!(first_sent_job_id, Some(resent_job_id));
+
+        let inserted_job_id = JobId::from(2);
+        tokio::time::timeout(
+            TIMEOUT,
+            cache.insert(create_running_jcb(inserted_job_id, sender, true).await),
+        )
+        .await
+        .expect("an insert should not wait for a resend's sends")?;
+        tokio::time::timeout(TIMEOUT, cache.remove(resent_job_id))
+            .await
+            .expect("a removal should not wait for a resend's sends");
+
+        gate.add_permits(1);
+        tokio::time::timeout(TIMEOUT, resend).await???;
+        assert_eq!(
+            drain_sorted(&mut sent_job_ids),
+            Vec::<JobId>::new(),
+            "a job inserted after the resend's snapshot should not be resent"
         );
         Ok(())
     }

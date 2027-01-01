@@ -125,8 +125,8 @@ impl<'in_flight_lifetime> PlannedRound<'in_flight_lifetime> {
             .map(|(job_id, children)| (job_id, std::mem::take(children)))
     }
 
-    /// Turns an error of the round's write that one event of the round causes into a failure, on
-    /// the event's lane, of that event's job:
+    /// Turns an error from preparing the round's tree transition that one event of the round causes
+    /// into a failure, on the event's lane, of that event's job:
     ///
     /// * A [`DbError::OutputsTooLarge`] fails the job whose outputs and aggregator state the
     ///   database rejects: the round's planned [`TreeEventKind::RegularTasksDone`] event of that
@@ -280,8 +280,7 @@ mod tests {
     use super::*;
     use crate::cache::error::StaleStateError;
     use crate::cache::tree::TreeEvent;
-    use crate::state::test_utils::MOCK_MAX_CHILD_SIZE;
-    use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
+    use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
     use crate::state::test_utils::create_test_prepared_children;
     use crate::state::tree_committer::test_utils::ROOT_ID;
     use crate::state::tree_committer::test_utils::payload_rejected;
@@ -445,8 +444,8 @@ mod tests {
         ];
         let error = DbError::OutputsTooLarge {
             job_id: ROOT_ID,
-            size: MOCK_MAX_OUTPUTS_SIZE + 1,
-            limit: MOCK_MAX_OUTPUTS_SIZE,
+            size: MOCK_MAX_ROW_PAYLOAD + 1,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         };
         let expected_message = error.to_string();
 
@@ -493,8 +492,8 @@ mod tests {
         ];
         let error = DbError::OutputsTooLarge {
             job_id: ROOT_ID,
-            size: MOCK_MAX_OUTPUTS_SIZE + 1,
-            limit: MOCK_MAX_OUTPUTS_SIZE,
+            size: MOCK_MAX_ROW_PAYLOAD + 1,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         };
 
         PlannedRound::new(&mut in_flight, outcomes)?.fail_job_with_oversized_payload(error)?;
@@ -545,8 +544,8 @@ mod tests {
             ];
             let error = DbError::OutputsTooLarge {
                 job_id: ROOT_ID,
-                size: MOCK_MAX_OUTPUTS_SIZE + 1,
-                limit: MOCK_MAX_OUTPUTS_SIZE,
+                size: MOCK_MAX_ROW_PAYLOAD + 1,
+                limit: MOCK_MAX_ROW_PAYLOAD,
             };
 
             PlannedRound::new(&mut in_flight, outcomes)?.fail_job_with_oversized_payload(error)?;
@@ -592,8 +591,8 @@ mod tests {
         };
         let child_too_large = |parent_id| DbError::ChildTooLarge {
             parent_id,
-            size: MOCK_MAX_CHILD_SIZE + 1,
-            limit: MOCK_MAX_CHILD_SIZE,
+            size: MOCK_MAX_ROW_PAYLOAD + 1,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         };
 
         for (error, has_child_registration) in [

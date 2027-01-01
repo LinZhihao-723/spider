@@ -1560,6 +1560,7 @@ async fn sibling_jobs_succeeding_in_any_rounds_advance_their_parent_once() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -1574,6 +1575,7 @@ async fn sibling_tasks_completing_together_complete_their_job_once() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -1598,6 +1600,7 @@ async fn a_parent_with_a_commit_task_commits_then_climbs() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -1612,6 +1615,7 @@ async fn two_tasks_failing_one_job_fail_it_once() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }
 
@@ -1638,5 +1642,6 @@ async fn a_straggler_failure_after_a_success_is_stale() {
         }
     }
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }

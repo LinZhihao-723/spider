@@ -67,8 +67,8 @@ pub(crate) use faults::step;
 /// A point in the storage service where a hook can fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookPoint {
-    /// In a job registration, after the job is inserted into the database, before its control block
-    /// is created.
+    /// In a job registration, after the job is inserted into the database, before its control
+    /// block, which is cached as provisional since before the insertion, becomes visible.
     RegisterJobAfterInsert,
 
     /// In a task success report with children, after the report is admitted under the lock of its
@@ -117,6 +117,37 @@ pub enum HookPoint {
     /// At the step of the map aggregator with this name. Injected faults have no effect there, and
     /// steps in code that can't wait never hit.
     MapAggregator(&'static str),
+
+    /// In a round of a tree's committer that registers children with early publication, after the
+    /// children's initial ready tasks are published, while the round's database transaction may
+    /// still be opening: nothing is guaranteed about the database.
+    CommitterRoundAfterEarlyPublication,
+
+    /// In a round of a tree's committer that writes to the database, after the round's database
+    /// transaction is open and its fence check has passed, before anything is written. For a round
+    /// that writes one row in one autocommit statement, right before that statement.
+    CommitterRoundBeforeDbWrite,
+
+    /// In the creation round of a submitted root job with early publication, after the root's ready
+    /// tasks are published, while a first attempt's insert may still be unanswered: nothing is
+    /// guaranteed about the database.
+    CommitterCreateRootAfterEarlyPublication,
+
+    /// In the creation round of a submitted root job, before the root's pending creation is started,
+    /// while the root is cached and, with early publication, its ready tasks are published.
+    CommitterCreateRootBeforeStart,
+
+    /// In the creation round of a submitted root job whose creation transaction was opened before
+    /// the round (not a first attempt with early publication), after the transaction is open and
+    /// its fence check has passed, before the root's row is inserted into the database.
+    CommitterCreateRootBeforeInsert,
+
+    /// In the creation round of a submitted root job, after the statement or the transaction that
+    /// inserts the root's row has committed, before the root becomes visible.
+    CommitterCreateRootAfterInsert,
+
+    /// In the job ID allocator, before a reservation of a job ID range in the database.
+    JobIdAllocatorBeforeReserve,
 
     /// In the apply of a tree's transition to a cached job, after the job's write lock is found
     /// held, before the apply waits for it.

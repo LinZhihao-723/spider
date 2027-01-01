@@ -78,6 +78,7 @@ impl Plan {
                 db_port,
                 memory_limit_mib: 8,
                 settings: String::new(),
+                early_publication: crate::is_early(),
                 dir: dir(name),
             },
             jobs,
@@ -118,6 +119,7 @@ impl Plan {
             links: receiver,
             trouble: self.trouble,
             is_lenient: self.may_fail,
+            submits_at_once: self.setup.early_publication,
             num_workers: if self.cluster.is_some() { 0 } else { self.num_workers },
             seed: self.seed,
         };

@@ -2118,6 +2118,7 @@ dependencies = [
  "clap",
  "const_format",
  "dashmap",
+ "futures-util",
  "portable-atomic",
  "rand 0.9.5",
  "rmp-serde",
@@ -2144,6 +2145,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

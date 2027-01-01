@@ -158,41 +158,6 @@ pub async fn read_with_retry<
     .await
 }
 
-/// Like [`call_with_retry`], but for a gRPC call that the server must not get twice, and so is only
-/// retried if it was never sent.
-///
-/// # Type Parameters
-///
-/// * `ResponseType` - The success value produced by `grpc_call`.
-/// * `GrpcCall` - The closure performing the gRPC round-trip.
-/// * `FutureType` - The `Send` future returned by `grpc_call`.
-///
-/// # Returns
-///
-/// The first successful response returned by `grpc_call`.
-///
-/// # Errors
-///
-/// ## Forwarded from calls
-///
-/// * [`execute_with_retry`]'s errors.
-pub async fn send_once_with_retry<
-    ResponseType,
-    GrpcCall: FnMut() -> FutureType,
-    FutureType: Future<Output = Result<ResponseType, Status>> + Send,
->(
-    retry_config: RetryConfig,
-    grpc_call: GrpcCall,
-) -> Result<ResponseType, Status> {
-    execute_with_retry(
-        retry_config.max_retries,
-        retry_config.max_backoff,
-        grpc_call,
-        was_never_sent,
-    )
-    .await
-}
-
 /// # Returns
 ///
 /// Whether `status` was made for a request that was certainly never sent, since:
@@ -296,7 +261,6 @@ mod tests {
     use super::call_with_retry;
     use super::execute_with_retry;
     use super::read_with_retry;
-    use super::send_once_with_retry;
 
     /// A negligible cap so the tests never sleep for a meaningful amount of time.
     const TEST_MAX_BACKOFF: Duration = Duration::from_millis(1);
@@ -449,34 +413,34 @@ mod tests {
         };
         let never_sent = "operation was canceled";
         for (code, message, origin, expected_num_calls) in [
-            (Code::Cancelled, never_sent, Origin::Client, [2, 2, 2]),
-            (Code::Cancelled, never_sent, Origin::Server, [1, 1, 1]),
-            (Code::Unavailable, "refused", Origin::Connect, [2, 2, 2]),
-            (Code::Unavailable, "stopping", Origin::Server, [2, 2, 1]),
-            (Code::Unavailable, "http2 error", Origin::Client, [1, 2, 1]),
+            (Code::Cancelled, never_sent, Origin::Client, [2, 2]),
+            (Code::Cancelled, never_sent, Origin::Server, [1, 1]),
+            (Code::Unavailable, "refused", Origin::Connect, [2, 2]),
+            (Code::Unavailable, "stopping", Origin::Server, [2, 2]),
+            (Code::Unavailable, "http2 error", Origin::Client, [1, 2]),
             (
                 Code::Cancelled,
                 "Timeout expired",
                 Origin::Client,
-                [1, 2, 1],
+                [1, 2],
             ),
             (
                 Code::Internal,
                 "h2 protocol error",
                 Origin::Client,
-                [1, 2, 1],
+                [1, 2],
             ),
             (
                 Code::ResourceExhausted,
                 "h2 protocol error",
                 Origin::Client,
-                [1, 2, 1],
+                [1, 2],
             ),
-            (Code::Unknown, "broken pipe", Origin::Client, [1, 2, 1]),
-            (Code::Internal, "a server error", Origin::Server, [1, 1, 1]),
-            (Code::OutOfRange, "too large", Origin::Server, [1, 1, 1]),
+            (Code::Unknown, "broken pipe", Origin::Client, [1, 2]),
+            (Code::Internal, "a server error", Origin::Server, [1, 1]),
+            (Code::OutOfRange, "too large", Origin::Server, [1, 1]),
         ] {
-            let num_calls = [const { AtomicUsize::new(0) }; 3];
+            let num_calls = [const { AtomicUsize::new(0) }; 2];
             let call = |index: usize| {
                 num_calls[index].fetch_add(1, Ordering::Relaxed);
                 std::future::ready(Err::<(), _>(failure(code, message, origin)))
@@ -484,7 +448,6 @@ mod tests {
             let results = [
                 call_with_retry(config, || call(0)).await,
                 read_with_retry(config, || call(1)).await,
-                send_once_with_retry(config, || call(2)).await,
             ];
             for result in results {
                 assert_eq!(result.expect_err("every call should fail").code(), code);

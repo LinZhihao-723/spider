@@ -187,7 +187,11 @@ impl TestHooks {
         context: impl FnOnce() -> HookContext,
     ) -> Result<(), InjectedFault> {
         if !matches!(point, HookPoint::MapAggregator(_)) {
-            faults::step(&format!("{point:?}"));
+            let name = format!("{point:?}");
+            faults::step(&name);
+            if let Some(delay) = faults::delay(&name) {
+                tokio::time::sleep(delay).await;
+            }
         }
         let context = context();
         let (fired, shutdown_handle) = {

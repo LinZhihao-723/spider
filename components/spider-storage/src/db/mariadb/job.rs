@@ -22,6 +22,7 @@ use sqlx::MySql;
 use sqlx::MySqlConnection;
 use sqlx::QueryBuilder;
 use sqlx::mysql::MySqlArguments;
+use sqlx::mysql::MySqlQueryResult;
 use sqlx::query::Query;
 
 use crate::aggregator::JobAggregatorState;
@@ -32,24 +33,42 @@ use crate::db::ExternalJobOrchestration;
 use crate::db::InternalJobOrchestration;
 use crate::db::JobLineage;
 use crate::db::RecoverableJobContext;
+use crate::db::RootJobInsertion;
+use crate::db::StartedRootCreation;
+use crate::db::SubmissionLookup;
 use crate::db::StoredJobResults;
 use crate::db::TreeTransition;
 use crate::db::error::ExpectedStates;
 use crate::db::mariadb::MariaDbStorageConnector;
+use crate::db::mariadb::batch::StatementKind;
+use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::db::mariadb::mysql_error::MYSQL_ER_BAD_NULL_ERROR;
 use crate::db::mariadb::mysql_error::MYSQL_ER_FK_CONSTRAINT;
 use crate::db::mariadb::mysql_error::has_mysql_error_number;
+use crate::db::mariadb::mysql_error::is_duplicate_entry;
+use crate::db::mariadb::root_creation::OpenRootCreation;
+use crate::db::mariadb::root_creation::PendingRootCreation;
 use crate::db::mariadb::run_read_committed_tx;
 use crate::db::mariadb::schema::AGGREGATORS_TABLE_NAME;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
+use crate::db::mariadb::tree_transition::BoundTreeTransition;
+use crate::db::mariadb::tree_transition::OpenTreeTransition;
+use crate::db::mariadb::tree_transition::PreparedTreeTransition;
 use crate::db::mariadb::schema::UNIQUE_COUNTS_TABLE_NAME;
 use crate::db::mariadb::tree_transition::IN_LIST_MAX_IDS;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
 use crate::limits::MAX_DEPTH;
+use crate::job_submission::split_merged_payload;
+
+/// The error message of an insert with the fence in its statement that wrote no row although the
+/// fence holds this connector's session.
+pub(super) const FENCED_INSERT_MISS_WHILE_HOLDING: &str =
+    "fenced insert wrote no row while the fence holds this session";
 
 impl MariaDbStorageConnector {
     /// Builds the `jobs` insert of a registration with the fence in the statement. A fenced insert
@@ -62,73 +81,78 @@ impl MariaDbStorageConnector {
     ///
     /// # Returns
     ///
-    /// The insert, bound to register `compressed_job_submission` in `state` in `resource_group_id`
+    /// The insert that registers `compressed_job_submission` as `job_id` in `resource_group_id`
     /// while the fence row holds this connector's session.
     pub(super) fn fenced_register_query<'submission_lifetime>(
         &self,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &'submission_lifetime ValidatedCompressedJobSubmission,
-        state: JobState,
     ) -> Query<'submission_lifetime, MySql, MySqlArguments> {
         const QUERY: &str = formatcp!(
-            "INSERT INTO `{jobs_table}` (`resource_group_id`, `compressed_serialized_task_graph`, \
-             `compressed_serialized_job_inputs`, `state`) VALUES ((SELECT ? FROM `{fence_table}` \
-             WHERE `id` = ? AND `session_id` = ? LOCK IN SHARE MODE), ?, ?, ?);",
+            "INSERT INTO `{jobs_table}` (`id`, `resource_group_id`, \
+             `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) VALUES (?, \
+             (SELECT ? FROM `{fence_table}` WHERE `id` = ? AND `session_id` = ? LOCK IN SHARE \
+             MODE), ?, ?);",
             jobs_table = JOBS_TABLE_NAME,
             fence_table = STORAGE_FENCE_TABLE_NAME,
         );
 
         sqlx::query(QUERY)
+            .bind(job_id)
             .bind(resource_group_id)
             .bind(self.fence_id)
             .bind(self.session_id)
             .bind(compressed_job_submission.compressed_serialized_task_graph())
             .bind(compressed_job_submission.compressed_serialized_job_inputs())
-            .bind(state)
     }
 
-    /// Registers `compressed_job_submission` in `state` in `resource_group_id` with the fence in the
-    /// `jobs` insert.
-    ///
-    /// # Returns
-    ///
-    /// The ID of the inserted job on success.
+    /// Registers `compressed_job_submission` as `job_id` in `resource_group_id` with the fence in
+    /// the `jobs` insert.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`DbError::CorruptedDbState`] if the insert is fenced off while the fence still holds this
-    ///   connector's session.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The insert is fenced off while the fence still holds this connector's session.
+    ///   * A job with the ID `job_id` exists already.
     /// * [`DbError::ResourceGroupNotFound`] if `resource_group_id` does not exist.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`Self::probe_fence`]'s errors.
-    /// * [`sqlx::query::Query::execute`]'s errors, as [`DbError::Sql`], for any error other than
-    ///   the two above.
+    /// * [`watch_command`]'s errors, as [`DbError::Sql`], for any error other than the ones above.
     async fn insert_job_with_fence(
         &self,
         connection: &mut MySqlConnection,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
-        state: JobState,
-    ) -> Result<JobId, DbError> {
-        match self
-            .fenced_register_query(resource_group_id, compressed_job_submission, state)
-            .execute(&mut *connection)
-            .await
-        {
-            Ok(result) => Ok(JobId::from(result.last_insert_id())),
+    ) -> Result<(), DbError> {
+        let insertion = watch_command(
+            "register_job.insert",
+            StatementKind::InsertJob,
+            None,
+            self.fenced_register_query(job_id, resource_group_id, compressed_job_submission)
+                .execute(&mut *connection),
+            |done: &MySqlQueryResult| Some(done.rows_affected()),
+        )
+        .await;
+        match insertion {
+            Ok(_) => Ok(()),
             Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_BAD_NULL_ERROR]) => {
                 self.probe_fence(connection).await?;
                 Err(DbError::CorruptedDbState(
-                    "fenced insert wrote no row while the fence holds this session".to_owned(),
+                    FENCED_INSERT_MISS_WHILE_HOLDING.to_owned(),
                 ))
             }
             Err(e) if has_mysql_error_number(&e, &[MYSQL_ER_FK_CONSTRAINT]) => {
                 Err(DbError::ResourceGroupNotFound(resource_group_id))
             }
+            Err(e) if is_duplicate_entry(&e) => Err(DbError::CorruptedDbState(format!(
+                "job `{job_id}` was handed out twice: {e}"
+            ))),
             Err(e) => Err(e.into()),
         }
     }
@@ -136,72 +160,40 @@ impl MariaDbStorageConnector {
     /// Like [`Self::insert_job_with_fence`], in one transaction with the rows of the job's
     /// aggregators of maps.
     ///
-    /// # Returns
-    ///
-    /// The ID of the inserted job on success.
-    ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`run_read_committed_tx`]'s errors.
     /// * [`Self::insert_job_with_fence`]'s errors.
-    /// * [`insert_map_aggregator_rows`]'s errors.
+    /// * [`sqlx::query::Query::execute`]'s errors.
     /// * [`sqlx::Transaction::commit`]'s errors.
     async fn insert_job_with_maps(
         &self,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
-        state: JobState,
-    ) -> Result<JobId, DbError> {
+    ) -> Result<(), DbError> {
         run_read_committed_tx(self.pool.clone(), async |connection| {
             let mut tx = connection.begin().await?;
-            let job_id = self
-                .insert_job_with_fence(&mut tx, resource_group_id, compressed_job_submission, state)
-                .await?;
-            insert_map_aggregator_rows(
+            self.insert_job_with_fence(
                 &mut tx,
-                &[(job_id, compressed_job_submission.map_positions())],
+                job_id,
+                resource_group_id,
+                compressed_job_submission,
             )
             .await?;
+            let maps = [(job_id, compressed_job_submission.map_positions())];
+            for mut insertion in map_aggregator_insertions(&maps) {
+                insertion
+                    .build()
+                    .persistent(false)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             tx.commit().await?;
-            Ok(job_id)
+            Ok(())
         })
-        .await
-    }
-
-    /// Registers `compressed_job_submission` in `state` in `resource_group_id`, with the rows of the
-    /// job's aggregators of maps, if any.
-    ///
-    /// # Returns
-    ///
-    /// The ID of the inserted job on success.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`Self::insert_job_with_maps`]'s errors.
-    /// * [`sqlx::Pool::acquire`]'s errors.
-    /// * [`Self::insert_job_with_fence`]'s errors.
-    async fn insert_job(
-        &self,
-        resource_group_id: ResourceGroupId,
-        compressed_job_submission: &ValidatedCompressedJobSubmission,
-        state: JobState,
-    ) -> Result<JobId, DbError> {
-        if !compressed_job_submission.map_positions().is_empty() {
-            return self
-                .insert_job_with_maps(resource_group_id, compressed_job_submission, state)
-                .await;
-        }
-        let mut connection = self.pool.acquire().await?;
-        self.insert_job_with_fence(
-            &mut connection,
-            resource_group_id,
-            compressed_job_submission,
-            state,
-        )
         .await
     }
 
@@ -344,26 +336,21 @@ impl MariaDbStorageConnector {
 impl ExternalJobOrchestration for MariaDbStorageConnector {
     async fn register(
         &self,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError> {
-        self.insert_job(
+    ) -> Result<(), DbError> {
+        if !compressed_job_submission.map_positions().is_empty() {
+            return self
+                .insert_job_with_maps(job_id, resource_group_id, compressed_job_submission)
+                .await;
+        }
+        let mut connection = self.pool.acquire().await?;
+        self.insert_job_with_fence(
+            &mut connection,
+            job_id,
             resource_group_id,
             compressed_job_submission,
-            JobState::Ready,
-        )
-        .await
-    }
-
-    async fn register_started(
-        &self,
-        resource_group_id: ResourceGroupId,
-        compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError> {
-        self.insert_job(
-            resource_group_id,
-            compressed_job_submission,
-            JobState::Running,
         )
         .await
     }
@@ -556,11 +543,63 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
 
 #[async_trait]
 impl InternalJobOrchestration for MariaDbStorageConnector {
-    async fn apply_tree_transition(
+    type BoundTreeTransition = BoundTreeTransition;
+    type OpenRootCreation = OpenRootCreation;
+    type OpenTreeTransition = OpenTreeTransition;
+    type PendingRootCreation = PendingRootCreation;
+    type PreparedTreeTransition = PreparedTreeTransition;
+
+    fn prepare_tree_transition(
         &self,
-        transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError> {
-        self.write_tree_transition(transition).await
+        transition: TreeTransition,
+    ) -> Result<PreparedTreeTransition, DbError> {
+        PreparedTreeTransition::new(
+            transition,
+            self.max_statement_payload,
+            self.max_row_payload,
+            self.payload_transport,
+        )
+    }
+
+    fn bind_tree_transition(
+        &self,
+        prepared: PreparedTreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<BoundTreeTransition, DbError> {
+        prepared.bind_child_ids(child_ids)
+    }
+
+    async fn open_tree_transition(
+        &self,
+        bound: BoundTreeTransition,
+    ) -> Result<OpenTreeTransition, DbError> {
+        self.open_bound_tree_transition(bound).await
+    }
+
+    async fn write_tree_transition(&self, open: OpenTreeTransition) -> Result<(), DbError> {
+        self.write_open_tree_transition(open).await
+    }
+
+    async fn open_root_creation(
+        &self,
+        insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<PendingRootCreation>, DbError> {
+        self.open_root_creation_transaction(insertion).await
+    }
+
+    fn defer_root_creation(&self, insertion: RootJobInsertion) -> PendingRootCreation {
+        PendingRootCreation::Deferred(insertion)
+    }
+
+    async fn start_root_creation(
+        &self,
+        pending: PendingRootCreation,
+    ) -> Result<StartedRootCreation<OpenRootCreation>, DbError> {
+        self.start_pending_root_creation(pending).await
+    }
+
+    async fn finish_root_creation(&self, open: OpenRootCreation) -> Result<(), DbError> {
+        self.finish_open_root_creation(open).await
     }
 
     fn max_statement_payload(&self) -> u64 {
@@ -601,6 +640,19 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         connection.release();
         crate::test_hooks::step("outcome:computed");
         Ok(outcome)
+    }
+
+    fn max_row_payload(&self) -> u64 {
+        self.max_row_payload
+    }
+
+    async fn ensure_resource_group_exists(
+        &self,
+        resource_group_id: ResourceGroupId,
+    ) -> Result<(), DbError> {
+        self.known_resource_groups
+            .ensure_exists(&self.pool, resource_group_id)
+            .await
     }
 
     async fn delete_expired_terminated_jobs(
@@ -691,7 +743,7 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
     async fn get_recoverable_jobs(&self) -> Result<Vec<RecoverableJobContext>, DbError> {
         const SELECT_QUERY: &str = formatcp!(
             "SELECT `id`, `resource_group_id`, `state`, `compressed_serialized_task_graph`, \
-             `compressed_serialized_job_inputs`, `serialized_job_outputs`, \
+             `compressed_serialized_job_inputs`, `payload`, `serialized_job_outputs`, \
              `serialized_aggregator_state`, `parent_id`, `root_id`, `depth` FROM `{table}` WHERE \
              `state` IN \
              ('{ready_state}','{running_state}','{blocking_on_children_state}','\
@@ -800,18 +852,13 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
     }
 }
 
-/// Inserts the rows of the aggregators of maps of each job in `jobs`, whose positions among the
-/// aggregators that the job defines come with it.
+/// # Returns
 ///
-/// # Errors
-///
-/// ## Forwarded from calls
-///
-/// * [`sqlx::query::Query::execute`]'s errors.
-pub(super) async fn insert_map_aggregator_rows(
-    connection: &mut MySqlConnection,
+/// The statements that insert the rows of the aggregators of maps of each job in `jobs`, whose
+/// positions among the aggregators that the job defines come with it.
+pub(super) fn map_aggregator_insertions(
     jobs: &[(JobId, &[u16])],
-) -> Result<(), DbError> {
+) -> Vec<QueryBuilder<'static, MySql>> {
     const MAX_ROWS_PER_STATEMENT: usize = 5_000;
     const INSERT_PREFIX: &str = formatcp!(
         "INSERT INTO `{table}` (`job_id`, `idx`, `operation`, `value_type`, `is_final`) ",
@@ -822,23 +869,20 @@ pub(super) async fn insert_map_aggregator_rows(
         .iter()
         .flat_map(|(job_id, positions)| positions.iter().map(|position| (*job_id, *position)))
         .collect();
-    for chunk in rows.chunks(MAX_ROWS_PER_STATEMENT) {
-        let mut query_builder = QueryBuilder::<MySql>::new(INSERT_PREFIX);
-        query_builder.push_values(chunk, |mut row, (job_id, position)| {
-            row.push_bind(job_id)
-                .push_bind(position)
-                .push("'map_sum'")
-                .push("'int64'")
-                .push("FALSE");
-        });
-        query_builder.push(";");
-        query_builder
-            .build()
-            .persistent(false)
-            .execute(&mut *connection)
-            .await?;
-    }
-    Ok(())
+    rows.chunks(MAX_ROWS_PER_STATEMENT)
+        .map(|chunk| {
+            let mut query_builder = QueryBuilder::<MySql>::new(INSERT_PREFIX);
+            query_builder.push_values(chunk, |mut row, (job_id, position)| {
+                row.push_bind(*job_id)
+                    .push_bind(*position)
+                    .push("'map_sum'")
+                    .push("'int64'")
+                    .push("FALSE");
+            });
+            query_builder.push(";");
+            query_builder
+        })
+        .collect()
 }
 
 /// Makes the maps of `job_id` final whose aggregators have the given `positions` among those that
@@ -852,9 +896,9 @@ pub(super) async fn insert_map_aggregator_rows(
 ///
 /// ## Forwarded from calls
 ///
-/// * [`sqlx::query::Query::execute`]'s errors.
+/// * [`ManualTransaction::execute_prepared`]'s errors.
 pub(super) async fn make_maps_final(
-    connection: &mut MySqlConnection,
+    transaction: &mut ManualTransaction,
     job_id: JobId,
     positions: &[u16],
 ) -> Result<(), DbError> {
@@ -870,9 +914,8 @@ pub(super) async fn make_maps_final(
         separated_positions.push_bind(position);
     }
     query_builder.push(");");
-    let num_matched_rows = query_builder
-        .build()
-        .execute(connection)
+    let num_matched_rows = transaction
+        .execute_prepared(StatementKind::UpdateAggregators, query_builder.build())
         .await?
         .rows_affected();
     if num_matched_rows != positions.len() as u64 {
@@ -896,9 +939,9 @@ pub(super) async fn make_maps_final(
 ///
 /// ## Forwarded from calls
 ///
-/// * [`sqlx::query::Query::execute`]'s errors.
+/// * [`ManualTransaction::execute_prepared`]'s errors.
 pub(super) async fn store_map_outcome(
-    connection: &mut MySqlConnection,
+    transaction: &mut ManualTransaction,
     job_id: JobId,
     position: u16,
     outcome: &Outcome,
@@ -917,12 +960,15 @@ pub(super) async fn store_map_outcome(
         }
         Outcome::Top(pairs) => (None, Some(pairs_to_bytes(pairs))),
     };
-    let num_matched_rows = sqlx::query(UPDATE_QUERY)
-        .bind(int_value)
-        .bind(state)
-        .bind(job_id)
-        .bind(position)
-        .execute(connection)
+    let num_matched_rows = transaction
+        .execute_prepared(
+            StatementKind::UpdateAggregators,
+            sqlx::query(UPDATE_QUERY)
+                .bind(int_value)
+                .bind(state)
+                .bind(job_id)
+                .bind(position),
+        )
         .await?
         .rows_affected();
     if num_matched_rows != 1 {
@@ -1072,7 +1118,8 @@ impl TryFrom<ChildStateCountRowProjection> for ChildStateCount {
     }
 }
 
-/// A raw row selected from the job table representing a recoverable job.
+/// A raw row selected from the job table representing a recoverable job, whose task graph and
+/// inputs are in its merged payload if it has one, and in their own columns otherwise.
 #[derive(sqlx::FromRow)]
 struct RecoverableJobRowProjection {
     id: JobId,
@@ -1080,6 +1127,7 @@ struct RecoverableJobRowProjection {
     state: JobState,
     compressed_serialized_task_graph: Vec<u8>,
     compressed_serialized_job_inputs: Vec<u8>,
+    payload: Option<Vec<u8>>,
     serialized_job_outputs: Option<Vec<u8>>,
     serialized_aggregator_state: Option<Vec<u8>>,
     parent_id: Option<JobId>,
@@ -1106,6 +1154,7 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
     ///
     /// * [`RecoverableJobContext::create`]'s errors.
     /// * [`deserialize_aggregator_state`]'s errors.
+    /// * [`split_merged_payload`]'s errors, as [`DbError::CorruptedDbState`].
     /// * [`ValidatedJobSubmission::create`]'s errors, as [`DbError::CorruptedDbState`].
     /// * [`SerializedTaskOutputs::deserialize_from_raw`]'s errors, as
     ///   [`DbError::ValueDeserializationFailure`].
@@ -1126,11 +1175,16 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
                 )));
             }
         };
-        let submission = ValidatedJobSubmission::create(CompressedJobSubmission {
-            compressed_serialized_task_graph: row.compressed_serialized_task_graph,
-            compressed_serialized_job_inputs: row.compressed_serialized_job_inputs,
-        })
-        .map_err(|e| DbError::CorruptedDbState(e.to_string()))?;
+        let compressed_job_submission = match row.payload {
+            Some(payload) => split_merged_payload(payload)
+                .map_err(|e| DbError::CorruptedDbState(format!("job `{job_id}`: {e}")))?,
+            None => CompressedJobSubmission {
+                compressed_serialized_task_graph: row.compressed_serialized_task_graph,
+                compressed_serialized_job_inputs: row.compressed_serialized_job_inputs,
+            },
+        };
+        let submission = ValidatedJobSubmission::create(compressed_job_submission)
+            .map_err(|e| DbError::CorruptedDbState(e.to_string()))?;
         let outputs = row
             .serialized_job_outputs
             .map(|outputs| {
@@ -1176,26 +1230,43 @@ fn deserialize_aggregator_state(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+
     use spider_core::job::JobState;
     use spider_core::task::TdlContext;
     use spider_core::task::TerminationTaskDescriptor;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
+    use spider_core::types::id::SubmissionToken;
     use spider_core::types::io::SerializedTaskOutputs;
     use spider_core::types::io::TaskOutput;
 
     use super::RecoverableJobRowProjection;
     use crate::db::DbError;
+    use crate::db::InternalJobOrchestration;
+    use crate::db::JobIdRangeReservation;
     use crate::db::JobLineage;
+    use crate::db::MariaDbStorageConnector;
     use crate::db::RecoverableJobContext;
     use crate::db::RecoverableJobParts;
     use crate::db::RecoverableJobState;
+    use crate::job_submission::CompressedJobSubmission;
+    use crate::job_submission::ValidatedJobSubmission;
     use crate::job_submission::compress_job_inputs;
     use crate::job_submission::compress_task_graph;
+    use crate::mariadb_test_infra::IsolatedTestDb;
+    use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
+    use crate::mariadb_test_infra::create_raw_pool;
+    use crate::mariadb_test_infra::create_test_resource_group;
+    use crate::state::test_utils::create_test_incompressible_prepared_child;
     use crate::state::test_utils::create_test_task_graph_input;
     use crate::state::test_utils::create_test_task_graph_with_termination_tasks;
 
     const JOB_ID: JobId = JobId::from(3);
+
+    /// A recovered job's compressed task graph, its compressed inputs and its parent.
+    type RecoveredPayload = (Vec<u8>, Vec<u8>, Option<JobId>);
 
     fn termination_task(task_func: &str) -> TerminationTaskDescriptor {
         TerminationTaskDescriptor {
@@ -1231,6 +1302,7 @@ mod tests {
                 ),
             ),
             compressed_serialized_job_inputs: compress_job_inputs(&create_test_task_graph_input()),
+            payload: None,
             serialized_job_outputs: Some(
                 SerializedTaskOutputs::serialize_with_size_hint(&outputs())
                     .expect("the outputs should serialize")
@@ -1312,6 +1384,172 @@ mod tests {
                 "{description}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_with_a_merged_payload_is_read_from_it_and_not_from_the_legacy_columns()
+    -> anyhow::Result<()> {
+        let legacy = row(JobState::Running);
+        let submission = ValidatedJobSubmission::create(CompressedJobSubmission {
+            compressed_serialized_task_graph: legacy.compressed_serialized_task_graph.clone(),
+            compressed_serialized_job_inputs: legacy.compressed_serialized_job_inputs.clone(),
+        })?;
+        let merged = RecoverableJobRowProjection {
+            compressed_serialized_task_graph: Vec::new(),
+            compressed_serialized_job_inputs: Vec::new(),
+            payload: Some(submission.compressed().merged_payload_pieces().concat()),
+            ..row(JobState::Running)
+        };
+
+        let legacy = RecoverableJobContext::try_from(legacy)?.into_parts();
+        let merged = RecoverableJobContext::try_from(merged)?.into_parts();
+
+        assert_eq!(
+            merged.submission.compressed(),
+            legacy.submission.compressed()
+        );
+        assert_eq!(
+            (merged.id, merged.state, merged.lineage, merged.depth),
+            (legacy.id, legacy.state, legacy.lineage, legacy.depth)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_with_an_undecodable_merged_payload_is_corrupted_and_named() {
+        let graph_len_beyond_end = [1, 6, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        for (payload, reason) in [
+            (
+                vec![1, 0, 0, 0],
+                "the merged payload of 4 bytes is shorter than its header",
+            ),
+            (
+                vec![2, 0, 0, 0, 0],
+                "the merged payload has the unknown format version 2",
+            ),
+            (
+                graph_len_beyond_end.to_vec(),
+                "the merged payload of 10 bytes has a task graph of 6 bytes after its header",
+            ),
+        ] {
+            let error = RecoverableJobContext::try_from(RecoverableJobRowProjection {
+                payload: Some(payload),
+                ..row(JobState::Running)
+            })
+            .err();
+            let expected_message = format!("job `{JOB_ID}`: {reason}");
+            assert!(
+                matches!(
+                    &error,
+                    Some(DbError::CorruptedDbState(message)) if *message == expected_message
+                ),
+                "expected `{expected_message}`, got {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn recovery_loads_roots_and_children_with_merged_and_legacy_payloads_as_written()
+    -> anyhow::Result<()> {
+        const INSERT_MERGED: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
+                                     `compressed_serialized_task_graph`, \
+                                     `compressed_serialized_job_inputs`, `payload`, \
+                                     `submission_token`, `parent_id`, `root_id`, `depth`) VALUES \
+                                     (?, ?, 'Running', '', '', ?, ?, ?, ?, ?)";
+        const INSERT_LEGACY: &str = "INSERT INTO `jobs` (`id`, `resource_group_id`, `state`, \
+                                     `compressed_serialized_task_graph`, \
+                                     `compressed_serialized_job_inputs`, `parent_id`, `root_id`, \
+                                     `depth`) VALUES (?, ?, 'Running', ?, ?, ?, ?, ?)";
+
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let range = storage
+            .reserve_job_id_range(
+                NonZeroU64::new(4).expect("4 is not 0"),
+                TEST_LOCK_WAIT_TIMEOUT,
+            )
+            .await?;
+        let ids: Vec<JobId> = (range.first().get()..range.end().get())
+            .map(JobId::from)
+            .collect();
+        let [merged_root, merged_child, legacy_root, legacy_child] = ids.as_slice() else {
+            anyhow::bail!("the reservation should hold 4 IDs, got {ids:?}");
+        };
+        let mut expected = HashMap::new();
+        for (index, (job_id, lineage, is_merged)) in [
+            (*merged_root, None, true),
+            (*merged_child, Some(*merged_root), true),
+            (*legacy_root, None, false),
+            (*legacy_child, Some(*legacy_root), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prepared =
+                create_test_incompressible_prepared_child(10 * u64::try_from(index)? + 1).await;
+            let submission = prepared.submission();
+            let depth = u16::from(lineage.is_some());
+            if is_merged {
+                let token = lineage.is_none().then(SubmissionToken::generate);
+                sqlx::query(INSERT_MERGED)
+                    .bind(job_id)
+                    .bind(resource_group_id)
+                    .bind(submission.merged_payload_pieces().concat())
+                    .bind(token.map(|token| token.as_bytes().to_vec()))
+                    .bind(lineage)
+                    .bind(lineage)
+                    .bind(depth)
+                    .execute(&raw_pool)
+                    .await?;
+            } else {
+                sqlx::query(INSERT_LEGACY)
+                    .bind(job_id)
+                    .bind(resource_group_id)
+                    .bind(submission.compressed_serialized_task_graph())
+                    .bind(submission.compressed_serialized_job_inputs())
+                    .bind(lineage)
+                    .bind(lineage)
+                    .bind(depth)
+                    .execute(&raw_pool)
+                    .await?;
+            }
+            expected.insert(
+                job_id,
+                (
+                    submission.compressed_serialized_task_graph().to_vec(),
+                    submission.compressed_serialized_job_inputs().to_vec(),
+                    lineage,
+                ),
+            );
+        }
+
+        let recovered: HashMap<JobId, RecoveredPayload> = storage
+            .get_recoverable_jobs()
+            .await?
+            .into_iter()
+            .map(|job| {
+                let parts = job.into_parts();
+                let compressed = parts.submission.compressed();
+                (
+                    parts.id,
+                    (
+                        compressed.compressed_serialized_task_graph().to_vec(),
+                        compressed.compressed_serialized_job_inputs().to_vec(),
+                        parts.lineage.map(|lineage| lineage.parent_id),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(recovered, expected);
+
+        drop(storage);
+        raw_pool.close().await;
+        isolated_test_db.drop_database().await;
         Ok(())
     }
 

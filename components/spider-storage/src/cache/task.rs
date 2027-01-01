@@ -195,49 +195,6 @@ impl TaskGraph {
         self.cleanup_task.is_some()
     }
 
-    /// Recovers the task graph of a job whose regular tasks are done: a job in the commit-ready
-    /// state, or blocking on its children.
-    ///
-    /// # Returns
-    ///
-    /// The task graph with task outputs, the commit task (if any), and the cleanup task (if any)
-    /// recovered, while the underlying task graph is initialized to empty.
-    pub(super) fn recover_without_regular_tasks(
-        commit_task_descriptor: Option<TerminationTaskDescriptor>,
-        cleanup_task_descriptor: Option<TerminationTaskDescriptor>,
-        outputs: Vec<TaskOutput>,
-    ) -> Self {
-        let outputs = outputs
-            .into_iter()
-            .map(|output_payload| Reader::new(SharedRw::new(RwLock::new(Some(output_payload)))))
-            .collect();
-        Self {
-            tasks: vec![],
-            outputs,
-            commit_task: commit_task_descriptor.map(SharedTerminationTaskControlBlock::create),
-            cleanup_task: cleanup_task_descriptor.map(SharedTerminationTaskControlBlock::create),
-        }
-    }
-
-    /// Recovers a task graph from the cleanup-ready state.
-    ///
-    /// # Returns
-    ///
-    /// The task graph with the cleanup task recovered, while the underlying task graph and the
-    /// outputs are initialized to empty.
-    pub(super) fn recover_from_cleanup_ready(
-        cleanup_task_descriptor: TerminationTaskDescriptor,
-    ) -> Self {
-        Self {
-            tasks: vec![],
-            outputs: vec![],
-            commit_task: None,
-            cleanup_task: Some(SharedTerminationTaskControlBlock::create(
-                cleanup_task_descriptor,
-            )),
-        }
-    }
-
     /// Creates a new task graph from a submitted task graph and its job inputs, which must be
     /// consistent with each other.
     ///
@@ -260,7 +217,7 @@ impl TaskGraph {
     /// # Panics
     ///
     /// Panics if the internal TCB buffer is corrupted.
-    async fn from_parts(
+    pub(crate) async fn from_parts(
         submitted_task_graph: SubmittedTaskGraph,
         task_graph_input: TaskGraphInput,
     ) -> Result<Self, InternalError> {
@@ -335,6 +292,49 @@ impl TaskGraph {
             cleanup_task,
         })
     }
+
+    /// Recovers the task graph of a job whose regular tasks are done: a job in the commit-ready
+    /// state, or blocking on its children.
+    ///
+    /// # Returns
+    ///
+    /// The task graph with task outputs, the commit task (if any), and the cleanup task (if any)
+    /// recovered, while the underlying task graph is initialized to empty.
+    pub(super) fn recover_without_regular_tasks(
+        commit_task_descriptor: Option<TerminationTaskDescriptor>,
+        cleanup_task_descriptor: Option<TerminationTaskDescriptor>,
+        outputs: Vec<TaskOutput>,
+    ) -> Self {
+        let outputs = outputs
+            .into_iter()
+            .map(|output_payload| Reader::new(SharedRw::new(RwLock::new(Some(output_payload)))))
+            .collect();
+        Self {
+            tasks: vec![],
+            outputs,
+            commit_task: commit_task_descriptor.map(SharedTerminationTaskControlBlock::create),
+            cleanup_task: cleanup_task_descriptor.map(SharedTerminationTaskControlBlock::create),
+        }
+    }
+
+    /// Recovers a task graph from the cleanup-ready state.
+    ///
+    /// # Returns
+    ///
+    /// The task graph with the cleanup task recovered, while the underlying task graph and the
+    /// outputs are initialized to empty.
+    pub(super) fn recover_from_cleanup_ready(
+        cleanup_task_descriptor: TerminationTaskDescriptor,
+    ) -> Self {
+        Self {
+            tasks: vec![],
+            outputs: vec![],
+            commit_task: None,
+            cleanup_task: Some(SharedTerminationTaskControlBlock::create(
+                cleanup_task_descriptor,
+            )),
+        }
+    }
 }
 
 /// A child job that a task's success report asks to create, validated and built into a task graph
@@ -345,7 +345,7 @@ pub struct PreparedChild {
     aggregators: Vec<AggregatorDescriptor>,
     connected_aggregators: BTreeSet<AggregatorId>,
     num_tasks: usize,
-    submission: ValidatedCompressedJobSubmission,
+    submission: Arc<ValidatedCompressedJobSubmission>,
 }
 
 impl PreparedChild {
@@ -383,15 +383,15 @@ impl PreparedChild {
             aggregators,
             connected_aggregators,
             num_tasks,
-            submission,
+            submission: Arc::new(submission),
         })
     }
 
     /// # Returns
     ///
-    /// A reference to the child's validated compressed submission.
+    /// A reference to the child's shared validated compressed submission.
     #[must_use]
-    pub const fn submission(&self) -> &ValidatedCompressedJobSubmission {
+    pub const fn submission(&self) -> &Arc<ValidatedCompressedJobSubmission> {
         &self.submission
     }
 

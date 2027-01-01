@@ -1,9 +1,11 @@
 use std::env::VarError;
 use std::fmt::Display;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use secrecy::ExposeSecret;
 use secrecy::SecretString;
+use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use sqlx::ConnectOptions;
@@ -16,8 +18,17 @@ use sqlx::mysql::MySqlPoolOptions;
 use super::storage::DatabaseConfig;
 use super::storage::DatabaseCredentials;
 use super::storage::DatabasePoolConfig;
+use super::storage::PayloadTransport;
+use super::storage::db::DbError;
+use super::storage::db::ExternalJobOrchestration;
+use super::storage::db::JobIdRangeReservation;
 use super::storage::db::MariaDbStorageConnector;
 use super::storage::db::ResourceGroupManagement;
+use super::storage::db::num_leaked_transactions;
+use super::storage::job_submission::ValidatedCompressedJobSubmission;
+
+/// How long a test's job ID range reservation waits for the job ID counter's lock at most.
+pub const TEST_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A uniquely named database that exists for the duration of one test.
 ///
@@ -129,12 +140,30 @@ impl IsolatedTestDb {
     ///
     /// # Panics
     ///
-    /// Panics if the database drop fails.
+    /// Panics if the database drop fails, or forwards [`Self::assert_no_leaked_transaction`]'s
+    /// panics.
     pub async fn drop_database(mut self) {
+        self.assert_no_leaked_transaction();
         drop_isolated_test_db(&self.root_options, &self.name, &self.test_username)
             .await
             .expect("isolated test database drop should succeed");
         self.is_dropped = true;
+    }
+
+    /// Asserts that no pool of a storage connector on this database took a connection back while it
+    /// was in a transaction. The check is best-effort for the connections released last: a pool
+    /// checks a released connection in a spawned task, so a check that hasn't finished yet isn't
+    /// counted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if such a pool did.
+    fn assert_no_leaked_transaction(&self) {
+        assert_eq!(
+            num_leaked_transactions(&self.name),
+            0,
+            "a pool took a connection back while it was in a transaction"
+        );
     }
 
     /// Creates a user that holds every privilege on this database, and the global `PROCESS`
@@ -208,6 +237,9 @@ impl Drop for IsolatedTestDb {
                 self.name
             ),
         }
+        if !std::thread::panicking() {
+            self.assert_no_leaked_transaction();
+        }
     }
 }
 
@@ -255,8 +287,10 @@ pub fn create_mariadb_config() -> DatabaseConfig {
         name: database,
         max_connections: 5,
         fence_id: Some(rand::random()),
+        detects_leaked_transactions: true,
         credentials: DatabaseCredentials::from_env().expect("database credentials"),
         pool: DatabasePoolConfig::default(),
+        payload_transport: PayloadTransport::default(),
     };
     apply_test_db_overrides(&mut config);
     config
@@ -267,6 +301,7 @@ pub fn create_mariadb_config() -> DatabaseConfig {
 ///
 /// * `SPIDER_TEST_DB_CHECK_CONNECTION_BEFORE_USE` (`true` or `false`):
 ///   `pool.check_connection_before_use`.
+/// * `SPIDER_TEST_DB_PAYLOAD_TRANSPORT` (`binary` or `text`): `payload_transport`.
 ///
 /// # Panics
 ///
@@ -276,6 +311,11 @@ pub fn apply_test_db_overrides(config: &mut DatabaseConfig) {
         read_test_db_override("SPIDER_TEST_DB_CHECK_CONNECTION_BEFORE_USE", str::parse)
     {
         config.pool.check_connection_before_use = value;
+    }
+    if let Some(value) = read_test_db_override("SPIDER_TEST_DB_PAYLOAD_TRANSPORT", |value| {
+        serde_json::from_value::<PayloadTransport>(serde_json::Value::String(value.to_owned()))
+    }) {
+        config.payload_transport = value;
     }
 }
 
@@ -369,6 +409,34 @@ pub async fn create_test_resource_group(storage: &MariaDbStorageConnector) -> Re
         ))
         .await
         .expect("add should succeed")
+}
+
+/// Registers `compressed_job_submission` in `resource_group_id` under a job ID that `storage`
+/// reserves for it alone.
+///
+/// # Returns
+///
+/// The ID of the registered job on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`JobIdRangeReservation::reserve_job_id_range`]'s errors.
+/// * [`ExternalJobOrchestration::register`]'s errors.
+pub async fn register_job(
+    storage: &MariaDbStorageConnector,
+    resource_group_id: ResourceGroupId,
+    compressed_job_submission: &ValidatedCompressedJobSubmission,
+) -> Result<JobId, DbError> {
+    let job_id = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+    storage
+        .register(job_id, resource_group_id, compressed_job_submission)
+        .await?;
+    Ok(job_id)
 }
 
 /// # Returns

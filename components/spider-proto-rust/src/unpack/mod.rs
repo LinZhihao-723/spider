@@ -13,6 +13,7 @@ mod storage;
 
 pub use scheduler::NextTaskRequestPayload;
 pub use storage::PollInboundRequestPayload;
+pub use storage::SubmitJobRequestPayload;
 use tonic::Code;
 use tonic::Status;
 

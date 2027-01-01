@@ -1,27 +1,40 @@
 //! Unit tests for the tree committer's loop.
 
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use spider_core::job::JobState;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
+use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
+use tokio::sync::mpsc;
 
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::error::StaleStateError;
+use crate::cache::job::Visibility;
 use crate::cache::tree::TreeEvent;
 use crate::cache::tree::TreeEventKind;
 use crate::cache::tree::TreeEventOutcome;
 use crate::db::DbError;
 use crate::inbound_queue::CleanupTaskMarker;
 use crate::inbound_queue::InboundQueueEntry;
+use crate::inbound_queue::InboundQueueSender;
+use crate::inbound_queue::InboundQueueSenderHandle;
 use crate::inbound_queue::create_inbound_queue;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::compress_job_inputs;
 use crate::job_submission::compress_task_graph;
+use crate::state::JobCache;
+use crate::state::JobCreationConfig;
 use crate::state::test_utils::MOCK_FIRST_JOB_ID;
+use crate::state::test_utils::MockDbCall;
 use crate::state::test_utils::MockInboundQueueSender;
+use crate::state::test_utils::MockTaskInstancePoolConnector;
 use crate::state::test_utils::create_test_checked_success_report;
 use crate::state::test_utils::create_test_child_submissions;
 use crate::state::test_utils::create_test_prepared_child;
@@ -39,6 +52,59 @@ use crate::state::tree_committer::test_utils::regular_tasks_done;
 use crate::state::tree_committer::test_utils::reply;
 use crate::state::tree_committer::test_utils::start;
 use crate::state::tree_committer::test_utils::termination_task;
+
+/// An inbound queue sender that reports each ready-task send's job and the job's visibility in
+/// `job_cache` at the send to `sent_jobs`, then forwards the send to `inner`.
+#[derive(Clone)]
+struct CacheObservingInboundQueueSender {
+    job_cache: Arc<OnceLock<JobCache<Self, MockTaskInstancePoolConnector>>>,
+    sent_jobs: mpsc::UnboundedSender<(JobId, Option<Visibility>)>,
+    inner: InboundQueueSenderHandle,
+}
+
+#[async_trait::async_trait]
+impl InboundQueueSender for CacheObservingInboundQueueSender {
+    async fn send_task_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+        task_indices: Vec<TaskIndex>,
+    ) -> Result<(), InternalError> {
+        let visibility = self
+            .job_cache
+            .get()
+            .expect("the test should set the job cache before the first send")
+            .get(job_id)
+            .await
+            .map(|jcb| jcb.visibility());
+        self.sent_jobs
+            .send((job_id, visibility))
+            .expect("the test should receive the sent jobs");
+        self.inner
+            .send_task_ready(resource_group_id, job_id, task_indices)
+            .await
+    }
+
+    async fn send_commit_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+    ) -> Result<(), InternalError> {
+        self.inner
+            .send_commit_ready(resource_group_id, job_id)
+            .await
+    }
+
+    async fn send_cleanup_ready(
+        &self,
+        resource_group_id: ResourceGroupId,
+        job_id: JobId,
+    ) -> Result<(), InternalError> {
+        self.inner
+            .send_cleanup_ready(resource_group_id, job_id)
+            .await
+    }
+}
 
 #[tokio::test]
 async fn an_idle_committer_exits_when_the_service_shuts_down() {
@@ -413,7 +479,7 @@ async fn a_rejected_payload_poisons_the_tree_with_or_without_a_registration() ->
     for children in [Vec::new(), create_test_prepared_children(1).await] {
         let tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
         reply(tree.submit(start())).await?;
-        tree.inject_transition_error(payload_rejected());
+        tree.db.inject_write_error(payload_rejected());
 
         let event_reply = reply(tree.submit(registration(children))).await;
         assert!(
@@ -437,7 +503,8 @@ async fn a_rejected_payload_poisons_the_tree_with_or_without_a_registration() ->
 async fn a_transient_error_of_a_registration_poisons_the_tree() -> anyhow::Result<()> {
     let tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
     reply(tree.submit(start())).await?;
-    tree.inject_transition_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+    tree.db
+        .inject_write_error(DbError::Sql(sqlx::Error::PoolTimedOut));
 
     let children = create_test_prepared_children(1).await;
     let registration = reply(tree.submit(registration(children))).await;
@@ -458,46 +525,266 @@ async fn a_transient_error_of_a_registration_poisons_the_tree() -> anyhow::Resul
 }
 
 #[tokio::test]
-async fn a_database_returning_a_wrong_number_of_child_ids_poisons_the_tree() -> anyhow::Result<()> {
-    const NUM_CHILDREN: usize = 2;
-    for child_id_count in [NUM_CHILDREN - 1, NUM_CHILDREN + 1] {
+async fn a_failed_child_id_allocation_poisons_the_tree_before_any_write() -> anyhow::Result<()> {
+    for error in [
+        DbError::Sql(sqlx::Error::PoolTimedOut),
+        DbError::Fenced {
+            current: 1,
+            newer: 2,
+        },
+    ] {
         let tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
         reply(tree.submit(start())).await?;
-        tree.inject_child_id_count(child_id_count);
+        let error_message = error.to_string();
+        tree.db.inject_reservation_error(error);
 
-        let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+        let children = create_test_prepared_children(2).await;
         let registration = reply(tree.submit(registration(children))).await;
         assert!(
             matches!(
                 registration,
                 Err(CacheError::Internal(InternalError::TreePoisoned))
             ),
-            "a registration whose write returns {child_id_count} child IDs gave {registration:?}"
+            "a registration whose ID allocation fails with {error_message} gave {registration:?}"
         );
-        for child_id in (MOCK_FIRST_JOB_ID..)
-            .take(NUM_CHILDREN.max(child_id_count))
-            .map(JobId::from)
-        {
-            assert!(
-                tree.job_cache.get(child_id).await.is_none(),
-                "a write that returns {child_id_count} child IDs should cache no child"
-            );
-        }
+        assert_eq!(
+            tree.db.states.get(&ROOT_ID).map(|state| *state),
+            Some(JobState::Running),
+            "a round whose ID allocation fails with {error_message} should write nothing"
+        );
+        assert!(
+            tree.db.parents.is_empty(),
+            "a round whose ID allocation fails with {error_message} should insert no child"
+        );
         tree.wait_for_exit().await;
         assert!(tree.shutdown_handle.is_fatal());
     }
     Ok(())
 }
 
+#[tokio::test]
+async fn a_failed_open_of_the_rounds_transaction_poisons_the_tree_after_any_early_publication()
+-> anyhow::Result<()> {
+    const NUM_CHILDREN: usize = 2;
+    for early_publication in [false, true] {
+        for error in [
+            DbError::Sql(sqlx::Error::PoolTimedOut),
+            DbError::Fenced {
+                current: 1,
+                newer: 2,
+            },
+        ] {
+            let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+            let tree = TestTree::spawn_with_job_creation(
+                false,
+                false,
+                inbound_queue_sender,
+                JobCreationConfig { early_publication },
+            )
+            .await;
+            reply(tree.submit(start())).await?;
+            inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+            let error_message = error.to_string();
+            tree.db.inject_open_error(error);
+            let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+                .take(NUM_CHILDREN)
+                .map(JobId::from)
+                .collect();
+
+            let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+            let registration = reply(tree.submit(registration(children))).await;
+            assert!(
+                matches!(
+                    registration,
+                    Err(CacheError::Internal(InternalError::TreePoisoned))
+                ),
+                "a registration whose transaction fails to open with {error_message} gave \
+                 {registration:?}"
+            );
+            assert!(
+                tree.db.next_job_id.load(Ordering::Relaxed) > MOCK_FIRST_JOB_ID,
+                "a round should allocate its child job IDs before it opens its transaction"
+            );
+            tree.wait_for_exit().await;
+            assert!(tree.shutdown_handle.is_fatal());
+            assert_eq!(
+                tree.db.states.get(&ROOT_ID).map(|state| *state),
+                Some(JobState::Running),
+                "a round whose transaction fails to open with {error_message} should write nothing"
+            );
+            assert!(
+                tree.db.parents.is_empty(),
+                "a round whose transaction fails to open with {error_message} should insert no \
+                 child"
+            );
+            let (expected_cached_children, expected_published_children) = if early_publication {
+                (
+                    child_ids
+                        .iter()
+                        .map(|child_id| (*child_id, Visibility::Provisional))
+                        .collect(),
+                    tree.first_task_entries(&child_ids),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            assert_eq!(
+                tree.cached_jobs().await,
+                std::iter::once((ROOT_ID, Visibility::Committed))
+                    .chain(expected_cached_children)
+                    .collect::<Vec<_>>(),
+                "a round whose transaction fails to open with {error_message} should cache its \
+                 children exactly with early publication"
+            );
+            assert_eq!(
+                inbound_queue_receiver
+                    .recv_tasks(NUM_CHILDREN + 1, Duration::ZERO)
+                    .await?,
+                expected_published_children,
+                "a round whose transaction fails to open with {error_message} should publish its \
+                 children exactly with early publication"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_round_with_early_publication_publishes_its_children_while_its_transaction_opens()
+-> anyhow::Result<()> {
+    const NUM_CHILDREN: usize = 2;
+    let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+    let tree = TestTree::spawn_with_job_creation(
+        false,
+        false,
+        inbound_queue_sender,
+        JobCreationConfig {
+            early_publication: true,
+        },
+    )
+    .await;
+    reply(tree.submit(start())).await?;
+    inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+    let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+        .take(NUM_CHILDREN)
+        .map(JobId::from)
+        .collect();
+
+    let mut open_pause = tree.db.pause_next(MockDbCall::OpenTreeTransition);
+    let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+    let registration = tree.submit(registration(children));
+    tokio::pin!(registration);
+    open_pause.reached().await;
+    assert_eq!(
+        inbound_queue_receiver
+            .recv_tasks(NUM_CHILDREN, TIMEOUT)
+            .await?,
+        tree.first_task_entries(&child_ids),
+        "the children should be published while their round's transaction opens"
+    );
+    assert!(
+        tree.db.parents.is_empty(),
+        "a child should have no row while its round's transaction opens"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut registration)
+            .await
+            .is_err(),
+        "a registration should not be answered before its round's transaction opens"
+    );
+    open_pause.release();
+
+    let registration = reply(registration).await;
+    assert!(
+        matches!(
+            registration,
+            Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+        ),
+        "a registration published while its transaction opened gave {registration:?}"
+    );
+    assert_eq!(tree.db.parents.len(), NUM_CHILDREN);
+    tree.shutdown_handle.shut_down_gracefully();
+    tree.wait_for_exit().await;
+    assert!(!tree.shutdown_handle.is_fatal());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_round_with_early_publication_caches_each_child_before_sending_its_ready_tasks()
+-> anyhow::Result<()> {
+    const NUM_CHILDREN: usize = 3;
+    let (inner, inbound_queue_receiver) = create_inbound_queue();
+    let (sent_jobs_sender, mut sent_jobs_receiver) = mpsc::unbounded_channel();
+    let inbound_queue_sender = CacheObservingInboundQueueSender {
+        job_cache: Arc::new(OnceLock::new()),
+        sent_jobs: sent_jobs_sender,
+        inner,
+    };
+    let tree = TestTree::spawn_with_job_creation(
+        false,
+        false,
+        inbound_queue_sender.clone(),
+        JobCreationConfig {
+            early_publication: true,
+        },
+    )
+    .await;
+    assert!(
+        inbound_queue_sender
+            .job_cache
+            .set(tree.job_cache.clone())
+            .is_ok(),
+        "the test should set the job cache once"
+    );
+    reply(tree.submit(start())).await?;
+    inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+    let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+        .take(NUM_CHILDREN)
+        .map(JobId::from)
+        .collect();
+
+    let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+    let registration = reply(tree.submit(registration(children))).await;
+    assert!(
+        matches!(
+            registration,
+            Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+        ),
+        "a registration with early publication gave {registration:?}"
+    );
+    assert_eq!(
+        inbound_queue_receiver
+            .recv_tasks(NUM_CHILDREN, TIMEOUT)
+            .await?,
+        tree.first_task_entries(&child_ids)
+    );
+    let mut sent_jobs = Vec::new();
+    while let Ok(sent_job) = sent_jobs_receiver.try_recv() {
+        sent_jobs.push(sent_job);
+    }
+    assert_eq!(
+        sent_jobs,
+        std::iter::once((ROOT_ID, Some(Visibility::Committed)))
+            .chain(
+                child_ids
+                    .iter()
+                    .map(|child_id| (*child_id, Some(Visibility::Provisional)))
+            )
+            .collect::<Vec<_>>(),
+        "each child should be cached as provisional before its ready tasks are sent"
+    );
+
+    tree.shutdown_handle.shut_down_gracefully();
+    tree.wait_for_exit().await;
+    assert!(!tree.shutdown_handle.is_fatal());
+    Ok(())
+}
+
 #[cfg(feature = "test-hooks")]
 mod hooked {
-    use spider_core::task::TaskIndex;
-    use spider_core::types::id::ResourceGroupId;
-
     use super::*;
-    use crate::inbound_queue::InboundQueueSender;
-    use crate::state::test_utils::MOCK_MAX_CHILD_SIZE;
-    use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
+    use crate::state::JobLookup;
+    use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
     use crate::state::test_utils::create_test_incompressible_prepared_child;
     use crate::state::tree_committer::test_utils::join_reply;
     use crate::test_hooks::HookAction;
@@ -787,94 +1074,426 @@ mod hooked {
     }
 
     #[tokio::test]
-    async fn two_parents_register_their_children_in_one_round() -> anyhow::Result<()> {
+    async fn a_round_with_early_publication_caches_and_publishes_its_children_before_its_write()
+    -> anyhow::Result<()> {
+        const NUM_CHILDREN: usize = 3;
         let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
-        let tree = TestTree::spawn(false, false, inbound_queue_sender).await;
-        let parent_ids = tree
-            .start_and_register_children(create_test_prepared_children(2).await)
-            .await;
-        let [first_parent_id, second_parent_id] =
-            <[JobId; 2]>::try_from(parent_ids).expect("the root should have two children");
-        inbound_queue_receiver.recv_tasks(3, TIMEOUT).await?;
-
-        let write_hook = tree.hooks.arm(
-            HookPoint::CommitterRoundAfterDbWrite,
-            HookFilter::job(first_parent_id),
-            HookAction::Pause,
-            HookCount::Once,
-        );
-        write_hook.release();
-        let reply_join_handles = tree
-            .submit_events_in_one_round(vec![
-                TreeEvent {
-                    job_id: first_parent_id,
-                    kind: registration(create_test_prepared_children(1).await),
-                },
-                TreeEvent {
-                    job_id: second_parent_id,
-                    kind: registration(create_test_prepared_children(2).await),
-                },
-            ])
-            .await;
-        for reply_join_handle in reply_join_handles {
-            let registration = join_reply(reply_join_handle).await;
-            assert!(
-                matches!(
-                    registration,
-                    Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
-                ),
-                "a registration of a round with two registrations gave {registration:?}"
-            );
-        }
-        assert_eq!(
-            write_hook.last_context().map(|context| context.job_ids),
-            Some(vec![first_parent_id, second_parent_id])
-        );
-        for parent_id in [first_parent_id, second_parent_id] {
-            assert_eq!(
-                tree.db.states.get(&parent_id).map(|state| *state),
-                Some(JobState::BlockingOnChildren)
-            );
-            let parent = tree
-                .job_cache
-                .get(parent_id)
-                .await
-                .expect("a registering parent should be cached");
-            assert_eq!(parent.state().await, JobState::BlockingOnChildren);
-        }
-
-        let grandchild_ids: Vec<JobId> = (second_parent_id.get() + 1..)
-            .take(3)
+        let tree = TestTree::spawn_with_job_creation(
+            false,
+            false,
+            inbound_queue_sender,
+            JobCreationConfig {
+                early_publication: true,
+            },
+        )
+        .await;
+        reply(tree.submit(start())).await?;
+        inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+        let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+            .take(NUM_CHILDREN)
             .map(JobId::from)
             .collect();
-        assert_eq!(tree.db.parents.len(), 5);
-        for (grandchild_id, parent_id) in
-            grandchild_ids
-                .iter()
-                .zip([first_parent_id, second_parent_id, second_parent_id])
-        {
-            tree.assert_running_child(*grandchild_id, parent_id, 2)
-                .await;
-        }
+        let first_child_id = JobId::from(MOCK_FIRST_JOB_ID);
+
+        let publication_pause = tree.arm_pause(HookPoint::CommitterRoundAfterEarlyPublication);
+        let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+        let registration = tree.submit(registration(children));
+        tokio::pin!(registration);
+        publication_pause.reached(1, TIMEOUT).await?;
+
         assert_eq!(
-            inbound_queue_receiver.recv_tasks(3, TIMEOUT).await?,
-            grandchild_ids
-                .iter()
-                .map(|grandchild_id| InboundQueueEntry {
-                    resource_group_id: tree.owner_id,
-                    job_id: *grandchild_id,
-                    task_kind: 0,
-                })
-                .collect::<Vec<_>>()
+            inbound_queue_receiver
+                .recv_tasks(NUM_CHILDREN, TIMEOUT)
+                .await?,
+            tree.first_task_entries(&child_ids)
+        );
+        for child_id in &child_ids {
+            assert!(
+                matches!(
+                    tree.job_cache.get_visible(*child_id).await,
+                    JobLookup::Provisional
+                ),
+                "a child published before its write should be cached as provisional"
+            );
+        }
+        assert!(
+            tree.db.parents.is_empty(),
+            "a child should have no row before its round's write"
         );
         assert_eq!(
+            tree.db.states.get(&ROOT_ID).map(|state| *state),
+            Some(JobState::Running)
+        );
+        assert_eq!(tree.jcb.state().await, JobState::Running);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut registration)
+                .await
+                .is_err(),
+            "a registration should not be answered before its write"
+        );
+        let child_completion = tree.control_block.submit(TreeEvent {
+            job_id: first_child_id,
+            kind: regular_tasks_done(),
+        });
+        publication_pause.release();
+
+        let registration = reply(registration).await;
+        assert!(
+            matches!(
+                registration,
+                Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+            ),
+            "a registration with early publication gave {registration:?}"
+        );
+        let child_completion = reply(child_completion).await;
+        assert!(
+            matches!(
+                child_completion,
+                Ok(TreeEventOutcome::Applied(JobState::Succeeded))
+            ),
+            "a child's completion submitted during its creating round gave {child_completion:?}"
+        );
+        assert_eq!(
+            tree.cached_jobs().await,
+            std::iter::once(ROOT_ID)
+                .chain(child_ids.iter().copied())
+                .map(|job_id| (job_id, Visibility::Committed))
+                .collect::<Vec<_>>()
+        );
+        for child_id in &child_ids {
+            assert_eq!(
+                tree.db.parents.get(child_id).map(|parent_id| *parent_id),
+                Some(ROOT_ID),
+                "the child {child_id:?} should have a row under the root"
+            );
+        }
+        assert_eq!(
             inbound_queue_receiver.recv_tasks(1, Duration::ZERO).await?,
-            []
+            [],
+            "each child's ready tasks should be published once"
         );
 
         tree.shutdown_handle.shut_down_gracefully();
         tree.wait_for_exit().await;
         assert!(!tree.shutdown_handle.is_fatal());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rounds_write_waits_for_its_open_and_its_early_publication() -> anyhow::Result<()> {
+        for early_publication in [false, true] {
+            let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+            let tree = TestTree::spawn_with_job_creation(
+                false,
+                false,
+                inbound_queue_sender,
+                JobCreationConfig { early_publication },
+            )
+            .await;
+            reply(tree.submit(start())).await?;
+            inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+
+            let mut open_pause = tree.db.pause_next(MockDbCall::OpenTreeTransition);
+            let publication_pause = tree.arm_pause(HookPoint::CommitterRoundAfterEarlyPublication);
+            let write_pause = tree.arm_pause(HookPoint::CommitterRoundBeforeDbWrite);
+            let registration = tree.submit(registration(create_test_prepared_children(2).await));
+            tokio::pin!(registration);
+            open_pause.reached().await;
+            if early_publication {
+                publication_pause.reached(1, TIMEOUT).await?;
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), write_pause.reached(1, TIMEOUT))
+                    .await
+                    .is_err(),
+                "with early publication {early_publication}, the write should wait for its open"
+            );
+            assert_eq!(
+                write_pause.hits(),
+                0,
+                "with early publication {early_publication}, the write should wait for its open"
+            );
+            open_pause.release();
+            if early_publication {
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(50),
+                        write_pause.reached(1, TIMEOUT)
+                    )
+                    .await
+                    .is_err(),
+                    "the write should wait for its early publication"
+                );
+                publication_pause.release();
+            }
+            write_pause.reached(1, TIMEOUT).await?;
+            assert!(
+                tree.db.parents.is_empty(),
+                "nothing should be written before the write's hook"
+            );
+            write_pause.release();
+
+            let registration = reply(registration).await;
+            assert!(
+                matches!(
+                    registration,
+                    Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+                ),
+                "with early publication {early_publication}, a registration gave {registration:?}"
+            );
+            assert_eq!(
+                publication_pause.hits(),
+                usize::from(early_publication),
+                "the publication hook should fire exactly with early publication"
+            );
+            tree.shutdown_handle.shut_down_gracefully();
+            tree.wait_for_exit().await;
+            assert!(!tree.shutdown_handle.is_fatal());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_round_without_early_publication_caches_and_publishes_its_children_after_its_write()
+    -> anyhow::Result<()> {
+        const NUM_CHILDREN: usize = 2;
+        let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+        let tree = TestTree::spawn(false, false, inbound_queue_sender).await;
+        reply(tree.submit(start())).await?;
+        inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+        let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+            .take(NUM_CHILDREN)
+            .map(JobId::from)
+            .collect();
+
+        let publication_hook = tree.hooks.arm(
+            HookPoint::CommitterRoundAfterEarlyPublication,
+            HookFilter::default(),
+            HookAction::Pause,
+            HookCount::Once,
+        );
+        let write_pause = tree.arm_pause(HookPoint::CommitterRoundAfterDbWrite);
+        let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+        let registration = tree.submit(registration(children));
+        write_pause.reached(1, TIMEOUT).await?;
+
+        assert_eq!(
+            tree.db.parents.len(),
+            NUM_CHILDREN,
+            "the round should have written its children"
+        );
+        assert_eq!(
+            tree.cached_jobs().await,
+            [(ROOT_ID, Visibility::Committed)],
+            "a child should not be cached before its round's write returns"
+        );
+        assert_eq!(
+            inbound_queue_receiver.recv_tasks(1, Duration::ZERO).await?,
+            [],
+            "a child's ready tasks should not be published before its round's write returns"
+        );
+        write_pause.release();
+
+        let registration = reply(registration).await;
+        assert!(
+            matches!(
+                registration,
+                Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+            ),
+            "a registration without early publication gave {registration:?}"
+        );
+        assert_eq!(
+            tree.cached_jobs().await,
+            std::iter::once(ROOT_ID)
+                .chain(child_ids.iter().copied())
+                .map(|job_id| (job_id, Visibility::Committed))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            inbound_queue_receiver
+                .recv_tasks(NUM_CHILDREN, TIMEOUT)
+                .await?,
+            tree.first_task_entries(&child_ids)
+        );
+        assert_eq!(
+            inbound_queue_receiver.recv_tasks(1, Duration::ZERO).await?,
+            [],
+            "each child's ready tasks should be published once"
+        );
+        assert_eq!(publication_hook.hits(), 0);
+
+        tree.shutdown_handle.shut_down_gracefully();
+        tree.wait_for_exit().await;
+        assert!(!tree.shutdown_handle.is_fatal());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_write_error_after_early_publication_poisons_the_tree_and_retracts_nothing()
+    -> anyhow::Result<()> {
+        const NUM_CHILDREN: usize = 2;
+        let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+        let tree = TestTree::spawn_with_job_creation(
+            false,
+            false,
+            inbound_queue_sender,
+            JobCreationConfig {
+                early_publication: true,
+            },
+        )
+        .await;
+        reply(tree.submit(start())).await?;
+        inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+        let child_ids: Vec<JobId> = (MOCK_FIRST_JOB_ID..)
+            .take(NUM_CHILDREN)
+            .map(JobId::from)
+            .collect();
+        tree.db
+            .inject_write_error(DbError::Sql(sqlx::Error::PoolTimedOut));
+
+        let publication_pause = tree.arm_pause(HookPoint::CommitterRoundAfterEarlyPublication);
+        let children = create_test_prepared_children(u8::try_from(NUM_CHILDREN)?).await;
+        let registration = tree.submit(registration(children));
+        publication_pause.reached(1, TIMEOUT).await?;
+        let cancel = tree.submit(TreeEventKind::CancelRoot);
+        publication_pause.release();
+
+        for event_reply in [reply(registration).await, reply(cancel).await] {
+            assert!(
+                matches!(
+                    event_reply,
+                    Err(CacheError::Internal(InternalError::TreePoisoned))
+                ),
+                "an event of a round whose write fails after early publication gave \
+                 {event_reply:?}"
+            );
+        }
+        tree.wait_for_exit().await;
+        assert!(tree.shutdown_handle.is_fatal());
+        assert!(
+            tree.db.parents.is_empty(),
+            "a failed write should insert no child"
+        );
+        assert_eq!(
+            tree.db.states.get(&ROOT_ID).map(|state| *state),
+            Some(JobState::Running)
+        );
+        assert_eq!(
+            tree.cached_jobs().await,
+            std::iter::once((ROOT_ID, Visibility::Committed))
+                .chain(
+                    child_ids
+                        .iter()
+                        .map(|child_id| (*child_id, Visibility::Provisional))
+                )
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            inbound_queue_receiver
+                .recv_tasks(NUM_CHILDREN + 1, Duration::ZERO)
+                .await?,
+            tree.first_task_entries(&child_ids)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_parents_register_their_children_in_one_round() -> anyhow::Result<()> {
+        for early_publication in [false, true] {
+            let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+            let tree = TestTree::spawn_with_job_creation(
+                false,
+                false,
+                inbound_queue_sender,
+                JobCreationConfig { early_publication },
+            )
+            .await;
+            let parent_ids = tree
+                .start_and_register_children(create_test_prepared_children(2).await)
+                .await;
+            let [first_parent_id, second_parent_id] =
+                <[JobId; 2]>::try_from(parent_ids).expect("the root should have two children");
+            inbound_queue_receiver.recv_tasks(3, TIMEOUT).await?;
+
+            let write_hook = tree.hooks.arm(
+                HookPoint::CommitterRoundAfterDbWrite,
+                HookFilter::job(first_parent_id),
+                HookAction::Pause,
+                HookCount::Once,
+            );
+            write_hook.release();
+            let reply_join_handles = tree
+                .submit_events_in_one_round(vec![
+                    TreeEvent {
+                        job_id: first_parent_id,
+                        kind: registration(create_test_prepared_children(1).await),
+                    },
+                    TreeEvent {
+                        job_id: second_parent_id,
+                        kind: registration(create_test_prepared_children(2).await),
+                    },
+                ])
+                .await;
+            for reply_join_handle in reply_join_handles {
+                let registration = join_reply(reply_join_handle).await;
+                assert!(
+                    matches!(
+                        registration,
+                        Ok(TreeEventOutcome::Applied(JobState::BlockingOnChildren))
+                    ),
+                    "a registration of a round with two registrations gave {registration:?}"
+                );
+            }
+            assert_eq!(
+                write_hook.last_context().map(|context| context.job_ids),
+                Some(vec![first_parent_id, second_parent_id])
+            );
+            for parent_id in [first_parent_id, second_parent_id] {
+                assert_eq!(
+                    tree.db.states.get(&parent_id).map(|state| *state),
+                    Some(JobState::BlockingOnChildren)
+                );
+                let parent = tree
+                    .job_cache
+                    .get(parent_id)
+                    .await
+                    .expect("a registering parent should be cached");
+                assert_eq!(parent.state().await, JobState::BlockingOnChildren);
+            }
+
+            let grandchild_ids: Vec<JobId> = (second_parent_id.get() + 1..)
+                .take(3)
+                .map(JobId::from)
+                .collect();
+            assert_eq!(tree.db.parents.len(), 5);
+            for (grandchild_id, parent_id) in
+                grandchild_ids
+                    .iter()
+                    .zip([first_parent_id, second_parent_id, second_parent_id])
+            {
+                tree.assert_running_child(*grandchild_id, parent_id, 2)
+                    .await;
+            }
+            assert_eq!(
+                inbound_queue_receiver.recv_tasks(3, TIMEOUT).await?,
+                grandchild_ids
+                    .iter()
+                    .map(|grandchild_id| InboundQueueEntry {
+                        resource_group_id: tree.owner_id,
+                        job_id: *grandchild_id,
+                        task_kind: 0,
+                    })
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                inbound_queue_receiver.recv_tasks(1, Duration::ZERO).await?,
+                []
+            );
+
+            tree.shutdown_handle.shut_down_gracefully();
+            tree.wait_for_exit().await;
+            assert!(!tree.shutdown_handle.is_fatal());
+        }
         Ok(())
     }
 
@@ -890,11 +1509,11 @@ mod hooked {
             <[JobId; 2]>::try_from(child_ids).expect("the root should have two children");
         inbound_queue_receiver.recv_tasks(3, TIMEOUT).await?;
 
-        let oversized_child = create_test_incompressible_prepared_child(MOCK_MAX_CHILD_SIZE).await;
+        let oversized_child = create_test_incompressible_prepared_child(MOCK_MAX_ROW_PAYLOAD).await;
         let expected_message = DbError::ChildTooLarge {
             parent_id: registering_child_id,
             size: oversized_child.submission().size(),
-            limit: MOCK_MAX_CHILD_SIZE,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         }
         .to_string();
         let reply_join_handles = tree
@@ -978,49 +1597,83 @@ mod hooked {
     #[tokio::test]
     async fn a_registration_of_a_child_too_large_fails_the_parent_in_the_next_round()
     -> anyhow::Result<()> {
-        let mut tree = TestTree::spawn(false, false, MockInboundQueueSender).await;
-        reply(tree.submit(start())).await?;
-
-        let oversized_child = create_test_incompressible_prepared_child(MOCK_MAX_CHILD_SIZE).await;
-        let expected_message = DbError::ChildTooLarge {
-            parent_id: ROOT_ID,
-            size: oversized_child.submission().size(),
-            limit: MOCK_MAX_CHILD_SIZE,
-        }
-        .to_string();
-        let reply_join_handles = tree
-            .submit_in_one_round(vec![registration(vec![oversized_child]), start()])
+        for early_publication in [false, true] {
+            let (inbound_queue_sender, inbound_queue_receiver) = create_inbound_queue();
+            let mut tree = TestTree::spawn_with_job_creation(
+                false,
+                false,
+                inbound_queue_sender,
+                JobCreationConfig { early_publication },
+            )
             .await;
-        let [registration_join_handle, start_join_handle] =
-            <[_; 2]>::try_from(reply_join_handles).expect("two events were submitted");
-        let registration = join_reply(registration_join_handle).await;
-        assert!(
-            matches!(
-                registration,
-                Ok(TreeEventOutcome::Applied(JobState::Failed))
-            ),
-            "a registration of a child too large gave {registration:?}"
-        );
-        let start = join_reply(start_join_handle).await;
-        assert!(
-            matches!(
-                start,
-                Ok(TreeEventOutcome::Stale(StaleStateError::JobAlreadyStarted))
-            ),
-            "a stale start of the round with a child too large gave {start:?}"
-        );
-        assert_eq!(
-            tree.db.errors.get(&ROOT_ID).as_deref(),
-            Some(&expected_message)
-        );
-        assert!(
-            tree.db.parents.is_empty(),
-            "a registration of a child too large should insert no child"
-        );
-        assert_eq!(tree.jcb.state().await, JobState::Failed);
-        assert_eq!(tree.gc_receiver.try_recv(), Ok(ROOT_ID));
-        tree.wait_for_exit().await;
-        assert!(!tree.shutdown_handle.is_fatal());
+            reply(tree.submit(start())).await?;
+            inbound_queue_receiver.recv_tasks(1, TIMEOUT).await?;
+            let publication_hook = tree.hooks.arm(
+                HookPoint::CommitterRoundAfterEarlyPublication,
+                HookFilter::default(),
+                HookAction::Pause,
+                HookCount::Once,
+            );
+
+            let oversized_child =
+                create_test_incompressible_prepared_child(MOCK_MAX_ROW_PAYLOAD).await;
+            let expected_message = DbError::ChildTooLarge {
+                parent_id: ROOT_ID,
+                size: oversized_child.submission().size(),
+                limit: MOCK_MAX_ROW_PAYLOAD,
+            }
+            .to_string();
+            let children = vec![create_test_prepared_child(0).await, oversized_child];
+            let reply_join_handles = tree
+                .submit_in_one_round(vec![registration(children), start()])
+                .await;
+            let [registration_join_handle, start_join_handle] =
+                <[_; 2]>::try_from(reply_join_handles).expect("two events were submitted");
+            let registration = join_reply(registration_join_handle).await;
+            assert!(
+                matches!(
+                    registration,
+                    Ok(TreeEventOutcome::Applied(JobState::Failed))
+                ),
+                "a registration of a child too large gave {registration:?}"
+            );
+            let start = join_reply(start_join_handle).await;
+            assert!(
+                matches!(
+                    start,
+                    Ok(TreeEventOutcome::Stale(StaleStateError::JobAlreadyStarted))
+                ),
+                "a stale start of the round with a child too large gave {start:?}"
+            );
+            assert_eq!(
+                tree.db.errors.get(&ROOT_ID).as_deref(),
+                Some(&expected_message)
+            );
+            assert!(
+                tree.db.parents.is_empty(),
+                "a registration of a child too large should insert no child"
+            );
+            assert_eq!(
+                tree.db.next_job_id.load(Ordering::Relaxed),
+                MOCK_FIRST_JOB_ID,
+                "a registration of a child too large should allocate no child job ID"
+            );
+            assert_eq!(
+                tree.cached_jobs().await,
+                [(ROOT_ID, Visibility::Committed)],
+                "a registration of a child too large should cache no child"
+            );
+            assert_eq!(
+                inbound_queue_receiver.recv_tasks(1, Duration::ZERO).await?,
+                [],
+                "a registration of a child too large should publish no child"
+            );
+            assert_eq!(publication_hook.hits(), 0);
+            assert_eq!(tree.jcb.state().await, JobState::Failed);
+            assert_eq!(tree.gc_receiver.try_recv(), Ok(ROOT_ID));
+            tree.wait_for_exit().await;
+            assert!(!tree.shutdown_handle.is_fatal());
+        }
         Ok(())
     }
 
@@ -1030,7 +1683,7 @@ mod hooked {
         let mut tree = TestTree::spawn(true, false, MockInboundQueueSender).await;
         reply(tree.submit(start())).await?;
 
-        let outputs = vec![vec![0; usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1]];
+        let outputs = vec![vec![0; usize::try_from(MOCK_MAX_ROW_PAYLOAD)? + 1]];
         let reply_join_handles = tree
             .submit_in_one_round(vec![
                 TreeEventKind::RegularTasksDone {
@@ -1059,8 +1712,8 @@ mod hooked {
         );
         let expected_message = DbError::OutputsTooLarge {
             job_id: ROOT_ID,
-            size: MOCK_MAX_OUTPUTS_SIZE + 1,
-            limit: MOCK_MAX_OUTPUTS_SIZE,
+            size: MOCK_MAX_ROW_PAYLOAD + 1,
+            limit: MOCK_MAX_ROW_PAYLOAD,
         }
         .to_string();
         assert_eq!(

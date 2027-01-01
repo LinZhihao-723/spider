@@ -10,6 +10,7 @@ use spider_client::SpiderClient;
 use spider_client::error::ClientError;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
@@ -64,9 +65,11 @@ fn spawn_submission(
     tokio::spawn(async move {
         let (graph, inputs) = JobShape::ONE_TASK.build();
         if is_started {
+            let mut token = SubmissionToken::generate();
             client
-                .submit_and_start_job(resource_group_id, &graph, &inputs)
+                .submit_and_start_job(resource_group_id, &graph, &inputs, &mut token)
                 .await
+                .map(|submitted| submitted.job_id)
         } else {
             client.submit_job(resource_group_id, &graph, &inputs).await
         }
@@ -93,10 +96,14 @@ async fn a_submission_on_a_silent_connection_makes_one_job() -> anyhow::Result<(
                 .await?;
         expected_states.push(state);
         assert_eq!(job_states(&env).await?, expected_states, "{result:?}");
-        assert!(
-            matches!(result, Err(ClientError::Transport(_))),
-            "{result:?}"
-        );
+        if is_started {
+            assert_eq!(client.get_job_state(result?).await?, state);
+        } else {
+            assert!(
+                matches!(result, Err(ClientError::Transport(_))),
+                "{result:?}"
+            );
+        }
     }
     server.abort();
     env.finish().await;
@@ -105,35 +112,33 @@ async fn a_submission_on_a_silent_connection_makes_one_job() -> anyhow::Result<(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
-async fn only_a_job_that_is_not_started_is_submitted_again_after_a_lost_connection()
--> anyhow::Result<()> {
+async fn a_submission_with_a_token_makes_one_job_after_a_lost_connection() -> anyhow::Result<()> {
     let env = TestEnv::start().await;
     let (port, server) = serve(&env, 0).await?;
     let proxy = BackgroundProxy::start(port).await?;
     let client = connect(proxy.port, 1).await?;
-    for (is_started, expected_states) in [
-        (true, &[JobState::Running] as &[_]),
+    for (is_started, point, expected_states) in [
+        (
+            true,
+            HookPoint::CommitterCreateRootAfterInsert,
+            &[JobState::Running] as &[_],
+        ),
         (
             false,
+            HookPoint::RegisterJobAfterInsert,
             &[JobState::Running, JobState::Ready, JobState::Ready],
         ),
     ] {
-        let pause = env.pause(HookPoint::RegisterJobAfterInsert, HookFilter::default());
+        let pause = env.pause(point, HookFilter::default());
         let submission = spawn_submission(&env, &client, is_started);
         reached(&pause, 1).await;
         proxy.break_connections(Break::Cut);
         pause.release();
         pause.release();
-        let result = tokio::time::timeout(TIMEOUT, join(submission)).await?;
-        assert_eq!(job_states(&env).await?, expected_states, "{result:?}");
-        if is_started {
-            assert!(
-                matches!(result, Err(ClientError::Transport(_))),
-                "{result:?}"
-            );
-        } else {
-            assert_eq!(client.get_job_state(result?).await?, JobState::Ready);
-        }
+        let job_id = tokio::time::timeout(TIMEOUT, join(submission)).await??;
+        assert_eq!(job_states(&env).await?, expected_states);
+        let expected_state = expected_states[expected_states.len() - 1];
+        assert_eq!(client.get_job_state(job_id).await?, expected_state);
     }
     server.abort();
     env.finish().await;
@@ -146,30 +151,26 @@ async fn a_submission_makes_one_job_while_storage_stops() -> anyhow::Result<()> 
     let env = TestEnv::start().await;
     let (port, server) = serve(&env, 0).await?;
     let client = connect(port, 1).await?;
-    let pause = env.pause(HookPoint::RegisterJobAfterInsert, HookFilter::default());
+    let pause = env.pause(HookPoint::CommitterCreateRootAfterInsert, HookFilter::default());
     let submission = spawn_submission(&env, &client, true);
     reached(&pause, 1).await;
     env.runtime.get_shutdown_handle().shut_down_gracefully();
     join(server).await?;
     drop(pause);
 
-    // A submission to a storage server that is away goes on as soon as it is back.
+    // Submissions to a storage server that is away go on as soon as it is back.
     let late = spawn_submission(&env, &client, true);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!late.is_finished());
     let env = env.restart().await;
     let (_, server) = serve(&env, port).await?;
-    let late_id = tokio::time::timeout(TIMEOUT, join(late)).await??;
-    assert_eq!(client.get_job_state(late_id).await?, JobState::Running);
-    let result = tokio::time::timeout(TIMEOUT, join(submission)).await?;
+    for submission in [submission, late] {
+        let job_id = tokio::time::timeout(TIMEOUT, join(submission)).await??;
+        assert_eq!(client.get_job_state(job_id).await?, JobState::Running);
+    }
     assert_eq!(
         job_states(&env).await?,
-        [JobState::Running, JobState::Running],
-        "{result:?}"
-    );
-    assert!(
-        matches!(result, Err(ClientError::Transport(_))),
-        "{result:?}"
+        [JobState::Running, JobState::Running]
     );
     server.abort();
     env.finish().await;
@@ -281,8 +282,14 @@ async fn a_submission_that_is_too_large_is_an_invalid_argument() -> anyhow::Resu
             .submit_job(env.resource_group_id, &graph, &inputs)
             .await,
         client
-            .submit_and_start_job(env.resource_group_id, &graph, &inputs)
-            .await,
+            .submit_and_start_job(
+                env.resource_group_id,
+                &graph,
+                &inputs,
+                &mut SubmissionToken::generate(),
+            )
+            .await
+            .map(|submitted| submitted.job_id),
     ] {
         assert!(
             matches!(&result, Err(ClientError::InvalidArgument(message)) if message.contains("limit")),

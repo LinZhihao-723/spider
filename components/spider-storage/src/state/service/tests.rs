@@ -40,8 +40,6 @@ use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
-use crate::cache::job::SharedJobControlBlock;
-use crate::cache::tree::TreeControlBlock;
 use crate::db::DbError;
 use crate::db::RecoverableJobContext;
 use crate::db::StoredJobResults;
@@ -55,7 +53,10 @@ use crate::job_submission::create_validated_submission;
 use crate::limits::MAX_REPORT_OUTPUTS_SIZE;
 use crate::state::JobCache;
 use crate::state::JobCacheGcHandle;
+use crate::state::JobCreationConfig;
+use crate::state::JobIdAllocatorConfig;
 use crate::state::StorageServerError;
+use crate::state::recovery::recover_trees;
 use crate::state::service::ServiceState;
 use crate::state::service::ServiceStateParams;
 use crate::state::service::test_utils::TEST_SESSION_ID;
@@ -66,7 +67,8 @@ use crate::state::service::test_utils::create_test_serialized_outputs;
 use crate::state::service::test_utils::create_test_service;
 use crate::state::service::test_utils::create_test_service_with_db;
 use crate::state::service::test_utils::create_test_service_with_db_and_session;
-use crate::state::test_utils::MOCK_MAX_OUTPUTS_SIZE;
+use crate::state::service::test_utils::insert_tree;
+use crate::state::test_utils::MOCK_MAX_ROW_PAYLOAD;
 use crate::state::test_utils::MockDbConnector;
 use crate::state::test_utils::MockInboundQueueSender;
 use crate::state::test_utils::MockTaskInstancePoolConnector;
@@ -106,11 +108,62 @@ fn create_test_service_with_inbound_queue(
         inbound_queue_receiver: receiver,
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
+        job_creation_config: JobCreationConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
         map_store: None,
     });
     (service, sender)
+}
+
+/// Recovers the jobs that `db` holds as recoverable into a [`ServiceState`] backed by
+/// [`crate::inbound_queue::InboundQueueReceiverHandle`].
+///
+/// # Returns
+///
+/// The service state on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`recover_trees`]'s errors.
+/// * [`ServiceState::recover`]'s errors.
+async fn recover_test_service_with_inbound_queue(
+    db: MockDbConnector,
+) -> Result<TestServiceStateWithInboundQueue, StorageServerError> {
+    use crate::inbound_queue::create_inbound_queue;
+    let (sender, receiver) = create_inbound_queue();
+    let shutdown_handle = ShutdownHandle::new();
+    let hooks = TestHooks::default();
+    let recovered_trees = recover_trees(
+        &db,
+        &shutdown_handle,
+        &sender,
+        &MockTaskInstancePoolConnector,
+        &hooks,
+        None,
+    )
+    .await?;
+    TestServiceStateWithInboundQueue::recover(
+        ServiceStateParams {
+            db,
+            session_id: 0,
+            job_cache: JobCache::new(),
+            inbound_queue_sender: sender,
+            inbound_queue_receiver: receiver,
+            task_instance_pool_connector: MockTaskInstancePoolConnector,
+            job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+            job_id_allocator_config: JobIdAllocatorConfig::default(),
+            job_creation_config: JobCreationConfig::default(),
+            shutdown_handle,
+            hooks,
+            map_store: None,
+        },
+        recovered_trees,
+    )
+    .await
 }
 
 fn create_empty_compressed_serialized_task_graph_input() -> Vec<u8> {
@@ -133,6 +186,69 @@ async fn register_job_returns_job_id_and_inserts_into_cache() -> anyhow::Result<
         service.inner.job_cache.get(job_id).await.is_some(),
         "JCB should be in cache after register_job"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn register_job_whose_id_allocation_fails_registers_nothing_and_is_fatal_only_if_fenced()
+-> anyhow::Result<()> {
+    for (error, is_fatal) in [
+        (DbError::Sql(sqlx::Error::PoolTimedOut), false),
+        (
+            DbError::Fenced {
+                current: TEST_SESSION_ID,
+                newer: TEST_SESSION_ID + 1,
+            },
+            true,
+        ),
+    ] {
+        let error_message = error.to_string();
+        let db = MockDbConnector::default();
+        db.inject_reservation_error(error);
+        let service = create_test_service_with_db(db.clone());
+        let (compressed_serialized_task_graph, compressed_serialized_task_graph_input) =
+            create_test_job_submission();
+
+        let result = service
+            .register_job(
+                ResourceGroupId::random(),
+                compressed_serialized_task_graph.clone(),
+                compressed_serialized_task_graph_input.clone(),
+            )
+            .await;
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.is_fatal() == is_fatal),
+            "a registration whose ID reservation fails with {error_message} gave {result:?}"
+        );
+        assert!(
+            db.states.is_empty(),
+            "a registration whose ID reservation fails with {error_message} should write nothing"
+        );
+        assert_eq!(
+            service.inner.shutdown_handle.is_fatal(),
+            is_fatal,
+            "a registration whose ID reservation fails with {error_message} should shut the \
+             service down fatally only if fenced"
+        );
+        if is_fatal {
+            continue;
+        }
+        let job_id = service
+            .register_job(
+                ResourceGroupId::random(),
+                compressed_serialized_task_graph,
+                compressed_serialized_task_graph_input,
+            )
+            .await?;
+        assert_eq!(
+            db.states.get(&job_id).map(|state| *state),
+            Some(JobState::Ready),
+            "the next registration should reserve again and register its job"
+        );
+    }
     Ok(())
 }
 
@@ -355,7 +471,7 @@ async fn cancel_job_transitions_to_terminal_state() -> anyhow::Result<()> {
     let job_id = JobId::random();
     db.states.insert(job_id, JobState::Ready);
     let (jcb, receivers) = create_test_jcb(job_id).await;
-    service.insert_tree(jcb, receivers).await?;
+    insert_tree(&service, jcb, receivers).await?;
 
     let state = service.cancel_job(job_id).await?;
     assert!(
@@ -438,7 +554,6 @@ async fn cancel_job_of_a_cancelled_cached_job_is_already_cancelled() -> anyhow::
 #[tokio::test]
 async fn cancel_job_enqueues_cleanup_task_of_recovered_commit_ready_job() -> anyhow::Result<()> {
     let db = MockDbConnector::default();
-    let (service, sender) = create_test_service_with_inbound_queue(db.clone());
 
     let create_termination_task_descriptor = |task_func: &str| TerminationTaskDescriptor {
         tdl_context: TdlContext {
@@ -454,9 +569,10 @@ async fn cancel_job_enqueues_cleanup_task_of_recovered_commit_ready_job() -> any
 
     let job_id = JobId::random();
     db.states.insert(job_id, JobState::CommitReady);
-    let (tree, receivers) = TreeControlBlock::new(ShutdownHandle::new());
-    let jcb = SharedJobControlBlock::recover(
-        RecoverableJobContext::create(
+    db.recoverable_jobs
+        .lock()
+        .expect("the recoverable jobs' mutex should not be poisoned")
+        .push(RecoverableJobContext::create(
             job_id,
             ResourceGroupId::random(),
             JobState::CommitReady,
@@ -469,15 +585,8 @@ async fn cancel_job_enqueues_cleanup_task_of_recovered_commit_ready_job() -> any
             },
             None,
             0,
-        )?,
-        sender,
-        MockTaskInstancePoolConnector,
-        TestHooks::default(),
-        tree,
-        None,
-    )
-    .await?;
-    service.insert_tree(jcb, receivers).await?;
+        )?);
+    let service = recover_test_service_with_inbound_queue(db).await?;
 
     let state = service.cancel_job(job_id).await?;
     assert_eq!(state, JobState::CleanupReady);
@@ -898,7 +1007,7 @@ async fn succeed_task_instance_with_outputs_too_large_for_the_database_fails_the
     let serialized_outputs =
         TaskOutputsSerializer::from_tuple(&(vec![
             0u8;
-            usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1
+            usize::try_from(MOCK_MAX_ROW_PAYLOAD)? + 1
         ],))?;
     let size = TaskOutputsSerializer::deserialize(&serialized_outputs)?
         .iter()
@@ -921,7 +1030,7 @@ async fn succeed_task_instance_with_outputs_too_large_for_the_database_fails_the
     let expected_message = DbError::OutputsTooLarge {
         job_id,
         size,
-        limit: MOCK_MAX_OUTPUTS_SIZE,
+        limit: MOCK_MAX_ROW_PAYLOAD,
     }
     .to_string();
     assert_eq!(
@@ -1023,7 +1132,7 @@ async fn outputs_too_large_for_the_database_fail_a_job_with_aggregators_without_
         wait_for: Vec::new(),
     })?;
     let mut job_ids = Vec::new();
-    for output_size in [usize::try_from(MOCK_MAX_OUTPUTS_SIZE)? + 1, 1] {
+    for output_size in [usize::try_from(MOCK_MAX_ROW_PAYLOAD)? + 1, 1] {
         let job_id = service
             .register_job(
                 ResourceGroupId::random(),
@@ -1307,6 +1416,8 @@ async fn cancel_job_enqueues_terminal_job_for_cache_gc() -> anyhow::Result<()> {
         inbound_queue_receiver: create_inbound_queue_receiver(),
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(sender),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
+        job_creation_config: JobCreationConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
         map_store: None,
@@ -1314,7 +1425,7 @@ async fn cancel_job_enqueues_terminal_job_for_cache_gc() -> anyhow::Result<()> {
     let job_id = JobId::random();
     db.states.insert(job_id, JobState::Ready);
     let (jcb, receivers) = create_test_jcb(job_id).await;
-    service.insert_tree(jcb, receivers).await?;
+    insert_tree(&service, jcb, receivers).await?;
 
     service.cancel_job(job_id).await?;
 
@@ -1338,6 +1449,8 @@ async fn succeed_task_instance_enqueues_terminal_job_for_cache_gc() -> anyhow::R
         inbound_queue_receiver: create_inbound_queue_receiver(),
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(sender),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
+        job_creation_config: JobCreationConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
         map_store: None,
@@ -1394,6 +1507,8 @@ async fn fail_task_instance_enqueues_terminal_job_for_cache_gc() -> anyhow::Resu
         inbound_queue_receiver: create_inbound_queue_receiver(),
         task_instance_pool_connector: MockTaskInstancePoolConnector,
         job_cache_gc_handle: JobCacheGcHandle::new(sender),
+        job_id_allocator_config: JobIdAllocatorConfig::default(),
+        job_creation_config: JobCreationConfig::default(),
         shutdown_handle: ShutdownHandle::new(),
         hooks: TestHooks::default(),
         map_store: None,

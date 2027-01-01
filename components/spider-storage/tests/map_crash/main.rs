@@ -5,7 +5,8 @@
 //! `SPIDER_CRASH_KILL_DB`, the name of a container with another one, which is killed, and
 //! `SPIDER_CRASH_KILL_DB_PORT`. Without them, they do nothing. `SEED` and `SEEDS` choose other
 //! random runs, and `POLICY` the policy of the scheduler: `adaptive_round_robin` (the default) or
-//! `round_robin`.
+//! `round_robin`. With `SPIDER_TEST_EARLY_PUBLICATION`, jobs are submitted and started in one call,
+//! and their tasks are published before the jobs are stored.
 
 mod cluster;
 mod database;
@@ -15,6 +16,7 @@ mod mistakes;
 mod old_service;
 mod outcomes;
 mod plan;
+mod provisional;
 mod reads;
 mod service;
 mod storage_kills;
@@ -25,6 +27,13 @@ mod world;
 /// The number in the environment variable `name`, or `default`.
 pub fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+}
+
+/// # Returns
+///
+/// Whether the tests publish jobs before they are stored, unless a test says so itself.
+pub fn is_early() -> bool {
+    std::env::var_os("SPIDER_TEST_EARLY_PUBLICATION").is_some()
 }
 
 /// # Returns

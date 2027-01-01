@@ -1,10 +1,10 @@
 //! The shared end-to-end test driver that submits jobs to a live Spider deployment and drives them
 //! to a terminal state.
 //!
-//! The driver is a lazily initialized process-wide singleton. It reads its Spider endpoint and
-//! concurrency configuration from environment variables and serializes access to the underlying
-//! client so that shared scenarios run concurrently up to a configured limit while exclusive
-//! scenarios run in isolation.
+//! The driver is a lazily initialized process-wide singleton. It reads its Spider endpoint,
+//! concurrency and submission mode from environment variables and serializes access to the
+//! underlying client so that shared scenarios run concurrently up to a configured limit while
+//! exclusive scenarios run in isolation.
 
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -13,6 +13,7 @@ use anyhow::Context;
 use spider_client::SpiderClient;
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
+use spider_core::types::id::SubmissionToken;
 use tokio::sync::OnceCell;
 use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
@@ -25,6 +26,7 @@ use crate::types::TerminationResult;
 pub struct SpiderTestDriver {
     client: RwLock<SpiderClient>,
     concurrency_limiter: Semaphore,
+    submit_in_one_rpc: bool,
 }
 
 impl SpiderTestDriver {
@@ -59,6 +61,7 @@ impl SpiderTestDriver {
         let client = client_guard.clone();
         let result = run_scenario(
             client,
+            driver.submit_in_one_rpc,
             job_submission,
             timeout,
             async |_job_id: JobId| -> anyhow::Result<()> { Ok(()) },
@@ -97,6 +100,7 @@ impl SpiderTestDriver {
         let client = client_guard.clone();
         let result = run_scenario(
             client,
+            driver.submit_in_one_rpc,
             job_submission,
             timeout,
             failure_injection,
@@ -137,6 +141,7 @@ impl SpiderTestDriver {
     ///   Unicode.
     /// * [`Endpoint::from_shared`]'s errors, if the endpoint value isn't a valid URI.
     /// * [`read_concurrency`]'s errors.
+    /// * [`read_submit_in_one_rpc`]'s errors.
     /// * [`spider_client::SpiderClientBuilder::connect`]'s errors.
     async fn init() -> anyhow::Result<Self> {
         const ENDPOINT_ENV_VAR: &str = "SPIDER_ENDPOINT";
@@ -144,6 +149,7 @@ impl SpiderTestDriver {
             .with_context(|| format!("{ENDPOINT_ENV_VAR} is not set"))?;
         let endpoint = Endpoint::from_shared(endpoint_string).context("invalid spider endpoint")?;
         let concurrency = read_concurrency()?;
+        let submit_in_one_rpc = read_submit_in_one_rpc()?;
         let client = SpiderClient::builder(endpoint)
             .pool_size(concurrency)
             .connect()
@@ -151,6 +157,7 @@ impl SpiderTestDriver {
         Ok(Self {
             client: RwLock::new(client),
             concurrency_limiter: Semaphore::new(concurrency.get()),
+            submit_in_one_rpc,
         })
     }
 }
@@ -177,6 +184,7 @@ impl SpiderTestDriver {
 /// * `outcome_assertion`'s errors.
 async fn run_scenario<FailureInjectionType, OutcomeAssertionType>(
     client: SpiderClient,
+    submit_in_one_rpc: bool,
     job_submission: JobSubmission,
     timeout: Duration,
     failure_injection: FailureInjectionType,
@@ -185,7 +193,7 @@ async fn run_scenario<FailureInjectionType, OutcomeAssertionType>(
 where
     FailureInjectionType: AsyncFnOnce(JobId) -> anyhow::Result<()>,
     OutcomeAssertionType: AsyncFnOnce(JobId, TerminationResult) -> anyhow::Result<()>, {
-    let job_id = submit_and_start_job(&client, job_submission).await?;
+    let job_id = submit_and_start_job(&client, submit_in_one_rpc, job_submission).await?;
     let result = match tokio::time::timeout(timeout, async {
         let ((), termination) = tokio::try_join!(
             failure_injection(job_id),
@@ -201,7 +209,8 @@ where
     outcome_assertion(job_id, result).await
 }
 
-/// Resolves the job's resource group, then submits and starts the described job.
+/// Resolves the job's resource group, then submits and starts the described job, in one RPC if
+/// `submit_in_one_rpc` is set, or in two otherwise.
 ///
 /// # Returns
 ///
@@ -212,10 +221,12 @@ where
 /// ## Forwarded from calls
 ///
 /// * [`SpiderClient::add_or_verify_resource_group`]'s errors.
-/// * [`SpiderClient::submit_job`]'s errors.
-/// * [`SpiderClient::start_job`]'s errors.
+/// * [`SpiderClient::submit_job`]'s errors, if `submit_in_one_rpc` is not set.
+/// * [`SpiderClient::start_job`]'s errors, if `submit_in_one_rpc` is not set.
+/// * [`SpiderClient::submit_and_start_job`]'s errors, if `submit_in_one_rpc` is set.
 async fn submit_and_start_job(
     client: &SpiderClient,
+    submit_in_one_rpc: bool,
     job_submission: JobSubmission,
 ) -> anyhow::Result<JobId> {
     let JobSubmission {
@@ -226,11 +237,23 @@ async fn submit_and_start_job(
     let resource_group_id = client
         .add_or_verify_resource_group(resource_group_credentials)
         .await?;
-    let job_id = client
-        .submit_job(resource_group_id, &task_graph, &task_graph_input)
-        .await?;
-    client.start_job(job_id).await?;
-    Ok(job_id)
+    if submit_in_one_rpc {
+        let submitted = client
+            .submit_and_start_job(
+                resource_group_id,
+                &task_graph,
+                &task_graph_input,
+                &mut SubmissionToken::generate(),
+            )
+            .await?;
+        Ok(submitted.job_id)
+    } else {
+        let job_id = client
+            .submit_job(resource_group_id, &task_graph, &task_graph_input)
+            .await?;
+        client.start_job(job_id).await?;
+        Ok(job_id)
+    }
 }
 
 /// Polls the job's state until it reaches a terminal state.
@@ -300,6 +323,41 @@ fn read_concurrency() -> anyhow::Result<NonZeroUsize> {
         }
         Err(error) => {
             Err(error).with_context(|| format!("{CONCURRENCY_ENV_VAR} is not valid unicode"))
+        }
+    }
+}
+
+/// Reads whether jobs are submitted in one RPC from the environment.
+///
+/// # Returns
+///
+/// Whether jobs are submitted in one RPC on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`anyhow::Error`] if `SPIDER_SUBMIT_AND_START` is set to anything other than `1`, `true`, `0`
+///   or `false`.
+///
+/// ## Forwarded from calls
+///
+/// * [`std::env::var`]'s errors, except [`std::env::VarError::NotPresent`], which it handles by
+///   falling back to `false`.
+fn read_submit_in_one_rpc() -> anyhow::Result<bool> {
+    const SUBMIT_IN_ONE_RPC_ENV_VAR: &str = "SPIDER_SUBMIT_AND_START";
+
+    match std::env::var(SUBMIT_IN_ONE_RPC_ENV_VAR) {
+        Ok(value) => match value.as_str() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => anyhow::bail!(
+                "{SUBMIT_IN_ONE_RPC_ENV_VAR} must be 0, 1, false or true, got {value:?}"
+            ),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("{SUBMIT_IN_ONE_RPC_ENV_VAR} is not valid unicode"))
         }
     }
 }

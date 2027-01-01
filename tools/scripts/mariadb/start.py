@@ -54,6 +54,18 @@ def main() -> int:
         help="The database name of the started MariaDB (default: %(default)s)",
     )
     parser.add_argument(
+        "--image",
+        type=str,
+        default=_MARIADB_IMAGE,
+        help="The MariaDB Docker image to start (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--server-arg",
+        action="append",
+        default=[],
+        help="An argument to pass to the MariaDB server; may be repeated",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=120,
@@ -76,9 +88,9 @@ def main() -> int:
         return 1
 
     logger.info("Starting MariaDB container %s on port %d.", args.name, args.port)
-    logger.info("Pulling latest Mariadb image.")
+    logger.info("Pulling MariaDB image %s.", args.image)
     result = subprocess.run(
-        [docker_executable, "pull", _MARIADB_IMAGE],
+        [docker_executable, "pull", args.image],
         capture_output=True,
         text=True,
         check=False,
@@ -86,7 +98,7 @@ def main() -> int:
     if result.returncode != 0:
         logger.error("Failed to pull MariaDB image:\n%s", result.stderr)
         return result.returncode
-    logger.info("Successfully pulled latest MariaDB image.")
+    logger.info("Successfully pulled MariaDB image %s.", args.image)
 
     mariadb_start_cmd = [
         docker_executable,
@@ -105,7 +117,8 @@ def main() -> int:
         f"MARIADB_ROOT_PASSWORD={args.password}",
         "-p",
         f"{args.port}:3306",
-        _MARIADB_IMAGE,
+        args.image,
+        *args.server_arg,
     ]
 
     result = subprocess.run(

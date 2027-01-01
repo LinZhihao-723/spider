@@ -86,6 +86,7 @@ async fn try_run(
         links,
         trouble: plan.trouble,
         is_lenient: true,
+        submits_at_once: plan.setup.early_publication,
         num_workers: plan.num_workers,
         seed: plan.seed,
     };

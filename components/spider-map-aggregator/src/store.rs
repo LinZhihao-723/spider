@@ -450,6 +450,19 @@ impl MapStore {
         job
     }
 
+    /// Keeps the pairs of a job from the database until [`Self::release`]. To be called before its
+    /// first report.
+    pub fn hold(&self, job: &JobMaps) {
+        if !self.config.is(Broken::PairsNotHeld) {
+            job.core.held.store(true, SeqCst);
+        }
+    }
+
+    /// Lets the pairs of a job reach the database that [`Self::hold`] kept from it.
+    pub fn release(&self, job: &JobMaps) {
+        self.channel.release(&job.core);
+    }
+
     /// Drops what the job has in memory. Rows that are stored stay for the cleaner.
     pub fn cancel(&self, job: &JobMaps) {
         job.core.cancel();

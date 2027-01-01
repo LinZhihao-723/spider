@@ -21,6 +21,7 @@ use spider_proto_rust::storage::TaskInstanceManagementService;
 use spider_proto_rust::storage::{self};
 use spider_proto_rust::unpack::PollInboundRequestPayload;
 use spider_proto_rust::unpack::RequestUnpack;
+use spider_proto_rust::unpack::SubmitJobRequestPayload;
 use spider_utils::shutdown::ShutdownHandle;
 use tonic::Request;
 use tonic::Response;
@@ -30,12 +31,14 @@ use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 
 use crate::cache::error::CacheError;
+use crate::cache::error::InternalError;
 use crate::db::DbError;
 use crate::db::DbStorage;
 use crate::inbound_queue::InboundQueueEntry;
 use crate::inbound_queue::InboundQueueSender;
 use crate::state::ServiceState;
 use crate::state::StorageServerError;
+use crate::state::SubmittedJob;
 use crate::task_instance_pool::TaskInstancePoolConnector;
 
 /// # Returns
@@ -599,6 +602,36 @@ impl<
             tasks,
         }
     }
+
+    /// Error handler for job submission errors.
+    ///
+    /// This function maps the given [`StorageServerError`] as
+    /// [`Self::job_orchestration_service_error_handler`] does, with its logging and its fatal
+    /// shutdown, except that an unconfirmed submission (see [`is_unconfirmed_submission`]) is
+    /// answered `UNAVAILABLE`, so that the client retries it with its submission token.
+    ///
+    /// # Returns
+    ///
+    /// The [`Status`] to send to the client:
+    ///
+    /// * `UNAVAILABLE` if the submission is unconfirmed: the job may exist, or the service rather
+    ///   than the request failed.
+    /// * `INTERNAL` for a fatal error before the submission's job was handed to its committer,
+    ///   which created nothing and which a retry would meet again.
+    /// * `UNAUTHENTICATED` for an unknown resource group.
+    /// * `INVALID_ARGUMENT` for a malformed task graph, inputs, or request, a submission too large
+    ///   for the database, a job without a ready task, or a submission token of another resource
+    ///   group.
+    fn submit_job_error_handler(&self, error: StorageServerError) -> Status {
+        let is_unconfirmed = is_unconfirmed_submission(&error);
+        let status = self.job_orchestration_service_error_handler(error, "submit_job");
+        if is_unconfirmed {
+            return Status::unavailable(
+                "the submission was not confirmed; retry it with the same submission token",
+            );
+        }
+        status
+    }
 }
 
 /// Implementation of [`JobOrchestrationService`].
@@ -617,29 +650,55 @@ impl<
         &self,
         request: Request<storage::RegisterJobRequest>,
     ) -> Result<Response<storage::RegisterJobResponse>, Status> {
-        let (rg_id, serialized_task_graph, serialized_task_graph_input, start) =
+        let (rg_id, serialized_task_graph, serialized_task_graph_input) =
             request.into_inner().unpack()?;
+        tracing::info!(rg_id = rg_id.get(), "Job submission request received.");
+
+        match self
+            .inner
+            .register_job(rg_id, serialized_task_graph, serialized_task_graph_input)
+            .await
+        {
+            Ok(job_id) => Ok(Response::new(storage::RegisterJobResponse {
+                job_id: job_id.get(),
+            })),
+            Err(error) => Err(self.job_orchestration_service_error_handler(error, "register_job")),
+        }
+    }
+
+    async fn submit_job(
+        &self,
+        request: Request<storage::SubmitJobRequest>,
+    ) -> Result<Response<storage::SubmitJobResponse>, Status> {
+        let SubmitJobRequestPayload {
+            resource_group_id,
+            compressed_serialized_task_graph,
+            compressed_serialized_task_graph_input,
+            submission_token,
+            first_attempt,
+        } = request.into_inner().unpack()?;
         tracing::info!(
-            rg_id = rg_id.get(),
-            start,
+            rg_id = resource_group_id.get(),
+            first_attempt,
             "Job submission request received."
         );
 
-        let result = if start {
-            self.inner
-                .register_and_start_job(rg_id, serialized_task_graph, serialized_task_graph_input)
-                .await
-        } else {
-            self.inner
-                .register_job(rg_id, serialized_task_graph, serialized_task_graph_input)
-                .await
-        };
-        match result {
-            Ok(job_id) => Ok(Response::new(storage::RegisterJobResponse {
+        match self
+            .inner
+            .submit_job(
+                resource_group_id,
+                compressed_serialized_task_graph,
+                compressed_serialized_task_graph_input,
+                submission_token,
+                first_attempt,
+            )
+            .await
+        {
+            Ok(SubmittedJob { job_id, state }) => Ok(Response::new(storage::SubmitJobResponse {
                 job_id: job_id.get(),
-                is_started: start,
+                state: storage::JobState::from(state).into(),
             })),
-            Err(error) => Err(self.job_orchestration_service_error_handler(error, "register_job")),
+            Err(error) => Err(self.submit_job_error_handler(error)),
         }
     }
 
@@ -1249,6 +1308,59 @@ const MAX_JOB_WAIT: Duration = Duration::from_secs(60);
 
 /// # Returns
 ///
+/// Whether `error`, the failure of a job submission, leaves the submission unconfirmed, so that the
+/// client must retry it with its submission token to learn its outcome:
+///
+/// * The service is shutting down, or has been fenced off by a newer storage session.
+/// * The job's creation round failed, after which the job may exist.
+/// * A non-fatal database error, including the failure to allocate the job's ID and a pooled
+///   connection's timeout.
+///
+/// Every other failure is a property of the request, or a fatal error before the job was handed to
+/// its committer, which created nothing and which a retry would meet again.
+const fn is_unconfirmed_submission(error: &StorageServerError) -> bool {
+    match error {
+        StorageServerError::Stopping(_)
+        | StorageServerError::Cache(CacheError::Internal(InternalError::TreePoisoned)) => true,
+        StorageServerError::Db(error) => match error {
+            DbError::Fenced { .. }
+            | DbError::Sql(_)
+            | DbError::JobIdReservationFailed(_)
+            | DbError::JobNotFound(_) => true,
+            DbError::CorruptedDbState(_)
+            | DbError::ResourceGroupNotFound(_)
+            | DbError::ExternalResourceGroupNotFound(_)
+            | DbError::ResourceGroupAlreadyExists(_)
+            | DbError::InvalidPassword(_)
+            | DbError::IllegalExecutionManagerId(_)
+            | DbError::ExecutionManagerAlreadyDead(_)
+            | DbError::UnexpectedJobState { .. }
+            | DbError::TaskGraphSerializationFailure(_)
+            | DbError::TaskGraphDeserializationFailure(_)
+            | DbError::ValueSerializationFailure(_)
+            | DbError::ValueDeserializationFailure(_)
+            | DbError::PayloadRejected(_)
+            | DbError::OutputsTooLarge { .. }
+            | DbError::ChildTooLarge { .. }
+            | DbError::ErrorMessageTooLarge { .. }
+            | DbError::ChildIdCountMismatch { .. }
+            | DbError::AggregatorMapNotFinal { .. }
+            | DbError::AggregatorMapOverflow { .. }
+            | DbError::AggregatorMapUnanswerable { .. } => false,
+        },
+        StorageServerError::Cache(_)
+        | StorageServerError::Tdl(_)
+        | StorageServerError::StaleSession(_)
+        | StorageServerError::JobNotFound(_)
+        | StorageServerError::BadRequest(_)
+        | StorageServerError::Serde(_)
+        | StorageServerError::SchedulerReplaced { .. }
+        | StorageServerError::InboundPollSuperseded => false,
+    }
+}
+
+/// # Returns
+///
 /// A [`storage::JobStateResponse`] carrying the given job state.
 fn make_job_state_response(
     state: spider_core::job::JobState,
@@ -1260,6 +1372,9 @@ fn make_job_state_response(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use spider_core::job::JobState;
@@ -1276,8 +1391,10 @@ mod tests {
     use spider_core::types::id::ExecutionManagerId;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
+    use spider_core::types::id::SubmissionToken;
     use spider_core::types::id::TaskId;
     use spider_core::types::io::TaskOutputsSerializer;
+    use spider_core::types::resource_group::ExternalResourceGroupCredentials;
     use spider_proto_rust::common;
     use spider_proto_rust::storage;
     use spider_proto_rust::storage::InboundQueueServiceClient;
@@ -1294,7 +1411,10 @@ mod tests {
     use tonic::transport::server::TcpIncoming;
 
     use super::GrpcServiceState;
+    use crate::cache::error::CacheError;
+    use crate::cache::error::InternalError;
     use crate::db::DbError;
+    use crate::db::JobIdReservationError;
     use crate::inbound_queue::InboundQueueSender;
     use crate::inbound_queue::create_inbound_queue;
     use crate::job_submission::CompressedJobSubmission;
@@ -1302,11 +1422,14 @@ mod tests {
     use crate::job_submission::compress_task_graph;
     use crate::state::JobCache;
     use crate::state::JobCacheGcHandle;
+    use crate::state::JobCreationConfig;
+    use crate::state::JobIdAllocatorConfig;
     use crate::state::ServiceState;
     use crate::state::ServiceStateParams;
     use crate::state::StorageServerError;
     use crate::state::test_utils::MockDbConnector;
     use crate::state::test_utils::MockInboundQueueSender;
+    use crate::state::test_utils::MockSubmission;
     use crate::state::test_utils::MockTaskInstancePoolConnector;
     use crate::state::test_utils::create_test_child_task_graph;
     use crate::state::test_utils::create_test_task_graph_input;
@@ -1323,6 +1446,47 @@ mod tests {
         GrpcServiceState<MockInboundQueueSender, MockDbConnector, MockTaskInstancePoolConnector>;
 
     type ErrorHandler = fn(&TestGrpcServiceState, StorageServerError, &'static str) -> Status;
+
+    /// The log lines that a test's subscriber writes, shared by the subscriber's writers.
+    #[derive(Clone, Default)]
+    struct CapturedLogs {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl CapturedLogs {
+        /// # Returns
+        ///
+        /// The log text written so far on success.
+        ///
+        /// # Errors
+        ///
+        /// ## Forwarded from calls
+        ///
+        /// * [`Mutex::lock`]'s errors.
+        /// * [`String::from_utf8`]'s errors.
+        fn text(&self) -> anyhow::Result<String> {
+            let bytes = self
+                .bytes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("the captured logs' mutex is poisoned"))?
+                .clone();
+            Ok(String::from_utf8(bytes)?)
+        }
+    }
+
+    impl io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes
+                .lock()
+                .map_err(|_| io::Error::other("the captured logs' mutex is poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
@@ -1446,6 +1610,257 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_job_answers_a_first_attempt_and_its_repeat_with_one_running_job()
+    -> anyhow::Result<()> {
+        let grpc = create_test_grpc_service(ShutdownHandle::new());
+        let resource_group_id = grpc
+            .inner
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                "grpc-submission-test".to_owned(),
+                b"test-password".to_vec(),
+            ))
+            .await?;
+        let request = storage::SubmitJobRequest {
+            resource_group_id: resource_group_id.get(),
+            compressed_serialized_task_graph: compress_task_graph(
+                &create_test_task_graph_with_termination_tasks(None, None),
+            ),
+            compressed_serialized_task_graph_input: compress_job_inputs(
+                &create_test_task_graph_input(),
+            ),
+            submission_token: SubmissionToken::generate().as_bytes().to_vec(),
+            first_attempt: true,
+        };
+
+        let response = grpc
+            .submit_job(Request::new(request.clone()))
+            .await?
+            .into_inner();
+        assert_eq!(
+            response.state,
+            i32::from(storage::JobState::from(JobState::Running))
+        );
+        let repeat = grpc
+            .submit_job(Request::new(storage::SubmitJobRequest {
+                first_attempt: false,
+                ..request.clone()
+            }))
+            .await?
+            .into_inner();
+        assert_eq!(repeat, response);
+        let another_first_attempt = grpc
+            .submit_job(Request::new(request.clone()))
+            .await?
+            .into_inner();
+        assert_ne!(
+            another_first_attempt.job_id, response.job_id,
+            "a first attempt should not look its token up"
+        );
+
+        let status = grpc
+            .submit_job(Request::new(storage::SubmitJobRequest {
+                submission_token: vec![1; SubmissionToken::LEN - 1],
+                ..request
+            }))
+            .await
+            .expect_err("a submission token of another length must be rejected");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_job_logs_whether_its_request_is_a_first_attempt() -> anyhow::Result<()> {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let grpc = create_test_grpc_service(ShutdownHandle::new());
+        let resource_group_id = grpc
+            .inner
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                "grpc-submission-log-test".to_owned(),
+                b"test-password".to_vec(),
+            ))
+            .await?;
+        let request = storage::SubmitJobRequest {
+            resource_group_id: resource_group_id.get(),
+            compressed_serialized_task_graph: compress_task_graph(
+                &create_test_task_graph_with_termination_tasks(None, None),
+            ),
+            compressed_serialized_task_graph_input: compress_job_inputs(
+                &create_test_task_graph_input(),
+            ),
+            submission_token: SubmissionToken::generate().as_bytes().to_vec(),
+            first_attempt: true,
+        };
+
+        grpc.submit_job(Request::new(request.clone())).await?;
+        grpc.submit_job(Request::new(storage::SubmitJobRequest {
+            first_attempt: false,
+            ..request
+        }))
+        .await?;
+
+        let text = logs.text()?;
+        let first_attempts: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("Job submission request received."))
+            .map(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("first_attempt="))
+                    .unwrap_or("missing")
+            })
+            .collect();
+        assert_eq!(
+            first_attempts,
+            ["true", "false"],
+            "each submission request's log line should carry its `first_attempt`"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_job_answers_a_corrupted_read_of_its_tokens_job_as_internal_and_fatal()
+    -> anyhow::Result<()> {
+        let db = MockDbConnector::default();
+        let shutdown_handle = ShutdownHandle::new();
+        let grpc = create_test_grpc_service_with_db(db.clone(), shutdown_handle.clone());
+        let resource_group_id = grpc
+            .inner
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                "grpc-corrupted-submission-test".to_owned(),
+                b"test-password".to_vec(),
+            ))
+            .await?;
+        let token = SubmissionToken::generate();
+        let job_id = JobId::from(1);
+        db.states.insert(job_id, JobState::Running);
+        db.submissions.insert(
+            token,
+            MockSubmission {
+                job_id,
+                resource_group_id,
+            },
+        );
+        db.injected_state_errors
+            .lock()
+            .expect("the injected state errors' mutex should not be poisoned")
+            .push_back(DbError::CorruptedDbState("corrupted".to_owned()));
+
+        let status = grpc
+            .submit_job(Request::new(storage::SubmitJobRequest {
+                resource_group_id: resource_group_id.get(),
+                compressed_serialized_task_graph: compress_task_graph(
+                    &create_test_task_graph_with_termination_tasks(None, None),
+                ),
+                compressed_serialized_task_graph_input: compress_job_inputs(
+                    &create_test_task_graph_input(),
+                ),
+                submission_token: token.as_bytes().to_vec(),
+                first_attempt: false,
+            }))
+            .await
+            .expect_err("a corrupted read of the token's job must fail the submission");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(shutdown_handle.is_fatal());
+        assert_eq!(db.states.len(), 1);
+        assert_eq!(db.submissions.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn submit_job_errors_are_unavailable_exactly_when_the_submission_is_unconfirmed() {
+        for (description, error, expected_code, is_fatal) in [
+            (
+                "stopping",
+                StorageServerError::Stopping("test".to_owned()),
+                Code::Unavailable,
+                false,
+            ),
+            (
+                "fenced",
+                StorageServerError::Db(DbError::Fenced {
+                    current: 1,
+                    newer: 2,
+                }),
+                Code::Unavailable,
+                true,
+            ),
+            (
+                "a failed creation round",
+                StorageServerError::Cache(CacheError::Internal(InternalError::TreePoisoned)),
+                Code::Unavailable,
+                true,
+            ),
+            (
+                "a pool timeout",
+                StorageServerError::Db(DbError::Sql(sqlx::Error::PoolTimedOut)),
+                Code::Unavailable,
+                false,
+            ),
+            (
+                "a failed job ID reservation",
+                StorageServerError::Db(DbError::JobIdReservationFailed(
+                    JobIdReservationError::Abandoned,
+                )),
+                Code::Unavailable,
+                false,
+            ),
+            (
+                "a job row deleted before its state is read",
+                StorageServerError::Db(DbError::JobNotFound(JobId::from(1))),
+                Code::Unavailable,
+                false,
+            ),
+            (
+                "a task graph that fails to build",
+                StorageServerError::Cache(CacheError::Internal(InternalError::TaskGraphCorrupted(
+                    "test".to_owned(),
+                ))),
+                Code::Internal,
+                true,
+            ),
+            (
+                "a panicked handler body",
+                StorageServerError::Cache(CacheError::Internal(InternalError::HandlerBodyFailed(
+                    "test".to_owned(),
+                ))),
+                Code::Internal,
+                true,
+            ),
+            (
+                "a corrupted database",
+                StorageServerError::Db(DbError::CorruptedDbState("test".to_owned())),
+                Code::Internal,
+                true,
+            ),
+            (
+                "an unknown resource group",
+                StorageServerError::Db(DbError::ResourceGroupNotFound(ResourceGroupId::from(1))),
+                Code::Unauthenticated,
+                false,
+            ),
+            (
+                "a bad request",
+                StorageServerError::BadRequest("test".to_owned()),
+                Code::InvalidArgument,
+                false,
+            ),
+        ] {
+            let shutdown_handle = ShutdownHandle::new();
+            let grpc_service = create_test_grpc_service(shutdown_handle.clone());
+
+            let status = grpc_service.submit_job_error_handler(error);
+
+            assert_eq!(status.code(), expected_code, "{description}");
+            assert_eq!(shutdown_handle.is_fatal(), is_fatal, "{description}");
+        }
     }
 
     #[test]
@@ -1647,7 +2062,6 @@ mod tests {
                 compressed_serialized_task_graph_input: compress_job_inputs(
                     &create_test_task_graph_input(),
                 ),
-                start: false,
             }))
             .await?
             .into_inner()
@@ -1759,6 +2173,8 @@ mod tests {
             inbound_queue_receiver: receiver,
             task_instance_pool_connector: MockTaskInstancePoolConnector,
             job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+            job_id_allocator_config: JobIdAllocatorConfig::default(),
+            job_creation_config: JobCreationConfig::default(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
             map_store: None,
@@ -1878,15 +2294,27 @@ mod tests {
     ///
     /// A [`TestGrpcServiceState`] over mocks that shuts down through `shutdown_handle`.
     fn create_test_grpc_service(shutdown_handle: ShutdownHandle) -> TestGrpcServiceState {
+        create_test_grpc_service_with_db(MockDbConnector::default(), shutdown_handle)
+    }
+
+    /// # Returns
+    ///
+    /// A [`TestGrpcServiceState`] over `db` and mocks that shuts down through `shutdown_handle`.
+    fn create_test_grpc_service_with_db(
+        db: MockDbConnector,
+        shutdown_handle: ShutdownHandle,
+    ) -> TestGrpcServiceState {
         let (_inbound_queue_sender_handle, inbound_queue_receiver_handle) = create_inbound_queue();
         let service_state = ServiceState::new(ServiceStateParams {
-            db: MockDbConnector::default(),
+            db,
             session_id: 0,
             job_cache: JobCache::new(),
             inbound_queue_sender: MockInboundQueueSender,
             inbound_queue_receiver: inbound_queue_receiver_handle,
             task_instance_pool_connector: MockTaskInstancePoolConnector,
             job_cache_gc_handle: JobCacheGcHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+            job_id_allocator_config: JobIdAllocatorConfig::default(),
+            job_creation_config: JobCreationConfig::default(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
             map_store: None,

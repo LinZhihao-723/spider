@@ -17,6 +17,7 @@ use crate::cache::aggregator::JobAggregators;
 use crate::cache::error::CacheError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
+use crate::cache::job::Visibility;
 use crate::cache::tree::TreeControlBlock;
 
 /// The maps that a job contributes to aggregators, its own ones or those of its ancestors, while
@@ -38,13 +39,14 @@ impl JobMaps {
     /// # Returns
     ///
     /// The maps of the job `job_id` in `tree`, which has to run `num_tasks` regular tasks and can
-    /// use `aggregators`, or [`None`] if there are no regular tasks to run, if no aggregator adds
+    /// use `aggregators`, held until [`Self::release`] if `visibility` is provisional, or [`None`] if there are no regular tasks to run, if no aggregator adds
     /// up maps, or if the service can't add up maps.
     pub(super) fn create(
         job_id: JobId,
         num_tasks: usize,
         aggregators: &JobAggregators,
         tree: &TreeControlBlock,
+        visibility: Visibility,
     ) -> Option<Self> {
         if !aggregators.has_maps() {
             return None;
@@ -64,7 +66,16 @@ impl JobMaps {
             .map(|result| result.unwrap_or(MapResult::AllPairs))
             .collect();
         let contributed = store.job_with_results(job_id.get(), maps, results, num_tasks as u64);
+        if visibility == Visibility::Provisional {
+            store.hold(&contributed);
+        }
         Some(Self { store, contributed })
+    }
+
+    /// Lets pairs reach the database that were held while the job was provisional. To be called
+    /// once the write that inserts the job's row has committed.
+    pub(super) fn release(&self) {
+        self.store.release(&self.contributed);
     }
 
     /// Makes the store keep all pairs, because the job's children can add to the same maps. To be

@@ -17,6 +17,7 @@ use crate::inbound_queue::InboundQueueSenderHandle;
 use crate::inbound_queue::create_inbound_queue;
 use crate::state::JobCache;
 use crate::state::JobCacheGcConfig;
+use crate::state::JobIdAllocatorConfig;
 use crate::state::MapAggregatorConfig;
 use crate::state::ServiceState;
 use crate::state::ServiceStateParams;
@@ -40,6 +41,19 @@ pub struct RuntimeConfig {
     pub job_cache_gc: JobCacheGcConfig,
     #[serde(default)]
     pub map_aggregator: MapAggregatorConfig,
+    #[serde(default)]
+    pub job_id_allocator: JobIdAllocatorConfig,
+    #[serde(default)]
+    pub job_creation: JobCreationConfig,
+}
+
+/// Configuration of how the storage service creates jobs.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobCreationConfig {
+    /// Whether a new job's initial ready tasks are published before its row is committed to the
+    /// database.
+    pub early_publication: bool,
 }
 
 /// Runtime state for the storage service.
@@ -200,6 +214,7 @@ pub async fn create_runtime(
 /// * [`start_map_store`]'s errors.
 /// * [`recover_trees`]'s errors.
 /// * [`ServiceState::recover`]'s errors.
+/// * [`JobIdAllocator::prefetch`](crate::state::JobIdAllocator::prefetch)'s errors.
 /// * [`create_task_instance_pool`]'s errors, as [`CacheError`].
 /// * [`create_job_cache_gc`]'s errors, as [`CacheError`].
 pub async fn create_runtime_with_hooks(
@@ -210,6 +225,10 @@ pub async fn create_runtime_with_hooks(
     StorageServerError,
 > {
     let shutdown_handle = ShutdownHandle::new();
+    tracing::info!(
+        early_publication = config.job_creation.early_publication,
+        "Job creation configured."
+    );
     let db = MariaDbStorageConnector::connect(&config.db).await?;
     let session_id = db.session_id();
     let map_store_token = CancellationToken::new();
@@ -259,6 +278,8 @@ pub async fn create_runtime_with_hooks(
             inbound_queue_receiver,
             task_instance_pool_connector,
             job_cache_gc_handle,
+            job_id_allocator_config: config.job_id_allocator,
+            job_creation_config: config.job_creation,
             shutdown_handle: shutdown_handle.clone(),
             hooks,
             map_store: Some(map_store.clone()),
@@ -266,6 +287,7 @@ pub async fn create_runtime_with_hooks(
         recovered_trees,
     )
     .await?;
+    service_state.job_id_allocator().prefetch().await?;
     service_state.spawn_map_event_loop(map_store, map_events);
     map_store_guard.disarm();
 
@@ -325,6 +347,8 @@ mod tests {
             inbound_queue_receiver: receiver,
             task_instance_pool_connector: MockTaskInstancePoolConnector,
             job_cache_gc_handle,
+            job_id_allocator_config: JobIdAllocatorConfig::default(),
+            job_creation_config: JobCreationConfig::default(),
             shutdown_handle: shutdown_handle.clone(),
             hooks: TestHooks::default(),
             map_store: None,

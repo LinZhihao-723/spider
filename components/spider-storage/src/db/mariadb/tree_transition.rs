@@ -4,259 +4,282 @@ use spider_core::types::id::JobId;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_map_aggregator::result::Outcome;
 use spider_map_aggregator::result::pairs_to_bytes;
-use sqlx::Connection;
 use sqlx::MySql;
 use sqlx::MySqlConnection;
 use sqlx::QueryBuilder;
+use sqlx::mysql::MySqlQueryResult;
 
+use crate::config::PayloadTransport;
 use crate::db::ChildJobInsertion;
 use crate::db::DbError;
 use crate::db::JobStateUpdate;
 use crate::db::TreeTransition;
 use crate::db::mariadb::MariaDbStorageConnector;
 use crate::db::mariadb::SELECT_MAX_ALLOWED_PACKET_QUERY;
+use crate::db::mariadb::batch::Batch;
+use crate::db::mariadb::batch::BatchError;
+use crate::db::mariadb::batch::BatchPlanItem;
+use crate::db::mariadb::batch::BatchResults;
+use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
+use crate::db::mariadb::batch::StatementLength;
+use crate::db::mariadb::batch::StatementText;
+use crate::db::mariadb::batch::batch_budget;
+use crate::db::mariadb::batch::plan_batches;
+use crate::db::mariadb::batch::rendered_len;
 use crate::db::mariadb::fence::FencePredicate;
-use crate::db::mariadb::job::insert_map_aggregator_rows;
 use crate::db::mariadb::job::make_maps_final;
+use crate::db::mariadb::job::map_aggregator_insertions;
 use crate::db::mariadb::job::store_map_outcome;
+use crate::db::mariadb::manual_transaction::COMMIT_STATEMENT;
+use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::db::mariadb::mysql_error::is_connection_loss;
+use crate::db::mariadb::mysql_error::is_duplicate_entry;
 use crate::db::mariadb::mysql_error::is_payload_rejection;
-use crate::db::mariadb::run_read_committed_tx;
 use crate::db::mariadb::schema::DepthColumn;
 use crate::db::mariadb::schema::JOBS_TABLE_NAME;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
 
-impl MariaDbStorageConnector {
-    /// Atomically writes job state updates guarded by their expected states and this connector's
-    /// session fence, then inserts the transition's child jobs, and the rows of their aggregators
-    /// of maps, stores what maps leave behind instead of their pairs, and makes the maps final that
-    /// the updates name.
+/// A tree transition checked against the database's payload limits and cut into the statements that
+/// write it.
+pub struct PreparedTreeTransition {
+    write: PreparedWrite,
+}
+
+impl PreparedTreeTransition {
+    /// Factory function.
     ///
-    /// A transition with maps runs under `READ COMMITTED`, because the gap locks of two concurrent
-    /// transitions on the rows of their aggregators could deadlock otherwise.
+    /// Groups the updates of `transition` into guarded statements (see [`UpdateStatement::group`])
+    /// and cuts its child insertions into insertion chunks (see [`chunk_child_insertions`]), both
+    /// within `max_payload` and `max_row_payload`, to be written by `payload_transport`. Takes what
+    /// the updates change in aggregators of maps out of them (see [`MapUpdates::take_from`]).
     ///
     /// # Returns
     ///
-    /// The IDs of the inserted child jobs, in the order of `transition.child_insertions`, on
-    /// success.
+    /// The prepared transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`MapUpdates::take_from`]'s errors.
+    /// * [`UpdateStatement::group`]'s errors.
+    /// * [`chunk_child_insertions`]'s errors.
+    pub(super) fn new(
+        mut transition: TreeTransition,
+        max_payload: u64,
+        max_row_payload: u64,
+        payload_transport: PayloadTransport,
+    ) -> Result<Self, DbError> {
+        let map_updates = MapUpdates::take_from(&mut transition.updates, max_row_payload)?;
+        let mut updates = UpdateStatement::group(transition.updates, max_payload, max_row_payload)?;
+        let insert_chunks =
+            chunk_child_insertions(transition.child_insertions, max_payload, max_row_payload)?;
+        let write = if insert_chunks.is_empty()
+            && map_updates.is_empty()
+            && let [statement] = updates.as_slice()
+            && statement.rows.len() == 1
+        {
+            PreparedWrite::SingleRowUpdate(updates.pop().expect("one statement should exist"))
+        } else {
+            PreparedWrite::Transaction {
+                updates,
+                insert_chunks,
+                map_updates,
+                budget: batch_budget(max_payload),
+                payload_transport,
+            }
+        };
+        Ok(Self { write })
+    }
+
+    /// Binds the child job rows of the transition to `child_ids`, in order. Unless the transition
+    /// writes one row in one autocommit statement, plans the round trips of its write by the
+    /// payload transport that prepared it (see [`plan_transaction_write`]) within the batch budget
+    /// of the payload limit that prepared it (see [`batch_budget`]), from the lengths of its
+    /// statements, without rendering them.
+    ///
+    /// # Returns
+    ///
+    /// The bound transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ensure_no_child_ids`]'s errors.
+    /// * [`bind_child_ids`]'s errors.
+    pub(super) fn bind_child_ids(
+        self,
+        child_ids: &[JobId],
+    ) -> Result<BoundTreeTransition, DbError> {
+        let write = match self.write {
+            PreparedWrite::SingleRowUpdate(statement) => {
+                ensure_no_child_ids(child_ids)?;
+                BoundWrite::SingleRowUpdate(statement)
+            }
+            PreparedWrite::Transaction {
+                updates,
+                insert_chunks,
+                map_updates,
+                budget,
+                payload_transport,
+            } => BoundWrite::Transaction(plan_transaction_write(
+                updates,
+                bind_child_ids(insert_chunks, child_ids)?,
+                map_updates,
+                budget,
+                payload_transport,
+            )),
+        };
+        Ok(BoundTreeTransition { write })
+    }
+}
+
+/// A prepared tree transition whose child job rows are bound to their IDs.
+pub struct BoundTreeTransition {
+    write: BoundWrite,
+}
+
+/// An open tree transition: a bound tree transition that, unless it writes in one autocommit
+/// statement, holds an open, fenced database transaction.
+pub struct OpenTreeTransition {
+    write: OpenWrite,
+}
+
+impl MariaDbStorageConnector {
+    /// Opens `bound`: unless it writes one row in one autocommit statement, begins a transaction
+    /// and checks this connector's session fence in it, in one round trip. A transition with maps
+    /// runs under `READ COMMITTED`, because the gap locks of two concurrent transitions on the rows
+    /// of their aggregators could deadlock otherwise.
+    ///
+    /// # Returns
+    ///
+    /// The open transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::begin_fenced_transaction`]'s errors.
+    /// * [`Self::begin_fenced_read_committed_transaction`]'s errors.
+    pub(super) async fn open_bound_tree_transition(
+        &self,
+        bound: BoundTreeTransition,
+    ) -> Result<OpenTreeTransition, DbError> {
+        let write = match bound.write {
+            BoundWrite::SingleRowUpdate(statement) => OpenWrite::SingleRowUpdate(statement),
+            BoundWrite::Transaction(write) => {
+                let transaction = if write.map_writes.is_empty() {
+                    self.begin_fenced_transaction().await?
+                } else {
+                    self.begin_fenced_read_committed_transaction().await?
+                };
+                OpenWrite::Transaction { transaction, write }
+            }
+        };
+        Ok(OpenTreeTransition { write })
+    }
+
+    /// Writes `open`: its one guarded row update as one autocommit statement with the fence in the
+    /// statement, or its job state updates and then its child job rows in its transaction, which it
+    /// commits, in the steps that [`plan_transaction_write`] planned. The `COMMIT` rides on the
+    /// last batch of child job rows if the plan says so, and is sent alone otherwise.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`DbError::OutputsTooLarge`] if what a map leaves behind is too large for one statement.
+    /// * [`DbError`] if the batch that carries the `COMMIT`, or the `COMMIT`, fails (see
+    ///   [`InsertBatch::read`] and [`ManualTransaction::commit`]), as
+    ///   [`Self::classify_write_failure`] classifies the failure.
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`UpdateStatement::group`]'s errors.
-    /// * [`chunk_child_insertions`]'s errors.
     /// * [`Self::apply_single_row_update_in_statement`]'s errors.
-    /// * [`sqlx::Pool::acquire`]'s errors.
-    /// * [`run_read_committed_tx`]'s errors.
-    /// * [`Self::write_in_tx`]'s errors.
-    /// * [`insert_child_job_rows`]'s errors, which [`Self::classify_child_insertion_failure`] maps:
-    ///   a [`DbError::Sql`] into [`DbError::PayloadRejected`] if the database rejects a child
-    ///   insertion's payload as too large, or if the connection breaks during a child insertion
-    ///   whose payload exceeds the database's current `max_allowed_packet`, and into
-    ///   [`DbError::Sql`] otherwise. [`DbError::CorruptedDbState`] is forwarded unchanged.
-    pub(super) async fn write_tree_transition(
+    /// * [`WriteStep::execute`]'s errors, as [`DbError`], which [`Self::classify_write_failure`]
+    ///   classifies: a failed child job insertion becomes [`DbError::PayloadRejected`] if the
+    ///   database rejects its payload as too large, or if the connection breaks before the database
+    ///   returned any result of a command whose packet exceeds the database's current
+    ///   `max_allowed_packet`, [`DbError::CorruptedDbState`] if a child's ID is the ID of an
+    ///   existing job, and [`DbError::Sql`] otherwise. Every other error is returned unchanged.
+    pub(super) async fn write_open_tree_transition(
         &self,
-        mut transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError> {
-        let final_maps: Vec<(JobId, Vec<u16>)> = transition
-            .updates
-            .iter_mut()
-            .filter(|update| !update.final_map_positions.is_empty())
-            .map(|update| (update.job_id, std::mem::take(&mut update.final_map_positions)))
-            .collect();
-        let map_outcomes: Vec<(JobId, u16, Outcome)> = transition
-            .updates
-            .iter_mut()
-            .flat_map(|update| {
-                let job_id = update.job_id;
-                std::mem::take(&mut update.map_outcomes)
-                    .into_iter()
-                    .map(move |(position, outcome)| (job_id, position, outcome))
-            })
-            .collect();
-        for (job_id, _, outcome) in &map_outcomes {
-            let size = match outcome {
-                Outcome::KeyCount(_) => 0,
-                Outcome::Top(pairs) => pairs_to_bytes(pairs).len() as u64,
-            };
-            if size > self.max_row_payload {
-                return Err(DbError::OutputsTooLarge {
-                    job_id: *job_id,
-                    size,
-                    limit: self.max_row_payload,
-                });
+        open: OpenTreeTransition,
+    ) -> Result<(), DbError> {
+        let (mut transaction, write) = match open.write {
+            OpenWrite::SingleRowUpdate(statement) => {
+                return self.apply_single_row_update_in_statement(&statement).await;
             }
-        }
-        let has_maps = !final_maps.is_empty()
-            || !map_outcomes.is_empty()
-            || transition.child_insertions.iter().any(|insertion| {
-                !insertion
-                    .compressed_job_submission
-                    .map_positions()
-                    .is_empty()
-            });
-        let statements = UpdateStatement::group(
-            transition.updates,
-            self.max_statement_payload,
-            self.max_row_payload,
-        )?;
-        let insert_chunks = chunk_child_insertions(
-            &transition.child_insertions,
-            self.max_statement_payload,
-            self.max_row_payload,
-        )?;
-        if !has_maps
-            && insert_chunks.is_empty()
-            && let [statement] = statements.as_slice()
-            && statement.rows.len() == 1
-        {
-            self.apply_single_row_update_in_statement(statement).await?;
-            return Ok(Vec::new());
-        }
-
-        let insertion_result = if has_maps {
-            run_read_committed_tx(self.pool.clone(), async |connection| {
-                self.write_in_tx(
-                    connection,
-                    &statements,
-                    &insert_chunks,
-                    &map_outcomes,
-                    &final_maps,
-                )
-                .await
-            })
-            .await?
-        } else {
-            let mut connection = self.pool.acquire().await?;
-            self.write_in_tx(&mut connection, &statements, &insert_chunks, &[], &[])
-                .await?
+            OpenWrite::Transaction { transaction, write } => (transaction, write),
         };
-        match insertion_result {
-            Ok(child_ids) => Ok(child_ids),
-            Err(ChildInsertionFailure { chunk_index, error }) => Err(self
-                .classify_child_insertion_failure(insert_chunks[chunk_index], error)
-                .await),
-        }
-    }
-
-    /// Writes the following in one transaction:
-    ///
-    /// * `statements`.
-    /// * The child jobs of `insert_chunks`.
-    /// * `map_outcomes`, what maps leave behind instead of their pairs, with the job that defines
-    ///   their aggregator and its position.
-    /// * `final_maps`, the jobs whose maps become final and the positions of their aggregators.
-    ///
-    /// # Returns
-    ///
-    /// The IDs of the inserted child jobs, or the failure of a child insertion, which rolls back
-    /// the transaction, on success.
-    ///
-    /// # Errors
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`Connection::begin`]'s errors.
-    /// * [`Self::check_fence`]'s errors.
-    /// * [`Self::execute_update_statement`]'s errors.
-    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
-    /// * [`insert_map_aggregator_rows`]'s errors.
-    /// * [`store_map_outcome`]'s errors.
-    /// * [`make_maps_final`]'s errors.
-    /// * [`sqlx::Transaction::commit`]'s errors.
-    async fn write_in_tx(
-        &self,
-        connection: &mut MySqlConnection,
-        statements: &[UpdateStatement],
-        insert_chunks: &[&[ChildJobInsertion<'_>]],
-        map_outcomes: &[(JobId, u16, Outcome)],
-        final_maps: &[(JobId, Vec<u16>)],
-    ) -> Result<Result<Vec<JobId>, ChildInsertionFailure>, DbError> {
-        let mut tx = connection.begin().await?;
-        self.check_fence(&mut tx).await?;
-        for statement in statements {
-            let matched_rows = self
-                .execute_update_statement(&mut tx, statement, false)
-                .await?;
-            statement.ensure_every_row_matched(matched_rows)?;
-        }
-        let mut child_ids = Vec::new();
-        for (chunk_index, chunk) in insert_chunks.iter().enumerate() {
-            match insert_child_job_rows(&mut tx, chunk).await {
-                Ok(chunk_child_ids) => child_ids.extend(chunk_child_ids),
-                Err(error) => return Ok(Err(ChildInsertionFailure { chunk_index, error })),
+        for step in &write.steps {
+            if let Err(failure) = step.execute(&mut transaction).await {
+                drop(transaction);
+                return Err(self.classify_write_failure(failure).await);
             }
         }
-        let child_maps: Vec<_> = child_ids
-            .iter()
-            .copied()
-            .zip(insert_chunks.iter().copied().flatten())
-            .map(|(child_id, insertion)| {
-                (child_id, insertion.compressed_job_submission.map_positions())
-            })
-            .collect();
-        insert_map_aggregator_rows(&mut tx, &child_maps).await?;
-        for (job_id, position, outcome) in map_outcomes {
-            store_map_outcome(&mut tx, *job_id, *position, outcome).await?;
-        }
-        for (job_id, positions) in final_maps {
-            make_maps_final(&mut tx, *job_id, positions).await?;
-        }
+        write.map_writes.execute(&mut transaction).await?;
         crate::test_hooks::step("transition:before-commit");
-        tx.commit().await?;
-        crate::test_hooks::step("transition:committed");
-        Ok(Ok(child_ids))
+        let committed = match &write.commit_batch {
+            Some(batch) => {
+                let rendered = batch.render();
+                let command_len =
+                    rendered_len([rendered.len(), COMMIT_STATEMENT.len()].into_iter());
+                transaction
+                    .commit(Some(&rendered), |results| batch.read(results, command_len))
+                    .await
+            }
+            None => {
+                transaction
+                    .commit(None, |_| Ok::<(), WriteFailure>(()))
+                    .await
+            }
+        };
+        match committed {
+            Ok(()) => {
+                crate::test_hooks::step("transition:committed");
+                Ok(())
+            }
+            Err(failure) => Err(self.classify_write_failure(failure).await),
+        }
     }
 
-    /// Classifies `error`, the failure of inserting `chunk`, as a payload rejection or not. If the
-    /// connection broke, this re-reads the database's `max_allowed_packet` on another pooled
-    /// connection to decide whether the database rejected `chunk` as too large.
+    /// Classifies `failure`, the failure of a step of a transaction's write whose transaction is
+    /// already dropped. If a child job insertion failed because the connection broke, this re-reads
+    /// the database's `max_allowed_packet` on another pooled connection to decide whether the
+    /// database rejected the insertion's packet as too large.
     ///
     /// # Returns
     ///
-    /// * [`DbError::PayloadRejected`] wrapping `error`'s [`sqlx::Error`] if:
-    ///   * The database rejected `chunk`'s payload as too large.
-    ///   * The connection broke and `chunk`'s payload exceeds the re-read `max_allowed_packet`.
-    /// * `error` unchanged otherwise, including if re-reading `max_allowed_packet` fails.
-    async fn classify_child_insertion_failure(
-        &self,
-        chunk: &[ChildJobInsertion<'_>],
-        error: DbError,
-    ) -> DbError {
-        let DbError::Sql(error) = error else {
-            return error;
+    /// The error of a failed child job insertion as [`ChildInsertionFailure::classify`] classifies
+    /// it, with the re-read `max_allowed_packet` if the classification needs it and reading it
+    /// succeeds, or else any other error of `failure` unchanged.
+    async fn classify_write_failure(&self, failure: WriteFailure) -> DbError {
+        let failure = match failure {
+            WriteFailure::Db(error) => return error,
+            WriteFailure::ChildInsertion(failure) => failure,
         };
-        if is_payload_rejection(&error) {
-            return DbError::PayloadRejected(error);
+        if !failure.needs_max_allowed_packet() {
+            return failure.classify(None);
         }
-        if !is_connection_loss(&error) {
-            return DbError::Sql(error);
-        }
-        match sqlx::query_scalar::<_, u64>(SELECT_MAX_ALLOWED_PACKET_QUERY)
+        let max_allowed_packet = sqlx::query_scalar::<_, u64>(SELECT_MAX_ALLOWED_PACKET_QUERY)
             .fetch_one(&self.pool)
             .await
-        {
-            Ok(max_allowed_packet) if exceeds_max_allowed_packet(chunk, max_allowed_packet) => {
-                DbError::PayloadRejected(error)
-            }
-            _ => DbError::Sql(error),
-        }
+            .ok();
+        failure.classify(max_allowed_packet)
     }
 
     /// Writes `statement`, a guarded update of one row, as one autocommit statement with the fence
-    /// in the statement.
+    /// in the statement (see [`Self::build_single_row_update_query`]).
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
     /// * [`sqlx::Pool::acquire`]'s errors.
-    /// * [`Self::execute_update_statement`]'s errors.
+    /// * [`Self::execute_fenced_update_statement`]'s errors.
     /// * [`Self::probe_fence`]'s errors, if the statement matched no row.
     /// * [`UpdateStatement::ensure_every_row_matched`]'s errors, if the statement matched no row
     ///   while the fence holds this connector's session.
@@ -266,7 +289,7 @@ impl MariaDbStorageConnector {
     ) -> Result<(), DbError> {
         let mut connection = self.pool.acquire().await?;
         let matched_rows = self
-            .execute_update_statement(&mut connection, statement, true)
+            .execute_fenced_update_statement(&mut connection, statement)
             .await?;
         let Err(guard_miss) = statement.ensure_every_row_matched(matched_rows) else {
             return Ok(());
@@ -276,8 +299,8 @@ impl MariaDbStorageConnector {
         Err(guard_miss)
     }
 
-    /// Runs `statement` on `connection`. If `is_fence_check_needed`, the statement also requires
-    /// that the fence row holds this connector's session, and takes a shared lock on that row.
+    /// Runs `statement` on `connection`, with the fence in the statement (see
+    /// [`Self::build_single_row_update_query`]).
     ///
     /// # Returns
     ///
@@ -287,26 +310,41 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::query::Query::execute`]'s errors.
-    async fn execute_update_statement(
+    /// * [`watch_command`]'s errors.
+    async fn execute_fenced_update_statement(
         &self,
         connection: &mut MySqlConnection,
         statement: &UpdateStatement,
-        is_fence_check_needed: bool,
     ) -> Result<u64, DbError> {
-        let mut query_builder = statement.build_query(is_fence_check_needed.then(|| self.fence()));
-        Ok(query_builder
-            .build()
-            .execute(connection)
-            .await?
-            .rows_affected())
+        let mut query_builder = self.build_single_row_update_query(statement);
+        let done = watch_command(
+            "single_row_update",
+            statement.kind(),
+            None,
+            query_builder.build().execute(connection),
+            |done: &MySqlQueryResult| Some(done.rows_affected()),
+        )
+        .await?;
+        Ok(done.rows_affected())
     }
-}
 
-/// The failure of the insertion of a chunk of child jobs.
-struct ChildInsertionFailure {
-    chunk_index: usize,
-    error: DbError,
+    /// Builds `statement` as an autocommit statement that requires that the fence row holds this
+    /// connector's session, and takes a shared lock on that row.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `'statement_lifetime` - The lifetime of `statement`, which the returned query builder
+    ///   borrows.
+    ///
+    /// # Returns
+    ///
+    /// The query builder holding the statement's SQL text and binds.
+    fn build_single_row_update_query<'statement_lifetime>(
+        &self,
+        statement: &'statement_lifetime UpdateStatement,
+    ) -> QueryBuilder<'statement_lifetime, MySql> {
+        statement.build_query(Some(self.fence()))
+    }
 }
 
 /// The maximum batching target for a statement's payload. A single row may exceed this target.
@@ -317,6 +355,100 @@ pub(super) const MAX_STATEMENT_OVERHEAD: u64 = 64 * 1024;
 
 /// The maximum number of IDs in one statement's `IN` list.
 pub(super) const IN_LIST_MAX_IDS: usize = 500;
+
+/// Renders the guarded update of `job_ids` from `from` to `to`, which sets the same `outputs` on
+/// each row if given, as a transaction's text batch runs it.
+///
+/// # Returns
+///
+/// The rendered statement.
+///
+/// # Panics
+///
+/// Panics if `job_ids` holds more than [`IN_LIST_MAX_IDS`] IDs.
+#[cfg(test)]
+pub(super) fn guarded_update_text(
+    from: JobState,
+    to: JobState,
+    job_ids: &[JobId],
+    outputs: Option<&[u8]>,
+) -> Statement {
+    assert!(
+        job_ids.len() <= IN_LIST_MAX_IDS,
+        "one guarded update should fit its rows"
+    );
+    let rows = job_ids
+        .iter()
+        .map(|job_id| UpdateRow {
+            job_id: *job_id,
+            serialized_outputs: outputs.map(<[u8]>::to_vec),
+            serialized_aggregator_state: None,
+        })
+        .collect();
+    UpdateStatement {
+        from,
+        to,
+        error_message: None,
+        rows,
+    }
+    .to_text_statement()
+    .expect("an update without an error message should have a text")
+}
+
+/// Renders the child job insertion of `rows`, each insertion under its ID, as a transaction's text
+/// batch runs it.
+///
+/// # Returns
+///
+/// The rendered statement.
+///
+/// # Panics
+///
+/// Panics if an insertion's depth doesn't fit in the `depth` column.
+#[cfg(test)]
+pub(super) fn child_insertion_text(rows: Vec<(JobId, ChildJobInsertion)>) -> Statement {
+    let chunk: Vec<ChildJobRow> = rows
+        .into_iter()
+        .map(|(id, insertion)| ChildJobRow {
+            id,
+            depth: DepthColumn::try_from(insertion.depth)
+                .expect("the child's depth should fit in the `depth` column"),
+            insertion,
+        })
+        .collect();
+    write_child_insertion_text(&chunk)
+}
+
+/// The most bytes of SQL text of a text batch that holds only one statement, a statement with a
+/// payload, and that the `COMMIT` doesn't ride on: such a statement with a longer text is sent as a
+/// prepared statement instead.
+const SOLO_TEXT_LIMIT: usize = 8 * 1024;
+
+/// The start of a job state update, up to the new state.
+const UPDATE_PREFIX: &str = formatcp!(
+    "UPDATE `{table}` FORCE INDEX (PRIMARY) SET `state` = ",
+    table = JOBS_TABLE_NAME,
+);
+
+/// The column of a job state update that takes the outputs of its rows.
+const OUTPUTS_COLUMN: &str = "`serialized_job_outputs`";
+
+/// The column of a job state update that takes the aggregator states of its rows.
+const AGGREGATOR_STATE_COLUMN: &str = "`serialized_aggregator_state`";
+
+/// The end of the assignment to [`AGGREGATOR_STATE_COLUMN`], which keeps the aggregator state of the
+/// rows that get none.
+const AGGREGATOR_STATE_CASE_END: &str = formatcp!(" ELSE {AGGREGATOR_STATE_COLUMN} END");
+
+/// The assignment of a job state update that sets the end time of a job that becomes terminal.
+const ENDED_AT_ASSIGNMENT: &str = ", `ended_at` = CURRENT_TIMESTAMP";
+
+/// The start of a multi-row child job `INSERT`, up to its `VALUES`.
+const CHILD_INSERTION_PREFIX: &str = formatcp!(
+    "INSERT INTO `{table}` (`id`, `resource_group_id`, `parent_id`, `root_id`, `depth`, `state`, \
+     `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) ",
+    table = JOBS_TABLE_NAME,
+);
 
 /// One guarded `UPDATE` statement of a tree transition: every row moves from the same state to the
 /// same state and gets the same error message.
@@ -421,12 +553,6 @@ impl UpdateStatement {
     ///
     /// The query builder holding the statement's SQL text and binds.
     fn build_query(&self, fence: Option<FencePredicate>) -> QueryBuilder<'_, MySql> {
-        const UPDATE_PREFIX: &str = formatcp!(
-            "UPDATE `{table}` FORCE INDEX (PRIMARY) SET `state` = ",
-            table = JOBS_TABLE_NAME,
-        );
-        const OUTPUTS_COLUMN: &str = "`serialized_job_outputs`";
-        const AGGREGATOR_STATE_COLUMN: &str = "`serialized_aggregator_state`";
         const FENCE_PREDICATE_PREFIX: &str = formatcp!(
             " AND EXISTS (SELECT 1 FROM `{table}` WHERE `id` = ",
             table = STORAGE_FENCE_TABLE_NAME,
@@ -440,7 +566,7 @@ impl UpdateStatement {
         self.push_column_assignment(
             &mut query_builder,
             AGGREGATOR_STATE_COLUMN,
-            formatcp!(" ELSE {AGGREGATOR_STATE_COLUMN} END"),
+            AGGREGATOR_STATE_CASE_END,
             |row| row.serialized_aggregator_state.as_deref(),
         );
         if let Some(error_message) = &self.error_message {
@@ -449,7 +575,7 @@ impl UpdateStatement {
                 .push_bind(error_message);
         }
         if self.to.is_terminal() {
-            query_builder.push(", `ended_at` = CURRENT_TIMESTAMP");
+            query_builder.push(ENDED_AT_ASSIGNMENT);
         }
         query_builder.push(" WHERE `id` IN (");
         let mut job_ids = query_builder.separated(",");
@@ -502,6 +628,107 @@ impl UpdateStatement {
         }
     }
 
+    /// Renders the statement, as it runs in a transaction, for a text batch, unless it carries an
+    /// error message (see [`Self::write_text`]).
+    ///
+    /// # Returns
+    ///
+    /// The rendered statement, or `None` if the statement carries an error message.
+    fn to_text_statement(&self) -> Option<Statement> {
+        self.write_text()
+    }
+
+    /// # Returns
+    ///
+    /// The number of bytes of [`Self::to_text_statement`]'s statement, computed without rendering
+    /// it, or `None` if the statement carries an error message.
+    fn text_len(&self) -> Option<usize> {
+        self.write_text::<StatementLength>()
+            .map(StatementLength::get)
+    }
+
+    /// Writes the statement as it runs in a transaction, for a text batch, unless it carries an
+    /// error message: [`Self::build_query`]'s statement without a fence, with its IDs and states as
+    /// literals and its outputs and aggregator states as hexadecimal literals.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `TextType` - What the statement is written as: its text or only its length.
+    ///
+    /// # Returns
+    ///
+    /// The written statement, or `None` if the statement carries an error message.
+    fn write_text<TextType: StatementText>(&self) -> Option<TextType> {
+        if self.error_message.is_some() {
+            return None;
+        }
+        let mut text = TextType::new(self.kind(), UPDATE_PREFIX).job_state(self.to);
+        text = self.write_column_assignment(text, OUTPUTS_COLUMN, " END", |row| {
+            row.serialized_outputs.as_deref()
+        });
+        text = self.write_column_assignment(
+            text,
+            AGGREGATOR_STATE_COLUMN,
+            AGGREGATOR_STATE_CASE_END,
+            |row| row.serialized_aggregator_state.as_deref(),
+        );
+        if self.to.is_terminal() {
+            text = text.sql(ENDED_AT_ASSIGNMENT);
+        }
+        text = text.sql(" WHERE `id` IN (");
+        text = write_id_list(text, self.rows.iter().map(|row| row.job_id));
+        Some(text.sql(") AND `state` = ").job_state(self.from))
+    }
+
+    /// Writes the assignment to `column` that [`Self::push_column_assignment`] appends, with the IDs
+    /// as decimal literals and the payloads as hexadecimal literals.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `TextType` - What the statement is written as: its text or only its length.
+    ///
+    /// # Returns
+    ///
+    /// `text` followed by the assignment, or `text` if no row has a `payload`.
+    fn write_column_assignment<TextType: StatementText>(
+        &self,
+        mut text: TextType,
+        column: &'static str,
+        case_end: &'static str,
+        payload: impl Fn(&UpdateRow) -> Option<&[u8]>,
+    ) -> TextType {
+        let mut has_payload = false;
+        for row in &self.rows {
+            let Some(payload) = payload(row) else {
+                continue;
+            };
+            if !has_payload {
+                text = text.sql(", ").sql(column).sql(" = CASE `id`");
+                has_payload = true;
+            }
+            text = text.sql(" WHEN ").id(row.job_id).sql(" THEN ").hex(payload);
+        }
+        if has_payload {
+            text = text.sql(case_end);
+        }
+        text
+    }
+
+    /// # Returns
+    ///
+    /// The statement's kind: an update of an error message if it carries one, or else an update of
+    /// outputs if it carries them or an aggregator state, or else a plain update.
+    fn kind(&self) -> StatementKind {
+        if self.error_message.is_some() {
+            return StatementKind::UpdateErrorMessage;
+        }
+        if self.rows.iter().any(UpdateRow::has_payload) {
+            StatementKind::UpdateOutputs
+        } else {
+            StatementKind::Update
+        }
+    }
+
     /// Checks that `matched_rows`, the number of rows that the statement matched, covers every one
     /// of its rows.
     ///
@@ -543,6 +770,13 @@ impl UpdateRow {
             .flatten()
             .map(|payload| payload.len() as u64)
             .sum()
+    }
+
+    /// # Returns
+    ///
+    /// Whether the row carries outputs or an aggregator state.
+    const fn has_payload(&self) -> bool {
+        self.serialized_outputs.is_some() || self.serialized_aggregator_state.is_some()
     }
 }
 
@@ -620,29 +854,546 @@ impl UpdateGroup {
     }
 }
 
-/// Cuts `insertions` into the chunks of one multi-row child job `INSERT` each, by
-/// [`chunk_by_rows_and_payload`] over each insertion's [`ChildJobInsertion::payload_size`].
-///
-/// # Type Parameters
-///
-/// * `'insertion_lifetime` - The lifetime of `insertions`, which the returned chunks borrow.
-/// * `'buffer_lifetime` - The lifetime of the compressed job submissions that the insertions
-///   borrow.
+/// How a prepared tree transition writes: one guarded row update in one autocommit statement, or
+/// any statements in one transaction, sent by `payload_transport`, whose text batches fit `budget`.
+enum PreparedWrite {
+    SingleRowUpdate(UpdateStatement),
+    Transaction {
+        updates: Vec<UpdateStatement>,
+        insert_chunks: Vec<Vec<PreparedChildRow>>,
+        map_updates: MapUpdates,
+        budget: usize,
+        payload_transport: PayloadTransport,
+    },
+}
+
+/// How a tree transition whose child job rows are bound to their IDs writes: one guarded row update
+/// in one autocommit statement, or any statements in one transaction.
+enum BoundWrite {
+    SingleRowUpdate(UpdateStatement),
+    Transaction(TransactionWrite),
+}
+
+/// How an open tree transition writes: one guarded row update in one autocommit statement, or its
+/// statements in its open, fenced transaction.
+enum OpenWrite {
+    SingleRowUpdate(UpdateStatement),
+    Transaction {
+        transaction: ManualTransaction,
+        write: TransactionWrite,
+    },
+}
+
+/// The statements of a tree transition that writes in one transaction, in the round trips that run
+/// them: its job state updates, then its child job insertions, then its writes to the rows of
+/// aggregators of maps, and then the `COMMIT`, which rides on the last batch of child job insertions
+/// if `commit_batch` holds it. There is no `commit_batch` if there are `map_writes`.
+struct TransactionWrite {
+    steps: Vec<WriteStep>,
+    map_writes: MapWrites,
+    commit_batch: Option<InsertBatch>,
+}
+
+/// What the job state updates of a tree transition change in the rows of aggregators of maps.
+#[derive(Default)]
+struct MapUpdates {
+    /// The jobs that define the aggregators, the aggregators' positions among those that each
+    /// defines, and what their maps leave behind instead of their pairs.
+    outcomes: Vec<(JobId, u16, Outcome)>,
+
+    /// The jobs whose maps become final, and the positions of their aggregators.
+    final_maps: Vec<(JobId, Vec<u16>)>,
+}
+
+impl MapUpdates {
+    /// Takes what `updates` change in the rows of aggregators of maps out of them.
+    ///
+    /// # Returns
+    ///
+    /// The changes on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::OutputsTooLarge`] if what a map leaves behind exceeds `max_row_payload`.
+    fn take_from(updates: &mut [JobStateUpdate], max_row_payload: u64) -> Result<Self, DbError> {
+        let mut map_updates = Self::default();
+        for update in updates {
+            let job_id = update.job_id;
+            for (position, outcome) in std::mem::take(&mut update.map_outcomes) {
+                let size = match &outcome {
+                    Outcome::KeyCount(_) => 0,
+                    Outcome::Top(pairs) => pairs_to_bytes(pairs).len() as u64,
+                };
+                if size > max_row_payload {
+                    return Err(DbError::OutputsTooLarge {
+                        job_id,
+                        size,
+                        limit: max_row_payload,
+                    });
+                }
+                map_updates.outcomes.push((job_id, position, outcome));
+            }
+            let final_positions = std::mem::take(&mut update.final_map_positions);
+            if !final_positions.is_empty() {
+                map_updates.final_maps.push((job_id, final_positions));
+            }
+        }
+        Ok(map_updates)
+    }
+
+    /// # Returns
+    ///
+    /// Whether nothing changes.
+    const fn is_empty(&self) -> bool {
+        self.outcomes.is_empty() && self.final_maps.is_empty()
+    }
+}
+
+/// What a tree transition writes to the rows of aggregators of maps.
+#[derive(Default)]
+struct MapWrites {
+    /// The child jobs that define aggregators of maps, and the positions of these aggregators.
+    child_maps: Vec<(JobId, Vec<u16>)>,
+
+    updates: MapUpdates,
+}
+
+impl MapWrites {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The insertions of the rows of the aggregators of maps that the child jobs of `insert_chunks`
+    /// define, and `updates`.
+    fn new(insert_chunks: &[Vec<ChildJobRow>], updates: MapUpdates) -> Self {
+        let child_maps = insert_chunks
+            .iter()
+            .flatten()
+            .map(|row| {
+                let submission = &row.insertion.compressed_job_submission;
+                (row.id, submission.map_positions().to_vec())
+            })
+            .filter(|(_, positions)| !positions.is_empty())
+            .collect();
+        Self {
+            child_maps,
+            updates,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// Whether there is nothing to write.
+    const fn is_empty(&self) -> bool {
+        self.child_maps.is_empty() && self.updates.is_empty()
+    }
+
+    /// Runs the writes in `transaction`, after the job state updates and child job insertions of
+    /// the transition.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ManualTransaction::execute_prepared`]'s errors.
+    /// * [`store_map_outcome`]'s errors.
+    /// * [`make_maps_final`]'s errors.
+    async fn execute(&self, transaction: &mut ManualTransaction) -> Result<(), DbError> {
+        let child_maps: Vec<_> = self
+            .child_maps
+            .iter()
+            .map(|(child_id, positions)| (*child_id, positions.as_slice()))
+            .collect();
+        for mut insertion in map_aggregator_insertions(&child_maps) {
+            transaction
+                .execute_prepared(
+                    StatementKind::InsertAggregators,
+                    insertion.build().persistent(false),
+                )
+                .await?;
+        }
+        for (job_id, position, outcome) in &self.updates.outcomes {
+            store_map_outcome(transaction, *job_id, *position, outcome).await?;
+        }
+        for (job_id, positions) in &self.updates.final_maps {
+            make_maps_final(transaction, *job_id, positions).await?;
+        }
+        Ok(())
+    }
+}
+
+/// One round trip of a transaction's write, before its `COMMIT`.
+enum WriteStep {
+    UpdateBatch(UpdateBatch),
+    PreparedUpdate(UpdateStatement),
+    InsertBatch(InsertBatch),
+    PreparedInsert(Vec<ChildJobRow>),
+}
+
+impl WriteStep {
+    /// Runs the step in `transaction` and checks, in order, that each of its updates matched every
+    /// one of its rows and that each of its child job insertions inserted every one of its rows.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`WriteFailure::ChildInsertion`] if the prepared child job insertion fails.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ManualTransaction::run`]'s errors.
+    /// * [`UpdateBatch::read`]'s errors.
+    /// * [`InsertBatch::read`]'s errors.
+    /// * [`ManualTransaction::execute_prepared`]'s errors, other than a failure of a child job
+    ///   insertion.
+    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors, as [`WriteFailure::Db`].
+    /// * [`ensure_every_child_inserted`]'s errors, as [`WriteFailure::Db`].
+    async fn execute(&self, transaction: &mut ManualTransaction) -> Result<(), WriteFailure> {
+        match self {
+            Self::UpdateBatch(batch) => {
+                transaction
+                    .run(&batch.render(), |results| batch.read(results))
+                    .await
+            }
+            Self::PreparedUpdate(statement) => {
+                let done = transaction
+                    .execute_prepared(statement.kind(), statement.build_query(None).build())
+                    .await?;
+                statement
+                    .ensure_every_row_matched(done.rows_affected())
+                    .map_err(WriteFailure::Db)
+            }
+            Self::InsertBatch(batch) => {
+                let rendered = batch.render();
+                let command_len = rendered.len();
+                transaction
+                    .run(&rendered, |results| batch.read(results, command_len))
+                    .await
+            }
+            Self::PreparedInsert(chunk) => {
+                let done = match transaction
+                    .execute_prepared(
+                        StatementKind::InsertChildren,
+                        build_child_insertion_query(chunk).build(),
+                    )
+                    .await
+                {
+                    Ok(done) => done,
+                    Err(BatchError::Sql(error)) => {
+                        return Err(WriteFailure::ChildInsertion(ChildInsertionFailure {
+                            packet: InsertionPacket::prepared(chunk),
+                            error,
+                        }));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                ensure_every_child_inserted(chunk, done.rows_affected()).map_err(WriteFailure::Db)
+            }
+        }
+    }
+}
+
+/// Consecutive job state updates without an error message, sent as one text batch of their
+/// statements, which is `len` bytes long.
+struct UpdateBatch {
+    statements: Vec<UpdateStatement>,
+    len: usize,
+}
+
+impl UpdateBatch {
+    /// # Returns
+    ///
+    /// The batch of the updates' rendered statements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an update carries an error message.
+    fn render(&self) -> Batch {
+        let batch = Batch::new(
+            self.statements
+                .iter()
+                .map(|statement| {
+                    statement
+                        .to_text_statement()
+                        .expect("a batched update should carry no error message")
+                })
+                .collect(),
+        );
+        debug_assert!(
+            batch.len() == self.len,
+            "a batch's rendered length should be its planned length"
+        );
+        batch
+    }
+
+    /// Reads the batch's results and checks, in order, that each update matched every one of its
+    /// rows.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`BatchResults::next`]'s errors.
+    /// * [`UpdateStatement::ensure_every_row_matched`]'s errors.
+    fn read(&self, results: &mut BatchResults) -> Result<(), WriteFailure> {
+        for statement in &self.statements {
+            statement.ensure_every_row_matched(results.next()?.rows_affected())?;
+        }
+        Ok(())
+    }
+}
+
+/// Consecutive child job insertions, sent as one text batch of their statements, which is `len`
+/// bytes long without a `COMMIT` that rides on it.
+struct InsertBatch {
+    chunks: Vec<Vec<ChildJobRow>>,
+    len: usize,
+}
+
+impl InsertBatch {
+    /// # Returns
+    ///
+    /// The batch of the insertions' rendered statements.
+    fn render(&self) -> Batch {
+        let batch = Batch::new(
+            self.chunks
+                .iter()
+                .map(|chunk| write_child_insertion_text(chunk))
+                .collect(),
+        );
+        debug_assert!(
+            batch.len() == self.len,
+            "a batch's rendered length should be its planned length"
+        );
+        batch
+    }
+
+    /// Reads the batch's results, of a command of `command_len` bytes of SQL text, and checks, in
+    /// order, that each insertion inserted every one of its rows.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ensure_every_child_inserted`]'s errors.
+    /// * [`BatchResults::next`]'s errors, as [`WriteFailure::ChildInsertion`], whose packet is the
+    ///   command's if the database returned no result of the batch before the failed insertion, and
+    ///   accepted otherwise.
+    fn read(&self, results: &mut BatchResults, command_len: usize) -> Result<(), WriteFailure> {
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            let result = results.next().map_err(|error| {
+                WriteFailure::ChildInsertion(ChildInsertionFailure {
+                    packet: if index == 0 {
+                        InsertionPacket::Batch { len: command_len }
+                    } else {
+                        InsertionPacket::Accepted
+                    },
+                    error,
+                })
+            })?;
+            ensure_every_child_inserted(chunk, result.rows_affected())?;
+        }
+        Ok(())
+    }
+}
+
+/// How a step of a transaction's write failed.
+#[derive(Debug)]
+enum WriteFailure {
+    /// A child job insertion failed, which the caller classifies once the transaction is dropped.
+    ChildInsertion(ChildInsertionFailure),
+
+    Db(DbError),
+}
+
+impl From<DbError> for WriteFailure {
+    fn from(error: DbError) -> Self {
+        Self::Db(error)
+    }
+}
+
+impl From<BatchError> for WriteFailure {
+    fn from(error: BatchError) -> Self {
+        Self::Db(error.into())
+    }
+}
+
+impl From<sqlx::Error> for WriteFailure {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Db(DbError::Sql(error))
+    }
+}
+
+/// A child job insertion that failed with `error`, and the packet that it was sent in.
+#[derive(Debug)]
+struct ChildInsertionFailure {
+    packet: InsertionPacket,
+    error: sqlx::Error,
+}
+
+impl ChildInsertionFailure {
+    /// # Returns
+    ///
+    /// Whether [`Self::classify`] needs the database's current `max_allowed_packet`: whether the
+    /// connection broke, the error is neither a payload rejection nor a duplicate entry, and the
+    /// database may not have accepted the insertion's packet.
+    fn needs_max_allowed_packet(&self) -> bool {
+        !is_payload_rejection(&self.error)
+            && !is_duplicate_entry(&self.error)
+            && is_connection_loss(&self.error)
+            && !matches!(self.packet, InsertionPacket::Accepted)
+    }
+
+    /// Classifies the failure with `max_allowed_packet`, the database's current
+    /// `max_allowed_packet`, if known.
+    ///
+    /// # Returns
+    ///
+    /// * [`DbError::PayloadRejected`] wrapping the error if:
+    ///   * The database rejected the insertion's payload as too large.
+    ///   * The connection broke and the insertion's packet exceeds `max_allowed_packet` (see
+    ///     [`InsertionPacket::exceeds_max_allowed_packet`]).
+    /// * [`DbError::CorruptedDbState`] if a child's ID is the ID of an existing job.
+    /// * [`DbError::Sql`] wrapping the error otherwise, including if `max_allowed_packet` is
+    ///   `None`.
+    fn classify(self, max_allowed_packet: Option<u64>) -> DbError {
+        let Self { packet, error } = self;
+        if is_payload_rejection(&error) {
+            return DbError::PayloadRejected(error);
+        }
+        if is_duplicate_entry(&error) {
+            return DbError::CorruptedDbState(format!(
+                "a child job's ID was handed out twice: {error}"
+            ));
+        }
+        if is_connection_loss(&error)
+            && max_allowed_packet.is_some_and(|max_allowed_packet| {
+                packet.exceeds_max_allowed_packet(max_allowed_packet)
+            })
+        {
+            return DbError::PayloadRejected(error);
+        }
+        DbError::Sql(error)
+    }
+}
+
+/// The packet that a failed child job insertion was sent in.
+#[derive(Debug, PartialEq, Eq)]
+enum InsertionPacket {
+    /// A prepared statement whose rows' [`ChildJobInsertion::payload_size`] sum up to `payload`.
+    Prepared { payload: u64 },
+
+    /// A text batch of `len` bytes of SQL text, of which the database returned no result.
+    Batch { len: usize },
+
+    /// A text batch of which the database returned a result, so it had accepted the packet.
+    Accepted,
+}
+
+impl InsertionPacket {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The packet of the prepared child job insertion of `chunk`.
+    fn prepared(chunk: &[ChildJobRow]) -> Self {
+        Self::Prepared {
+            payload: chunk.iter().map(ChildJobRow::payload_size).sum(),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// Whether the packet exceeds what a database whose `max_allowed_packet` is
+    /// `max_allowed_packet` accepts: for a prepared statement, whether its payload exceeds
+    /// `max_allowed_packet` less [`MAX_STATEMENT_OVERHEAD`]; for a text batch, whether its command,
+    /// its SQL text after one byte of command header, exceeds `max_allowed_packet`; never for an
+    /// accepted packet.
+    fn exceeds_max_allowed_packet(&self, max_allowed_packet: u64) -> bool {
+        match self {
+            Self::Prepared { payload } => {
+                *payload > max_allowed_packet.saturating_sub(MAX_STATEMENT_OVERHEAD)
+            }
+            Self::Batch { len } => {
+                u64::try_from(*len).map_or(true, |len| len >= max_allowed_packet)
+            }
+            Self::Accepted => false,
+        }
+    }
+}
+
+/// A child job row of a prepared tree transition, before it is bound to its ID.
+#[derive(Debug)]
+struct PreparedChildRow {
+    depth: DepthColumn,
+    insertion: ChildJobInsertion,
+}
+
+impl PreparedChildRow {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The row of `insertion` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`DepthColumn::try_from`]'s errors, as [`DbError::CorruptedDbState`], if the insertion's
+    ///   depth doesn't fit in the `depth` column.
+    fn new(insertion: ChildJobInsertion) -> Result<Self, DbError> {
+        let depth = DepthColumn::try_from(insertion.depth).map_err(|_| {
+            DbError::CorruptedDbState(format!(
+                "a child of job `{}` has the depth {}, which doesn't fit in the `depth` column",
+                insertion.parent_id, insertion.depth
+            ))
+        })?;
+        Ok(Self { depth, insertion })
+    }
+}
+
+/// A child job row of an open tree transition, bound to its ID.
+struct ChildJobRow {
+    id: JobId,
+    depth: DepthColumn,
+    insertion: ChildJobInsertion,
+}
+
+impl ChildJobRow {
+    /// # Returns
+    ///
+    /// The row's [`ChildJobInsertion::payload_size`].
+    fn payload_size(&self) -> u64 {
+        self.insertion.payload_size()
+    }
+}
+
+/// Checks `insertions` against `max_row_payload`, converts their depths, and cuts them into the
+/// chunks of one multi-row child job `INSERT` each, by [`chunk_by_rows_and_payload`] over each
+/// insertion's [`ChildJobInsertion::payload_size`].
 ///
 /// # Returns
 ///
-/// The chunks, in the order of `insertions`, on success.
+/// The rows of the chunks, in the order of `insertions`, on success.
 ///
 /// # Errors
 ///
 /// ## Returned directly
 ///
 /// * [`DbError::ChildTooLarge`] if any insertion's payload exceeds `max_row_payload`.
-fn chunk_child_insertions<'insertion_lifetime, 'buffer_lifetime>(
-    insertions: &'insertion_lifetime [ChildJobInsertion<'buffer_lifetime>],
+///
+/// ## Forwarded from calls
+///
+/// * [`PreparedChildRow::new`]'s errors, if no insertion is too large.
+fn chunk_child_insertions(
+    insertions: Vec<ChildJobInsertion>,
     max_payload: u64,
     max_row_payload: u64,
-) -> Result<Vec<&'insertion_lifetime [ChildJobInsertion<'buffer_lifetime>]>, DbError> {
+) -> Result<Vec<Vec<PreparedChildRow>>, DbError> {
     if let Some(insertion) = insertions
         .iter()
         .find(|insertion| insertion.payload_size() > max_row_payload)
@@ -653,11 +1404,13 @@ fn chunk_child_insertions<'insertion_lifetime, 'buffer_lifetime>(
             limit: max_row_payload,
         });
     }
-    Ok(chunk_by_rows_and_payload(
-        insertions,
-        max_payload,
-        ChildJobInsertion::payload_size,
-    ))
+    let rows = insertions
+        .into_iter()
+        .map(PreparedChildRow::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(chunk_by_rows_and_payload(rows, max_payload, |row| {
+        row.insertion.payload_size()
+    }))
 }
 
 /// Cuts `rows` into chunks of at most [`IN_LIST_MAX_IDS`] rows. A chunk takes no further row once
@@ -673,143 +1426,799 @@ fn chunk_child_insertions<'insertion_lifetime, 'buffer_lifetime>(
 ///
 /// The chunks, in the order of `rows`.
 fn chunk_by_rows_and_payload<RowType, RowPayloadType: Fn(&RowType) -> u64>(
-    rows: &[RowType],
+    rows: Vec<RowType>,
     max_payload: u64,
     row_payload: RowPayloadType,
-) -> Vec<&[RowType]> {
+) -> Vec<Vec<RowType>> {
     let mut chunks = Vec::new();
-    let mut start = 0;
+    let mut chunk = Vec::new();
     let mut payload: u64 = 0;
-    for (index, row) in rows.iter().enumerate() {
-        let row_payload = row_payload(row);
-        if index > start
-            && (index - start == IN_LIST_MAX_IDS || payload + row_payload > max_payload)
+    for row in rows {
+        let row_payload = row_payload(&row);
+        if !chunk.is_empty()
+            && (chunk.len() == IN_LIST_MAX_IDS || payload + row_payload > max_payload)
         {
-            chunks.push(&rows[start..index]);
-            start = index;
+            chunks.push(std::mem::take(&mut chunk));
             payload = 0;
         }
         payload += row_payload;
+        chunk.push(row);
     }
-    if start < rows.len() {
-        chunks.push(&rows[start..]);
+    if !chunk.is_empty() {
+        chunks.push(chunk);
     }
     chunks
 }
 
-/// # Returns
-///
-/// Whether the child job `INSERT` of `chunk` exceeds what a database whose `max_allowed_packet` is
-/// `max_allowed_packet` accepts, that is, whether the sum of the insertions'
-/// [`ChildJobInsertion::payload_size`] exceeds `max_allowed_packet` less
-/// [`MAX_STATEMENT_OVERHEAD`].
-fn exceeds_max_allowed_packet(chunk: &[ChildJobInsertion<'_>], max_allowed_packet: u64) -> bool {
-    let payload: u64 = chunk.iter().map(ChildJobInsertion::payload_size).sum();
-    payload > max_allowed_packet.saturating_sub(MAX_STATEMENT_OVERHEAD)
-}
-
-/// Inserts `chunk` as child jobs in [`JobState::Running`] with one multi-row
-/// `INSERT ... RETURNING`.
-///
-/// # Returns
-///
-/// The IDs of the inserted jobs, in the order of `chunk`, on success.
+/// Checks that `child_ids` is empty, as it must be for a transition without child insertions.
 ///
 /// # Errors
 ///
 /// ## Returned directly
 ///
-/// * [`DbError::CorruptedDbState`] if the database returns a different number of IDs than rows.
-///
-/// ## Forwarded from calls
-///
-/// * [`sqlx::query::QueryScalar::fetch_all`]'s errors.
-/// * [`DepthColumn::try_from`]'s errors, as [`DbError::CorruptedDbState`], if an insertion's depth
-///   doesn't fit in the `depth` column.
-async fn insert_child_job_rows(
-    connection: &mut MySqlConnection,
-    chunk: &[ChildJobInsertion<'_>],
-) -> Result<Vec<JobId>, DbError> {
-    const INSERT_PREFIX: &str = formatcp!(
-        "INSERT INTO `{table}` (`resource_group_id`, `parent_id`, `root_id`, `depth`, `state`, \
-         `compressed_serialized_task_graph`, `compressed_serialized_job_inputs`) ",
-        table = JOBS_TABLE_NAME,
-    );
+/// * [`DbError::ChildIdCountMismatch`] if `child_ids` is not empty.
+const fn ensure_no_child_ids(child_ids: &[JobId]) -> Result<(), DbError> {
+    if child_ids.is_empty() {
+        return Ok(());
+    }
+    Err(DbError::ChildIdCountMismatch {
+        num_child_ids: child_ids.len(),
+        num_children: 0,
+    })
+}
 
-    let depths = chunk
-        .iter()
-        .map(|insertion| {
-            DepthColumn::try_from(insertion.depth).map_err(|_| {
-                DbError::CorruptedDbState(format!(
-                    "a child of job `{}` has the depth {}, which doesn't fit in the `depth` column",
-                    insertion.parent_id, insertion.depth
-                ))
-            })
+/// Binds the rows of `insert_chunks` to `child_ids`, in order.
+///
+/// # Returns
+///
+/// The bound rows, in the chunks of `insert_chunks`, on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::ChildIdCountMismatch`] if `child_ids` doesn't have exactly one ID per row.
+fn bind_child_ids(
+    insert_chunks: Vec<Vec<PreparedChildRow>>,
+    child_ids: &[JobId],
+) -> Result<Vec<Vec<ChildJobRow>>, DbError> {
+    let num_children: usize = insert_chunks.iter().map(Vec::len).sum();
+    if child_ids.len() != num_children {
+        return Err(DbError::ChildIdCountMismatch {
+            num_child_ids: child_ids.len(),
+            num_children,
+        });
+    }
+    let mut child_ids = child_ids.iter().copied();
+    Ok(insert_chunks
+        .into_iter()
+        .map(|chunk| {
+            chunk
+                .into_iter()
+                .zip(child_ids.by_ref())
+                .map(|(row, id)| ChildJobRow {
+                    id,
+                    depth: row.depth,
+                    insertion: row.insertion,
+                })
+                .collect()
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut query_builder = QueryBuilder::<MySql>::new(INSERT_PREFIX);
-    query_builder.push_values(chunk.iter().zip(depths), |mut row, (insertion, depth)| {
-        row.push_bind(insertion.resource_group_id)
-            .push_bind(insertion.parent_id)
-            .push_bind(insertion.root_id)
-            .push_bind(depth)
+        .collect())
+}
+
+/// Builds the multi-row child job `INSERT` of `chunk`, which inserts each row under its ID in
+/// [`JobState::Running`].
+///
+/// # Returns
+///
+/// The query builder holding the statement's SQL text and binds.
+fn build_child_insertion_query(chunk: &[ChildJobRow]) -> QueryBuilder<'_, MySql> {
+    let mut query_builder = QueryBuilder::<MySql>::new(CHILD_INSERTION_PREFIX);
+    query_builder.push_values(chunk, |mut row_builder, row| {
+        row_builder
+            .push_bind(row.id)
+            .push_bind(row.insertion.resource_group_id)
+            .push_bind(row.insertion.parent_id)
+            .push_bind(row.insertion.root_id)
+            .push_bind(row.depth)
             .push_bind(JobState::Running)
             .push_bind(
-                insertion
+                row.insertion
                     .compressed_job_submission
                     .compressed_serialized_task_graph(),
             )
             .push_bind(
-                insertion
+                row.insertion
                     .compressed_job_submission
                     .compressed_serialized_job_inputs(),
             );
     });
-    query_builder.push(" RETURNING `id`;");
-    let child_ids: Vec<JobId> = query_builder
-        .build_query_scalar()
-        .fetch_all(connection)
-        .await?;
-    if child_ids.len() != chunk.len() {
-        return Err(DbError::CorruptedDbState(format!(
-            "inserted {} child jobs, but the database returned {} IDs",
-            chunk.len(),
-            child_ids.len()
-        )));
+    query_builder.push(";");
+    query_builder
+}
+
+/// Writes the multi-row child job `INSERT` of `chunk` for a text batch:
+/// [`build_child_insertion_query`]'s statement with its IDs, depths and state as literals and its
+/// payloads as hexadecimal literals.
+///
+/// # Type Parameters
+///
+/// * `TextType` - What the statement is written as: its text or only its length.
+///
+/// # Returns
+///
+/// The written statement.
+fn write_child_insertion_text<TextType: StatementText>(chunk: &[ChildJobRow]) -> TextType {
+    let mut text =
+        TextType::new(StatementKind::InsertChildren, CHILD_INSERTION_PREFIX).sql("VALUES ");
+    for (index, row) in chunk.iter().enumerate() {
+        if index != 0 {
+            text = text.sql(", ");
+        }
+        let submission = &row.insertion.compressed_job_submission;
+        text = text
+            .sql("(")
+            .id(row.id)
+            .sql(", ")
+            .id(row.insertion.resource_group_id)
+            .sql(", ")
+            .id(row.insertion.parent_id)
+            .sql(", ")
+            .id(row.insertion.root_id)
+            .sql(", ")
+            .decimal(u64::from(row.depth))
+            .sql(", ")
+            .job_state(JobState::Running)
+            .sql(", ")
+            .hex(submission.compressed_serialized_task_graph())
+            .sql(", ")
+            .hex(submission.compressed_serialized_job_inputs())
+            .sql(")");
     }
-    Ok(child_ids)
+    text
+}
+
+/// # Type Parameters
+///
+/// * `TextType` - What the statement is written as: its text or only its length.
+///
+/// # Returns
+///
+/// `text` followed by `job_ids` as decimal literals separated by `,`.
+fn write_id_list<TextType: StatementText>(
+    mut text: TextType,
+    job_ids: impl Iterator<Item = JobId>,
+) -> TextType {
+    for (index, job_id) in job_ids.enumerate() {
+        if index != 0 {
+            text = text.sql(",");
+        }
+        text = text.id(job_id);
+    }
+    text
+}
+
+/// Checks that a child job insertion of `chunk` inserted every one of its rows, `num_inserted_rows`
+/// rows.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::CorruptedDbState`] if the database inserted a different number of rows than `chunk`
+///   has.
+fn ensure_every_child_inserted(
+    chunk: &[ChildJobRow],
+    num_inserted_rows: u64,
+) -> Result<(), DbError> {
+    if usize::try_from(num_inserted_rows) == Ok(chunk.len()) {
+        return Ok(());
+    }
+    Err(DbError::CorruptedDbState(format!(
+        "inserted {} child jobs, but the database inserted {num_inserted_rows} rows",
+        chunk.len(),
+    )))
+}
+
+/// Plans the round trips of a transaction's write, `updates` and then `insert_chunks`, in order,
+/// from the lengths of their text statements, without rendering them, for `payload_transport`:
+///
+/// * Each maximal run of consecutive updates that are text statements, and, for
+///   [`PayloadTransport::Text`], the run of child job insertions, is split greedily into text
+///   batches within `budget` (see [`plan_batches`]). An update run and an insertion run never share
+///   a batch.
+/// * For [`PayloadTransport::Text`], the `COMMIT` rides on the last batch of the insertion run if
+///   it fits there, and is sent alone otherwise, including always if the transaction inserts no
+///   child or writes to the rows of aggregators of maps, which come after the insertions. For [`PayloadTransport::Binary`], it is always sent alone.
+/// * A batch of one update with outputs or of one child job insertion, longer than
+///   [`SOLO_TEXT_LIMIT`] and without the `COMMIT`, is sent as a prepared statement in its place.
+/// * Every update with an error message, for [`PayloadTransport::Binary`] every update with outputs
+///   and every child job insertion, and every statement whose text alone exceeds `budget`, is sent
+///   as a prepared statement in its place.
+///
+/// # Returns
+///
+/// The planned write, which runs every statement once, in order.
+fn plan_transaction_write(
+    updates: Vec<UpdateStatement>,
+    insert_chunks: Vec<Vec<ChildJobRow>>,
+    map_updates: MapUpdates,
+    budget: usize,
+    payload_transport: PayloadTransport,
+) -> TransactionWrite {
+    let map_writes = MapWrites::new(&insert_chunks, map_updates);
+    let mut steps = Vec::new();
+    let mut run = Vec::new();
+    for statement in updates {
+        let text_len = match (payload_transport, statement.kind()) {
+            (PayloadTransport::Binary, StatementKind::UpdateOutputs) => None,
+            _ => statement.text_len(),
+        };
+        if let Some(len) = text_len {
+            run.push((statement, len));
+            continue;
+        }
+        plan_update_run(std::mem::take(&mut run), budget, &mut steps);
+        steps.push(WriteStep::PreparedUpdate(statement));
+    }
+    plan_update_run(run, budget, &mut steps);
+    let mut commit_batch = match payload_transport {
+        PayloadTransport::Binary => {
+            steps.extend(insert_chunks.into_iter().map(WriteStep::PreparedInsert));
+            None
+        }
+        PayloadTransport::Text => plan_insert_run(insert_chunks, budget, &mut steps),
+    };
+    if !map_writes.is_empty() {
+        steps.extend(commit_batch.take().map(WriteStep::InsertBatch));
+    }
+    TransactionWrite {
+        steps,
+        map_writes,
+        commit_batch,
+    }
+}
+
+/// Plans `run`, consecutive updates without an error message each with the length of its text
+/// statement, as the text batches of [`plan_batches`] within `budget`, and appends the planned
+/// steps to `steps`, in order: a statement that alone exceeds `budget`, and a batch of one update
+/// with outputs longer than [`SOLO_TEXT_LIMIT`], are sent as prepared statements.
+///
+/// # Panics
+///
+/// Panics if [`plan_batches`] doesn't plan every statement of `run` once, in order.
+fn plan_update_run(run: Vec<(UpdateStatement, usize)>, budget: usize, steps: &mut Vec<WriteStep>) {
+    let (statements, lengths): (Vec<_>, Vec<_>) = run.into_iter().unzip();
+    let mut statements = statements.into_iter();
+    for item in plan_batches(&lengths, budget) {
+        match item {
+            BatchPlanItem::Batch(range) => {
+                let len = rendered_len(lengths[range.clone()].iter().copied());
+                let mut batch: Vec<_> = statements.by_ref().take(range.len()).collect();
+                if batch.len() == 1
+                    && len > SOLO_TEXT_LIMIT
+                    && batch[0].kind() == StatementKind::UpdateOutputs
+                {
+                    steps.push(WriteStep::PreparedUpdate(
+                        batch.pop().expect("the batch should hold one statement"),
+                    ));
+                    continue;
+                }
+                steps.push(WriteStep::UpdateBatch(UpdateBatch {
+                    statements: batch,
+                    len,
+                }));
+            }
+            BatchPlanItem::Alone(_) => {
+                steps.push(WriteStep::PreparedUpdate(
+                    statements
+                        .next()
+                        .expect("the plan should cover every statement of the run once"),
+                ));
+            }
+        }
+    }
+}
+
+/// Plans `insert_chunks`, the child job insertions of a transaction, followed by its `COMMIT`, as
+/// the text batches of [`plan_batches`] within `budget`, and appends the planned steps but the
+/// batch that the `COMMIT` rides on to `steps`, in order: a chunk whose text alone exceeds
+/// `budget`, and a batch of one chunk longer than [`SOLO_TEXT_LIMIT`] without the `COMMIT`, are
+/// sent as prepared statements.
+///
+/// # Returns
+///
+/// The batch of the last chunks that the `COMMIT` rides on, or `None` if the `COMMIT` is sent
+/// alone.
+///
+/// # Panics
+///
+/// Panics if [`plan_batches`] doesn't plan every chunk and the `COMMIT` once, in order.
+fn plan_insert_run(
+    insert_chunks: Vec<Vec<ChildJobRow>>,
+    budget: usize,
+    steps: &mut Vec<WriteStep>,
+) -> Option<InsertBatch> {
+    if insert_chunks.is_empty() {
+        return None;
+    }
+    let commit_index = insert_chunks.len();
+    let lengths: Vec<usize> = insert_chunks
+        .iter()
+        .map(|chunk| write_child_insertion_text::<StatementLength>(chunk).get())
+        .chain(std::iter::once(COMMIT_STATEMENT.len()))
+        .collect();
+    let mut chunks = insert_chunks.into_iter();
+    let mut commit_batch = None;
+    for item in plan_batches(&lengths, budget) {
+        match item {
+            BatchPlanItem::Batch(range) => {
+                let carries_commit = range.contains(&commit_index);
+                let num_chunks = range.len() - usize::from(carries_commit);
+                if num_chunks == 0 {
+                    continue;
+                }
+                let len = rendered_len(
+                    lengths[range.start..range.start + num_chunks]
+                        .iter()
+                        .copied(),
+                );
+                let mut batch: Vec<_> = chunks.by_ref().take(num_chunks).collect();
+                if carries_commit {
+                    commit_batch = Some(InsertBatch { chunks: batch, len });
+                } else if num_chunks == 1 && len > SOLO_TEXT_LIMIT {
+                    steps.push(WriteStep::PreparedInsert(
+                        batch.pop().expect("the batch should hold one chunk"),
+                    ));
+                } else {
+                    steps.push(WriteStep::InsertBatch(InsertBatch { chunks: batch, len }));
+                }
+            }
+            BatchPlanItem::Alone(index) if index == commit_index => {}
+            BatchPlanItem::Alone(_) => {
+                steps.push(WriteStep::PreparedInsert(
+                    chunks
+                        .next()
+                        .expect("the plan should cover every chunk once"),
+                ));
+            }
+        }
+    }
+    commit_batch
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use spider_core::job::JobState;
     use spider_core::task::AggregatorId;
     use spider_core::task::AggregatorOperation;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::io::SerializedTaskOutputs;
+    use spider_core::types::io::TaskOutput;
+    use sqlx::Execute;
+    use sqlx::MySql;
+    use sqlx::MySqlPool;
+    use sqlx::QueryBuilder;
+    use sqlx::Row;
+    use sqlx::mysql::MySqlPoolOptions;
 
+    use super::BoundWrite;
+    use super::ChildInsertionFailure;
+    use super::ChildJobRow;
     use super::IN_LIST_MAX_IDS;
+    use super::InsertBatch;
+    use super::InsertionPacket;
     use super::MAX_STATEMENT_OVERHEAD;
+    use super::MapWrites;
+    use super::SOLO_TEXT_LIMIT;
+    use super::TransactionWrite;
+    use super::UpdateBatch;
+    use super::UpdateRow;
     use super::UpdateStatement;
+    use super::WriteFailure;
+    use super::WriteStep;
+    use super::build_child_insertion_query;
     use super::chunk_by_rows_and_payload;
     use super::chunk_child_insertions;
-    use super::exceeds_max_allowed_packet;
+    use super::plan_insert_run;
+    use super::plan_update_run;
+    use super::write_child_insertion_text;
+    use crate::DatabaseConfig;
+    use crate::PayloadTransport;
     use crate::aggregator::JobAggregatorState;
     use crate::aggregator::StoredAggregatorState;
     use crate::db::ChildJobInsertion;
     use crate::db::DbError;
     use crate::db::ExternalJobOrchestration;
     use crate::db::InternalJobOrchestration;
+    use crate::db::JobIdRangeReservation;
     use crate::db::JobStateUpdate;
     use crate::db::MariaDbStorageConnector;
     use crate::db::TreeTransition;
+    use crate::db::mariadb::batch::BATCH_BUDGET;
+    use crate::db::mariadb::batch::Statement;
+    use crate::db::mariadb::batch::StatementKind;
+    use crate::db::mariadb::batch::StatementLength;
+    use crate::db::mariadb::batch::StatementResult;
+    use crate::db::mariadb::batch::StreamOutcome;
+    use crate::db::mariadb::batch::batch_budget;
     use crate::db::mariadb::fence::FencePredicate;
+    use crate::db::mariadb::map_query::MapQueryPermits;
+    use crate::db::mariadb::resource_group::KnownResourceGroups;
+    use crate::db::mariadb::schema::DepthColumn;
+    use crate::job_submission::ValidatedCompressedJobSubmission;
     use crate::mariadb_test_infra::IsolatedTestDb;
+    use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
+    use crate::mariadb_test_infra::register_job;
     use crate::state::test_utils::create_test_incompressible_prepared_child;
     use crate::state::test_utils::create_test_prepared_child;
+
+    /// The columns of a job's row that its writes set: its state, outputs, whether it has ended,
+    /// parent, root, depth, resource group, task graph and inputs.
+    type JobRow = (
+        JobState,
+        Option<Vec<u8>>,
+        bool,
+        Option<JobId>,
+        Option<JobId>,
+        DepthColumn,
+        ResourceGroupId,
+        Vec<u8>,
+        Vec<u8>,
+    );
+
+    /// The inputs of the transitions that the prepare and write split is checked against.
+    struct Corpus {
+        small: Arc<ValidatedCompressedJobSubmission>,
+        large: Arc<ValidatedCompressedJobSubmission>,
+        outputs: Vec<TaskOutput>,
+        payload_limited: MariaDbStorageConnector,
+        row_limited: MariaDbStorageConnector,
+    }
+
+    impl Corpus {
+        /// Factory function.
+        ///
+        /// # Returns
+        ///
+        /// The corpus' inputs: a small child submission, a child submission larger than the row
+        /// payload, outputs as large as the small child, a connector whose statement payload fits
+        /// three and a half small children and whose row payload fits ten, and a connector without
+        /// payload limits.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the small child's size doesn't fit in `usize`.
+        async fn create() -> Self {
+            let small = Arc::clone(create_test_prepared_child(0).await.submission());
+            let child_size = small.size();
+            let max_row_payload = 10 * child_size;
+            let large = Arc::clone(
+                create_test_incompressible_prepared_child(max_row_payload)
+                    .await
+                    .submission(),
+            );
+            Self {
+                outputs: vec![vec![
+                    7;
+                    usize::try_from(child_size)
+                        .expect("a child's size should fit in `usize`")
+                ]],
+                payload_limited: unconnected_connector(
+                    3 * child_size + child_size / 2,
+                    max_row_payload,
+                ),
+                row_limited: unconnected_connector(u64::MAX, u64::MAX),
+                small,
+                large,
+            }
+        }
+
+        /// # Returns
+        ///
+        /// The cases that write: single rows, statements cut by rows and by payload, and child
+        /// insertions cut by rows and by payload.
+        fn write_cases(&self) -> Vec<CorpusCase> {
+            let mut groups: Vec<_> = (100..601)
+                .map(|id| update(id, JobState::Running, JobState::Cancelled))
+                .collect();
+            groups.extend((10..14).map(|id| JobStateUpdate {
+                outputs: Some(self.outputs.clone()),
+                ..update(id, JobState::Running, JobState::Succeeded)
+            }));
+            groups.extend([failure(20, "a"), failure(21, "b"), failure(22, "a")]);
+            groups.push(update(30, JobState::Ready, JobState::Running));
+            vec![
+                self.case(
+                    "one row",
+                    vec![update(1, JobState::Ready, JobState::Running)],
+                    [],
+                ),
+                self.case(
+                    "one row with outputs and an error message",
+                    vec![JobStateUpdate {
+                        outputs: Some(self.outputs.clone()),
+                        ..failure(1, "c")
+                    }],
+                    [],
+                ),
+                CorpusCase {
+                    expected: Ok((2 + 1, 1 + 1 + 1)),
+                    ..self.case(
+                        "two rows of one statement",
+                        vec![
+                            update(1, JobState::Ready, JobState::Running),
+                            update(2, JobState::Ready, JobState::Running),
+                        ],
+                        [],
+                    )
+                },
+                CorpusCase {
+                    expected: Ok((2 + 1 + 1, 1 + 1 + 1)),
+                    ..self.case(
+                        "one row and one child",
+                        vec![self.blocking(1)],
+                        [(1, 1, &self.small)],
+                    )
+                },
+                CorpusCase {
+                    expected: Ok((2 + 2 + 2 + 1 + 1 + 1, 1 + 2 + 2 + 1 + 1 + 1 + 1)),
+                    ..self.case("groups cut by rows and by payload", groups.clone(), [])
+                },
+                CorpusCase {
+                    storage: self.row_limited.clone(),
+                    expected: Ok((2 + 1 + 2 + 1 + 1 + 1, 1 + 1 + 1 + 1 + 1 + 1)),
+                    ..self.case("groups batched within the budget", groups, [])
+                },
+                CorpusCase {
+                    storage: self.row_limited.clone(),
+                    expected: Ok((2 + 7 + 1 + 1, 1 + 2 + 1 + 1 + 1)),
+                    ..self.case(
+                        "plain runs split by the budget around an error message",
+                        (u64::MAX - 3_499..=u64::MAX)
+                            .map(|id| update(id, JobState::Running, JobState::Cancelled))
+                            .chain([
+                                failure(1, "a"),
+                                update(2, JobState::Ready, JobState::Running),
+                            ])
+                            .collect(),
+                        [],
+                    )
+                },
+                CorpusCase {
+                    storage: self.row_limited.clone(),
+                    expected: Ok((2 + 1 + 3, 1 + 1 + 3)),
+                    ..self.case(
+                        "children cut by rows",
+                        vec![self.blocking(1)],
+                        std::iter::repeat_n((1, 1, &self.small), 1_001),
+                    )
+                },
+                CorpusCase {
+                    expected: Ok((2 + 1 + 3, 1 + 1 + 3)),
+                    ..self.case(
+                        "children of two parents cut by payload",
+                        vec![self.blocking(1), self.blocking(2)],
+                        (0..7).map(|index| {
+                            (if index < 4 { 1 } else { 2 }, index % 2 + 1, &self.small)
+                        }),
+                    )
+                },
+            ]
+        }
+
+        /// # Returns
+        ///
+        /// The cases that fail to prepare, each with an earlier error that must win over a later
+        /// one.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the payload-limited connector's row payload doesn't fit in `usize`.
+        fn error_cases(&self) -> Vec<CorpusCase> {
+            let oversized_message = "e".repeat(
+                usize::try_from(self.payload_limited.max_row_payload)
+                    .expect("the row payload should fit in `usize`")
+                    + 1,
+            );
+            let oversized_outputs = JobStateUpdate {
+                outputs: Some(vec![
+                    self.large.compressed_serialized_task_graph().to_vec(),
+                    self.large.compressed_serialized_job_inputs().to_vec(),
+                ]),
+                ..self.blocking(1)
+            };
+            let overflowing_depth = u32::from(DepthColumn::MAX) + 1;
+            vec![
+                CorpusCase {
+                    expected: Err("ErrorMessageTooLarge"),
+                    ..self.case(
+                        "an error message too large",
+                        vec![failure(1, &oversized_message)],
+                        [],
+                    )
+                },
+                CorpusCase {
+                    expected: Err("OutputsTooLarge"),
+                    ..self.case(
+                        "outputs too large before a child too large",
+                        vec![oversized_outputs],
+                        [(1, 1, &self.large)],
+                    )
+                },
+                CorpusCase {
+                    expected: Err("ChildTooLarge"),
+                    ..self.case(
+                        "a child too large before a depth that doesn't fit",
+                        vec![self.blocking(1)],
+                        [(1, overflowing_depth, &self.small), (1, 1, &self.large)],
+                    )
+                },
+                CorpusCase {
+                    expected: Err("CorruptedDbState"),
+                    ..self.case(
+                        "a depth that doesn't fit in a later chunk",
+                        vec![self.blocking(1)],
+                        (0..4).map(|index| {
+                            (
+                                1,
+                                if index == 3 { overflowing_depth } else { 1 },
+                                &self.small,
+                            )
+                        }),
+                    )
+                },
+            ]
+        }
+
+        /// # Type Parameters
+        ///
+        /// * `'corpus_lifetime` - The lifetime of the corpus' submissions that `children` borrows.
+        ///
+        /// # Returns
+        ///
+        /// The case `name`, prepared with the payload-limited connector, of `updates` and of one
+        /// child of the tree of job 1 per `(parent ID, depth, submission)` of `children`, expected
+        /// to send one statement.
+        fn case<'corpus_lifetime>(
+            &self,
+            name: &'static str,
+            updates: Vec<JobStateUpdate>,
+            children: impl IntoIterator<
+                Item = (
+                    u64,
+                    u32,
+                    &'corpus_lifetime Arc<ValidatedCompressedJobSubmission>,
+                ),
+            >,
+        ) -> CorpusCase {
+            CorpusCase {
+                name,
+                storage: self.payload_limited.clone(),
+                transition: TreeTransition {
+                    updates,
+                    child_insertions: children
+                        .into_iter()
+                        .map(|(parent_id, depth, submission)| ChildJobInsertion {
+                            parent_id: JobId::from(parent_id),
+                            root_id: JobId::from(1),
+                            depth,
+                            resource_group_id: ResourceGroupId::from(5),
+                            compressed_job_submission: Arc::clone(submission),
+                        })
+                        .collect(),
+                },
+                expected: Ok((1, 1)),
+            }
+        }
+
+        /// # Returns
+        ///
+        /// The update of `job_id` that blocks it on its children, with the corpus' outputs.
+        fn blocking(&self, job_id: u64) -> JobStateUpdate {
+            JobStateUpdate {
+                outputs: Some(self.outputs.clone()),
+                ..update(job_id, JobState::Running, JobState::BlockingOnChildren)
+            }
+        }
+    }
+
+    /// A transition of the corpus, with the connector that prepares it and its expected outcome:
+    /// the number of statements that it sends and the number of round trips that it sends them in,
+    /// or the name of the error that preparing it raises.
+    struct CorpusCase {
+        name: &'static str,
+        storage: MariaDbStorageConnector,
+        transition: TreeTransition,
+        expected: Result<(usize, usize), &'static str>,
+    }
+
+    /// One statement as the database receives it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct RenderedStatement {
+        sql: String,
+        binds: String,
+    }
+
+    impl RenderedStatement {
+        /// Factory function.
+        ///
+        /// # Returns
+        ///
+        /// The SQL text and the binds of `query_builder`'s statement.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the statement's binds cannot be taken.
+        fn new(mut query_builder: QueryBuilder<'_, MySql>) -> Self {
+            let mut query = query_builder.build();
+            let binds = query
+                .take_arguments()
+                .expect("the statement's binds should be encoded");
+            Self {
+                sql: query.sql().to_owned(),
+                binds: format!("{binds:?}"),
+            }
+        }
+
+        /// # Returns
+        ///
+        /// The statement of a text batch, which has no binds.
+        fn text(statement: &Statement) -> Self {
+            Self {
+                sql: statement.as_str().to_owned(),
+                binds: String::new(),
+            }
+        }
+
+        /// # Returns
+        ///
+        /// The update `statement` as a transaction sends it, unless it carries an error message,
+        /// with its binds substituted as literals, whether it is sent prepared or in a text batch
+        /// (see [`substituted_update_text`] and [`substituted_outputs_update_text`]); otherwise its
+        /// SQL text and binds.
+        fn update(statement: &UpdateStatement) -> Self {
+            if statement.error_message.is_some() {
+                return Self::new(statement.build_query(None));
+            }
+            let sql = substituted_update_text(statement)
+                .unwrap_or_else(|| substituted_outputs_update_text(statement));
+            Self {
+                sql,
+                binds: String::new(),
+            }
+        }
+
+        /// # Returns
+        ///
+        /// The child job insertion of `chunk` with its binds substituted as literals, whether it is
+        /// sent prepared or in a text batch (see [`substituted_child_insertion_text`]).
+        fn insertion(chunk: &[ChildJobRow]) -> Self {
+            Self {
+                sql: substituted_child_insertion_text(chunk),
+                binds: String::new(),
+            }
+        }
+
+        /// # Returns
+        ///
+        /// A placeholder for a statement that only opens the transaction: its `BEGIN` or its fence
+        /// check.
+        fn opening(name: &str) -> Self {
+            Self {
+                sql: name.to_owned(),
+                binds: String::new(),
+            }
+        }
+    }
 
     #[test]
     fn updates_are_grouped_by_edge_with_outputs_groups_first() -> anyhow::Result<()> {
@@ -974,6 +2383,29 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_cut_by_rows_and_by_payload() {
+        let chunk_sizes = |num_rows: usize, max_payload: u64| {
+            let row_payloads = vec![100u64; num_rows];
+            chunk_by_rows_and_payload(row_payloads, max_payload, |row_payload| *row_payload)
+                .iter()
+                .map(std::vec::Vec::len)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            chunk_sizes(1_200, u64::MAX),
+            vec![IN_LIST_MAX_IDS, IN_LIST_MAX_IDS, 200]
+        );
+        assert_eq!(chunk_sizes(5, 250), vec![2, 2, 1]);
+        assert_eq!(
+            chunk_sizes(3, 50),
+            vec![1, 1, 1],
+            "every chunk should carry at least one row"
+        );
+        assert_eq!(chunk_sizes(0, 50), Vec::<usize>::new());
+    }
+
+    #[test]
     fn aggregator_states_count_toward_the_payload_limits_of_their_rows() -> anyhow::Result<()> {
         let outputs = vec![vec![1, 2, 3]];
         let output_size = SerializedTaskOutputs::serialize_with_size_hint(&outputs)?
@@ -1091,11 +2523,7 @@ mod tests {
         let job = create_test_prepared_child(0).await;
         let mut job_ids = Vec::new();
         for _ in 0..3 {
-            job_ids.push(
-                storage
-                    .register(resource_group_id, job.submission())
-                    .await?,
-            );
+            job_ids.push(register_job(&storage, resource_group_id, job.submission()).await?);
         }
         for (from, to, states) in [
             (JobState::Ready, JobState::Running, [None, None, None]),
@@ -1111,7 +2539,8 @@ mod tests {
             ),
         ] {
             storage
-                .apply_tree_transition(TreeTransition {
+                .apply_tree_transition(
+                    TreeTransition {
                     updates: job_ids
                         .iter()
                         .zip(states)
@@ -1121,7 +2550,7 @@ mod tests {
                         })
                         .collect(),
                     child_insertions: Vec::new(),
-                })
+                }, &[])
                 .await?;
         }
 
@@ -1140,29 +2569,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rows_are_cut_by_rows_and_by_payload() {
-        let chunk_sizes = |num_rows: usize, max_payload: u64| {
-            let row_payloads = vec![100u64; num_rows];
-            chunk_by_rows_and_payload(&row_payloads, max_payload, |row_payload| *row_payload)
-                .iter()
-                .map(|chunk| chunk.len())
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(
-            chunk_sizes(1_200, u64::MAX),
-            vec![IN_LIST_MAX_IDS, IN_LIST_MAX_IDS, 200]
-        );
-        assert_eq!(chunk_sizes(5, 250), vec![2, 2, 1]);
-        assert_eq!(
-            chunk_sizes(3, 50),
-            vec![1, 1, 1],
-            "every chunk should carry at least one row"
-        );
-        assert_eq!(chunk_sizes(0, 50), Vec::<usize>::new());
-    }
-
     #[tokio::test]
     async fn the_first_child_insertion_over_the_row_payload_is_too_large() -> anyhow::Result<()> {
         let child = create_test_prepared_child(0).await;
@@ -1173,11 +2579,11 @@ mod tests {
                 root_id: JobId::from(1),
                 depth: 1,
                 resource_group_id: ResourceGroupId::random(),
-                compressed_job_submission: child.submission(),
+                compressed_job_submission: Arc::clone(child.submission()),
             })
             .collect();
 
-        let result = chunk_child_insertions(&insertions, u64::MAX, size - 1);
+        let result = chunk_child_insertions(insertions.clone(), u64::MAX, size - 1);
         assert!(
             matches!(
                 result,
@@ -1187,9 +2593,9 @@ mod tests {
             "unexpected result {result:?}"
         );
         assert_eq!(
-            chunk_child_insertions(&insertions, 0, size)?
+            chunk_child_insertions(insertions, 0, size)?
                 .iter()
-                .map(|chunk| chunk.len())
+                .map(std::vec::Vec::len)
                 .collect::<Vec<_>>(),
             vec![1, 1],
             "a child that fits the row payload may exceed the batching target"
@@ -1198,35 +2604,795 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chunk_exceeds_the_max_allowed_packet_by_its_total_payload_and_the_overhead() {
+    async fn payload_statements_render_their_prepared_statements_with_literals() {
+        let small = Arc::clone(create_test_prepared_child(0).await.submission());
+        let large = Arc::clone(
+            create_test_incompressible_prepared_child(20_000)
+                .await
+                .submission(),
+        );
+        let ids = [1, 9, 10, 4_096, u64::MAX - 1, u64::MAX].map(JobId::from);
+        let mut outputs: Vec<Vec<u8>> = vec![Vec::new(), vec![0], (0..=u8::MAX).collect()];
+        outputs.push((0..5_000).map(|_| rand::random()).collect());
+
+        for (index, to) in [
+            JobState::Succeeded,
+            JobState::CommitReady,
+            JobState::BlockingOnChildren,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rows = (0..=index * 2)
+                .map(|row_index| UpdateRow {
+                    job_id: ids[(index + row_index) % ids.len()],
+                    serialized_outputs: Some(outputs[(index + row_index) % outputs.len()].clone()),
+                    serialized_aggregator_state: (row_index % 2 == 1)
+                        .then(|| sum_states(row_index).to_bytes()),
+                })
+                .collect();
+            let statement = UpdateStatement {
+                from: JobState::Running,
+                to,
+                error_message: None,
+                rows,
+            };
+            let text = statement
+                .to_text_statement()
+                .expect("an update without an error message should have a text");
+            assert_eq!(text.as_str(), substituted_outputs_update_text(&statement));
+            assert_eq!(text.kind(), StatementKind::UpdateOutputs);
+            assert_eq!(statement.text_len(), Some(text.len()));
+        }
+        let plain = UpdateStatement {
+            from: JobState::Running,
+            to: JobState::Cancelled,
+            error_message: None,
+            rows: ids.map(plain_row).into(),
+        };
+        let text = plain
+            .to_text_statement()
+            .expect("an update without an error message should have a text");
+        assert_eq!(
+            Some(text.as_str().to_owned()),
+            substituted_update_text(&plain)
+        );
+        assert_eq!(text.kind(), StatementKind::Update);
+        assert_eq!(plain.text_len(), Some(text.len()));
+        let with_error_message = UpdateStatement {
+            error_message: Some("failed".to_owned()),
+            ..plain
+        };
+        assert_eq!(with_error_message.to_text_statement(), None);
+        assert_eq!(with_error_message.text_len(), None);
+
+        for submissions in [vec![&small], vec![&large], vec![&small, &large, &small]] {
+            let chunk: Vec<ChildJobRow> = submissions
+                .into_iter()
+                .enumerate()
+                .map(|(index, submission)| ChildJobRow {
+                    id: ids[index + 3],
+                    depth: [0, 9, DepthColumn::MAX][index],
+                    insertion: ChildJobInsertion {
+                        parent_id: ids[index],
+                        root_id: ids[index + 1],
+                        depth: 1,
+                        resource_group_id: ResourceGroupId::from(ids[index + 2].get()),
+                        compressed_job_submission: Arc::clone(submission),
+                    },
+                })
+                .collect();
+            let text = write_child_insertion_text::<Statement>(&chunk);
+            assert_eq!(text.as_str(), substituted_child_insertion_text(&chunk));
+            assert_eq!(text.kind(), StatementKind::InsertChildren);
+            assert_eq!(
+                write_child_insertion_text::<StatementLength>(&chunk).get(),
+                text.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MariaDB"]
+    async fn payload_text_statements_write_the_same_rows_as_their_prepared_statements()
+    -> anyhow::Result<()> {
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let config = isolated_test_db.config();
+        let storage = MariaDbStorageConnector::connect(&config).await?;
+        let raw_pool = create_raw_pool(&config).await;
+        let resource_group_id = create_test_resource_group(&storage).await;
+        let mut submissions = Vec::new();
+        for input_size in [5_000, 1, 300] {
+            submissions.push(Arc::clone(
+                create_test_incompressible_prepared_child(input_size)
+                    .await
+                    .submission(),
+            ));
+        }
+        let mut large_outputs: Vec<u8> = (0..=u8::MAX).collect();
+        large_outputs.extend((0..5_000).map(|_| rand::random::<u8>()));
+        let payloads = [large_outputs, vec![0xa5], Vec::new()];
+        let mut job_ids = Vec::new();
+        for _ in 0..=2 * payloads.len() {
+            job_ids.push(register_job(&storage, resource_group_id, &submissions[0]).await?);
+        }
+        let parent_id = job_ids[2 * payloads.len()];
+        sqlx::query("UPDATE `jobs` SET `state` = ?")
+            .bind(JobState::Running)
+            .execute(&raw_pool)
+            .await?;
+
+        for (pair, payload) in job_ids.as_chunks::<2>().0.iter().zip(&payloads) {
+            succeeded_outputs_update(pair[0], payload.clone())
+                .build_query(None)
+                .build()
+                .execute(&raw_pool)
+                .await?;
+            let text = succeeded_outputs_update(pair[1], payload.clone())
+                .to_text_statement()
+                .expect("an update without an error message should have a text");
+            sqlx::raw_sql(text.as_str()).execute(&raw_pool).await?;
+        }
+        let num_children = 2 * submissions.len();
+        let first_child_id = storage
+            .reserve_job_id_range(
+                NonZeroU64::new(u64::try_from(num_children)?).expect("the count is not zero"),
+                TEST_LOCK_WAIT_TIMEOUT,
+            )
+            .await?
+            .first()
+            .get();
+        let child_ids: Vec<JobId> = (first_child_id..)
+            .take(num_children)
+            .map(JobId::from)
+            .collect();
+        let chunk = |ids: &[JobId]| {
+            child_chunk(ids, &submissions, parent_id, job_ids[0], resource_group_id)
+        };
+        let (prepared_child_ids, text_child_ids) = child_ids.split_at(submissions.len());
+        build_child_insertion_query(&chunk(prepared_child_ids))
+            .build()
+            .execute(&raw_pool)
+            .await?;
+        let text = write_child_insertion_text::<Statement>(&chunk(text_child_ids));
+        sqlx::raw_sql(text.as_str()).execute(&raw_pool).await?;
+
+        for (pair, payload) in job_ids.as_chunks::<2>().0.iter().zip(&payloads) {
+            let prepared_row = read_job_row(&raw_pool, pair[0]).await?;
+            assert_eq!(prepared_row, read_job_row(&raw_pool, pair[1]).await?);
+            assert_eq!(prepared_row.1.as_ref(), Some(payload));
+        }
+        for (((prepared_id, text_id), submission), depth) in prepared_child_ids
+            .iter()
+            .zip(text_child_ids)
+            .zip(&submissions)
+            .zip(7_u16..)
+        {
+            let prepared_row = read_job_row(&raw_pool, *prepared_id).await?;
+            assert_eq!(prepared_row, read_job_row(&raw_pool, *text_id).await?);
+            assert_eq!(
+                prepared_row,
+                (
+                    JobState::Running,
+                    None,
+                    false,
+                    Some(parent_id),
+                    Some(job_ids[0]),
+                    depth,
+                    resource_group_id,
+                    submission.compressed_serialized_task_graph().to_vec(),
+                    submission.compressed_serialized_job_inputs().to_vec(),
+                )
+            );
+        }
+        raw_pool.close().await;
+        drop(storage);
+        isolated_test_db.drop_database().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepared_transitions_send_the_statements_and_binds_of_the_unsplit_write()
+    -> anyhow::Result<()> {
+        let corpus = Corpus::create().await;
+        for case in corpus.write_cases().into_iter().chain(corpus.error_cases()) {
+            let CorpusCase {
+                name,
+                storage,
+                transition,
+                expected,
+            } = case;
+            let child_ids: Vec<_> = (1_000..)
+                .take(transition.child_insertions.len())
+                .map(JobId::from)
+                .collect();
+            let unsplit = unsplit_statements(&storage, transition.clone(), &child_ids)
+                .map_err(|error| format!("{error:?}"));
+            let split = split_statements(&storage, transition, &child_ids)
+                .map_err(|error| format!("{error:?}"));
+            match (&split, expected) {
+                (Ok((statements, num_round_trips)), Ok(expected)) => {
+                    assert_eq!((statements.len(), *num_round_trips), expected, "{name}");
+                }
+                (Err(error), Err(variant)) => {
+                    assert!(error.starts_with(variant), "{name}: {error}");
+                }
+                (split, expected) => panic!("{name}: expected {expected:?}, got {split:?}"),
+            }
+            assert_eq!(split.map(|(statements, _)| statements), unsplit, "{name}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wrong_number_of_child_ids_is_rejected_by_the_bind_step() -> anyhow::Result<()> {
+        let storage = unconnected_connector(u64::MAX, u64::MAX);
+        let submission = Arc::clone(create_test_prepared_child(0).await.submission());
+        let update = JobStateUpdate::new(
+            JobId::from(1),
+            JobState::Running,
+            JobState::BlockingOnChildren,
+        );
+        let children = TreeTransition {
+            updates: vec![update.clone()],
+            child_insertions: (0..2)
+                .map(|_| ChildJobInsertion {
+                    parent_id: JobId::from(1),
+                    root_id: JobId::from(1),
+                    depth: 1,
+                    resource_group_id: ResourceGroupId::from(5),
+                    compressed_job_submission: Arc::clone(&submission),
+                })
+                .collect(),
+        };
+        let no_children = TreeTransition {
+            updates: vec![update],
+            child_insertions: Vec::new(),
+        };
+        for (transition, num_child_ids, num_children) in [
+            (no_children, 1, 0),
+            (children.clone(), 1, 2),
+            (children, 3, 2),
+        ] {
+            let child_ids: Vec<_> = (0..num_child_ids).map(JobId::from).collect();
+            let prepared = storage.prepare_tree_transition(transition)?;
+            let error = storage.bind_tree_transition(prepared, &child_ids).err();
+            assert!(
+                matches!(
+                    error,
+                    Some(DbError::ChildIdCountMismatch {
+                        num_child_ids: given,
+                        num_children: expected,
+                    }) if given == child_ids.len() && expected == num_children
+                ),
+                "{num_child_ids} IDs for {num_children} children gave {error:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_insertions_packet_exceeds_the_max_allowed_packet_by_its_payload_or_its_command() {
         let child = create_test_prepared_child(0).await;
         let size = child.submission().size();
-        let chunk: Vec<_> = (1..=2)
-            .map(|parent_id| ChildJobInsertion {
-                parent_id: JobId::from(parent_id),
-                root_id: JobId::from(1),
-                depth: 1,
-                resource_group_id: ResourceGroupId::random(),
-                compressed_job_submission: child.submission(),
-            })
-            .collect();
+        let chunk = child_rows(&[child.submission(), child.submission()], 3);
+        let prepared = InsertionPacket::prepared(&chunk);
 
-        assert!(!exceeds_max_allowed_packet(
-            &chunk,
-            2 * size + MAX_STATEMENT_OVERHEAD
-        ));
-        assert!(exceeds_max_allowed_packet(
-            &chunk,
-            2 * size + MAX_STATEMENT_OVERHEAD - 1
-        ));
+        assert_eq!(prepared, InsertionPacket::Prepared { payload: 2 * size });
+        assert!(!prepared.exceeds_max_allowed_packet(2 * size + MAX_STATEMENT_OVERHEAD));
+        assert!(prepared.exceeds_max_allowed_packet(2 * size + MAX_STATEMENT_OVERHEAD - 1));
         assert!(
-            exceeds_max_allowed_packet(&chunk, size + MAX_STATEMENT_OVERHEAD),
-            "the chunk's insertions should count together"
-        );
-        assert!(
-            exceeds_max_allowed_packet(&chunk[..1], MAX_STATEMENT_OVERHEAD - 1),
+            InsertionPacket::prepared(&chunk[..1])
+                .exceeds_max_allowed_packet(MAX_STATEMENT_OVERHEAD - 1),
             "a packet smaller than the overhead should fit no insertion"
         );
+        let batch = InsertionPacket::Batch { len: 1_000 };
+        assert!(
+            !batch.exceeds_max_allowed_packet(1_001),
+            "a command of 1,000 bytes and its header should fit 1,001 bytes"
+        );
+        assert!(batch.exceeds_max_allowed_packet(1_000));
+        assert!(!InsertionPacket::Accepted.exceeds_max_allowed_packet(0));
+    }
+
+    #[tokio::test]
+    async fn a_tree_end_and_a_registration_round_write_one_text_batch_each_before_the_commit()
+    -> anyhow::Result<()> {
+        let storage = unconnected_connector(u64::MAX, u64::MAX);
+        let child = create_test_prepared_child(0).await;
+        let outputs = vec![vec![7_u8; 2_000]];
+        let tree_end = TreeTransition {
+            updates: vec![
+                JobStateUpdate {
+                    outputs: Some(outputs.clone()),
+                    ..update(2, JobState::Running, JobState::Succeeded)
+                },
+                update(1, JobState::BlockingOnChildren, JobState::Succeeded),
+            ],
+            child_insertions: Vec::new(),
+        };
+        let registration = TreeTransition {
+            updates: vec![JobStateUpdate {
+                outputs: Some(outputs),
+                ..update(1, JobState::Running, JobState::BlockingOnChildren)
+            }],
+            child_insertions: vec![ChildJobInsertion {
+                parent_id: JobId::from(1),
+                root_id: JobId::from(1),
+                depth: 1,
+                resource_group_id: ResourceGroupId::from(5),
+                compressed_job_submission: Arc::clone(child.submission()),
+            }],
+        };
+
+        for (transition, child_ids, expected) in [
+            (
+                tree_end,
+                Vec::new(),
+                vec!["update_outputs,update", "commit"],
+            ),
+            (
+                registration,
+                vec![JobId::from(2)],
+                vec!["update_outputs", "insert_children,commit"],
+            ),
+        ] {
+            let write = bound_transaction_write(&storage, transition, &child_ids)?;
+            assert_eq!(write_shape(&write), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_with_outputs_alone_in_its_batch_is_text_up_to_the_solo_limit() {
+        let outputs_update = |job_id| succeeded_outputs_update(JobId::from(job_id), vec![7]);
+        let plain_update = |job_id| UpdateStatement {
+            from: JobState::Running,
+            to: JobState::Cancelled,
+            error_message: None,
+            rows: vec![plain_row(JobId::from(job_id))],
+        };
+        for (run, expected) in [
+            (
+                vec![(outputs_update(1), SOLO_TEXT_LIMIT)],
+                vec!["update_outputs"],
+            ),
+            (
+                vec![(outputs_update(1), SOLO_TEXT_LIMIT + 1)],
+                vec!["prepared update_outputs"],
+            ),
+            (
+                vec![
+                    (outputs_update(1), SOLO_TEXT_LIMIT + 1),
+                    (plain_update(2), 100),
+                ],
+                vec!["update_outputs,update"],
+            ),
+            (vec![(plain_update(2), SOLO_TEXT_LIMIT + 1)], vec!["update"]),
+        ] {
+            let mut steps = Vec::new();
+            plan_update_run(run, BATCH_BUDGET, &mut steps);
+            assert_eq!(
+                write_shape(&TransactionWrite {
+                    steps,
+                    map_writes: MapWrites::default(),
+                    commit_batch: None,
+                }),
+                [expected, vec!["commit"]].concat()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chunk_alone_in_its_batch_is_text_up_to_the_solo_limit_or_with_the_commit() {
+        let large = create_test_incompressible_prepared_child(10_000).await;
+        let small = create_test_prepared_child(0).await;
+        let large_chunk = || child_rows(&[large.submission()], 10);
+        let small_chunk = || child_rows(&[small.submission()], 20);
+        let large_len = write_child_insertion_text::<StatementLength>(&large_chunk()).get();
+        let small_len = write_child_insertion_text::<StatementLength>(&small_chunk()).get();
+        assert!(SOLO_TEXT_LIMIT < large_len && 2 * large_len < BATCH_BUDGET);
+        assert!(small_len <= SOLO_TEXT_LIMIT);
+
+        for (chunks, budget, expected) in [
+            (
+                vec![large_chunk()],
+                large_len + 8,
+                vec!["insert_children,commit"],
+            ),
+            (
+                vec![large_chunk()],
+                large_len + 7,
+                vec!["prepared insert_children", "commit"],
+            ),
+            (
+                vec![large_chunk()],
+                large_len,
+                vec!["prepared insert_children", "commit"],
+            ),
+            (
+                vec![large_chunk()],
+                large_len - 1,
+                vec!["prepared insert_children", "commit"],
+            ),
+            (
+                vec![large_chunk(), large_chunk()],
+                large_len + 8,
+                vec!["prepared insert_children", "insert_children,commit"],
+            ),
+            (
+                vec![large_chunk(), large_chunk()],
+                BATCH_BUDGET,
+                vec!["insert_children,insert_children,commit"],
+            ),
+            (
+                vec![small_chunk(), small_chunk()],
+                small_len + 8,
+                vec!["insert_children", "insert_children,commit"],
+            ),
+            (
+                vec![large_chunk(), small_chunk()],
+                small_len + 8,
+                vec!["prepared insert_children", "insert_children,commit"],
+            ),
+        ] {
+            let mut steps = Vec::new();
+            let commit_batch = plan_insert_run(chunks, budget, &mut steps);
+            let write = TransactionWrite {
+                steps,
+                map_writes: MapWrites::default(),
+                commit_batch,
+            };
+            assert_eq!(write_shape(&write), expected, "budget {budget}");
+            assert_planned_lengths(&write);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_plan_keeps_updates_and_insertions_apart_and_in_order_within_its_budget()
+    -> anyhow::Result<()> {
+        let child = create_test_prepared_child(0).await;
+        let small = unconnected_connector(4 * 1024, u64::MAX);
+        let capped = unconnected_connector(16 * 1024, u64::MAX);
+        let unlimited = unconnected_connector(u64::MAX, u64::MAX);
+        let blocking = |job_id, num_bytes| JobStateUpdate {
+            outputs: Some(vec![(0..num_bytes).map(|_| rand::random::<u8>()).collect()]),
+            ..update(job_id, JobState::Running, JobState::BlockingOnChildren)
+        };
+        let child_insertion = || ChildJobInsertion {
+            parent_id: JobId::from(1),
+            root_id: JobId::from(1),
+            depth: 1,
+            resource_group_id: ResourceGroupId::from(5),
+            compressed_job_submission: Arc::clone(child.submission()),
+        };
+        let many_ids = |from: JobState, to: JobState| {
+            (u64::MAX - 499..=u64::MAX).map(move |job_id| update(job_id, from, to))
+        };
+
+        let cases = [
+            (
+                "updates and insertions that fit one batch",
+                &unlimited,
+                vec![
+                    blocking(1, 10),
+                    update(3, JobState::Ready, JobState::Running),
+                ],
+                1,
+                vec!["update_outputs,update", "insert_children,commit"],
+            ),
+            (
+                "an update with outputs over the budget before plain updates",
+                &small,
+                vec![
+                    blocking(1, 5_000),
+                    update(3, JobState::Ready, JobState::Running),
+                    update(4, JobState::Ready, JobState::Cancelled),
+                ],
+                0,
+                vec!["prepared update_outputs", "update,update", "commit"],
+            ),
+            (
+                "an error message between two runs",
+                &unlimited,
+                vec![
+                    update(3, JobState::Ready, JobState::Running),
+                    failure(4, "a"),
+                    update(5, JobState::Ready, JobState::Cancelled),
+                ],
+                1,
+                vec![
+                    "update",
+                    "prepared update_error_message",
+                    "update",
+                    "insert_children,commit",
+                ],
+            ),
+            (
+                "plain updates split by a capped budget",
+                &capped,
+                many_ids(JobState::Running, JobState::Cancelled)
+                    .chain(many_ids(JobState::Ready, JobState::Running))
+                    .collect(),
+                0,
+                vec!["update", "update", "commit"],
+            ),
+            (
+                "the same plain updates in one batch",
+                &unlimited,
+                many_ids(JobState::Running, JobState::Cancelled)
+                    .chain(many_ids(JobState::Ready, JobState::Running))
+                    .collect(),
+                0,
+                vec!["update,update", "commit"],
+            ),
+        ];
+        for (name, storage, updates, num_children, expected) in cases {
+            let transition = TreeTransition {
+                updates,
+                child_insertions: (0..num_children).map(|_| child_insertion()).collect(),
+            };
+            let child_ids: Vec<JobId> = (1_000..).take(num_children).map(JobId::from).collect();
+            let write = bound_transaction_write(storage, transition, &child_ids)?;
+            assert_eq!(write_shape(&write), expected, "{name}");
+            assert_planned_lengths(&write);
+            let budget = batch_budget(storage.max_statement_payload);
+            for step in &write.steps {
+                if let WriteStep::UpdateBatch(batch) = step {
+                    assert!(batch.len <= budget, "{name}: a batch should fit the budget");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_binary_write_plan_prepares_every_payload_statement_and_commits_alone()
+    -> anyhow::Result<()> {
+        let child = create_test_prepared_child(0).await;
+        let storage = MariaDbStorageConnector {
+            payload_transport: PayloadTransport::Binary,
+            ..unconnected_connector(u64::MAX, u64::MAX)
+        };
+        let with_outputs = |job_id, to| JobStateUpdate {
+            outputs: Some(vec![vec![7_u8; 10]]),
+            ..update(job_id, JobState::Running, to)
+        };
+        let child_insertion = |parent_id| ChildJobInsertion {
+            parent_id: JobId::from(parent_id),
+            root_id: JobId::from(1),
+            depth: 1,
+            resource_group_id: ResourceGroupId::from(5),
+            compressed_job_submission: Arc::clone(child.submission()),
+        };
+
+        let cases = [
+            (
+                "a tree end",
+                vec![
+                    with_outputs(2, JobState::Succeeded),
+                    update(1, JobState::BlockingOnChildren, JobState::Succeeded),
+                ],
+                vec![],
+                vec!["prepared update_outputs", "update", "commit"],
+            ),
+            (
+                "a registration round of two parents",
+                vec![
+                    with_outputs(1, JobState::BlockingOnChildren),
+                    with_outputs(2, JobState::BlockingOnChildren),
+                ],
+                vec![child_insertion(1), child_insertion(2)],
+                vec![
+                    "prepared update_outputs",
+                    "prepared insert_children",
+                    "commit",
+                ],
+            ),
+            (
+                "plain updates around an error message",
+                vec![
+                    update(3, JobState::Ready, JobState::Running),
+                    update(4, JobState::Ready, JobState::Cancelled),
+                    failure(5, "a"),
+                    update(6, JobState::Running, JobState::Cancelled),
+                ],
+                vec![child_insertion(3)],
+                vec![
+                    "update,update",
+                    "prepared update_error_message",
+                    "update",
+                    "prepared insert_children",
+                    "commit",
+                ],
+            ),
+        ];
+        for (name, updates, child_insertions, expected) in cases {
+            let child_ids: Vec<JobId> = (1_000..)
+                .take(child_insertions.len())
+                .map(JobId::from)
+                .collect();
+            let write = bound_transaction_write(
+                &storage,
+                TreeTransition {
+                    updates,
+                    child_insertions,
+                },
+                &child_ids,
+            )?;
+            assert_eq!(write_shape(&write), expected, "{name}");
+            assert_planned_lengths(&write);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_batchs_reader_returns_the_first_guard_miss_before_any_later_error() {
+        let batch = UpdateBatch {
+            statements: vec![
+                succeeded_outputs_update(JobId::from(1), vec![7]),
+                UpdateStatement {
+                    from: JobState::BlockingOnChildren,
+                    to: JobState::Succeeded,
+                    error_message: None,
+                    rows: [2, 3].map(|job_id| plain_row(JobId::from(job_id))).into(),
+                },
+                succeeded_outputs_update(JobId::from(4), vec![8]),
+            ],
+            len: 0,
+        };
+        let read = |rows_affected: &[u64], failure: Option<sqlx::Error>| {
+            StreamOutcome::new(
+                rows_affected
+                    .iter()
+                    .map(|rows_affected| StatementResult::new(Vec::new(), *rows_affected))
+                    .collect(),
+                failure,
+            )
+            .read(0, 3, 0, |results| batch.read(results))
+        };
+        let guard_miss_of_jobs_2_and_3 = |result: &Result<(), WriteFailure>| {
+            matches!(
+                result,
+                Err(WriteFailure::Db(DbError::CorruptedDbState(message)))
+                    if message.contains("in state BlockingOnChildren")
+                        && message.contains("only 1 of them")
+            )
+        };
+
+        assert!(matches!(read(&[1, 2, 1], None), Ok(())));
+        let result = read(&[1, 1, 1], None);
+        assert!(guard_miss_of_jobs_2_and_3(&result), "{result:?}");
+        let result = read(&[1, 1], Some(connection_reset()));
+        assert!(
+            guard_miss_of_jobs_2_and_3(&result),
+            "a guard miss should win over a later update's error, got {result:?}"
+        );
+        for (rows_affected, failure) in [
+            (&[1][..], Some(connection_reset())),
+            (&[][..], Some(connection_reset())),
+        ] {
+            let result = read(rows_affected, failure);
+            assert!(
+                matches!(
+                    result,
+                    Err(WriteFailure::Db(DbError::Sql(sqlx::Error::Io(_))))
+                ),
+                "an update's error after {rows_affected:?} gave {result:?}"
+            );
+        }
+        for rows_affected in [&[1, 2][..], &[1, 2, 1, 1][..]] {
+            let result = read(rows_affected, None);
+            assert!(
+                matches!(
+                    result,
+                    Err(WriteFailure::Db(DbError::Sql(sqlx::Error::Protocol(_))))
+                ),
+                "the results {rows_affected:?} gave {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_insertion_batchs_reader_attributes_an_error_to_its_chunk_and_its_packet() {
+        const COMMAND_LEN: usize = 12_345;
+
+        let child = create_test_prepared_child(0).await;
+        let batch = InsertBatch {
+            chunks: (0..3)
+                .map(|index| child_rows(&[child.submission(), child.submission()], 10 * index))
+                .collect(),
+            len: 0,
+        };
+        let read = |rows_affected: &[u64], failure: Option<sqlx::Error>| {
+            StreamOutcome::new(
+                rows_affected
+                    .iter()
+                    .map(|rows_affected| StatementResult::new(Vec::new(), *rows_affected))
+                    .collect(),
+                failure,
+            )
+            .read(0, 3, 1, |results| batch.read(results, COMMAND_LEN))
+        };
+
+        assert!(matches!(read(&[2, 2, 2, 0], None), Ok(())));
+        let result = read(&[2, 2], Some(connection_reset()));
+        assert!(
+            matches!(
+                &result,
+                Err(WriteFailure::ChildInsertion(ChildInsertionFailure {
+                    packet: InsertionPacket::Accepted,
+                    error: sqlx::Error::Io(_),
+                }))
+            ),
+            "an error at the third chunk gave {result:?}"
+        );
+        let result = read(&[], Some(connection_reset()));
+        assert!(
+            matches!(
+                &result,
+                Err(WriteFailure::ChildInsertion(ChildInsertionFailure {
+                    packet: InsertionPacket::Batch { len: COMMAND_LEN },
+                    error: sqlx::Error::Io(_),
+                }))
+            ),
+            "an error before any result gave {result:?}"
+        );
+        let result = read(&[2, 1], Some(connection_reset()));
+        assert!(
+            matches!(&result, Err(WriteFailure::Db(DbError::CorruptedDbState(_)))),
+            "a chunk that inserted one of its two rows gave {result:?}"
+        );
+        let result = read(&[2, 2, 2], Some(connection_reset()));
+        assert!(
+            matches!(
+                &result,
+                Err(WriteFailure::Db(DbError::Sql(sqlx::Error::Io(_))))
+            ),
+            "an error at the commit gave {result:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_child_insertion_is_a_payload_rejection_only_if_its_packet_can_exceed_the_limit() {
+        let failure = |packet| ChildInsertionFailure {
+            packet,
+            error: connection_reset(),
+        };
+        let batch = || InsertionPacket::Batch { len: 100 };
+
+        assert!(failure(batch()).needs_max_allowed_packet());
+        assert!(matches!(
+            failure(batch()).classify(Some(100)),
+            DbError::PayloadRejected(sqlx::Error::Io(_))
+        ));
+        assert!(matches!(
+            failure(batch()).classify(Some(101)),
+            DbError::Sql(sqlx::Error::Io(_))
+        ));
+        assert!(matches!(
+            failure(batch()).classify(None),
+            DbError::Sql(sqlx::Error::Io(_))
+        ));
+        assert!(!failure(InsertionPacket::Accepted).needs_max_allowed_packet());
+        assert!(matches!(
+            failure(InsertionPacket::Accepted).classify(Some(1)),
+            DbError::Sql(sqlx::Error::Io(_))
+        ));
+        assert!(matches!(
+            failure(InsertionPacket::Prepared { payload: 1 })
+                .classify(Some(MAX_STATEMENT_OVERHEAD)),
+            DbError::PayloadRejected(_)
+        ));
+        let not_a_connection_loss = ChildInsertionFailure {
+            packet: batch(),
+            error: sqlx::Error::Protocol("unexpected packet".to_owned()),
+        };
+        assert!(!not_a_connection_loss.needs_max_allowed_packet());
+        assert!(matches!(
+            not_a_connection_loss.classify(Some(1)),
+            DbError::Sql(sqlx::Error::Protocol(_))
+        ));
     }
 
     #[tokio::test]
@@ -1235,22 +3401,27 @@ mod tests {
     -> anyhow::Result<()> {
         let isolated_test_db = IsolatedTestDb::create().await;
         let config = isolated_test_db.config();
-        let mut storage = MariaDbStorageConnector::connect(&config).await?;
+        let mut storage = MariaDbStorageConnector::connect(&DatabaseConfig {
+            max_connections: 1,
+            ..config.clone()
+        })
+        .await?;
         let raw_pool = create_raw_pool(&config).await;
         let resource_group_id = create_test_resource_group(&storage).await;
         let parent = create_test_prepared_child(0).await;
-        let parent_id = storage
-            .register(resource_group_id, parent.submission())
-            .await?;
+        let parent_id = register_job(&storage, resource_group_id, parent.submission()).await?;
         storage
-            .apply_tree_transition(TreeTransition {
-                updates: vec![JobStateUpdate::new(
-                    parent_id,
-                    JobState::Ready,
-                    JobState::Running,
-                )],
-                child_insertions: Vec::new(),
-            })
+            .apply_tree_transition(
+                TreeTransition {
+                    updates: vec![JobStateUpdate::new(
+                        parent_id,
+                        JobState::Ready,
+                        JobState::Running,
+                    )],
+                    child_insertions: Vec::new(),
+                },
+                &[],
+            )
             .await?;
         let max_allowed_packet: u64 = sqlx::query_scalar("SELECT @@max_allowed_packet;")
             .fetch_one(&raw_pool)
@@ -1259,21 +3430,29 @@ mod tests {
         // Emulates a server whose `max_allowed_packet` was lowered after the connector read it.
         storage.max_row_payload = u64::MAX;
 
+        let child_id = storage
+            .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+            .await?
+            .first();
+
         let result = storage
-            .apply_tree_transition(TreeTransition {
-                updates: vec![JobStateUpdate::new(
-                    parent_id,
-                    JobState::Running,
-                    JobState::BlockingOnChildren,
-                )],
-                child_insertions: vec![ChildJobInsertion {
-                    parent_id,
-                    root_id: parent_id,
-                    depth: 1,
-                    resource_group_id,
-                    compressed_job_submission: oversized.submission(),
-                }],
-            })
+            .apply_tree_transition(
+                TreeTransition {
+                    updates: vec![JobStateUpdate::new(
+                        parent_id,
+                        JobState::Running,
+                        JobState::BlockingOnChildren,
+                    )],
+                    child_insertions: vec![ChildJobInsertion {
+                        parent_id,
+                        root_id: parent_id,
+                        depth: 1,
+                        resource_group_id,
+                        compressed_job_submission: Arc::clone(oversized.submission()),
+                    }],
+                },
+                &[child_id],
+            )
             .await;
 
         assert!(
@@ -1293,6 +3472,340 @@ mod tests {
 
     /// # Returns
     ///
+    /// The update of `job_id` from `from` to `to`, without outputs or an error message.
+    fn update(job_id: u64, from: JobState, to: JobState) -> JobStateUpdate {
+        JobStateUpdate::new(JobId::from(job_id), from, to)
+    }
+
+    /// # Returns
+    ///
+    /// The update that fails the running job `job_id` with `message`.
+    fn failure(job_id: u64, message: &str) -> JobStateUpdate {
+        JobStateUpdate {
+            error_message: Some(message.to_owned()),
+            ..update(job_id, JobState::Running, JobState::Failed)
+        }
+    }
+
+    /// # Returns
+    ///
+    /// An I/O error of a connection that the database reset.
+    fn connection_reset() -> sqlx::Error {
+        sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+    }
+
+    /// # Returns
+    ///
+    /// The child job rows of `submissions`, in order, under the IDs from `first_id` on, each a
+    /// child of job 1 at depth 1.
+    fn child_rows(
+        submissions: &[&Arc<ValidatedCompressedJobSubmission>],
+        first_id: u64,
+    ) -> Vec<ChildJobRow> {
+        submissions
+            .iter()
+            .zip(first_id..)
+            .map(|(submission, id)| ChildJobRow {
+                id: JobId::from(id),
+                depth: 1,
+                insertion: ChildJobInsertion {
+                    parent_id: JobId::from(1),
+                    root_id: JobId::from(1),
+                    depth: 1,
+                    resource_group_id: ResourceGroupId::from(5),
+                    compressed_job_submission: Arc::clone(submission),
+                },
+            })
+            .collect()
+    }
+
+    /// Prepares `transition` with `storage` and binds its child insertions to `child_ids`.
+    ///
+    /// # Returns
+    ///
+    /// The planned write of the transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`anyhow::Error`] if the transition writes in one autocommit statement.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::prepare_tree_transition`]'s errors.
+    /// * [`InternalJobOrchestration::bind_tree_transition`]'s errors.
+    fn bound_transaction_write(
+        storage: &MariaDbStorageConnector,
+        transition: TreeTransition,
+        child_ids: &[JobId],
+    ) -> anyhow::Result<TransactionWrite> {
+        let prepared = storage.prepare_tree_transition(transition)?;
+        match storage.bind_tree_transition(prepared, child_ids)?.write {
+            BoundWrite::Transaction(write) => Ok(write),
+            BoundWrite::SingleRowUpdate(_) => {
+                anyhow::bail!("the transition should write in a transaction")
+            }
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The round trips of `write` after its open, one per item: the kinds of a text batch's
+    /// statements, comma-separated, `prepared <kind>` for a prepared statement, and `commit` for
+    /// the `COMMIT` alone.
+    fn write_shape(write: &TransactionWrite) -> Vec<String> {
+        let kinds = |kinds: Vec<StatementKind>| {
+            kinds
+                .into_iter()
+                .map(StatementKind::label)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let mut shape: Vec<String> = write
+            .steps
+            .iter()
+            .map(|step| match step {
+                WriteStep::UpdateBatch(batch) => {
+                    kinds(batch.statements.iter().map(UpdateStatement::kind).collect())
+                }
+                WriteStep::PreparedUpdate(statement) => {
+                    format!("prepared {}", statement.kind().label())
+                }
+                WriteStep::InsertBatch(batch) => {
+                    kinds(vec![StatementKind::InsertChildren; batch.chunks.len()])
+                }
+                WriteStep::PreparedInsert(_) => "prepared insert_children".to_owned(),
+            })
+            .collect();
+        shape.push(write.commit_batch.as_ref().map_or_else(
+            || "commit".to_owned(),
+            |batch| {
+                let mut statement_kinds = vec![StatementKind::InsertChildren; batch.chunks.len()];
+                statement_kinds.push(StatementKind::Commit);
+                kinds(statement_kinds)
+            },
+        ));
+        shape
+    }
+
+    /// Checks that each text batch of `write` renders to the length that its plan computed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a batch's rendered length differs from its planned length.
+    fn assert_planned_lengths(write: &TransactionWrite) {
+        for step in &write.steps {
+            match step {
+                WriteStep::UpdateBatch(batch) => assert_eq!(batch.render().len(), batch.len),
+                WriteStep::InsertBatch(batch) => assert_eq!(batch.render().len(), batch.len),
+                WriteStep::PreparedUpdate(_) | WriteStep::PreparedInsert(_) => {}
+            }
+        }
+        if let Some(batch) = &write.commit_batch {
+            assert_eq!(batch.render().len(), batch.len);
+        }
+    }
+
+    /// # Returns
+    ///
+    /// A connector with the payload limits `max_statement_payload` and `max_row_payload` whose pool
+    /// never reaches a database.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pool cannot be created.
+    fn unconnected_connector(
+        max_statement_payload: u64,
+        max_row_payload: u64,
+    ) -> MariaDbStorageConnector {
+        MariaDbStorageConnector {
+            pool: MySqlPoolOptions::new()
+                .acquire_timeout(Duration::from_secs(1))
+                .connect_lazy("mysql://spider@127.0.0.1:1/spider")
+                .expect("a lazy pool should be created"),
+            session_id: 7,
+            fence_id: 3,
+            max_statement_payload,
+            max_row_payload,
+            payload_transport: PayloadTransport::Text,
+            known_resource_groups: KnownResourceGroups::default(),
+            map_query_permits: MapQueryPermits::new(1),
+        }
+    }
+
+    /// Prepares `transition` with `storage` and binds its child insertions to `child_ids`.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The statements that opening and writing the transition send, in order, each statement of a
+    ///   text batch on its own and each prepared statement as [`RenderedStatement::update`] or
+    ///   [`RenderedStatement::insertion`] renders it.
+    /// * The number of round trips that opening, writing and committing the transition take.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::prepare_tree_transition`]'s errors.
+    /// * [`InternalJobOrchestration::bind_tree_transition`]'s errors.
+    fn split_statements(
+        storage: &MariaDbStorageConnector,
+        transition: TreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<(Vec<RenderedStatement>, usize), DbError> {
+        let prepared = storage.prepare_tree_transition(transition)?;
+        match storage.bind_tree_transition(prepared, child_ids)?.write {
+            BoundWrite::SingleRowUpdate(statement) => Ok((
+                vec![RenderedStatement::new(
+                    storage.build_single_row_update_query(&statement),
+                )],
+                1,
+            )),
+            BoundWrite::Transaction(write) => {
+                assert_planned_lengths(&write);
+                let mut rendered = vec![
+                    RenderedStatement::opening("BEGIN"),
+                    RenderedStatement::opening("check_fence"),
+                ];
+                for step in &write.steps {
+                    match step {
+                        WriteStep::UpdateBatch(batch) => {
+                            rendered.extend(
+                                batch
+                                    .render()
+                                    .statements()
+                                    .iter()
+                                    .map(RenderedStatement::text),
+                            );
+                        }
+                        WriteStep::PreparedUpdate(statement) => {
+                            rendered.push(RenderedStatement::update(statement));
+                        }
+                        WriteStep::InsertBatch(batch) => {
+                            rendered.extend(
+                                batch
+                                    .render()
+                                    .statements()
+                                    .iter()
+                                    .map(RenderedStatement::text),
+                            );
+                        }
+                        WriteStep::PreparedInsert(chunk) => {
+                            rendered.push(RenderedStatement::insertion(chunk));
+                        }
+                    }
+                }
+                if let Some(batch) = &write.commit_batch {
+                    rendered.extend(
+                        batch
+                            .render()
+                            .statements()
+                            .iter()
+                            .map(RenderedStatement::text),
+                    );
+                }
+                let num_round_trips = 1 + write.steps.len() + 1;
+                Ok((rendered, num_round_trips))
+            }
+        }
+    }
+
+    /// Mirrors the unsplit write that preceded the prepare, open and write split: groups the
+    /// updates, checks and chunks the child insertions under their IDs, and converts each chunk's
+    /// depths as it inserts the chunk. Every statement is rendered as [`RenderedStatement::update`]
+    /// or [`RenderedStatement::insertion`] renders it.
+    ///
+    /// # Returns
+    ///
+    /// The statements that the unsplit write sent, in order, on success.
+    ///
+    /// # Errors
+    ///
+    /// The unsplit write's first error, wherever the write raised it:
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ChildTooLarge`] if any child insertion's payload exceeds the row payload of
+    ///   `storage`.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`UpdateStatement::group`]'s errors.
+    /// * [`DepthColumn::try_from`]'s errors, as [`DbError::CorruptedDbState`], if a child
+    ///   insertion's depth doesn't fit in the `depth` column.
+    fn unsplit_statements(
+        storage: &MariaDbStorageConnector,
+        transition: TreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<Vec<RenderedStatement>, DbError> {
+        let statements = UpdateStatement::group(
+            transition.updates,
+            storage.max_statement_payload,
+            storage.max_row_payload,
+        )?;
+        if let Some(insertion) = transition
+            .child_insertions
+            .iter()
+            .find(|insertion| insertion.payload_size() > storage.max_row_payload)
+        {
+            return Err(DbError::ChildTooLarge {
+                parent_id: insertion.parent_id,
+                size: insertion.payload_size(),
+                limit: storage.max_row_payload,
+            });
+        }
+        let insertions: Vec<_> = child_ids
+            .iter()
+            .copied()
+            .zip(transition.child_insertions)
+            .collect();
+        let insert_chunks = chunk_by_rows_and_payload(
+            insertions,
+            storage.max_statement_payload,
+            |(_, insertion)| insertion.payload_size(),
+        );
+        if insert_chunks.is_empty()
+            && let [statement] = statements.as_slice()
+            && statement.rows.len() == 1
+        {
+            return Ok(vec![RenderedStatement::new(
+                statement.build_query(Some(storage.fence())),
+            )]);
+        }
+
+        let mut rendered = vec![
+            RenderedStatement::opening("BEGIN"),
+            RenderedStatement::opening("check_fence"),
+        ];
+        rendered.extend(statements.iter().map(RenderedStatement::update));
+        for chunk in insert_chunks {
+            let rows = chunk
+                .into_iter()
+                .map(|(id, insertion)| {
+                    let depth = DepthColumn::try_from(insertion.depth).map_err(|_| {
+                        DbError::CorruptedDbState(format!(
+                            "a child of job `{}` has the depth {}, which doesn't fit in the \
+                             `depth` column",
+                            insertion.parent_id, insertion.depth
+                        ))
+                    })?;
+                    Ok(ChildJobRow {
+                        id,
+                        depth,
+                        insertion,
+                    })
+                })
+                .collect::<Result<Vec<_>, DbError>>()?;
+            rendered.push(RenderedStatement::insertion(&rows));
+        }
+        Ok(rendered)
+    }
+
+    /// # Returns
+    ///
     /// The stored state of a job that defines `num_aggregators` SUM aggregators without values.
     fn sum_states(num_aggregators: usize) -> JobAggregatorState {
         JobAggregatorState {
@@ -1301,12 +3814,223 @@ mod tests {
             contributions: Vec::new(),
         }
     }
+
+    /// # Returns
+    ///
+    /// The update of job `job_id` from [`JobState::Running`] to [`JobState::Succeeded`] with
+    /// `serialized_outputs`.
+    fn succeeded_outputs_update(job_id: JobId, serialized_outputs: Vec<u8>) -> UpdateStatement {
+        UpdateStatement {
+            from: JobState::Running,
+            to: JobState::Succeeded,
+            error_message: None,
+            rows: vec![UpdateRow {
+                serialized_outputs: Some(serialized_outputs),
+                ..plain_row(job_id)
+            }],
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The row of job `job_id` in an update without outputs and aggregator states.
+    const fn plain_row(job_id: JobId) -> UpdateRow {
+        UpdateRow {
+            job_id,
+            serialized_outputs: None,
+            serialized_aggregator_state: None,
+        }
+    }
+
+    /// # Returns
+    ///
+    /// A child insertion chunk of a row per ID of `ids` and submission of `submissions`, in order,
+    /// each a child of `parent_id` under root `root_id` in resource group `resource_group_id`, at
+    /// depths 7, 8, and so on.
+    fn child_chunk(
+        ids: &[JobId],
+        submissions: &[Arc<ValidatedCompressedJobSubmission>],
+        parent_id: JobId,
+        root_id: JobId,
+        resource_group_id: ResourceGroupId,
+    ) -> Vec<ChildJobRow> {
+        ids.iter()
+            .zip(submissions)
+            .zip(7_u16..)
+            .map(|((id, submission), depth)| ChildJobRow {
+                id: *id,
+                depth,
+                insertion: ChildJobInsertion {
+                    parent_id,
+                    root_id,
+                    depth: u32::from(depth),
+                    resource_group_id,
+                    compressed_job_submission: Arc::clone(submission),
+                },
+            })
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The row of job `job_id`, read in a new session of `pool`, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::Query::fetch_one`]'s errors.
+    async fn read_job_row(pool: &MySqlPool, job_id: JobId) -> Result<JobRow, sqlx::Error> {
+        const QUERY: &str = "SELECT `state`, `serialized_job_outputs`, `ended_at` IS NOT NULL, \
+                             `parent_id`, `root_id`, `depth`, `resource_group_id`, \
+                             `compressed_serialized_task_graph`, \
+                             `compressed_serialized_job_inputs` FROM `jobs` WHERE `id` = ?";
+
+        let row = sqlx::query(QUERY).bind(job_id).fetch_one(pool).await?;
+        Ok((
+            row.get(0),
+            row.get(1),
+            row.get(2),
+            row.get(3),
+            row.get(4),
+            row.get(5),
+            row.get(6),
+            row.get(7),
+            row.get(8),
+        ))
+    }
+
+    /// Renders `statement` as the transaction runs it, with each of its binds substituted by the
+    /// literal of its value and without its terminating `;`, if it carries neither outputs nor an
+    /// error message.
+    ///
+    /// # Returns
+    ///
+    /// The rendered text, or `None` if `statement` carries outputs or an error message.
+    fn substituted_update_text(statement: &UpdateStatement) -> Option<String> {
+        if statement.kind() != StatementKind::Update {
+            return None;
+        }
+        let literals = std::iter::once(quoted(statement.to))
+            .chain(statement.rows.iter().map(|row| row.job_id.get().to_string()))
+            .chain(std::iter::once(quoted(statement.from)));
+        Some(substitute_binds(&statement.build_query(None), literals))
+    }
+
+    /// Renders `statement`, which carries outputs and no error message, as the transaction runs it,
+    /// with each of its binds substituted by the literal of its value and without its terminating
+    /// `;`.
+    ///
+    /// # Returns
+    ///
+    /// The rendered text.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `statement` carries no outputs.
+    fn substituted_outputs_update_text(statement: &UpdateStatement) -> String {
+        let rows = &statement.rows;
+        assert!(
+            rows.iter().all(|row| row.serialized_outputs.is_some()),
+            "the statement should carry outputs"
+        );
+        let arm = |job_id: JobId, payload: &[u8]| [job_id.get().to_string(), hex_literal(payload)];
+        let literals = std::iter::once(quoted(statement.to))
+            .chain(
+                rows.iter()
+                    .flat_map(|row| arm(row.job_id, row.serialized_outputs.as_ref().unwrap())),
+            )
+            .chain(rows.iter().flat_map(|row| {
+                row.serialized_aggregator_state
+                    .iter()
+                    .flat_map(|state| arm(row.job_id, state))
+            }))
+            .chain(rows.iter().map(|row| row.job_id.get().to_string()))
+            .chain(std::iter::once(quoted(statement.from)));
+        substitute_binds(&statement.build_query(None), literals)
+    }
+
+    /// Renders the child job insertion of `chunk` with each of its binds substituted by the literal
+    /// of its value and without its terminating `;`.
+    ///
+    /// # Returns
+    ///
+    /// The rendered text.
+    fn substituted_child_insertion_text(chunk: &[ChildJobRow]) -> String {
+        let literals = chunk.iter().flat_map(|row| {
+            let submission = &row.insertion.compressed_job_submission;
+            [
+                row.id.get().to_string(),
+                row.insertion.resource_group_id.get().to_string(),
+                row.insertion.parent_id.get().to_string(),
+                row.insertion.root_id.get().to_string(),
+                row.depth.to_string(),
+                quoted(JobState::Running),
+                hex_literal(submission.compressed_serialized_task_graph()),
+                hex_literal(submission.compressed_serialized_job_inputs()),
+            ]
+        });
+        substitute_binds(&build_child_insertion_query(chunk), literals)
+    }
+
+    /// # Returns
+    ///
+    /// The SQL text of `query_builder` with its placeholders replaced by `literals`, in order, and
+    /// without its terminating `;`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the statement's SQL text doesn't have one placeholder per literal, or doesn't end
+    /// with `;`.
+    fn substitute_binds(
+        query_builder: &QueryBuilder<'_, MySql>,
+        mut literals: impl Iterator<Item = String>,
+    ) -> String {
+        let mut text = String::new();
+        for (index, piece) in query_builder.sql().split('?').enumerate() {
+            if index != 0 {
+                text.push_str(
+                    &literals
+                        .next()
+                        .expect("every placeholder should have a bind"),
+                );
+            }
+            text.push_str(piece);
+        }
+        assert!(
+            literals.next().is_none(),
+            "every bind should have a placeholder"
+        );
+        text.strip_suffix(';')
+            .expect("a statement should end with `;`")
+            .to_owned()
+    }
+
+    /// # Returns
+    ///
+    /// `state` as a quoted enum literal.
+    fn quoted(state: JobState) -> String {
+        format!("'{}'", state.as_str())
+    }
+
+    /// # Returns
+    ///
+    /// `bytes` as a hexadecimal literal.
+    fn hex_literal(bytes: &[u8]) -> String {
+        let mut literal = "X'".to_owned();
+        for byte in bytes {
+            write!(literal, "{byte:02X}").expect("writing into a `String` should succeed");
+        }
+        literal.push('\'');
+        literal
+    }
 }
 
 #[cfg(test)]
 mod fence_tests {
     //! Checks in-statement fencing against concurrent fence bumps and older transaction snapshots.
 
+    use std::num::NonZeroU64;
     use std::time::Duration;
 
     use spider_core::job::JobState;
@@ -1327,6 +4051,7 @@ mod fence_tests {
     use crate::db::DbError;
     use crate::db::ExternalJobOrchestration;
     use crate::db::InternalJobOrchestration;
+    use crate::db::JobIdRangeReservation;
     use crate::db::JobStateUpdate;
     use crate::db::MariaDbStorageConnector;
     use crate::db::SessionManagement;
@@ -1334,9 +4059,11 @@ mod fence_tests {
     use crate::job_submission::ValidatedJobSubmission;
     use crate::job_submission::create_validated_submission;
     use crate::mariadb_test_infra::IsolatedTestDb;
+    use crate::mariadb_test_infra::TEST_LOCK_WAIT_TIMEOUT;
     use crate::mariadb_test_infra::create_raw_pool;
     use crate::mariadb_test_infra::create_test_resource_group;
     use crate::mariadb_test_infra::has_mysql_error_number;
+    use crate::mariadb_test_infra::register_job;
     use crate::mariadb_test_infra::test_fence_id;
     use crate::mariadb_test_infra::wait_for_queued_fence_bump;
 
@@ -1360,17 +4087,20 @@ mod fence_tests {
             for has_outputs in [false, true] {
                 let holder = connect(&config).await;
                 let rg_id = create_test_resource_group(&holder).await;
-                let job_id = holder.register(rg_id, job_submission.compressed()).await?;
+                let job_id = register_job(&holder, rg_id, job_submission.compressed()).await?;
                 let update = if has_outputs {
                     holder
-                        .apply_tree_transition(TreeTransition {
-                            updates: vec![JobStateUpdate::new(
-                                job_id,
-                                JobState::Ready,
-                                JobState::Running,
-                            )],
-                            child_insertions: Vec::new(),
-                        })
+                        .apply_tree_transition(
+                            TreeTransition {
+                                updates: vec![JobStateUpdate::new(
+                                    job_id,
+                                    JobState::Ready,
+                                    JobState::Running,
+                                )],
+                                child_insertions: Vec::new(),
+                            },
+                            &[],
+                        )
                         .await?;
                     JobStateUpdate {
                         outputs: Some(vec![b"outputs".to_vec()]),
@@ -1383,7 +4113,7 @@ mod fence_tests {
                 let mut raw_tx =
                     begin_at_isolation_level(&mut raw_connection, isolation_level).await?;
                 let matched_rows = holder
-                    .execute_update_statement(&mut raw_tx, &single_row_statement(update), true)
+                    .execute_fenced_update_statement(&mut raw_tx, &single_row_statement(update))
                     .await?;
                 assert_eq!(
                     matched_rows, 1,
@@ -1416,17 +4146,20 @@ mod fence_tests {
             ] {
                 let holder = connect(&config).await;
                 let rg_id = create_test_resource_group(&holder).await;
-                let job_id = holder.register(rg_id, job_submission.compressed()).await?;
+                let job_id = register_job(&holder, rg_id, job_submission.compressed()).await?;
                 let initial_state = if write == StaleWrite::SucceedWithOutputs {
                     holder
-                        .apply_tree_transition(TreeTransition {
-                            updates: vec![JobStateUpdate::new(
-                                job_id,
-                                JobState::Ready,
-                                JobState::Running,
-                            )],
-                            child_insertions: Vec::new(),
-                        })
+                        .apply_tree_transition(
+                            TreeTransition {
+                                updates: vec![JobStateUpdate::new(
+                                    job_id,
+                                    JobState::Ready,
+                                    JobState::Running,
+                                )],
+                                child_insertions: Vec::new(),
+                            },
+                            &[],
+                        )
                         .await?;
                     JobState::Running
                 } else {
@@ -1443,40 +4176,35 @@ mod fence_tests {
                 )
                 .await?;
                 let newer = connect(&config).await;
+                let new_job_id = newer
+                    .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+                    .await?
+                    .first();
 
                 let result = match write {
                     StaleWrite::Register => holder
-                        .fenced_register_query(rg_id, job_submission.compressed(), JobState::Ready)
+                        .fenced_register_query(new_job_id, rg_id, job_submission.compressed())
                         .execute(&mut *raw_connection)
                         .await
                         .map(|result| result.rows_affected())
                         .map_err(DbError::from),
-                    StaleWrite::Start => {
-                        holder
-                            .execute_update_statement(
-                                &mut raw_connection,
-                                &single_row_statement(JobStateUpdate::new(
+                    StaleWrite::Start | StaleWrite::SucceedWithOutputs => {
+                        let update = if write == StaleWrite::Start {
+                            JobStateUpdate::new(job_id, JobState::Ready, JobState::Running)
+                        } else {
+                            JobStateUpdate {
+                                outputs: Some(vec![b"outputs".to_vec()]),
+                                ..JobStateUpdate::new(
                                     job_id,
-                                    JobState::Ready,
                                     JobState::Running,
-                                )),
-                                true,
-                            )
-                            .await
-                    }
-                    StaleWrite::SucceedWithOutputs => {
+                                    JobState::Succeeded,
+                                )
+                            }
+                        };
                         holder
-                            .execute_update_statement(
+                            .execute_fenced_update_statement(
                                 &mut raw_connection,
-                                &single_row_statement(JobStateUpdate {
-                                    outputs: Some(vec![b"outputs".to_vec()]),
-                                    ..JobStateUpdate::new(
-                                        job_id,
-                                        JobState::Running,
-                                        JobState::Succeeded,
-                                    )
-                                }),
-                                true,
+                                &single_row_statement(update),
                             )
                             .await
                     }

@@ -16,7 +16,7 @@ use crate::world::WRONG_OUTCOME;
 use crate::world::mix;
 
 /// A job with a large map to which its children add too. The last child fails in some.
-fn tree(seed: u64) -> JobSpec {
+pub fn tree(seed: u64) -> JobSpec {
     let mut job = JobSpec::of(seed, 3, &[Shape::Returning, Shape::Same]);
     let num_children = 6;
     job.children = (0..num_children)

@@ -21,6 +21,58 @@ tasks:
         vars:
           STORAGE_TASK: "spider-huntsman-unit-tests-executor"
 
+  # Runs the row-count assertion tests, including the binary-log check that the default test
+  # filter excludes, against a throwaway MariaDB container of each image with the binary log on.
+  mariadb-log-bin-tests:
+    cmds:
+      - for: ["mariadb:10.11.16", "mariadb:latest"]
+        task: "mariadb-log-bin-tests-executor"
+        vars:
+          MARIADB_IMAGE: "{{.ITEM}}"
+
+  # Internal task that runs the row-count assertion tests against a throwaway MariaDB container of
+  # the given image with the binary log on.
+  #
+  # @param {string} MARIADB_IMAGE The MariaDB Docker image to start.
+  mariadb-log-bin-tests-executor:
+    internal: true
+    vars:
+      MARIADB_CONTAINER_NAME:
+        # Normalize UUID casing: macOS generates uppercase while Linux generates lowercase.
+        sh: >-
+          uuidgen | tr '[:upper:]' '[:lower:]'
+          | sed 's/^/spider-{{.MARIADB_IMAGE | replace ":" "-"}}-log-bin-/'
+      MARIADB_PORT:
+        sh: "tools/scripts/get_free_port.py"
+    requires:
+      vars: ["MARIADB_IMAGE"]
+    dir: "{{.ROOT_DIR}}"
+    deps: ["toolchains:rust"]
+    cmds:
+      - |-
+        tools/scripts/mariadb/start.py \
+        --name "{{.MARIADB_CONTAINER_NAME}}" \
+        --port "{{.MARIADB_PORT}}" \
+        --database "{{.G_MARIADB_DATABASE}}" \
+        --username "{{.G_MARIADB_USERNAME}}" \
+        --password "{{.G_MARIADB_PASSWORD}}" \
+        --image "{{.MARIADB_IMAGE}}" \
+        --server-arg=--log-bin=mariadb-bin \
+        --server-arg=--binlog-format=MIXED
+      - defer: |-
+          {{.ROOT_DIR}}/tools/scripts/mariadb/stop.py \
+          --name "{{.MARIADB_CONTAINER_NAME}}"
+      - |-
+        . "{{.G_RUST_TOOLCHAIN_ENV_FILE}}"
+        MARIADB_PORT="{{.MARIADB_PORT}}" \
+        MARIADB_DATABASE="{{.G_MARIADB_DATABASE}}" \
+        SPIDER_STORAGE_DB_USERNAME="{{.G_MARIADB_USERNAME}}" \
+        SPIDER_STORAGE_DB_PASSWORD="{{.G_MARIADB_PASSWORD}}" \
+        SPIDER_TEST_REQUIRE_LOG_BIN="1" \
+          cargo nextest run --package spider-storage --all-features --run-ignored all --release \
+          --no-fail-fast --ignore-default-filter \
+          -E 'test(/^db::mariadb::batch_semantics_tests::.*(row_count|connection_check)/)'
+
   huntsman-e2e-tests:
     vars:
       # Use a unique Compose project per run so that runs sharing a Docker daemon (e.g., on

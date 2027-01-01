@@ -58,6 +58,7 @@ async fn read_while_the_map_goes(plan: &Plan) -> Result<(), String> {
         links: receiver,
         trouble: plan.trouble,
         is_lenient: false,
+        submits_at_once: crate::is_early(),
         num_workers: plan.num_workers,
         seed: plan.seed,
     };

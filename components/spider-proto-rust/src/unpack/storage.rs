@@ -12,6 +12,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
@@ -31,6 +32,7 @@ use crate::storage::RegisterSchedulerRequest;
 use crate::storage::RegisterTaskInstanceRequest;
 use crate::storage::ReportTaskFailureRequest;
 use crate::storage::ReportTaskSuccessRequest;
+use crate::storage::SubmitJobRequest;
 use crate::storage::VerifyResourceGroupRequest;
 use crate::storage::WaitJobRequest;
 use crate::unpack::RequestUnpack;
@@ -47,22 +49,66 @@ pub struct PollInboundRequestPayload {
     pub wait: Duration,
 }
 
+/// The unpacked form of [`SubmitJobRequest`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct SubmitJobRequestPayload {
+    /// The resource group that owns the submitted job.
+    pub resource_group_id: ResourceGroupId,
+
+    /// The zstd-compressed serialized task graph.
+    pub compressed_serialized_task_graph: Vec<u8>,
+
+    /// The zstd-compressed serialized task graph input.
+    pub compressed_serialized_task_graph_input: Vec<u8>,
+
+    /// The token that the caller repeats on every retry of the submission.
+    pub submission_token: SubmissionToken,
+
+    /// Whether the request is the first attempt of a submission whose token the caller has just
+    /// generated.
+    pub first_attempt: bool,
+}
+
 /// Unpacks [`RegisterJobRequest`] into a tuple containing:
 ///
 /// * The resource group ID.
 /// * The zstd-compressed serialized task graph.
 /// * The zstd-compressed serialized task graph input.
-/// * Whether to start the job.
 impl RequestUnpack for RegisterJobRequest {
-    type Unpacked = (ResourceGroupId, Vec<u8>, Vec<u8>, bool);
+    type Unpacked = (ResourceGroupId, Vec<u8>, Vec<u8>);
 
     fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
         Ok((
             ResourceGroupId::from(self.resource_group_id),
             self.compressed_serialized_task_graph,
             self.compressed_serialized_task_graph_input,
-            self.start,
         ))
+    }
+}
+
+/// Unpacks [`SubmitJobRequest`] into a [`SubmitJobRequestPayload`], rejecting a submission token
+/// that is not exactly [`SubmissionToken::LEN`] bytes long.
+impl RequestUnpack for SubmitJobRequest {
+    type Unpacked = SubmitJobRequestPayload;
+
+    fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
+        let submission_token = <[u8; SubmissionToken::LEN]>::try_from(
+            self.submission_token.as_slice(),
+        )
+        .map_err(|_| {
+            invalid_argument(format!(
+                "the submission token must be {} bytes long, got {} bytes",
+                SubmissionToken::LEN,
+                self.submission_token.len()
+            ))
+        })?;
+        Ok(SubmitJobRequestPayload {
+            resource_group_id: ResourceGroupId::from(self.resource_group_id),
+            compressed_serialized_task_graph: self.compressed_serialized_task_graph,
+            compressed_serialized_task_graph_input: self.compressed_serialized_task_graph_input,
+            submission_token: SubmissionToken::from_bytes(submission_token),
+            first_attempt: self.first_attempt,
+        })
     }
 }
 
@@ -351,6 +397,7 @@ const fn invalid_argument(message: String) -> UnpackError {
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
     use spider_core::job::submission::CompressedJobSubmission;
     use tonic::Status;
 
@@ -462,6 +509,57 @@ mod tests {
                 )
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn submit_job_unpacks_a_token_of_exactly_its_length() -> Result<(), Status> {
+        let request = |submission_token: Vec<u8>| SubmitJobRequest {
+            resource_group_id: 5,
+            compressed_serialized_task_graph: vec![1, 2],
+            compressed_serialized_task_graph_input: vec![3],
+            submission_token,
+            first_attempt: true,
+        };
+        let token_bytes: [u8; SubmissionToken::LEN] = std::array::from_fn(|index| {
+            u8::try_from(index).expect("a token's byte index should fit in a byte")
+        });
+        assert_eq!(
+            request(token_bytes.to_vec()).unpack()?,
+            SubmitJobRequestPayload {
+                resource_group_id: ResourceGroupId::from(5),
+                compressed_serialized_task_graph: vec![1, 2],
+                compressed_serialized_task_graph_input: vec![3],
+                submission_token: SubmissionToken::from_bytes(token_bytes),
+                first_attempt: true,
+            }
+        );
+        for len in [0, SubmissionToken::LEN - 1, SubmissionToken::LEN + 1] {
+            let error = request(vec![7; len])
+                .unpack()
+                .expect_err("a token of another length must be rejected");
+            assert_eq!(
+                Status::from(error).code(),
+                Code::InvalidArgument,
+                "a token of {len} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn submit_job_without_the_first_attempt_field_unpacks_as_a_repeat() -> Result<(), Status> {
+        let encoded = SubmitJobRequest {
+            resource_group_id: 5,
+            compressed_serialized_task_graph: vec![1, 2],
+            compressed_serialized_task_graph_input: vec![3],
+            submission_token: vec![7; SubmissionToken::LEN],
+            first_attempt: false,
+        }
+        .encode_to_vec();
+        let request = SubmitJobRequest::decode(encoded.as_slice())
+            .map_err(|error| Status::internal(error.to_string()))?;
+        assert!(!request.unpack()?.first_attempt);
         Ok(())
     }
 

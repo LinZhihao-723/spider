@@ -6,8 +6,11 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use spider_core::job::JobState;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorMapQuery;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
+use spider_core::task::PairOrder;
 use spider_core::task::TaskDescriptor;
 use spider_core::task::TaskIndex;
 use spider_core::task::TaskInputOutputIndex;
@@ -17,6 +20,7 @@ use spider_core::task::ValueTypeDescriptor;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::SerializedTaskOutputs;
@@ -25,16 +29,23 @@ use spider_core::types::io::TaskGraphInputBuilder;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_storage::DatabaseConfig;
+use spider_storage::PayloadTransport;
 use spider_storage::cache::error::CacheError;
 use spider_storage::cache::error::StaleStateError;
+use spider_storage::cache::job::Visibility;
+use spider_storage::db::DbError;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::inbound_queue::InboundQueueSenderHandle;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::JobCreationConfig;
+use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::MapAggregatorConfig;
 use spider_storage::state::Runtime;
 use spider_storage::state::ServiceState;
 use spider_storage::state::StorageServerError;
+use spider_storage::state::SubmittedJob;
 use spider_storage::state::create_runtime_with_hooks;
 use spider_storage::state::runtime::RuntimeConfig;
 use spider_storage::task_instance_pool::TaskInstancePoolConfig;
@@ -48,8 +59,10 @@ use spider_storage::test_hooks::TestHooks;
 use sqlx::MySqlPool;
 use tokio::task::JoinHandle;
 
+use crate::db_proxy::DbProxy;
 use crate::mariadb_infra::IsolatedTestDb;
 use crate::mariadb_infra::create_raw_pool;
+use crate::mariadb_infra::root_credentials;
 use crate::task_graph_builder::SubmittedTaskGraph;
 use crate::task_graph_builder::compress_job_inputs;
 use crate::task_graph_builder::compress_task_graph;
@@ -57,6 +70,10 @@ use crate::task_graph_builder::compress_task_graph;
 /// How long a test waits for a request to reach a paused hook, or for a request that must not wait
 /// on a paused hook to return.
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The start of the query that opens a child-set round's transaction: its `BEGIN` and its fence
+/// read, in one batch.
+pub const ROUND_OPEN_PREFIX: &str = "BEGIN; SELECT `session_id` FROM `storage_fence`";
 
 /// The runtime type that [`TestEnv`] runs.
 pub type TestRuntime =
@@ -73,6 +90,7 @@ pub type JobResult = Result<JobState, StorageServerError>;
 /// assertions, a resource group and an execution manager.
 pub struct TestEnv {
     pub isolated_test_db: IsolatedTestDb,
+    pub db_proxy: Option<DbProxy>,
     pub config: RuntimeConfig,
     pub runtime: TestRuntime,
     pub service: TestService,
@@ -89,10 +107,6 @@ impl TestEnv {
     /// # Returns
     ///
     /// The started environment.
-    ///
-    /// # Panics
-    ///
-    /// Forwards [`Self::start_with_task_instance_pool`]'s panics.
     pub async fn start() -> Self {
         Self::start_with_task_instance_pool(TaskInstancePoolConfig::default()).await
     }
@@ -103,10 +117,6 @@ impl TestEnv {
     /// # Returns
     ///
     /// The started environment.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any step fails.
     pub async fn start_with_task_instance_pool(task_instance_pool: TaskInstancePoolConfig) -> Self {
         Self::start_with(task_instance_pool, MapAggregatorConfig::default()).await
     }
@@ -116,48 +126,31 @@ impl TestEnv {
     ///
     /// # Returns
     ///
-    /// The environment.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the setup fails.
+    /// The started environment.
     pub async fn start_with(
         task_instance_pool: TaskInstancePoolConfig,
         map_aggregator: MapAggregatorConfig,
     ) -> Self {
-        let isolated_test_db = IsolatedTestDb::create().await;
-        let config = RuntimeConfig {
-            db: isolated_test_db.config(),
+        Self::start_with_config(TestRuntimeConfig {
             task_instance_pool,
-            job_cache_gc: JobCacheGcConfig::default(),
             map_aggregator,
-        };
-        let pool = create_raw_pool(&config.db).await;
-        let hooks = TestHooks::default();
-        let runtime = Self::start_runtime(&config, hooks.clone()).await;
-        let service = runtime.get_service_state();
-        let resource_group_id = service
-            .add_resource_group(ExternalResourceGroupCredentials::new(
-                format!("runtime-test-{}", rand::random::<u64>()),
-                b"test-password".to_vec(),
-            ))
-            .await
-            .expect("resource group creation should succeed");
-        let execution_manager_id = service
-            .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
-            .await
-            .expect("execution manager registration should succeed")
-            .0;
-        Self {
-            isolated_test_db,
-            config,
-            runtime,
-            service,
-            hooks,
-            pool,
-            resource_group_id,
-            execution_manager_id,
-        }
+            ..TestRuntimeConfig::default()
+        })
+        .await
+    }
+
+    /// Like [`Self::start`], with `job_id_allocator` as the runtime's job ID allocator
+    /// configuration.
+    ///
+    /// # Returns
+    ///
+    /// The started environment.
+    pub async fn start_with_job_id_allocator(job_id_allocator: JobIdAllocatorConfig) -> Self {
+        Self::start_with_config(TestRuntimeConfig {
+            job_id_allocator,
+            ..TestRuntimeConfig::default()
+        })
+        .await
     }
 
     /// Like [`Self::start`], with a task instance pool that never considers the test's execution
@@ -175,6 +168,79 @@ impl TestEnv {
             ..TaskInstancePoolConfig::default()
         })
         .await
+    }
+
+    /// Like [`Self::start`], with the runtime configured by `config`.
+    ///
+    /// # Returns
+    ///
+    /// The started environment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any step fails.
+    pub async fn start_with_config(config: TestRuntimeConfig) -> Self {
+        let TestRuntimeConfig {
+            task_instance_pool,
+            job_id_allocator,
+            job_creation,
+            map_aggregator,
+            max_db_connections,
+            payload_transport,
+            disables_leaked_transaction_check,
+            routes_db_through_proxy,
+        } = config;
+        let isolated_test_db = IsolatedTestDb::create().await;
+        let db = isolated_test_db.config();
+        let db = DatabaseConfig {
+            max_connections: max_db_connections.unwrap_or(db.max_connections),
+            payload_transport: payload_transport.unwrap_or(db.payload_transport),
+            detects_leaked_transactions: db.detects_leaked_transactions
+                && !disables_leaked_transaction_check,
+            ..db
+        };
+        let pool = create_raw_pool(&db).await;
+        let db_proxy = if routes_db_through_proxy {
+            Some(DbProxy::start(&db).await)
+        } else {
+            None
+        };
+        let config = RuntimeConfig {
+            db: db_proxy
+                .as_ref()
+                .map_or_else(|| db.clone(), |proxy| proxy.config(&db)),
+            task_instance_pool,
+            job_cache_gc: JobCacheGcConfig::default(),
+            map_aggregator,
+            job_id_allocator,
+            job_creation,
+        };
+        let hooks = TestHooks::default();
+        let runtime = Self::start_runtime(&config, hooks.clone()).await;
+        let service = runtime.get_service_state();
+        let resource_group_id = service
+            .add_resource_group(ExternalResourceGroupCredentials::new(
+                format!("runtime-test-{}", rand::random::<u64>()),
+                b"test-password".to_vec(),
+            ))
+            .await
+            .expect("resource group creation should succeed");
+        let execution_manager_id = service
+            .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
+            .await
+            .expect("execution manager registration should succeed")
+            .0;
+        Self {
+            isolated_test_db,
+            db_proxy,
+            config,
+            runtime,
+            service,
+            hooks,
+            pool,
+            resource_group_id,
+            execution_manager_id,
+        }
     }
 
     /// Releases the hooks and stops the runtime, then starts a new runtime with fresh hooks on the
@@ -199,6 +265,7 @@ impl TestEnv {
     pub async fn stop(self) -> StoppedEnv {
         let Self {
             isolated_test_db,
+            db_proxy,
             config,
             runtime,
             service,
@@ -215,6 +282,7 @@ impl TestEnv {
             .expect("the runtime should stop cleanly");
         StoppedEnv {
             isolated_test_db,
+            db_proxy,
             config,
             pool,
             resource_group_id,
@@ -228,6 +296,38 @@ impl TestEnv {
     #[must_use]
     pub fn is_fatal(&self) -> bool {
         self.runtime.get_shutdown_handle().is_fatal()
+    }
+
+    /// Starts a newer storage process on the environment's database and fence ID, with the
+    /// `MariaDB` root credentials, so that its fence bump can kill a transaction that the
+    /// environment's runtime holds open. The newer process reaches the database directly, not
+    /// through the environment's proxy.
+    ///
+    /// # Returns
+    ///
+    /// The newer process's runtime, which has fenced off the environment's runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the newer process fails to start within [`NEWER_PROCESS_START_TIMEOUT`].
+    pub async fn start_newer_process(&self) -> TestRuntime {
+        let direct_db = self.isolated_test_db.config();
+        let config = RuntimeConfig {
+            db: DatabaseConfig {
+                host: direct_db.host,
+                port: direct_db.port,
+                credentials: root_credentials(),
+                ..self.config.db.clone()
+            },
+            ..self.config.clone()
+        };
+        tokio::time::timeout(
+            NEWER_PROCESS_START_TIMEOUT,
+            create_runtime_with_hooks(&config, TestHooks::default()),
+        )
+        .await
+        .expect("the newer process should fence off the older one in time")
+        .expect("the newer process should start")
     }
 
     /// Releases the hooks, stops the runtime and drops the isolated test database.
@@ -268,6 +368,83 @@ impl TestEnv {
             )
             .await
             .expect("job registration should succeed")
+    }
+
+    /// # Returns
+    ///
+    /// A future that submits a job of [`JobShape::ONE_TASK`] in `resource_group_id` with `token`,
+    /// not as a first attempt. The future:
+    ///
+    /// * Resolves to [`ServiceState::submit_job`]'s return values.
+    /// * Panics if the submission isn't answered within [`RPC_TIMEOUT`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the job fails to compress.
+    pub fn submit(
+        &self,
+        resource_group_id: ResourceGroupId,
+        token: SubmissionToken,
+    ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
+        self.submit_attempt(resource_group_id, token, false)
+    }
+
+    /// # Returns
+    ///
+    /// A future that submits a job of [`JobShape::ONE_TASK`] in `resource_group_id` with `token`,
+    /// as a first attempt if `first_attempt`. The future:
+    ///
+    /// * Resolves to [`ServiceState::submit_job`]'s return values.
+    /// * Panics if the submission isn't answered within [`RPC_TIMEOUT`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the job fails to compress.
+    pub fn submit_attempt(
+        &self,
+        resource_group_id: ResourceGroupId,
+        token: SubmissionToken,
+        first_attempt: bool,
+    ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
+        let (graph, inputs) = JobShape::ONE_TASK.build();
+        self.submit_compressed_attempt(
+            resource_group_id,
+            CompressedJobSubmission {
+                compressed_serialized_task_graph: compress_task_graph(&graph)
+                    .expect("task graph compression should succeed"),
+                compressed_serialized_job_inputs: compress_job_inputs(&inputs)
+                    .expect("input compression should succeed"),
+            },
+            token,
+            first_attempt,
+        )
+    }
+
+    /// # Returns
+    ///
+    /// A future that submits `submission` in `resource_group_id` with `token`, as a first attempt
+    /// if `first_attempt`. The future:
+    ///
+    /// * Resolves to [`ServiceState::submit_job`]'s return values.
+    /// * Panics if the submission isn't answered within [`RPC_TIMEOUT`].
+    pub fn submit_compressed_attempt(
+        &self,
+        resource_group_id: ResourceGroupId,
+        submission: CompressedJobSubmission,
+        token: SubmissionToken,
+        first_attempt: bool,
+    ) -> impl Future<Output = Result<SubmittedJob, StorageServerError>> + Send + use<> {
+        let service = self.service.clone();
+        async move {
+            bounded_rpc(service.submit_job(
+                resource_group_id,
+                submission.compressed_serialized_task_graph,
+                submission.compressed_serialized_job_inputs,
+                token,
+                first_attempt,
+            ))
+            .await
+        }
     }
 
     /// Registers a chain job of `num_tasks` tasks and starts it.
@@ -820,6 +997,25 @@ impl TestEnv {
         }
     }
 
+    /// Asserts that each of the five client job requests about each job of `job_ids` answers as if
+    /// the job did not exist, and that none of them shuts the service down.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion fails.
+    pub async fn assert_absent_to_client_rpcs(&self, job_ids: &[JobId], what: &str) {
+        for job_id in job_ids {
+            for rpc in ClientRpc::ALL {
+                let result = rpc.call(&self.service, *job_id).await;
+                assert!(
+                    matches!(result, Err(StorageServerError::JobNotFound(id)) if id == *job_id),
+                    "{what}: {rpc:?} of the provisional job {job_id} gave {result:?}"
+                );
+            }
+        }
+        assert!(!self.is_fatal(), "{what}: the service should stay up");
+    }
+
     /// Polls `lane` until it has returned exactly the entries of `expected`, in any order.
     ///
     /// # Panics
@@ -853,6 +1049,51 @@ impl TestEnv {
         .expect("the expected lane entries should be published");
     }
 
+    /// Asserts that every request of a client answers that `job_id`, a provisional job, doesn't
+    /// exist.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the assertion fails.
+    pub async fn assert_provisional(&self, job_id: JobId, what: &str) {
+        let service = &self.service;
+        let query = AggregatorMapQuery {
+            order: PairOrder::KeyAscending,
+            limit: None,
+            after_key: None,
+            with_num_keys: false,
+        };
+        for (request, result) in [
+            ("start", service.start_job(job_id).await),
+            ("cancel", service.cancel_job(job_id).await.map(|_| ())),
+            ("state", service.get_job_state(job_id).await.map(|_| ())),
+            ("outputs", service.get_job_outputs(job_id).await.map(|_| ())),
+            ("error", service.get_job_error(job_id).await.map(|_| ())),
+            ("wait", service.wait_job(job_id, HOOK_TIMEOUT).await.map(|_| ())),
+            (
+                "values",
+                service.get_job_aggregator_values(job_id).await.map(|_| ()),
+            ),
+            (
+                "map",
+                service
+                    .get_job_aggregator_map(job_id, AggregatorId::new(0), &query)
+                    .await
+                    .map(|_| ()),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(StorageServerError::JobNotFound(id)
+                        | StorageServerError::Db(DbError::JobNotFound(id))) if id == job_id
+                ),
+                "{what}: the {request} request for the provisional job {job_id} gave {result:?}"
+            );
+        }
+        assert!(!self.is_fatal(), "{what}: the service should go on");
+    }
+
     /// Asserts that `job_id` is not in the job cache: an instance creation for its task 0 finds no
     /// job.
     ///
@@ -877,6 +1118,22 @@ impl TestEnv {
             ),
             "{what}: job {job_id} should not be cached, got {instance:?}"
         );
+    }
+
+    /// # Returns
+    ///
+    /// The ID and the visibility of each cached child of `parent_id`, by ascending ID.
+    pub async fn cached_children(&self, parent_id: JobId) -> Vec<(JobId, Visibility)> {
+        let mut children: Vec<(JobId, Visibility)> = self
+            .service
+            .cached_jobs()
+            .await
+            .into_iter()
+            .filter(|jcb| jcb.parent_id() == Some(parent_id))
+            .map(|jcb| (jcb.id(), jcb.visibility()))
+            .collect();
+        children.sort_unstable_by_key(|(job_id, _)| job_id.get());
+        children
     }
 
     /// # Returns
@@ -1119,6 +1376,135 @@ impl TestEnv {
         assert!(!self.is_fatal());
     }
 
+    /// Audits the runtime's job cache against the database, at a point where no committer round is
+    /// in flight. Asserts that:
+    ///
+    /// * Every cached job is committed, and has a row in its cached state.
+    /// * Every non-terminal row is cached.
+    /// * Every child row's ID is above its parent's.
+    /// * Every [`JobState::BlockingOnChildren`] row has an active child, and each of its children
+    ///   is active or [`JobState::Succeeded`]. An active job is one in [`JobState::Running`],
+    ///   [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`].
+    /// * The service has not shut down fatally.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the row query fails or an assertion fails.
+    pub async fn audit(&self) {
+        let rows: Vec<AuditRow> =
+            sqlx::query_as::<_, AuditRow>("SELECT `id`, `parent_id`, `state` FROM `jobs`;")
+                .fetch_all(&self.pool)
+                .await
+                .expect("the audit's row query should succeed");
+        let row_states: HashMap<JobId, JobState> =
+            rows.iter().map(|row| (row.id, row.state)).collect();
+        let mut cached_job_ids = HashSet::new();
+        for jcb in self.service.cached_jobs().await {
+            let job_id = jcb.id();
+            cached_job_ids.insert(job_id);
+            assert_eq!(
+                jcb.visibility(),
+                Visibility::Committed,
+                "audit: the cached job {job_id} should be committed"
+            );
+            assert_eq!(
+                row_states.get(&job_id).copied(),
+                Some(jcb.state().await),
+                "audit: the cached job {job_id} should have a row in its cached state"
+            );
+        }
+        let mut child_states: HashMap<JobId, Vec<JobState>> = HashMap::new();
+        for row in &rows {
+            assert!(
+                row.state.is_terminal() || cached_job_ids.contains(&row.id),
+                "audit: the {:?} row {} should be cached",
+                row.state,
+                row.id
+            );
+            if let Some(parent_id) = row.parent_id {
+                assert!(
+                    row.id.get() > parent_id.get(),
+                    "audit: the child {} should have an ID above its parent {parent_id}",
+                    row.id
+                );
+                child_states.entry(parent_id).or_default().push(row.state);
+            }
+        }
+        let is_active = |state: JobState| {
+            matches!(
+                state,
+                JobState::Running | JobState::BlockingOnChildren | JobState::CommitReady
+            )
+        };
+        for row in rows
+            .iter()
+            .filter(|row| row.state == JobState::BlockingOnChildren)
+        {
+            let states = child_states.get(&row.id).map_or_default(Vec::as_slice);
+            assert!(
+                states.iter().any(|&state| is_active(state))
+                    && states
+                        .iter()
+                        .all(|&state| is_active(state) || state == JobState::Succeeded),
+                "audit: the blocking job {} should have an active child and only active or \
+                 succeeded children, has {states:?}",
+                row.id
+            );
+        }
+        assert!(
+            !self.is_fatal(),
+            "audit: the service should not have shut down fatally"
+        );
+    }
+
+    /// # Returns
+    ///
+    /// The number of rows of the `jobs` table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the query fails.
+    pub async fn num_job_rows(&self) -> u64 {
+        let num_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `jobs`;")
+            .fetch_one(&self.pool)
+            .await
+            .expect("the job row count should succeed");
+        u64::try_from(num_rows).expect("a row count should not be negative")
+    }
+
+    /// # Returns
+    ///
+    /// Whether the `jobs` table has a row of `job_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the query fails.
+    pub async fn has_row(&self, job_id: JobId) -> bool {
+        sqlx::query_scalar::<_, JobId>("SELECT `id` FROM `jobs` WHERE `id` = ?;")
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+            .expect("the job row query should succeed")
+            .is_some()
+    }
+
+    /// # Returns
+    ///
+    /// The IDs of the jobs whose rows carry `token`, in ascending order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the query fails.
+    pub async fn submission_token_rows(&self, token: SubmissionToken) -> Vec<JobId> {
+        sqlx::query_scalar::<_, JobId>(
+            "SELECT `id` FROM `jobs` WHERE `submission_token` = ? ORDER BY `id`;",
+        )
+        .bind(token.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .expect("the submission token query should succeed")
+    }
+
     /// # Returns
     ///
     /// The states of the rows of the tree rooted at `root_id` in the database, by job.
@@ -1189,9 +1575,60 @@ impl TestEnv {
     }
 }
 
+/// The configuration of a [`TestEnv`]'s runtime, besides its database and its job cache GC.
+pub struct TestRuntimeConfig {
+    /// The configuration of the runtime's task instance pool.
+    pub task_instance_pool: TaskInstancePoolConfig,
+
+    /// The configuration of the runtime's job ID allocator.
+    pub job_id_allocator: JobIdAllocatorConfig,
+
+    /// The configuration of the runtime's job creation.
+    pub job_creation: JobCreationConfig,
+
+    /// The configuration of the runtime's map aggregator.
+    pub map_aggregator: MapAggregatorConfig,
+
+    /// The size of the runtime's database connection pool, if not the default.
+    pub max_db_connections: Option<u32>,
+
+    /// The payload transport of the runtime's database connector, if not the test database's.
+    pub payload_transport: Option<PayloadTransport>,
+
+    /// Whether the runtime's pool skips the leaked-transaction check of each connection that it
+    /// takes back. Latency measurements set it: the check costs a round trip per release.
+    pub disables_leaked_transaction_check: bool,
+
+    /// Whether the runtime reaches the database through a [`DbProxy`], which the environment keeps
+    /// across restarts. The environment's own pool and newer processes bypass the proxy.
+    pub routes_db_through_proxy: bool,
+}
+
+impl Default for TestRuntimeConfig {
+    /// # Returns
+    ///
+    /// The default configurations, with early publication if the environment variable
+    /// `SPIDER_TEST_EARLY_PUBLICATION` is set.
+    fn default() -> Self {
+        Self {
+            task_instance_pool: TaskInstancePoolConfig::default(),
+            job_id_allocator: JobIdAllocatorConfig::default(),
+            job_creation: JobCreationConfig {
+                early_publication: std::env::var_os("SPIDER_TEST_EARLY_PUBLICATION").is_some(),
+            },
+            map_aggregator: MapAggregatorConfig::default(),
+            max_db_connections: None,
+            payload_transport: None,
+            disables_leaked_transaction_check: false,
+            routes_db_through_proxy: false,
+        }
+    }
+}
+
 /// A [`TestEnv`] whose runtime is stopped, so that a test can change rows that no runtime caches.
 pub struct StoppedEnv {
     pub isolated_test_db: IsolatedTestDb,
+    pub db_proxy: Option<DbProxy>,
     pub config: RuntimeConfig,
     pub pool: MySqlPool,
     pub resource_group_id: ResourceGroupId,
@@ -1210,6 +1647,7 @@ impl StoppedEnv {
         let service = runtime.get_service_state();
         TestEnv {
             isolated_test_db: self.isolated_test_db,
+            db_proxy: self.db_proxy,
             config: self.config,
             runtime,
             service,
@@ -1349,6 +1787,78 @@ impl JobShape {
         (0..num_ready_tasks)
             .map(|task_index| (job_id, TaskId::Index(task_index)))
             .collect()
+    }
+
+    /// # Returns
+    ///
+    /// The task-lane entries that the starts of `job_ids`, jobs of this shape, publish, job by job
+    /// in order, as [`Self::ready_tasks`] gives them for each.
+    #[must_use]
+    pub fn ready_tasks_of(&self, job_ids: &[JobId]) -> Vec<(JobId, TaskId)> {
+        job_ids
+            .iter()
+            .flat_map(|job_id| self.ready_tasks(*job_id))
+            .collect()
+    }
+}
+
+/// A client job request of the storage service.
+#[derive(Clone, Copy, Debug)]
+pub enum ClientRpc {
+    StartJob,
+    CancelJob,
+    GetJobState,
+    GetJobOutputs,
+    GetJobError,
+}
+
+impl ClientRpc {
+    pub const ALL: [Self; 5] = [
+        Self::StartJob,
+        Self::CancelJob,
+        Self::GetJobState,
+        Self::GetJobOutputs,
+        Self::GetJobError,
+    ];
+
+    /// Sends the request about `job_id` to `service`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TestService::start_job`]'s errors.
+    /// * [`TestService::cancel_job`]'s errors.
+    /// * [`TestService::get_job_state`]'s errors.
+    /// * [`TestService::get_job_outputs`]'s errors.
+    /// * [`TestService::get_job_error`]'s errors.
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The request's errors, which are those of the request's call above.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the request is not answered within [`HOOK_TIMEOUT`].
+    pub async fn call(
+        self,
+        service: &TestService,
+        job_id: JobId,
+    ) -> Result<(), StorageServerError> {
+        let answer = async {
+            match self {
+                Self::StartJob => service.start_job(job_id).await,
+                Self::CancelJob => service.cancel_job(job_id).await.map(drop),
+                Self::GetJobState => service.get_job_state(job_id).await.map(drop),
+                Self::GetJobOutputs => service.get_job_outputs(job_id).await.map(drop),
+                Self::GetJobError => service.get_job_error(job_id).await.map(drop),
+            }
+        };
+        // yscope-linter: allow(errors-doc-opaque): the request's own result, documented under
+        // `Forwarded from values`
+        tokio::time::timeout(HOOK_TIMEOUT, answer)
+            .await
+            .expect("the request should be answered in time")
     }
 }
 
@@ -1750,6 +2260,17 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a commit snapshot waits for its round's database write. A test arms the snapshot before
 /// the steps that lead to the write, so this is well above [`HOOK_TIMEOUT`].
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a newer storage process may take to start while it fences off an older one.
+const NEWER_PROCESS_START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The ID, parent and state of a job's row.
+#[derive(sqlx::FromRow)]
+struct AuditRow {
+    id: JobId,
+    parent_id: Option<JobId>,
+    state: JobState,
+}
 
 /// The state of a job's row, whether the row has an end time, and whether the job is a root.
 #[derive(sqlx::FromRow)]

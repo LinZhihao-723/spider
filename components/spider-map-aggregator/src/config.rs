@@ -31,6 +31,7 @@ pub enum Broken {
     RepeatedReportCounts,
     CleanerIgnoresRoot,
     PartsNotCounted,
+    PairsNotHeld,
 }
 
 pub type Hook =

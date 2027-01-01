@@ -1,18 +1,22 @@
 use std::fmt::Debug;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_storage::DatabaseConfig;
 use spider_storage::db::DbError;
 use spider_storage::db::ExecutionManagerLivenessManagement;
 use spider_storage::db::ExternalJobOrchestration;
 use spider_storage::db::InternalJobOrchestration;
+use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::JobStateUpdate;
 use spider_storage::db::MariaDbStorageConnector;
+use spider_storage::db::RootJobInsertion;
 use spider_storage::db::SessionManagement;
 use spider_storage::db::TreeTransition;
 use spider_storage::job_submission::ValidatedJobSubmission;
@@ -20,8 +24,10 @@ use sqlx::Acquire;
 use sqlx::MySqlPool;
 
 use super::mariadb_infra::IsolatedTestDb;
+use super::mariadb_infra::TEST_LOCK_WAIT_TIMEOUT;
 use super::mariadb_infra::create_raw_pool;
 use super::mariadb_infra::create_test_resource_group;
+use super::mariadb_infra::register_job;
 use super::mariadb_infra::root_credentials;
 use super::mariadb_infra::test_fence_id;
 use super::mariadb_infra::wait_for_queued_fence_bump;
@@ -40,23 +46,15 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
     let raw_pool = create_raw_pool(&config).await;
     let older = connect(&config).await;
     let rg_id = create_test_resource_group(&older).await;
-    let ready_job_id = older.register(rg_id, job_submission.compressed()).await?;
-    let running_job_id = older.register(rg_id, job_submission.compressed()).await?;
-    let expired_job_id = older.register(rg_id, job_submission.compressed()).await?;
+    let ready_job_id = register_job(&older, rg_id, job_submission.compressed()).await?;
+    let running_job_id = register_job(&older, rg_id, job_submission.compressed()).await?;
+    let expired_job_id = register_job(&older, rg_id, job_submission.compressed()).await?;
     start(&older, &[running_job_id, expired_job_id]).await?;
-    older
-        .apply_tree_transition(TreeTransition {
-            updates: vec![JobStateUpdate {
-                error_message: Some("expired".to_owned()),
-                ..JobStateUpdate::new(expired_job_id, JobState::Running, JobState::Failed)
-            }],
-            child_insertions: Vec::new(),
-        })
-        .await?;
-    sqlx::query("UPDATE `jobs` SET `ended_at` = NOW() - INTERVAL 1 HOUR WHERE `id` = ?;")
-        .bind(expired_job_id)
-        .execute(&raw_pool)
-        .await?;
+    fail_an_hour_ago(&older, &raw_pool, expired_job_id).await?;
+    let unregistered_job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     let (dead_em_id, _) = older
         .register_execution_manager(IpAddr::from([127, 0, 0, 1]), None)
         .await?;
@@ -77,18 +75,44 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
 
     let results = [
         (
+            "reserve_job_id_range",
+            older
+                .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+                .await
+                .map(|_| ()),
+        ),
+        (
             "register",
             older
-                .register(rg_id, job_submission.compressed())
+                .register(unregistered_job_id, rg_id, job_submission.compressed())
+                .await,
+        ),
+        (
+            "open_root_creation",
+            older
+                .open_root_creation(RootJobInsertion {
+                    job_id: unregistered_job_id,
+                    resource_group_id: rg_id,
+                    compressed_job_submission: flat_submission().into_parts().2,
+                    submission_token: SubmissionToken::generate(),
+                    first_attempt: false,
+                })
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "open_tree_transition",
+            older
+                .open_tree_transition(older.bind_tree_transition(
+                    older.prepare_tree_transition(transition.clone())?,
+                    &[],
+                )?)
                 .await
                 .map(|_| ()),
         ),
         (
             "apply_tree_transition",
-            older
-                .apply_tree_transition(transition.clone())
-                .await
-                .map(|_| ()),
+            older.apply_tree_transition(transition.clone(), &[]).await,
         ),
         (
             "delete_expired_terminated_jobs",
@@ -117,14 +141,14 @@ async fn newer_connector_fences_off_older_connector_with_same_fence_id() -> anyh
         ],
         "{config:?}"
     );
-    newer.apply_tree_transition(transition).await?;
+    newer.apply_tree_transition(transition, &[]).await?;
     assert_eq!(
         newer.delete_expired_terminated_jobs(60).await?,
         vec![expired_job_id],
         "{config:?}"
     );
     assert_eq!(newer.get_dead_execution_managers(60).await?, vec![dead_em_id]);
-    newer.register(rg_id, job_submission.compressed()).await?;
+    register_job(&newer, rg_id, job_submission.compressed()).await?;
 
     raw_pool.close().await;
     isolated_test_db.drop_database().await;
@@ -148,8 +172,8 @@ async fn connectors_with_different_fence_ids_are_independent() -> anyhow::Result
     let rg_id = create_test_resource_group(&first).await;
     let job_submission = flat_submission();
 
-    let first_job_id = first.register(rg_id, job_submission.compressed()).await?;
-    let second_job_id = second.register(rg_id, job_submission.compressed()).await?;
+    let first_job_id = register_job(&first, rg_id, job_submission.compressed()).await?;
+    let second_job_id = register_job(&second, rg_id, job_submission.compressed()).await?;
     start(&first, &[first_job_id]).await?;
     start(&second, &[second_job_id]).await?;
     isolated_test_db.drop_database().await;
@@ -169,9 +193,11 @@ async fn connect_waits_for_transactions_that_passed_the_fence() -> anyhow::Resul
     };
     let older = connect(&config).await;
     let rg_id = create_test_resource_group(&older).await;
-    let job_id = older
-        .register(rg_id, flat_submission().compressed())
-        .await?;
+    let job_id = register_job(&older, rg_id, flat_submission().compressed()).await?;
+    let unregistered_job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     let raw_pool = create_raw_pool(&config).await;
     let root_pool = create_root_pool(&config).await;
     let mut raw_connection = raw_pool.acquire().await?;
@@ -199,20 +225,30 @@ async fn connect_waits_for_transactions_that_passed_the_fence() -> anyhow::Resul
     let registering_older = older.clone();
     let older_register_join_handle = tokio::spawn(async move {
         registering_older
-            .register(rg_id, flat_submission().compressed())
+            .register(unregistered_job_id, rg_id, flat_submission().compressed())
+            .await
+    });
+    let reserving_older = older.clone();
+    let older_reservation_join_handle = tokio::spawn(async move {
+        reserving_older
+            .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
             .await
     });
     tokio::time::timeout_at(
         first_bump_attempt_deadline,
-        wait_for_blocked_statements(&root_pool, "%`storage_fence`%LOCK IN SHARE MODE%", 1),
+        wait_for_blocked_statements(&root_pool, "%`storage_fence`%LOCK IN SHARE MODE%", 2),
     )
     .await
     .unwrap_or_else(|_| {
-        panic!("the older connector's register should queue behind the fence bump with {config:?}")
+        panic!(
+            "the older connector's register and reservation should queue behind the fence bump \
+             with {config:?}"
+        )
     });
     assert!(
-        !older_register_join_handle.is_finished(),
-        "the older connector's register should wait for the fence bump with {config:?}"
+        !older_register_join_handle.is_finished() && !older_reservation_join_handle.is_finished(),
+        "the older connector's register and reservation should wait for the fence bump with \
+         {config:?}"
     );
 
     raw_tx.commit().await?;
@@ -224,6 +260,14 @@ async fn connect_waits_for_transactions_that_passed_the_fence() -> anyhow::Resul
         &older,
         &newer,
         &format!("register that starts while the fence bump is queued with {config:?}"),
+    );
+    let reservation_result =
+        tokio::time::timeout(Duration::from_secs(5), older_reservation_join_handle).await??;
+    assert_fenced(
+        &reservation_result,
+        &older,
+        &newer,
+        &format!("reservation that starts while the fence bump is queued with {config:?}"),
     );
     assert_eq!(
         job_states(&root_pool).await,
@@ -258,11 +302,7 @@ async fn a_register_that_passed_the_fence_holds_it_until_it_commits() -> anyhow:
         "resource_groups",
         rg_id.get(),
         "INSERT INTO `jobs`%`storage_fence`%",
-        async move {
-            storage
-                .register(rg_id, flat_submission().compressed())
-                .await
-        },
+        async move { register_job(&storage, rg_id, flat_submission().compressed()).await },
     )
     .await?;
 
@@ -278,6 +318,184 @@ async fn a_register_that_passed_the_fence_holds_it_until_it_commits() -> anyhow:
 
 #[tokio::test]
 #[ignore = "requires MariaDB"]
+async fn a_fenced_off_first_attempt_is_fenced_after_its_probe_and_writes_nothing()
+-> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let raw_pool = create_raw_pool(&config).await;
+    let older = connect(&config).await;
+    let rg_id = create_test_resource_group(&older).await;
+    let job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+    let newer = connect(&config).await;
+
+    let result = start_first_attempt(&older, job_id, rg_id).await;
+
+    assert_fenced(&result, &older, &newer, &format!("{config:?}"));
+    assert_eq!(job_states(&raw_pool).await, Vec::new(), "{config:?}");
+    raw_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_issued_while_the_fence_bump_is_queued_is_fenced() -> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let unprivileged_config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_without_global_privileges()
+            .await,
+        ..config.clone()
+    };
+    let older = connect(&config).await;
+    let rg_id = create_test_resource_group(&older).await;
+    let job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+    let root_pool = create_root_pool(&config).await;
+    let mut holder_connection = root_pool.acquire().await?;
+    let mut holder_tx = holder_connection.begin().await?;
+    sqlx::query(SELECT_FENCE_FOR_SHARE_QUERY)
+        .bind(test_fence_id(&config))
+        .execute(&mut *holder_tx)
+        .await?;
+    let newer_connect_join_handle =
+        tokio::spawn(async move { connect(&unprivileged_config).await });
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for_queued_fence_bump(&root_pool, test_fence_id(&config)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("connect should queue its fence bump with {config:?}"));
+    let creating_older = older.clone();
+    let first_attempt_join_handle =
+        tokio::spawn(async move { start_first_attempt(&creating_older, job_id, rg_id).await });
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for_blocked_statements(&root_pool, "INSERT INTO `jobs`%`storage_fence`%", 1),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the first attempt should queue behind the bump with {config:?}"));
+
+    holder_tx.commit().await?;
+    let newer = tokio::time::timeout(Duration::from_secs(5), newer_connect_join_handle).await??;
+    let result = tokio::time::timeout(Duration::from_secs(5), first_attempt_join_handle).await??;
+    assert_fenced(&result, &older, &newer, &format!("{config:?}"));
+    assert_eq!(job_states(&root_pool).await, Vec::new(), "{config:?}");
+    drop(holder_connection);
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_first_attempt_that_passed_the_fence_holds_it_until_it_commits() -> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let unprivileged_config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_without_global_privileges()
+            .await,
+        ..config.clone()
+    };
+    let root_pool = create_root_pool(&config).await;
+    let storage = connect(&config).await;
+    let rg_id = create_test_resource_group(&storage).await;
+    let job_id = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+
+    commit_behind_a_queued_fence_bump(
+        &root_pool,
+        &unprivileged_config,
+        "resource_groups",
+        rg_id.get(),
+        "INSERT INTO `jobs`%`storage_fence`%",
+        async move { start_first_attempt(&storage, job_id, rg_id).await },
+    )
+    .await?;
+
+    assert_eq!(
+        job_states(&root_pool).await,
+        vec![(job_id, JobState::Running)],
+        "{config:?}"
+    );
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn a_privileged_fence_bump_kills_a_first_attempt_that_holds_the_fence_behind_a_lock()
+-> anyhow::Result<()> {
+    const SELECT_RESOURCE_GROUP_FOR_UPDATE_QUERY: &str =
+        "SELECT `id` FROM `resource_groups` WHERE `id` = ? FOR UPDATE;";
+
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_with_the_process_privilege()
+            .await,
+        ..isolated_test_db.config()
+    };
+    let root_pool = create_root_pool(&config).await;
+    let older = connect(&config).await;
+    let rg_id = create_test_resource_group(&older).await;
+    let job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
+    let mut holder_connection = root_pool.acquire().await?;
+    let mut holder_tx = holder_connection.begin().await?;
+    sqlx::query(SELECT_RESOURCE_GROUP_FOR_UPDATE_QUERY)
+        .bind(rg_id)
+        .execute(&mut *holder_tx)
+        .await?;
+    let creating_older = older.clone();
+    let first_attempt_join_handle =
+        tokio::spawn(async move { start_first_attempt(&creating_older, job_id, rg_id).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_blocked_statements(&root_pool, "INSERT INTO `jobs`%`storage_fence`%", 1),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the first attempt should block with {config:?}"));
+
+    let newer = tokio::time::timeout(Duration::from_secs(4), connect(&config))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("connect should kill the first attempt that holds the fence with {config:?}")
+        });
+
+    let result = tokio::time::timeout(Duration::from_secs(5), first_attempt_join_handle).await??;
+    assert!(
+        matches!(result, Err(DbError::Sql(_))),
+        "a killed first attempt should fail with an SQL error with {config:?}, got {result:?}"
+    );
+    holder_tx.commit().await?;
+    assert_eq!(job_states(&root_pool).await, Vec::new(), "{config:?}");
+    start_first_attempt(&newer, job_id, rg_id).await?;
+    assert_eq!(
+        job_states(&root_pool).await,
+        vec![(job_id, JobState::Running)],
+        "{config:?}"
+    );
+    drop(holder_connection);
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
 async fn connect_never_lowers_the_fence() -> anyhow::Result<()> {
     const SELECT_FENCE_QUERY: &str = "SELECT `session_id` FROM `storage_fence` WHERE `id` = ?;";
 
@@ -286,6 +504,10 @@ async fn connect_never_lowers_the_fence() -> anyhow::Result<()> {
     let raw_pool = create_raw_pool(&config).await;
     let older = connect(&config).await;
     let rg_id = create_test_resource_group(&older).await;
+    let unregistered_job_id = older
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
     let newest_session_id = SessionId::MAX;
     sqlx::query("UPDATE `storage_fence` SET `session_id` = ? WHERE `id` = ?;")
         .bind(newest_session_id)
@@ -300,7 +522,9 @@ async fn connect_never_lowers_the_fence() -> anyhow::Result<()> {
         .fetch_one(&raw_pool)
         .await?;
     assert_eq!(fence_session_id, newest_session_id);
-    let result = newer.register(rg_id, flat_submission().compressed()).await;
+    let result = newer
+        .register(unregistered_job_id, rg_id, flat_submission().compressed())
+        .await;
     assert!(
         matches!(
             result,
@@ -409,9 +633,7 @@ async fn connect_adds_a_missing_column_after_killing_an_orphan() -> anyhow::Resu
     };
     let older = connect(&config).await;
     let rg_id = create_test_resource_group(&older).await;
-    let job_id = older
-        .register(rg_id, flat_submission().compressed())
-        .await?;
+    let job_id = register_job(&older, rg_id, flat_submission().compressed()).await?;
     let raw_pool = create_raw_pool(&config).await;
     sqlx::query("ALTER TABLE `jobs` DROP COLUMN `serialized_aggregator_state`;")
         .execute(&raw_pool)
@@ -509,9 +731,13 @@ async fn a_missing_fence_row_is_corruption_not_fenced() -> anyhow::Result<()> {
     let storage = connect(&config).await;
     let rg_id = create_test_resource_group(&storage).await;
     let job_ids = [
-        storage.register(rg_id, job_submission.compressed()).await?,
-        storage.register(rg_id, job_submission.compressed()).await?,
+        register_job(&storage, rg_id, job_submission.compressed()).await?,
+        register_job(&storage, rg_id, job_submission.compressed()).await?,
     ];
+    let unregistered_job_id = storage
+        .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
+        .await?
+        .first();
 
     sqlx::query("DELETE FROM `storage_fence` WHERE `id` = ?;")
         .bind(test_fence_id(&config))
@@ -519,11 +745,21 @@ async fn a_missing_fence_row_is_corruption_not_fenced() -> anyhow::Result<()> {
         .await?;
     let results = [
         (
-            "register",
+            "reserve_job_id_range",
             storage
-                .register(rg_id, job_submission.compressed())
+                .reserve_job_id_range(NonZeroU64::MIN, TEST_LOCK_WAIT_TIMEOUT)
                 .await
                 .map(|_| ()),
+        ),
+        (
+            "register",
+            storage
+                .register(unregistered_job_id, rg_id, job_submission.compressed())
+                .await,
+        ),
+        (
+            "start_root_creation of a first attempt",
+            start_first_attempt(&storage, unregistered_job_id, rg_id).await,
         ),
         (
             "single-row transition",
@@ -564,9 +800,7 @@ async fn register_maps_a_missing_resource_group() {
     let config = isolated_test_db.config();
     let storage = connect(&config).await;
 
-    let result = storage
-        .register(missing_rg_id, flat_submission().compressed())
-        .await;
+    let result = register_job(&storage, missing_rg_id, flat_submission().compressed()).await;
 
     assert!(
         matches!(result, Err(DbError::ResourceGroupNotFound(id)) if id == missing_rg_id),
@@ -590,8 +824,8 @@ async fn a_tree_transition_that_passed_the_fence_holds_it_until_it_commits() -> 
     let storage = connect(&config).await;
     let rg_id = create_test_resource_group(&storage).await;
     let job_submission = flat_submission();
-    let first_job_id = storage.register(rg_id, job_submission.compressed()).await?;
-    let second_job_id = storage.register(rg_id, job_submission.compressed()).await?;
+    let first_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
+    let second_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
 
     let starting_storage = storage.clone();
     let ((), newer) = commit_behind_a_queued_fence_bump(
@@ -603,6 +837,66 @@ async fn a_tree_transition_that_passed_the_fence_holds_it_until_it_commits() -> 
         async move { start(&starting_storage, &[first_job_id, second_job_id]).await },
     )
     .await?;
+
+    assert_eq!(
+        job_states(&root_pool).await,
+        vec![
+            (first_job_id, JobState::Running),
+            (second_job_id, JobState::Running),
+        ],
+        "{config:?}"
+    );
+    let result = start(&storage, &[first_job_id]).await;
+    assert_fenced(&result, &storage, &newer, &format!("{config:?}"));
+    root_pool.close().await;
+    isolated_test_db.drop_database().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MariaDB"]
+async fn an_open_tree_transition_holds_the_fence_until_it_is_written() -> anyhow::Result<()> {
+    let isolated_test_db = IsolatedTestDb::create().await;
+    let config = isolated_test_db.config();
+    let unprivileged_config = DatabaseConfig {
+        credentials: isolated_test_db
+            .create_user_without_global_privileges()
+            .await,
+        ..config.clone()
+    };
+    let root_pool = create_root_pool(&config).await;
+    let storage = connect(&config).await;
+    let rg_id = create_test_resource_group(&storage).await;
+    let job_submission = flat_submission();
+    let first_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
+    let second_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
+    let prepared = storage.prepare_tree_transition(TreeTransition {
+        updates: [first_job_id, second_job_id]
+            .into_iter()
+            .map(|job_id| JobStateUpdate::new(job_id, JobState::Ready, JobState::Running))
+            .collect(),
+        child_insertions: Vec::new(),
+    })?;
+    let open = storage
+        .open_tree_transition(storage.bind_tree_transition(prepared, &[])?)
+        .await?;
+
+    let newer_connect_join_handle =
+        tokio::spawn(async move { connect(&unprivileged_config).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_queued_fence_bump(&root_pool, test_fence_id(&config)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("connect should queue its fence bump behind the open transition with {config:?}")
+    });
+    assert!(
+        !newer_connect_join_handle.is_finished(),
+        "connect should wait for the open transition with {config:?}"
+    );
+    storage.write_tree_transition(open).await?;
+    let newer = tokio::time::timeout(Duration::from_secs(5), newer_connect_join_handle).await??;
 
     assert_eq!(
         job_states(&root_pool).await,
@@ -635,7 +929,7 @@ async fn a_tree_transition_issued_while_the_fence_bump_is_queued_is_fenced() -> 
     let job_submission = flat_submission();
     let mut job_ids = Vec::new();
     for _ in 0..3 {
-        job_ids.push(older.register(rg_id, job_submission.compressed()).await?);
+        job_ids.push(register_job(&older, rg_id, job_submission.compressed()).await?);
     }
     start(&older, &job_ids).await?;
     let raw_pool = create_raw_pool(&config).await;
@@ -670,7 +964,7 @@ async fn a_tree_transition_issued_while_the_fence_bump_is_queued_is_fenced() -> 
             child_insertions: Vec::new(),
         };
         transitions.push(tokio::spawn(async move {
-            storage.apply_tree_transition(transition).await
+            storage.apply_tree_transition(transition, &[]).await
         }));
     }
     tokio::time::timeout_at(
@@ -733,8 +1027,8 @@ async fn in_statement_guard_miss_is_corruption_not_fenced() -> anyhow::Result<()
     let storage = connect(&config).await;
     let rg_id = create_test_resource_group(&storage).await;
     let job_submission = flat_submission();
-    let running_job_id = storage.register(rg_id, job_submission.compressed()).await?;
-    let ready_job_id = storage.register(rg_id, job_submission.compressed()).await?;
+    let running_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
+    let ready_job_id = register_job(&storage, rg_id, job_submission.compressed()).await?;
     start(&storage, &[running_job_id]).await?;
 
     let guard_miss_result = start(&storage, &[running_job_id]).await;
@@ -985,6 +1279,31 @@ async fn wait_for_reissued_statement(pool: &MySqlPool, statement_pattern: &str) 
     }
 }
 
+/// Creates the root job `job_id` of a small flat submission in `rg_id` through `storage`, as a
+/// first attempt with a new submission token: defers its creation and starts it.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`InternalJobOrchestration::start_root_creation`]'s errors.
+async fn start_first_attempt(
+    storage: &MariaDbStorageConnector,
+    job_id: JobId,
+    rg_id: ResourceGroupId,
+) -> Result<(), DbError> {
+    storage
+        .start_root_creation(storage.defer_root_creation(RootJobInsertion {
+            job_id,
+            resource_group_id: rg_id,
+            compressed_job_submission: flat_submission().into_parts().2,
+            submission_token: SubmissionToken::generate(),
+            first_attempt: true,
+        }))
+        .await
+        .map(|_| ())
+}
+
 /// Starts every job of `job_ids` through `storage` in one tree transition.
 ///
 /// # Errors
@@ -994,13 +1313,49 @@ async fn wait_for_reissued_statement(pool: &MySqlPool, statement_pattern: &str) 
 /// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
 async fn start(storage: &MariaDbStorageConnector, job_ids: &[JobId]) -> Result<(), DbError> {
     storage
-        .apply_tree_transition(TreeTransition {
-            updates: job_ids
-                .iter()
-                .map(|job_id| JobStateUpdate::new(*job_id, JobState::Ready, JobState::Running))
-                .collect(),
-            child_insertions: Vec::new(),
-        })
+        .apply_tree_transition(
+            TreeTransition {
+                updates: job_ids
+                    .iter()
+                    .map(|job_id| JobStateUpdate::new(*job_id, JobState::Ready, JobState::Running))
+                    .collect(),
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Fails the running job `job_id` through `storage`, then moves its end an hour back through
+/// `raw_pool`, so that it is expired after any shorter duration.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`InternalJobOrchestration::apply_tree_transition`]'s errors.
+/// * [`sqlx::query::Query::execute`]'s errors.
+async fn fail_an_hour_ago(
+    storage: &MariaDbStorageConnector,
+    raw_pool: &MySqlPool,
+    job_id: JobId,
+) -> anyhow::Result<()> {
+    storage
+        .apply_tree_transition(
+            TreeTransition {
+                updates: vec![JobStateUpdate {
+                    error_message: Some("expired".to_owned()),
+                    ..JobStateUpdate::new(job_id, JobState::Running, JobState::Failed)
+                }],
+                child_insertions: Vec::new(),
+            },
+            &[],
+        )
+        .await?;
+    sqlx::query("UPDATE `jobs` SET `ended_at` = NOW() - INTERVAL 1 HOUR WHERE `id` = ?;")
+        .bind(job_id)
+        .execute(raw_pool)
         .await?;
     Ok(())
 }

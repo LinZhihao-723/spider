@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use spider_core::job::JobState;
@@ -12,6 +15,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::SessionId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
@@ -315,30 +319,26 @@ impl JobStateUpdate {
 
 /// One child job row to insert in [`JobState::Running`] in a tree transition, under `parent_id` at
 /// `depth` in the tree of `root_id`. Its compressed job submission is stored verbatim.
-///
-/// # Type Parameters
-///
-/// * `'buffer_lifetime` - The lifetime of the compressed job submission that the insertion borrows.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ChildJobInsertion<'buffer_lifetime> {
+pub struct ChildJobInsertion {
     pub parent_id: JobId,
     pub root_id: JobId,
     pub depth: u32,
     pub resource_group_id: ResourceGroupId,
-    pub compressed_job_submission: &'buffer_lifetime ValidatedCompressedJobSubmission,
+    pub compressed_job_submission: Arc<ValidatedCompressedJobSubmission>,
 }
 
-impl ChildJobInsertion<'_> {
+impl ChildJobInsertion {
     /// # Returns
     ///
     /// The total size of the child's compressed serialized task graph and job inputs.
     #[must_use]
-    pub const fn payload_size(&self) -> u64 {
+    pub fn payload_size(&self) -> u64 {
         self.compressed_job_submission.size()
     }
 }
 
-impl std::fmt::Debug for ChildJobInsertion<'_> {
+impl std::fmt::Debug for ChildJobInsertion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChildJobInsertion")
             .field("parent_id", &self.parent_id)
@@ -365,23 +365,149 @@ impl std::fmt::Debug for ChildJobInsertion<'_> {
 
 /// The database part of one tree state transaction: every job row it updates and every child row it
 /// inserts.
-///
-/// # Type Parameters
-///
-/// * `'buffer_lifetime` - The lifetime of the compressed job submissions that its child insertions
-///   borrow.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TreeTransition<'buffer_lifetime> {
+pub struct TreeTransition {
     /// At most one update per job.
     pub updates: Vec<JobStateUpdate>,
 
-    pub child_insertions: Vec<ChildJobInsertion<'buffer_lifetime>>,
+    pub child_insertions: Vec<ChildJobInsertion>,
+}
+
+/// The root job row in [`JobState::Running`], which carries its submission token, that the creation
+/// of a submitted job inserts. Its compressed job submission is stored verbatim.
+pub struct RootJobInsertion {
+    pub job_id: JobId,
+    pub resource_group_id: ResourceGroupId,
+    pub compressed_job_submission: ValidatedCompressedJobSubmission,
+    pub submission_token: SubmissionToken,
+
+    /// Whether the submission is the first attempt of a submission token that its caller has just
+    /// generated: its creation doesn't look the token up, and creates the job even if a job of the
+    /// token exists.
+    pub first_attempt: bool,
+}
+
+impl RootJobInsertion {
+    /// # Returns
+    ///
+    /// Whether the job defines aggregators of maps, whose rows its creation inserts too.
+    pub(crate) fn has_maps(&self) -> bool {
+        !self.compressed_job_submission.map_positions().is_empty()
+    }
+}
+
+/// What the opening of a submitted job's creation transaction finds for the submission's token.
+///
+/// # Type Parameters
+///
+/// * `PendingRootCreationType` - The type of the pending creation.
+pub enum SubmissionLookup<PendingRootCreationType> {
+    /// No job has been created for the token, or the submission is a first attempt, whose token is
+    /// not looked up: the pending creation, whose transaction is open or, for a deferred first
+    /// attempt, not started yet.
+    Unsubmitted(PendingRootCreationType),
+
+    /// A committed job has been created for the token, in `resource_group_id`: the job of the
+    /// lowest ID if more than one has. Nothing is open.
+    Submitted {
+        job_id: JobId,
+        resource_group_id: ResourceGroupId,
+    },
+}
+
+/// Where the start of a submitted job's pending creation leaves it.
+///
+/// # Type Parameters
+///
+/// * `OpenRootCreationType` - The type of an open creation transaction.
+pub enum StartedRootCreation<OpenRootCreationType> {
+    /// The creation, a deferred first attempt's, is written and committed.
+    Committed,
+
+    /// The creation's transaction is open, and nothing is written yet.
+    Open(OpenRootCreationType),
+}
+
+/// A range of consecutive job IDs that the database has reserved for one storage service, which
+/// hands them out from the bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobIdRange {
+    next: u64,
+    end: u64,
+}
+
+impl JobIdRange {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The range of the `num_ids` consecutive job IDs from `first` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if the range ends beyond the largest job ID.
+    pub fn new(first: JobId, num_ids: NonZeroU64) -> Result<Self, DbError> {
+        let end = first.get().checked_add(num_ids.get()).ok_or_else(|| {
+            DbError::CorruptedDbState(format!(
+                "the {num_ids} job IDs from `{first}` end beyond the largest job ID"
+            ))
+        })?;
+        Ok(Self {
+            next: first.get(),
+            end,
+        })
+    }
+
+    /// # Returns
+    ///
+    /// The lowest ID left in the range, or [`Self::end`] if no ID is left.
+    #[must_use]
+    pub const fn first(&self) -> JobId {
+        JobId::from(self.next)
+    }
+
+    /// # Returns
+    ///
+    /// The ID right after the last ID of the range.
+    #[must_use]
+    pub const fn end(&self) -> JobId {
+        JobId::from(self.end)
+    }
+
+    /// # Returns
+    ///
+    /// The number of IDs left in the range.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.end - self.next
+    }
+
+    /// # Returns
+    ///
+    /// Whether no ID is left in the range.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.next == self.end
+    }
+
+    /// Takes the lowest IDs left in the range, at most `max_num_ids` of them.
+    ///
+    /// # Returns
+    ///
+    /// The taken IDs, in increasing order.
+    pub(crate) fn take(&mut self, max_num_ids: u64) -> impl Iterator<Item = JobId> + use<> {
+        let first = self.next;
+        self.next += max_num_ids.min(self.len());
+        (first..self.next).map(JobId::from)
+    }
 }
 
 /// The database storage interface. A database storage must implement the following traits:
 ///
 /// * [`ExternalJobOrchestration`]
-/// * [`InternalJobOrchestration`]
+/// * [`InternalJobOrchestration`], and with it [`JobIdRangeReservation`]
 /// * [`ResourceGroupManagement`]
 /// * [`ExecutionManagerLivenessManagement`]
 /// * [`SchedulerRegistrationManagement`]
@@ -399,17 +525,14 @@ pub trait DbStorage:
 /// Defines the user-facing storage interface for job storage in the database.
 #[async_trait]
 pub trait ExternalJobOrchestration {
-    /// Registers a job in the database.
+    /// Registers a job in the database under an ID that the caller has allocated.
     ///
     /// # Parameters
     ///
+    /// * `job_id` - The ID of the created job, which no job may have had before.
     /// * `resource_group_id` - The owner of the created job.
     /// * `compressed_job_submission` - The compressed serializations of a validated job submission
     ///   to persist verbatim.
-    ///
-    /// # Returns
-    ///
-    /// The ID of the submitted job on success.
     ///
     /// # Errors
     ///
@@ -417,20 +540,16 @@ pub trait ExternalJobOrchestration {
     ///
     /// * [`DbError::ResourceGroupNotFound`] if the `resource_group_id` does not exist.
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
-    /// * [`DbError::CorruptedDbState`] if the data in the DB is corrupted.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * A job with the ID `job_id` exists already.
+    ///   * The data in the DB is corrupted.
     /// * [`DbError::Sql`] if a DB operation fails.
     async fn register(
         &self,
+        job_id: JobId,
         resource_group_id: ResourceGroupId,
         compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError>;
-
-    /// Like [`Self::register`], but the job is in [`JobState::Running`] from the beginning.
-    async fn register_started(
-        &self,
-        resource_group_id: ResourceGroupId,
-        compressed_job_submission: &ValidatedCompressedJobSubmission,
-    ) -> Result<JobId, DbError>;
+    ) -> Result<(), DbError>;
 
     /// Gets the state of a job.
     ///
@@ -593,14 +712,67 @@ pub trait ExternalJobOrchestration {
     async fn get_error(&self, job_id: JobId) -> Result<String, DbError>;
 }
 
+/// Defines the storage interface for reserving ranges of job IDs in the database.
+#[async_trait]
+pub trait JobIdRangeReservation: Clone + Send + Sync {
+    /// Reserves the next `num_ids` job IDs in one fenced transaction. Every ID of the returned
+    /// range is larger than every ID reserved before, by any storage session, and than every ID of
+    /// a job in the database when this session started; no ID is ever reserved twice.
+    ///
+    /// # Parameters
+    ///
+    /// * `num_ids` - The number of IDs to reserve.
+    /// * `lock_wait_timeout` - How long the reservation waits for the job ID counter's lock at
+    ///   most.
+    ///
+    /// # Returns
+    ///
+    /// The reserved range on success, once its reservation has committed.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The job ID counter does not exist.
+    ///   * The range ends beyond the largest job ID.
+    ///   * The storage fence row does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails, or if the reservation waits for the job ID
+    ///   counter's lock for longer than `lock_wait_timeout`.
+    async fn reserve_job_id_range(
+        &self,
+        num_ids: NonZeroU64,
+        lock_wait_timeout: Duration,
+    ) -> Result<JobIdRange, DbError>;
+}
+
 /// Defines the internal storage interface for job storage in the database.
 #[async_trait]
-pub trait InternalJobOrchestration: Clone + Send + Sync {
-    /// Writes one tree transition in a single fenced database transaction.
-    ///
-    /// Every update is guarded by its exact `from` state, and every child is inserted in
-    /// [`JobState::Running`] after every update. Nothing is written unless every update matches its
-    /// row and every child is inserted.
+pub trait InternalJobOrchestration: JobIdRangeReservation {
+    /// A tree transition that [`Self::prepare_tree_transition`] has checked and cut into its
+    /// statements, ready to be bound. It owns everything it writes.
+    type PreparedTreeTransition: Send;
+
+    /// A prepared tree transition that [`Self::bind_tree_transition`] has bound to its child job
+    /// IDs, ready to be opened.
+    type BoundTreeTransition: Send;
+
+    /// A bound tree transition that [`Self::open_tree_transition`] has, unless it writes in one
+    /// autocommit statement, bound to an open, fenced database transaction, ready to be written.
+    type OpenTreeTransition: Send;
+
+    /// A submitted root job's creation that the service hands to the root's committer: either its
+    /// transaction, opened by [`Self::open_root_creation`], or, by [`Self::defer_root_creation`], a
+    /// first attempt that is not started yet.
+    type PendingRootCreation: Send;
+
+    /// A submitted root job's creation transaction that [`Self::start_root_creation`] has left
+    /// open, ready to be finished.
+    type OpenRootCreation: Send;
+
+    /// Checks a tree transition against the database's payload limits and cuts it into the
+    /// statements that write it, without any I/O.
     ///
     /// # Parameters
     ///
@@ -608,32 +780,211 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
     ///
     /// # Returns
     ///
-    /// The IDs of the inserted child jobs, in the order of `transition.child_insertions`, on
-    /// success.
+    /// The prepared transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::OutputsTooLarge`] if an update's serialized outputs, aggregator state and error
+    ///   message together, or what one of its maps leaves behind, are too large for one statement.
+    /// * [`DbError::ErrorMessageTooLarge`] if an update's error message alone is too large for one
+    ///   statement.
+    /// * [`DbError::ChildTooLarge`] if a child insertion's payload is too large for one statement.
+    /// * [`DbError::ValueSerializationFailure`] if an update's outputs fail to serialize.
+    /// * [`DbError::CorruptedDbState`] if a child insertion's depth doesn't fit in the database.
+    fn prepare_tree_transition(
+        &self,
+        transition: TreeTransition,
+    ) -> Result<Self::PreparedTreeTransition, DbError>;
+
+    /// Binds the child insertions of a prepared tree transition to their job IDs, without any I/O.
+    ///
+    /// # Parameters
+    ///
+    /// * `prepared` - The prepared transition to bind.
+    /// * `child_ids` - The ID of each child insertion of the transition, in order.
+    ///
+    /// # Returns
+    ///
+    /// The bound transition on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ChildIdCountMismatch`] if `child_ids` doesn't have exactly one ID per child
+    ///   insertion.
+    fn bind_tree_transition(
+        &self,
+        prepared: Self::PreparedTreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<Self::BoundTreeTransition, DbError>;
+
+    /// Opens a bound tree transition: unless the transition writes in one autocommit statement,
+    /// opens a database transaction that holds this storage session's fence until it ends. Nothing
+    /// is written.
+    ///
+    /// # Parameters
+    ///
+    /// * `bound` - The bound transition to open.
+    ///
+    /// # Returns
+    ///
+    /// The open transition on success.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
     /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
-    /// * [`DbError::OutputsTooLarge`] if an update's serialized outputs, aggregator state and error
-    ///   message together are too large for one statement. Nothing is sent to the database then.
-    /// * [`DbError::ErrorMessageTooLarge`] if an update's error message alone is too large for one
-    ///   statement. Nothing is sent to the database then.
-    /// * [`DbError::ChildTooLarge`] if a child insertion's payload is too large for one statement.
-    ///   Nothing is sent to the database then.
+    /// * [`DbError::CorruptedDbState`] if the storage fence row does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn open_tree_transition(
+        &self,
+        bound: Self::BoundTreeTransition,
+    ) -> Result<Self::OpenTreeTransition, DbError>;
+
+    /// Writes an open tree transition and commits it.
+    ///
+    /// Every update is guarded by its exact `from` state, and every child is inserted under its ID
+    /// in [`JobState::Running`] after every update. Nothing is written unless every update matches
+    /// its row and every child is inserted.
+    ///
+    /// # Parameters
+    ///
+    /// * `open` - The open transition to write.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
     /// * [`DbError::PayloadRejected`] if the database rejects a child insertion's payload as too
     ///   large, including by breaking the connection while the payload is sent.
-    /// * [`DbError::ValueSerializationFailure`] if an update's outputs fail to serialize.
     /// * [`DbError::CorruptedDbState`] if:
     ///   * An update's row is missing or not in its `from` state.
     ///   * The storage fence row does not exist.
-    ///   * The database returns a different number of child IDs than it was asked to insert.
+    ///   * A child's ID is the ID of an existing job.
+    ///   * The database inserts a different number of child rows than it was asked to insert.
     /// * [`DbError::Sql`] if a DB operation fails.
+    async fn write_tree_transition(&self, open: Self::OpenTreeTransition) -> Result<(), DbError>;
+
+    /// Writes one tree transition in a single fenced database transaction: prepares it, binds it,
+    /// opens it and writes it.
+    ///
+    /// # Parameters
+    ///
+    /// * `transition` - The updates and the child insertions to write.
+    /// * `child_ids` - The ID of each child insertion of `transition`, in order.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::prepare_tree_transition`]'s errors.
+    /// * [`Self::bind_tree_transition`]'s errors.
+    /// * [`Self::open_tree_transition`]'s errors.
+    /// * [`Self::write_tree_transition`]'s errors.
     async fn apply_tree_transition(
         &self,
-        transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError>;
+        transition: TreeTransition,
+        child_ids: &[JobId],
+    ) -> Result<(), DbError> {
+        let prepared = self.prepare_tree_transition(transition)?;
+        let bound = self.bind_tree_transition(prepared, child_ids)?;
+        let open = self.open_tree_transition(bound).await?;
+        self.write_tree_transition(open).await
+    }
+
+    /// Opens the creation transaction of a submitted root job: begins a database transaction that
+    /// holds this storage session's fence until it ends, then, unless the submission is a first
+    /// attempt, looks the job's submission token up. Nothing is written.
+    ///
+    /// # Parameters
+    ///
+    /// * `insertion` - The root job and its submission token, which the transaction inserts once it
+    ///   is finished.
+    ///
+    /// # Returns
+    ///
+    /// On success, either:
+    ///
+    /// * The pending creation, whose transaction is open, if the submission is a first attempt or
+    ///   no job has been created for the submission token.
+    /// * The job created for the submission token, the one of the lowest ID if more than one has
+    ///   been, and its resource group, after the transaction has rolled back.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
+    /// * [`DbError::CorruptedDbState`] if the storage fence row does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn open_root_creation(
+        &self,
+        insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<Self::PendingRootCreation>, DbError>;
+
+    /// Defers the creation of a submitted root job, a first attempt, to
+    /// [`Self::start_root_creation`], without any I/O.
+    ///
+    /// # Parameters
+    ///
+    /// * `insertion` - The root job and its submission token, which the creation inserts.
+    ///
+    /// # Returns
+    ///
+    /// The pending creation, which is not started.
+    fn defer_root_creation(&self, insertion: RootJobInsertion) -> Self::PendingRootCreation;
+
+    /// Starts a pending creation. A deferred first attempt is written and committed at once: its
+    /// root job is inserted in [`JobState::Running`], with its submission token, in one autocommit
+    /// statement that writes only while this storage session holds the fence. A creation whose
+    /// transaction is open stays open, without any I/O.
+    ///
+    /// # Parameters
+    ///
+    /// * `pending` - The pending creation.
+    ///
+    /// # Returns
+    ///
+    /// Whether the creation is committed or its transaction is open, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::Fenced`] if a newer storage session has fenced this one off.
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The storage fence row does not exist, or the statement writes no row while this session
+    ///     holds the fence.
+    ///   * The root job's ID is the ID of an existing job.
+    ///   * The root job's resource group does not exist.
+    ///   * The statement reports another number of rows than one.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn start_root_creation(
+        &self,
+        pending: Self::PendingRootCreation,
+    ) -> Result<StartedRootCreation<Self::OpenRootCreation>, DbError>;
+
+    /// Inserts the root job of an open creation transaction in [`JobState::Running`], with its
+    /// submission token, then commits the transaction.
+    ///
+    /// # Parameters
+    ///
+    /// * `open` - The open creation transaction to finish.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if:
+    ///   * The root job's ID is the ID of an existing job.
+    ///   * The root job's resource group does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn finish_root_creation(&self, open: Self::OpenRootCreation) -> Result<(), DbError>;
 
     /// Computes what a map leaves behind from its stored pairs. Nobody may add to the map any more.
     ///
@@ -664,9 +1015,34 @@ pub trait InternalJobOrchestration: Clone + Send + Sync {
 
     /// # Returns
     ///
-    /// The maximum payload of one statement of [`Self::apply_tree_transition`], which also bounds
-    /// the compressed serialized size of one child job.
+    /// The maximum payload of one statement of a tree transition, which also bounds the compressed
+    /// serialized size of one child job.
     fn max_statement_payload(&self) -> u64;
+
+    /// # Returns
+    ///
+    /// The maximum payload of one row that a tree transition or a submitted job's creation writes:
+    /// of one child job's compressed serialized submission, of one submitted root job's merged
+    /// payload, and of one job's serialized outputs, aggregator state and error message together.
+    fn max_row_payload(&self) -> u64;
+
+    /// Checks that a resource group exists, without any I/O for a resource group that this
+    /// connector loaded, created or found before.
+    ///
+    /// # Parameters
+    ///
+    /// * `resource_group_id` - The ID of the resource group to check.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::ResourceGroupNotFound`] if the resource group does not exist.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn ensure_resource_group_exists(
+        &self,
+        resource_group_id: ResourceGroupId,
+    ) -> Result<(), DbError>;
 
     /// Deletes all expired terminated jobs, except those whose tree's root exists and isn't
     /// terminated: recovering the tree needs their rows. The pairs of their maps are deleted later.

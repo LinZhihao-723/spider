@@ -8,9 +8,16 @@ use sqlx::MySqlPool;
 
 use crate::db::DbError;
 use crate::db::mariadb::MariaDbStorageConnector;
+use crate::db::mariadb::batch::Batch;
+use crate::db::mariadb::batch::Statement;
+use crate::db::mariadb::batch::StatementKind;
+use crate::db::mariadb::batch::StatementResult;
+use crate::db::mariadb::batch::StatementText;
+use crate::db::mariadb::manual_transaction::ManualTransaction;
 use crate::db::mariadb::mysql_error::is_access_denied;
 use crate::db::mariadb::mysql_error::is_lock_wait_timeout;
 use crate::db::mariadb::schema::STORAGE_FENCE_TABLE_NAME;
+use crate::db::mariadb::slow_command::watch_command;
 
 impl MariaDbStorageConnector {
     /// Checks that no newer storage session has fenced the current session off.
@@ -37,6 +44,84 @@ impl MariaDbStorageConnector {
         self.ensure_fence_holds(fence_session_id)
     }
 
+    /// # Returns
+    ///
+    /// The statement that reads this connector's fence row and takes a shared lock on it, for a
+    /// text batch.
+    pub(super) fn fence_read_statement(&self) -> Statement {
+        const QUERY_PREFIX: &str = formatcp!(
+            "SELECT `session_id` FROM `{table}` WHERE `id` = ",
+            table = STORAGE_FENCE_TABLE_NAME,
+        );
+
+        Statement::new(StatementKind::ReadFence, QUERY_PREFIX)
+            .decimal(self.fence_id)
+            .sql(" LOCK IN SHARE MODE")
+    }
+
+    /// Checks `result`, the result of [`Self::fence_read_statement`] in a text batch, as
+    /// [`Self::check_fence`] checks its read.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`StatementResult::into_optional_scalar`]'s errors.
+    /// * [`Self::ensure_fence_holds`]'s errors.
+    pub(super) fn check_fence_read(&self, result: StatementResult) -> Result<(), DbError> {
+        self.ensure_fence_holds(result.into_optional_scalar::<SessionId>()?)
+    }
+
+    /// Begins a transaction on a pooled connection and checks this connector's session fence in it,
+    /// in one round trip.
+    ///
+    /// # Returns
+    ///
+    /// The guard of the open transaction, which holds the fence row's shared lock, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ManualTransaction::begin`]'s errors.
+    /// * [`BatchResults::next`](crate::db::mariadb::batch::BatchResults::next)'s errors.
+    /// * [`Self::check_fence_read`]'s errors.
+    pub(super) async fn begin_fenced_transaction(&self) -> Result<ManualTransaction, DbError> {
+        let (transaction, ()) = ManualTransaction::begin(
+            &self.pool,
+            &Batch::new(vec![self.fence_read_statement()]),
+            |results| self.check_fence_read(results.next()?),
+        )
+        .await?;
+        Ok(transaction)
+    }
+
+    /// Like [`Self::begin_fenced_transaction`], but the transaction has the isolation level
+    /// `READ COMMITTED`.
+    ///
+    /// # Returns
+    ///
+    /// Forwards [`Self::begin_fenced_transaction`]'s return values.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ManualTransaction::begin_read_committed`]'s errors.
+    /// * [`BatchResults::next`](crate::db::mariadb::batch::BatchResults::next)'s errors.
+    /// * [`Self::check_fence_read`]'s errors.
+    pub(super) async fn begin_fenced_read_committed_transaction(
+        &self,
+    ) -> Result<ManualTransaction, DbError> {
+        let (transaction, ()) = ManualTransaction::begin_read_committed(
+            &self.pool,
+            &Batch::new(vec![self.fence_read_statement()]),
+            |results| self.check_fence_read(results.next()?),
+        )
+        .await?;
+        Ok(transaction)
+    }
+
     /// Reads the fence row without locking it to tell why a previous write with the fence in its
     /// statement wrote no row.
     ///
@@ -44,7 +129,7 @@ impl MariaDbStorageConnector {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`sqlx::query::QueryScalar::fetch_optional`]'s errors.
+    /// * [`watch_command`]'s errors.
     /// * [`Self::ensure_fence_holds`]'s errors.
     pub(super) async fn probe_fence(
         &self,
@@ -55,10 +140,16 @@ impl MariaDbStorageConnector {
             table = STORAGE_FENCE_TABLE_NAME,
         );
 
-        let fence_session_id = sqlx::query_scalar::<_, SessionId>(QUERY)
-            .bind(self.fence_id)
-            .fetch_optional(connection)
-            .await?;
+        let fence_session_id = watch_command(
+            "fence.probe",
+            StatementKind::ProbeFence,
+            None,
+            sqlx::query_scalar::<_, SessionId>(QUERY)
+                .bind(self.fence_id)
+                .fetch_optional(connection),
+            |_| None,
+        )
+        .await?;
         self.ensure_fence_holds(fence_session_id)
     }
 

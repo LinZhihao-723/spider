@@ -3,8 +3,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use spider_core::job::JobState;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_utils::shutdown::ShutdownHandle;
+use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
 use crate::cache::error::CacheError;
@@ -24,9 +27,11 @@ use crate::task_instance_pool::TaskInstancePoolConnector;
 use crate::test_hooks::HookContext;
 use crate::test_hooks::HookPoint;
 
-/// Spawns into `task_tracker` the committer of the one-job tree rooted at `root`, which receives
-/// the tree's events from `receivers` until the tree is quiescent or `env.shutdown_handle` is
-/// cancelled.
+/// Makes `root` visible to client job requests and spawns its tree's committer.
+///
+/// `root` is a provisional root job whose row has committed. The committer of the one-job tree
+/// rooted at `root` runs in `task_tracker`, and receives the tree's events from `receivers` until
+/// the tree is quiescent or `env.shutdown_handle` is cancelled.
 ///
 /// `root` must not be terminal: a terminal root panics the spawned committer, which shuts the
 /// service down fatally.
@@ -46,11 +51,65 @@ pub fn spawn_committer<
     root: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
     receivers: EventReceivers,
 ) {
+    root.mark_committed();
     task_tracker.spawn(run_committer(
         env.clone(),
         root.id(),
         Committer::new_root(env, root),
         receivers,
+        None,
+        None,
+    ));
+}
+
+/// The creation round of a submitted root job: what the root's committer publishes and finishes
+/// before it takes any event.
+///
+/// # Type Parameters
+///
+/// * `PendingRootCreationType` - The type of the root's pending creation.
+pub(in crate::state) struct RootCreation<PendingRootCreationType> {
+    /// The indices of the root's ready tasks, which the round publishes.
+    pub(in crate::state) ready_task_indices: Vec<TaskIndex>,
+
+    /// The root's pending creation, which the round starts (a deferred first attempt is inserted
+    /// and committed) and, if its transaction is open, finishes.
+    pub(in crate::state) pending: PendingRootCreationType,
+}
+
+/// Spawns into `task_tracker` the committer of the one-job tree rooted at `root`, a provisional
+/// submitted root job, which first runs `creation`, the root's creation round, and replies to
+/// `creation_reply` with the root's state once the root is committed. The committer then receives
+/// the tree's events from `receivers` until the tree is quiescent or `env.shutdown_handle` is
+/// cancelled.
+///
+/// The creation round always finishes, whether or not the service shuts down meanwhile. If it
+/// fails, the service shuts down fatally before `creation_reply` is dropped.
+///
+/// # Type Parameters
+///
+/// * `InboundQueueSenderType` - The type of the inbound queue sender.
+/// * `DbConnectorType` - The type of the DB-layer connector.
+/// * `TaskInstancePoolConnectorType` - The type of the task instance pool connector.
+pub(in crate::state) fn spawn_root_creation<
+    InboundQueueSenderType: InboundQueueSender + 'static,
+    DbConnectorType: InternalJobOrchestration + 'static,
+    TaskInstancePoolConnectorType: TaskInstancePoolConnector + 'static,
+>(
+    task_tracker: &TaskTracker,
+    env: Arc<CommitterEnv<InboundQueueSenderType, DbConnectorType, TaskInstancePoolConnectorType>>,
+    root: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+    receivers: EventReceivers,
+    creation: RootCreation<DbConnectorType::PendingRootCreation>,
+    creation_reply: oneshot::Sender<JobState>,
+) {
+    task_tracker.spawn(run_committer(
+        env.clone(),
+        root.id(),
+        Committer::new_root(env, root),
+        receivers,
+        Some(creation),
+        Some(creation_reply),
     ));
 }
 
@@ -78,6 +137,8 @@ pub(in crate::state) fn spawn_recovered_committer<
         root_id,
         std::future::ready(committer),
         receivers,
+        None,
+        None,
     ));
 }
 
@@ -164,6 +225,14 @@ struct CommitterContextGuard {
     /// `TreePoisoned` before the service is fatal.
     in_flight: Vec<Pending>,
 
+    /// The reply to a submitted root job's creation round, which the round sends once the root is
+    /// committed. The guard owns it, rather than the round, so that a round that errors or panics
+    /// drops it only after [`Drop::drop`] has shut the service down: the submission's handler
+    /// releases its token's claim only once the reply is sent or dropped, so a submission of the
+    /// same token that takes the claim next sees the shutdown before it reads the token, while the
+    /// failed creation's insert may still commit.
+    creation_reply: Option<oneshot::Sender<JobState>>,
+
     shutdown_handle: ShutdownHandle,
     root_id: JobId,
     is_disarmed: bool,
@@ -218,7 +287,9 @@ impl Drop for CommitterContextGuard {
 }
 
 /// Runs the committer that `committer` builds, of the tree rooted at `root_id`, until its tree is
-/// quiescent or the service shuts down.
+/// quiescent or the service shuts down. A committer with `creation`, the creation round of its
+/// submitted root, runs that round first and replies to `creation_reply` once the root is
+/// committed.
 ///
 /// # Type Parameters
 ///
@@ -238,6 +309,8 @@ async fn run_committer<
     root_id: JobId,
     committer: CommitterFutureType,
     receivers: EventReceivers,
+    creation: Option<RootCreation<DbConnectorType::PendingRootCreation>>,
+    creation_reply: Option<oneshot::Sender<JobState>>,
 ) {
     let shutdown_handle = env.shutdown_handle.clone();
     let hooks = env.hooks.clone();
@@ -245,11 +318,42 @@ async fn run_committer<
         receivers,
         pending_queue: PendingQueue::default(),
         in_flight: Vec::new(),
+        creation_reply,
         shutdown_handle: shutdown_handle.clone(),
         root_id,
         is_disarmed: false,
     };
     let mut committer = committer.await;
+    if let Some(creation) = creation {
+        let unpublished_ready_task_indices = match committer.create_root(creation).await {
+            Ok(unpublished_ready_task_indices) => unpublished_ready_task_indices,
+            Err(error) => {
+                tracing::error!(
+                    root_id = ? root_id,
+                    error = % error,
+                    "The creation round of a submitted root job failed."
+                );
+                return;
+            }
+        };
+        let reply = ctx
+            .creation_reply
+            .take()
+            .expect("a committer with a creation round should hold the round's reply");
+        // The handler that waits for the reply runs to completion, so it is gone only if it
+        // panicked, which is not an error of the committer.
+        let _ = reply.send(JobState::Running);
+        if let Some(ready_task_indices) = unpublished_ready_task_indices
+            && let Err(error) = committer.publish_created_root(ready_task_indices).await
+        {
+            tracing::error!(
+                root_id = ? root_id,
+                error = % error,
+                "The publication of a submitted root job's ready tasks failed."
+            );
+            return;
+        }
+    }
     loop {
         if ctx.pending_queue.is_empty() {
             tokio::select! {
@@ -495,6 +599,7 @@ mod tests {
                 receivers,
                 pending_queue: PendingQueue::default(),
                 in_flight: Vec::new(),
+                creation_reply: None,
                 shutdown_handle: shutdown_handle.clone(),
                 root_id: ROOT_ID,
                 is_disarmed,

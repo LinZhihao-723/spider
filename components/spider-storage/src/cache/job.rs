@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -50,6 +51,7 @@ use crate::db::RecoverableJobContext;
 use crate::db::RecoverableJobParts;
 use crate::db::RecoverableJobState;
 use crate::inbound_queue::InboundQueueSender;
+use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
 use crate::limits::MAX_DEPTH;
 use crate::partial_mutation::PartialMutationGuard;
@@ -85,18 +87,21 @@ impl<
 {
     /// Factory function.
     ///
-    /// Creates the control block of a root. The aggregators of `job_submission` must be numbered
-    /// from 0.
+    /// Creates the control block of a provisional [`JobState::Ready`] root job. The aggregators of
+    /// `job_submission` must be numbered from 0.
     ///
     /// # Returns
     ///
-    /// The created [`SharedJobControlBlock`], whose job-level events go to `tree`, on success.
+    /// A tuple on success, containing:
+    ///
+    /// * The created [`SharedJobControlBlock`], whose job-level events go to `tree`.
+    /// * The compressed serializations of `job_submission`, which the job's row persists.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`TaskGraph::create`]'s errors.
+    /// * [`JobExecutionState::create_root`]'s errors.
     pub async fn create(
         id: JobId,
         owner_id: ResourceGroupId,
@@ -105,43 +110,83 @@ impl<
         task_instance_pool_connector: TaskInstancePoolConnectorType,
         hooks: TestHooks,
         tree: TreeControlBlock,
-    ) -> Result<Self, CacheError> {
-        let num_tasks = job_submission.task_graph().get_num_tasks();
+    ) -> Result<(Self, ValidatedCompressedJobSubmission), CacheError> {
         let aggregators =
             JobAggregators::create(id, job_submission.task_graph().get_aggregators(), None);
-        let task_graph = TaskGraph::create(job_submission).await?;
-        let job_execution_state = JobExecutionState {
-            state: JobState::Ready,
-            task_graph,
-            num_incomplete_tasks: AtomicUsize::new(num_tasks),
+        let (job_execution_state, compressed_job_submission) = JobExecutionState::create_root(
+            JobState::Ready,
+            job_submission,
             inbound_queue_sender,
             task_instance_pool_connector,
-        };
-        Ok(Self {
-            inner: Arc::new(JobControlBlock {
+        )
+        .await?;
+        Ok((
+            Self::new_provisional_root(
                 id,
                 owner_id,
-                parent_id: None,
-                depth: 0,
-                child_job_quota: ChildJobQuota::default(),
-                maps: JobMaps::create(id, num_tasks, &aggregators, &tree),
                 aggregators,
                 hooks,
                 tree,
-                ended: Notify::new(),
-                job_execution_state: JobExecutionStateHandle {
-                    inner: tokio::sync::RwLock::new(job_execution_state),
-                },
-            }),
-        })
+                job_execution_state,
+            ),
+            compressed_job_submission,
+        ))
+    }
+
+    /// Factory function.
+    ///
+    /// Creates the control block of a provisional [`JobState::Running`] root job, which starts when
+    /// it is created. The aggregators of `job_submission` must be numbered from 0.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The created [`SharedJobControlBlock`], whose job-level events go to `tree`.
+    /// * The compressed serializations of `job_submission`, which the job's row persists.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobExecutionState::create_root`]'s errors.
+    pub async fn create_started(
+        id: JobId,
+        owner_id: ResourceGroupId,
+        job_submission: ValidatedJobSubmission,
+        inbound_queue_sender: InboundQueueSenderType,
+        task_instance_pool_connector: TaskInstancePoolConnectorType,
+        hooks: TestHooks,
+        tree: TreeControlBlock,
+    ) -> Result<(Self, ValidatedCompressedJobSubmission), CacheError> {
+        let aggregators =
+            JobAggregators::create(id, job_submission.task_graph().get_aggregators(), None);
+        let (job_execution_state, compressed_job_submission) = JobExecutionState::create_root(
+            JobState::Running,
+            job_submission,
+            inbound_queue_sender,
+            task_instance_pool_connector,
+        )
+        .await?;
+        Ok((
+            Self::new_provisional_root(
+                id,
+                owner_id,
+                aggregators,
+                hooks,
+                tree,
+                job_execution_state,
+            ),
+            compressed_job_submission,
+        ))
     }
 
     /// Factory function.
     ///
     /// Creates the control block of a child of `parent` from its prepared child: a
-    /// [`JobState::Running`] job one level below `parent`, owned by `parent`'s owner, in `parent`'s
-    /// tree. The child's aggregators must be numbered after those of `parent` (see
-    /// [`JobAggregators::check_child`]).
+    /// [`JobState::Running`] job with `visibility`, one level below `parent`, owned by `parent`'s
+    /// owner, in `parent`'s tree. The child's aggregators must be numbered after those of `parent`
+    /// (see [`JobAggregators::check_child`]).
     ///
     /// # Returns
     ///
@@ -150,6 +195,7 @@ impl<
         id: JobId,
         parent: &Self,
         prepared_child: PreparedChild,
+        visibility: Visibility,
     ) -> Self {
         let parent_jcb = &parent.inner;
         let parent_execution_state = parent_jcb.job_execution_state.read().await;
@@ -172,8 +218,9 @@ impl<
                 owner_id: parent_jcb.owner_id,
                 parent_id: Some(parent_jcb.id),
                 depth: parent.child_depth(),
+                is_committed: AtomicBool::new(visibility == Visibility::Committed),
                 child_job_quota: ChildJobQuota::default(),
-                maps: JobMaps::create(id, num_tasks, &aggregators, &parent_jcb.tree),
+                maps: JobMaps::create(id, num_tasks, &aggregators, &parent_jcb.tree, visibility),
                 aggregators,
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
@@ -185,10 +232,10 @@ impl<
         }
     }
 
-    /// Recovers a job control block from the given recoverable job context (assumed to be returned
-    /// from persistent storage), as a job under the context's parent at the context's depth in
-    /// `tree`. `parent` is the control block of the context's parent, or [`None`] if the job is a
-    /// root or cleanup-ready.
+    /// Recovers a committed job control block from the given recoverable job context (assumed to be
+    /// returned from persistent storage), as a job under the context's parent at the context's
+    /// depth in `tree`. `parent` is the control block of the context's parent, or [`None`] if the
+    /// job is a root or cleanup-ready.
     ///
     /// The recovered job applies what its regular tasks contributed to its aggregators and to those
     /// of its ancestors, if the tasks are done.
@@ -289,8 +336,15 @@ impl<
                 owner_id: resource_group_id,
                 parent_id: lineage.map(|lineage| lineage.parent_id),
                 depth,
+                is_committed: AtomicBool::new(true),
                 child_job_quota: ChildJobQuota::default(),
-                maps: JobMaps::create(id, num_incomplete_tasks, &aggregators, &tree),
+                maps: JobMaps::create(
+                    id,
+                    num_incomplete_tasks,
+                    &aggregators,
+                    &tree,
+                    Visibility::Committed,
+                ),
                 aggregators,
                 hooks,
                 tree,
@@ -370,6 +424,18 @@ impl<
     #[must_use]
     pub fn depth(&self) -> u32 {
         self.inner.depth
+    }
+
+    /// # Returns
+    ///
+    /// The job's visibility to client job requests.
+    #[must_use]
+    pub fn visibility(&self) -> Visibility {
+        if self.inner.is_committed.load(Ordering::Acquire) {
+            Visibility::Committed
+        } else {
+            Visibility::Provisional
+        }
     }
 
     /// # Returns
@@ -958,6 +1024,20 @@ impl<
             .await
     }
 
+    /// Makes the job visible to client job requests, and lets its maps reach the database, once the
+    /// database write that inserts its row has committed.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a debug build if the job is visible already.
+    pub(crate) fn mark_committed(&self) {
+        let was_committed = self.inner.is_committed.swap(true, Ordering::AcqRel);
+        debug_assert!(!was_committed, "a job should be marked committed once");
+        if let Some(maps) = &self.inner.maps {
+            maps.release();
+        }
+    }
+
     /// # Returns
     ///
     /// The aggregators that the job's tasks can use.
@@ -1077,6 +1157,45 @@ impl<
             jcb.ended.notify_waiters();
         }
         Ok(())
+    }
+
+    /// # Returns
+    ///
+    /// The control block of a provisional root job, whose job-level events go to `tree`, in
+    /// `job_execution_state`, which defines `aggregators`.
+    fn new_provisional_root(
+        id: JobId,
+        owner_id: ResourceGroupId,
+        aggregators: JobAggregators,
+        hooks: TestHooks,
+        tree: TreeControlBlock,
+        job_execution_state: JobExecutionState<
+            InboundQueueSenderType,
+            TaskInstancePoolConnectorType,
+        >,
+    ) -> Self {
+        let num_tasks = job_execution_state
+            .num_incomplete_tasks
+            .load(Ordering::Relaxed);
+        let visibility = Visibility::Provisional;
+        Self {
+            inner: Arc::new(JobControlBlock {
+                id,
+                owner_id,
+                parent_id: None,
+                depth: 0,
+                is_committed: AtomicBool::new(false),
+                child_job_quota: ChildJobQuota::default(),
+                maps: JobMaps::create(id, num_tasks, &aggregators, &tree, visibility),
+                aggregators,
+                hooks,
+                tree,
+                ended: Notify::new(),
+                job_execution_state: JobExecutionStateHandle {
+                    inner: tokio::sync::RwLock::new(job_execution_state),
+                },
+            }),
+        }
     }
 
     /// Prepares `reported_children`, the children of a success report with `task_outputs`, while no
@@ -1570,11 +1689,22 @@ impl<
     }
 }
 
+/// Whether a cached job is visible to client job requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    /// The database write that inserts the job's row has not committed yet, or the job's creator
+    /// has not marked the job committed since: client job requests treat the job as absent.
+    Provisional,
+
+    /// The job's row is durable and client job requests see the job.
+    Committed,
+}
+
 /// The control block for a job.
 ///
-/// This struct holds the immutable identity of a job and its place in its tree, its child job
-/// quota, its aggregators, its maps, its test hooks, the control block of its tree, and a handle to
-/// its execution state. All other mutable state and the connectors live inside
+/// This struct holds the immutable identity of a job and its place in its tree, its visibility, its
+/// child job quota, its aggregators, its maps, its test hooks, the control block of its tree, and a
+/// handle to its execution state. All other mutable state and the connectors live inside
 /// [`JobExecutionState`] and are protected by the read-write lock in [`JobExecutionStateHandle`].
 ///
 /// # Type Parameters
@@ -1589,6 +1719,7 @@ struct JobControlBlock<
     owner_id: ResourceGroupId,
     parent_id: Option<JobId>,
     depth: u32,
+    is_committed: AtomicBool,
     child_job_quota: ChildJobQuota,
     aggregators: JobAggregators,
     maps: Option<JobMaps>,
@@ -1832,6 +1963,42 @@ impl<
     TaskInstancePoolConnectorType: TaskInstancePoolConnector,
 > JobExecutionState<InboundQueueSenderType, TaskInstancePoolConnectorType>
 {
+    /// Factory function.
+    ///
+    /// Builds the task graph of `job_submission`, a root job's submission, for a job in `state`.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The created [`JobExecutionState`].
+    /// * The compressed serializations of `job_submission`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskGraph::from_parts`]'s errors.
+    async fn create_root(
+        state: JobState,
+        job_submission: ValidatedJobSubmission,
+        inbound_queue_sender: InboundQueueSenderType,
+        task_instance_pool_connector: TaskInstancePoolConnectorType,
+    ) -> Result<(Self, ValidatedCompressedJobSubmission), CacheError> {
+        let num_tasks = job_submission.task_graph().get_num_tasks();
+        let (submitted_task_graph, task_graph_input, compressed_job_submission) =
+            job_submission.into_parts();
+        let task_graph = TaskGraph::from_parts(submitted_task_graph, task_graph_input).await?;
+        let job_execution_state = Self {
+            state,
+            task_graph,
+            num_incomplete_tasks: AtomicUsize::new(num_tasks),
+            inbound_queue_sender,
+            task_instance_pool_connector,
+        };
+        Ok((job_execution_state, compressed_job_submission))
+    }
+
     /// Ensures that the job is currently in the [`JobState::Running`] state.
     ///
     /// # Errors
@@ -2515,6 +2682,7 @@ mod tests {
             CHILD_ID,
             &parent,
             create_test_prepared_child(0).await,
+            Visibility::Provisional,
         )
         .await;
         let grandchild = SharedJobControlBlock::from_prepared_child(
@@ -2524,6 +2692,7 @@ mod tests {
                 create_test_child_submission_with_independent_tasks(2),
             )
             .await,
+            Visibility::Committed,
         )
         .await;
 
@@ -2535,9 +2704,11 @@ mod tests {
             (grandchild.id(), grandchild.parent_id(), grandchild.depth()),
             (GRANDCHILD_ID, Some(CHILD_ID), 2)
         );
-        for (job, num_tasks, ready_task_indices) in
-            [(&child, 1, vec![0]), (&grandchild, 2, vec![0, 1])]
-        {
+        for (job, visibility, num_tasks, ready_task_indices) in [
+            (&child, Visibility::Provisional, 1, vec![0]),
+            (&grandchild, Visibility::Committed, 2, vec![0, 1]),
+        ] {
+            assert_eq!(job.visibility(), visibility);
             assert_eq!(job.owner_id(), parent.owner_id());
             assert_eq!(job.state().await, JobState::Running);
             let _reply = job.inner.tree.submit(TreeEvent {
@@ -2657,6 +2828,7 @@ mod tests {
                 create_test_child_submission_with_independent_tasks(2),
             )
             .await,
+            Visibility::Committed,
         )
         .await;
 

@@ -31,6 +31,7 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 const_format = { workspace = true }
 dashmap = { workspace = true }
+futures-util = { workspace = true }
 portable-atomic = { workspace = true }
 rmp-serde = { workspace = true }
 secrecy = { workspace = true }
@@ -64,3 +65,4 @@ spider-scheduler = { workspace = true }
 tabled = { workspace = true }
 test-utils = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tracing-subscriber = { workspace = true }

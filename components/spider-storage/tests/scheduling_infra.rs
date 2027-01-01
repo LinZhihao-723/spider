@@ -71,6 +71,7 @@
 //! later.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -105,16 +106,23 @@ use spider_storage::cache::task::SharedTerminationTaskControlBlock;
 use spider_storage::cache::tree::TreeControlBlock;
 use spider_storage::db::ChildStateCount;
 use spider_storage::db::DbError;
-use spider_storage::db::ExternalJobOrchestration;
 use spider_storage::db::InternalJobOrchestration;
+use spider_storage::db::JobIdRange;
+use spider_storage::db::JobIdRangeReservation;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::db::RecoverableJobContext;
+use spider_storage::db::RootJobInsertion;
+use spider_storage::db::StartedRootCreation;
+use spider_storage::db::SubmissionLookup;
 use spider_storage::db::TreeTransition;
 use spider_storage::inbound_queue::InboundQueueSender;
 use spider_storage::job_submission::ValidatedJobSubmission;
 use spider_storage::state::CommitterEnv;
 use spider_storage::state::JobCache;
 use spider_storage::state::JobCacheGcConfig;
+use spider_storage::state::JobCreationConfig;
+use spider_storage::state::JobIdAllocator;
+use spider_storage::state::JobIdAllocatorConfig;
 use spider_storage::state::create_job_cache_gc;
 use spider_storage::state::spawn_committer;
 use spider_storage::task_instance_pool::TaskInstanceMetadata;
@@ -126,6 +134,8 @@ use tabled::Tabled;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
+
+use super::mariadb_infra::register_job;
 
 /// A handler that generates mock task outputs from an [`ExecutionContext`], which simulates the
 /// execution of a TDL task.
@@ -166,18 +176,60 @@ pub enum CancelPolicy {
 pub struct NoopDbConnector {}
 
 #[async_trait]
-impl InternalJobOrchestration for NoopDbConnector {
-    async fn apply_tree_transition(
+impl JobIdRangeReservation for NoopDbConnector {
+    async fn reserve_job_id_range(
         &self,
-        transition: TreeTransition<'_>,
-    ) -> Result<Vec<JobId>, DbError> {
-        static NEXT_CHILD_ID: AtomicU64 = AtomicU64::new(1);
+        num_ids: NonZeroU64,
+        _lock_wait_timeout: Duration,
+    ) -> Result<JobIdRange, DbError> {
+        static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
-        Ok(transition
-            .child_insertions
-            .iter()
-            .map(|_| JobId::from(NEXT_CHILD_ID.fetch_add(1, Ordering::Relaxed)))
-            .collect())
+        JobIdRange::new(
+            JobId::from(NEXT_JOB_ID.fetch_add(num_ids.get(), Ordering::Relaxed)),
+            num_ids,
+        )
+    }
+}
+
+#[async_trait]
+impl InternalJobOrchestration for NoopDbConnector {
+    type BoundTreeTransition = ();
+    type OpenRootCreation = ();
+    type OpenTreeTransition = ();
+    type PendingRootCreation = ();
+    type PreparedTreeTransition = ();
+
+    fn prepare_tree_transition(&self, _transition: TreeTransition) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn bind_tree_transition(&self, _prepared: (), _child_ids: &[JobId]) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn open_tree_transition(&self, _bound: ()) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn write_tree_transition(&self, _open: ()) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn open_root_creation(
+        &self,
+        _insertion: RootJobInsertion,
+    ) -> Result<SubmissionLookup<()>, DbError> {
+        Ok(SubmissionLookup::Unsubmitted(()))
+    }
+
+    fn defer_root_creation(&self, _insertion: RootJobInsertion) {}
+
+    async fn start_root_creation(&self, _pending: ()) -> Result<StartedRootCreation<()>, DbError> {
+        Ok(StartedRootCreation::Open(()))
+    }
+
+    async fn finish_root_creation(&self, _open: ()) -> Result<(), DbError> {
+        Ok(())
     }
 
     async fn compute_map_outcome(
@@ -191,6 +243,17 @@ impl InternalJobOrchestration for NoopDbConnector {
 
     fn max_statement_payload(&self) -> u64 {
         4 * 1024 * 1024
+    }
+
+    fn max_row_payload(&self) -> u64 {
+        4 * 1024 * 1024
+    }
+
+    async fn ensure_resource_group_exists(
+        &self,
+        _resource_group_id: ResourceGroupId,
+    ) -> Result<(), DbError> {
+        Ok(())
     }
 
     async fn delete_expired_terminated_jobs(
@@ -379,7 +442,7 @@ pub async fn run_workload<DbConnectorType: InternalJobOrchestration + 'static>(
 
     // Create the JCB, spawn its tree's committer and start the JCB.
     let (tree, receivers) = TreeControlBlock::new(shutdown_handle.clone());
-    let inner_jcb = SharedJobControlBlock::create(
+    let (inner_jcb, _) = SharedJobControlBlock::create(
         job_id,
         resource_group_id,
         job_submission,
@@ -401,9 +464,17 @@ pub async fn run_workload<DbConnectorType: InternalJobOrchestration + 'static>(
     spawn_committer(
         &task_tracker,
         Arc::new(CommitterEnv {
-            db: db_connector,
+            db: db_connector.clone(),
             job_cache,
             job_cache_gc_handle,
+            job_id_allocator: JobIdAllocator::new(
+                db_connector,
+                JobIdAllocatorConfig::default(),
+                task_tracker.clone(),
+                shutdown_handle.clone(),
+                hooks.clone(),
+            ),
+            job_creation: JobCreationConfig::default(),
             inbound_queue_sender,
             shutdown_handle: shutdown_handle.clone(),
             hooks,
@@ -519,8 +590,8 @@ pub async fn run_workload<DbConnectorType: InternalJobOrchestration + 'static>(
 /// Creates a DB connector factory that registers a job via [`MariaDbStorageConnector`].
 ///
 /// The returned closure receives the submitted task graph and job inputs from [`run_workload`],
-/// registers the job via [`ExternalJobOrchestration::register`], and returns the connector along
-/// with the resulting [`JobId`] and [`ResourceGroupId`].
+/// registers the job via [`register_job`], and returns the connector along with the resulting
+/// [`JobId`] and [`ResourceGroupId`].
 ///
 /// # Panics
 ///
@@ -530,10 +601,9 @@ pub fn mariadb_db_connector_factory(
     rg_id: ResourceGroupId,
 ) -> impl DbConnectorFactory<MariaDbStorageConnector> {
     async move |job_submission: &ValidatedJobSubmission| {
-        let job_id =
-            ExternalJobOrchestration::register(&storage, rg_id, job_submission.compressed())
-                .await
-                .expect("register should succeed");
+        let job_id = register_job(&storage, rg_id, job_submission.compressed())
+            .await
+            .expect("register should succeed");
         (storage, job_id, rg_id)
     }
 }

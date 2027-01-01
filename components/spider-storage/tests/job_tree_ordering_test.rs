@@ -90,5 +90,6 @@ async fn a_failure_aborting_a_registering_parent_in_its_round_inserts_no_child()
     );
     env.assert_quiescent(root_id).await;
     env.assert_lanes_empty().await;
+    env.audit().await;
     env.finish().await;
 }

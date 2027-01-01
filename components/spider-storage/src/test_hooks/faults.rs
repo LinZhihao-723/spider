@@ -4,7 +4,7 @@
 //!
 //! * `SPIDER_TEST_FAULTS`: `kill=<step>#<n>` and `stop=<step>#<n>` send the process a `SIGKILL` or
 //!   a `SIGSTOP` at the n-th hit of a step. The step `any` counts the hits of all steps.
-//! * `SPIDER_TEST_DELAYS`: `<step>=<milliseconds>` for steps of the map aggregator.
+//! * `SPIDER_TEST_DELAYS`: `<step>=<milliseconds>` for hook points and steps of the map aggregator.
 //! * `SPIDER_TEST_MAP_AGGREGATOR`: `<setting>=<value>` for settings of the map aggregator, and
 //!   `broken=<mistake>`.
 
@@ -72,7 +72,7 @@ pub fn step(name: &str) {
 
 /// # Returns
 ///
-/// How long the step `name` of the map aggregator is delayed.
+/// How long the hook point or the step of the map aggregator `name` is delayed.
 pub(super) fn delay(name: &str) -> Option<Duration> {
     DELAYS.iter().find(|(step, _)| step == name).map(|(_, delay)| *delay)
 }
@@ -85,7 +85,7 @@ pub(super) fn delay(name: &str) -> Option<Duration> {
 ///
 /// Panics if a setting is unknown or has an invalid value.
 pub(super) fn adjust(mut config: Config) -> Config {
-    const MISTAKES: [Broken; 9] = [
+    const MISTAKES: [Broken; 10] = [
         Broken::OldRowsKept,
         Broken::TasksBeforeDelete,
         Broken::NoBatchNumber,
@@ -95,6 +95,7 @@ pub(super) fn adjust(mut config: Config) -> Config {
         Broken::OneRowPerKey,
         Broken::DeletesWholeMap,
         Broken::CleanerIgnoresRoot,
+        Broken::PairsNotHeld,
     ];
 
     for (name, value) in entries("SPIDER_TEST_MAP_AGGREGATOR") {
