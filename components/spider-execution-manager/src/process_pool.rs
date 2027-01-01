@@ -473,16 +473,14 @@ fn build_request(request: ExecuteRequest) -> Result<Request, InternalError> {
         serialized_task_io,
         num_aggregators,
     } = ctx;
-    let (raw_inputs, serialized_task_graph_outputs) = if task_id == TaskId::Commit {
-        // A commit task takes no value-params, but the executor still unframes `raw_inputs` as a
-        // wire-format stream. Therefore, it must be a valid empty frame (a zero-count header), not
-        // an empty byte buffer.
-        (
-            spider_core::types::io::TaskInputsSerializer::new().release(),
-            Some(serialized_task_io),
-        )
-    } else {
-        (serialized_task_io, None)
+    // Commit and cleanup tasks take no value-params, but the executor still unframes `raw_inputs`
+    // as a wire-format stream. Therefore, it must be a valid empty frame (a zero-count header), not
+    // an empty byte buffer.
+    let no_inputs = || spider_core::types::io::TaskInputsSerializer::new().release();
+    let (raw_inputs, serialized_task_graph_outputs) = match task_id {
+        TaskId::Index(_) => (serialized_task_io, None),
+        TaskId::Commit => (no_inputs(), Some(serialized_task_io)),
+        TaskId::Cleanup => (no_inputs(), None),
     };
     let ctx = TaskContext::new(
         job_id,
@@ -817,6 +815,24 @@ mod tests {
         let ctx: TaskContext = rmp_serde::from_slice(&raw_ctx)?;
         assert_eq!(ctx.num_aggregators(), 5);
         assert!(build_request(create_request(TaskId::Cleanup)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn build_request_gives_cleanup_tasks_an_empty_frame() -> anyhow::Result<()> {
+        let request = ExecuteRequest {
+            job_id: JobId::random(),
+            task_id: TaskId::Cleanup,
+            resource_group_id: ResourceGroupId::random(),
+            ctx: make_execution_context(Vec::new()),
+        };
+        let Request::Execute { raw_inputs, .. } = build_request(request)? else {
+            panic!("build_request must produce a Request::Execute");
+        };
+        assert_eq!(
+            raw_inputs,
+            spider_core::types::io::TaskInputsSerializer::new().release()
+        );
         Ok(())
     }
 

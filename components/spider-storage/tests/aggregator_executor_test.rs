@@ -458,6 +458,51 @@ async fn a_chain_of_continuations_of_real_tasks_gives_the_result_of_the_last_one
     Ok(())
 }
 
+/// The job is cancelled while its only task sleeps.
+#[tokio::test]
+#[ignore = "requires MariaDB, `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn the_cleanup_task_of_a_cancelled_job_runs() -> anyhow::Result<()> {
+    let tdl_context = |task_func: &str| TdlContext {
+        package: PACKAGE_NAME.to_owned(),
+        task_func: task_func.to_owned(),
+    };
+    let int64 = DataTypeDescriptor::Value(ValueTypeDescriptor::int64());
+    for (cleanup, expected) in [
+        ("assert_initialized", JobState::Cancelled),
+        ("always_fail", JobState::Failed),
+    ] {
+        let env = TestEnv::start().await;
+        let mut graph = SubmittedTaskGraph::new(
+            None,
+            Some(TerminationTaskDescriptor {
+                tdl_context: tdl_context(cleanup),
+                execution_policy: None,
+            }),
+        )?;
+        graph.insert_task(TaskDescriptor {
+            tdl_context: tdl_context("sleep_for"),
+            execution_policy: None,
+            inputs: vec![int64.clone()],
+            outputs: vec![int64.clone()],
+            input_sources: None,
+            wait_for: Vec::new(),
+        })?;
+        let mut inputs = TaskGraphInputBuilder::new();
+        inputs.append_task_input(&300_i64)?;
+        let job_id = env.register_job(&graph, &inputs.build()).await;
+        let cancel = async {
+            env.wait_for_job_state(job_id, JobState::Running).await;
+            env.service.cancel_job(job_id).await
+        };
+        let (state, cancelled) =
+            tokio::join!(run_with_a_real_execution_manager(&env, job_id), cancel);
+        assert_eq!(cancelled?, JobState::CleanupReady);
+        assert_eq!(state?, expected, "{:?}", env.tree_errors(job_id).await);
+        env.finish().await;
+    }
+    Ok(())
+}
+
 /// Starts `job_id` and runs its tree with a real execution manager that reports over gRPC.
 ///
 /// # Returns
