@@ -29,6 +29,8 @@ pub mod storage {
     /// The maximum decoded message size of the task instance management service.
     pub const MAX_TASK_INSTANCE_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
 
+    pub const MAX_TASK_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
     include!("generated/storage.rs");
 
     pub use execution_manager_liveness_service_client::ExecutionManagerLivenessServiceClient;

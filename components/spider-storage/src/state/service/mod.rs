@@ -1,3 +1,4 @@
+mod held_task;
 #[cfg(all(test, feature = "test-hooks"))]
 mod hooked_tests;
 mod inbound_slot;
@@ -14,6 +15,7 @@ mod tests;
 #[cfg(test)]
 mod visibility_tests;
 
+pub use held_task::HeldTaskRequest;
 pub use state::ServiceState;
 pub use state::ServiceStateParams;
 pub use state::SubmittedJob;

@@ -936,6 +936,17 @@ mod tests {
             unreachable!("reports register nothing")
         }
 
+        async fn hold_task_instance(
+            &self,
+            _job_id: JobId,
+            _task_index: spider_core::task::TaskIndex,
+            _em_id: ExecutionManagerId,
+            _session_id: SessionId,
+            _max_wait: Duration,
+        ) -> Result<(ExecutionContext, crate::client::TaskHold), StorageResponseError> {
+            unreachable!("reports hold nothing")
+        }
+
         async fn report_task_success(
             &self,
             _job_id: JobId,

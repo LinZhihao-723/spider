@@ -34,6 +34,7 @@ use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::error::StaleStateError;
+use crate::cache::held_tasks::HeldTasks;
 use crate::cache::job_maps::JobMaps;
 use crate::cache::task::PreparedChild;
 use crate::cache::task::PreparedSuccessReport;
@@ -225,6 +226,7 @@ impl<
                 hooks: parent_jcb.hooks.clone(),
                 tree: parent_jcb.tree.clone(),
                 ended: Notify::new(),
+                left_running: Notify::new(),
                 job_execution_state: JobExecutionStateHandle {
                     inner: tokio::sync::RwLock::new(job_execution_state),
                 },
@@ -349,6 +351,7 @@ impl<
                 hooks,
                 tree,
                 ended: Notify::new(),
+                left_running: Notify::new(),
                 job_execution_state: JobExecutionStateHandle {
                     inner: tokio::sync::RwLock::new(job_execution_state),
                 },
@@ -392,6 +395,35 @@ impl<
                 .await;
             ended.await;
         }
+    }
+
+    pub(crate) async fn wait_until_not_running(&self) {
+        loop {
+            let left_running = self.inner.left_running.notified();
+            if self.state().await != JobState::Running {
+                return;
+            }
+            left_running.await;
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn held_tasks(&self) -> &HeldTasks {
+        self.inner.tree.held_tasks()
+    }
+
+    pub(crate) async fn release_task_instance(
+        &self,
+        task_instance_id: TaskInstanceId,
+    ) -> Result<(), CacheError> {
+        let connector = self
+            .inner
+            .job_execution_state
+            .read()
+            .await
+            .task_instance_pool_connector
+            .clone();
+        Ok(connector.release_task_instance(task_instance_id).await?)
     }
 
     /// # Returns
@@ -1144,6 +1176,9 @@ impl<
             job.task_graph.finalize();
         }
         drop(job);
+        if from == JobState::Running {
+            jcb.left_running.notify_waiters();
+        }
         if matches!(
             to,
             JobState::Failed | JobState::Cancelled | JobState::CleanupReady
@@ -1191,6 +1226,7 @@ impl<
                 hooks,
                 tree,
                 ended: Notify::new(),
+                left_running: Notify::new(),
                 job_execution_state: JobExecutionStateHandle {
                     inner: tokio::sync::RwLock::new(job_execution_state),
                 },
@@ -1728,6 +1764,9 @@ struct JobControlBlock<
 
     /// Notified when the job gets into a terminal state.
     ended: Notify,
+
+    /// Notified when the job leaves [`JobState::Running`].
+    left_running: Notify,
 
     job_execution_state:
         JobExecutionStateHandle<InboundQueueSenderType, TaskInstancePoolConnectorType>,

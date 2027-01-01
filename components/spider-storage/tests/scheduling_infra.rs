@@ -724,6 +724,13 @@ impl TaskInstancePoolConnector for MockTaskInstancePool {
     ) -> Result<(), InternalError> {
         Ok(())
     }
+
+    async fn release_task_instance(
+        &self,
+        _task_instance_id: TaskInstanceId,
+    ) -> Result<(), InternalError> {
+        Ok(())
+    }
 }
 
 /// Thin wrapper around [`TestJcb`] that optionally records latency samples for each JCB operation.

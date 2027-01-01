@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 use crate::cache::error::CacheError;
 use crate::cache::error::InternalError;
+use crate::cache::held_tasks::HeldTasks;
 use crate::cache::tree::TreeEvent;
 use crate::cache::tree::TreeEventOutcome;
 use crate::cache::tree::TreeEventReply;
@@ -29,6 +30,8 @@ pub struct TreeControlBlock {
 
     /// Whether a job of the tree could use aggregators of maps since the service started.
     has_maps: Arc<AtomicBool>,
+
+    held_tasks: HeldTasks,
 }
 
 impl TreeControlBlock {
@@ -52,6 +55,7 @@ impl TreeControlBlock {
                 shutdown_handle,
                 map_store: None,
                 has_maps: Arc::default(),
+                held_tasks: HeldTasks::default(),
             },
             EventReceivers {
                 fast_forward: fast_forward_receiver,
@@ -66,6 +70,11 @@ impl TreeControlBlock {
     #[must_use]
     pub fn with_map_store(self, map_store: Option<Arc<MapStore>>) -> Self {
         Self { map_store, ..self }
+    }
+
+    #[must_use]
+    pub const fn held_tasks(&self) -> &HeldTasks {
+        &self.held_tasks
     }
 
     /// Sends `event` to the tree's committer at the call, before the returned future is first

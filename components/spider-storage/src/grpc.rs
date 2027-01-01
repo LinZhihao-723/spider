@@ -3,10 +3,12 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use spider_core::job::JobProgress;
 use spider_core::job::submission::TaskSuccessOutcome;
 use spider_core::types::id::JobId;
 use spider_core::types::id::TaskId;
+use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::SerializedTaskOutputs;
 use spider_core::types::io::TaskOutput;
 use spider_proto_rust::common;
@@ -36,10 +38,27 @@ use crate::db::DbError;
 use crate::db::DbStorage;
 use crate::inbound_queue::InboundQueueEntry;
 use crate::inbound_queue::InboundQueueSender;
+use crate::state::HeldTaskRequest;
 use crate::state::ServiceState;
 use crate::state::StorageServerError;
 use crate::state::SubmittedJob;
 use crate::task_instance_pool::TaskInstancePoolConnector;
+
+fn make_execution_context(execution_context: ExecutionContext) -> storage::ExecutionContext {
+    storage::ExecutionContext {
+        task_instance_id: execution_context.task_instance_id,
+        tdl_context: Some(storage::TdlContext {
+            package: execution_context.tdl_context.package,
+            task_func: execution_context.tdl_context.task_func,
+        }),
+        timeout_policy: Some(storage::TimeoutPolicy {
+            soft_timeout_ms: execution_context.timeout_policy.soft_timeout_ms,
+            hard_timeout_ms: execution_context.timeout_policy.hard_timeout_ms,
+        }),
+        serialized_task_io: execution_context.serialized_task_io,
+        num_aggregators: execution_context.num_aggregators,
+    }
+}
 
 /// # Returns
 ///
@@ -900,20 +919,69 @@ impl<
             })?;
 
         Ok(Response::new(storage::RegisterTaskInstanceResponse {
-            execution_context: Some(storage::ExecutionContext {
-                task_instance_id: execution_context.task_instance_id,
-                tdl_context: Some(storage::TdlContext {
-                    package: execution_context.tdl_context.package,
-                    task_func: execution_context.tdl_context.task_func,
-                }),
-                timeout_policy: Some(storage::TimeoutPolicy {
-                    soft_timeout_ms: execution_context.timeout_policy.soft_timeout_ms,
-                    hard_timeout_ms: execution_context.timeout_policy.hard_timeout_ms,
-                }),
-                serialized_task_io: execution_context.serialized_task_io,
-                num_aggregators: execution_context.num_aggregators,
-            }),
+            execution_context: Some(make_execution_context(execution_context)),
         }))
+    }
+
+    type HoldTaskInstanceStream = BoxStream<storage::HoldTaskInstanceResponse>;
+
+    async fn hold_task_instance(
+        &self,
+        request: Request<Streaming<storage::HoldTaskInstanceRequest>>,
+    ) -> Result<Response<Self::HoldTaskInstanceStream>, Status> {
+        use storage::hold_task_instance_request::Request as Control;
+        use storage::hold_task_instance_response::Response as Update;
+
+        let mut requests = request.into_inner();
+        let (session_id, job_id, task_index, em_id, max_wait) = requests
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no task to hold"))?
+            .unpack()?;
+        tracing::info!(
+            session_id = session_id,
+            job_id = job_id.get(),
+            task_index,
+            em_id = em_id.get(),
+            "Task instance hold request received."
+        );
+
+        let start = async move {
+            matches!(
+                requests.message().await,
+                Ok(Some(storage::HoldTaskInstanceRequest {
+                    request: Some(Control::Start(_)),
+                }))
+            )
+        };
+        let (execution_context, mut revoked) = self
+            .inner
+            .hold_task_instance(
+                HeldTaskRequest {
+                    session_id,
+                    job_id,
+                    task_index,
+                    execution_manager_id: em_id,
+                    max_wait,
+                },
+                start,
+            )
+            .await
+            .map_err(|error| {
+                self.task_instance_management_service_error_handler(error, "hold_task_instance")
+            })?;
+
+        let context = Update::ExecutionContext(make_execution_context(execution_context));
+        let revocations = futures_util::stream::poll_fn(move |cx| revoked.poll_recv(cx))
+            .map(|()| Update::Revoked(common::Void {}));
+        let updates = futures_util::stream::iter([context])
+            .chain(revocations)
+            .map(|update| {
+                Ok(storage::HoldTaskInstanceResponse {
+                    response: Some(update),
+                })
+            });
+        Ok(Response::new(Box::pin(updates)))
     }
 
     /// Reports the success of a task instance.

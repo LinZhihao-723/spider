@@ -73,6 +73,7 @@ impl ManualEm {
             prev_assignment,
             wait_time_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
             resource_group_id: self.pinned_rg,
+            is_ahead: false,
         };
         let mut client = self.client.clone();
         let requested_at = Instant::now();
@@ -344,6 +345,7 @@ impl ExecutionManager {
                     prev_assignment: prev_assignment.take(),
                     wait_time_ms: POLL_WAIT_MS,
                     resource_group_id: self.pinned_rg,
+                    is_ahead: false,
                 })
                 .await;
             let received_at = Instant::now();

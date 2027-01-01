@@ -1158,6 +1158,13 @@ impl TaskInstancePoolConnector for MockTaskInstancePoolConnector {
     ) -> Result<(), InternalError> {
         Ok(())
     }
+
+    async fn release_task_instance(
+        &self,
+        _task_instance_id: TaskInstanceId,
+    ) -> Result<(), InternalError> {
+        Ok(())
+    }
 }
 
 pub fn create_test_task_graph() -> SubmittedTaskGraph {

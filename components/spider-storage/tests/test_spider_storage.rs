@@ -22,6 +22,7 @@ mod early_publication_test;
 mod fence_test;
 mod first_attempt_test;
 mod handler_drop_test;
+mod held_task_test;
 mod jcb_test;
 mod job_id_allocator_test;
 mod job_transition_test;

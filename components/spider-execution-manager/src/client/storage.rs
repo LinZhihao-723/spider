@@ -3,14 +3,23 @@
 //! The execution manager interacts with the storage server through this trait to register a task
 //! instance, fetch its [`ExecutionContext`], and report success or failure.
 
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use spider_core::job::submission::TaskSuccessOutcome;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::SessionId;
 use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
+use tokio::sync::Notify;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 /// Errors returned by [`StorageClient`] operations.
 ///
@@ -50,6 +59,73 @@ pub enum StorageResponseError {
     ReportTooLarge { size: u64, limit: u64 },
 }
 
+pub struct TaskHold {
+    state: Arc<HoldState>,
+    deadline: Instant,
+}
+
+impl TaskHold {
+    #[must_use]
+    pub fn create(deadline: Instant) -> (Self, TaskHoldRevoker, oneshot::Receiver<()>) {
+        let (start_sender, start_receiver) = oneshot::channel();
+        let state = Arc::new(HoldState {
+            start_sender: Mutex::new(Some(start_sender)),
+            revoked: Notify::new(),
+        });
+        let revoker = TaskHoldRevoker {
+            state: Arc::clone(&state),
+        };
+        (Self { state, deadline }, revoker, start_receiver)
+    }
+
+    #[must_use]
+    pub fn start(self) -> bool {
+        Instant::now() < self.deadline
+            && self
+                .state
+                .take_start_sender()
+                .is_some_and(|start_sender| start_sender.send(()).is_ok())
+    }
+
+    pub async fn ended(&self) {
+        tokio::select! {
+            () = self.state.revoked.notified() => {}
+            () = tokio::time::sleep_until(self.deadline) => {}
+        }
+    }
+}
+
+impl Drop for TaskHold {
+    fn drop(&mut self) {
+        drop(self.state.take_start_sender());
+    }
+}
+
+pub struct TaskHoldRevoker {
+    state: Arc<HoldState>,
+}
+
+impl TaskHoldRevoker {
+    pub fn revoke(self) {
+        drop(self.state.take_start_sender());
+        self.state.revoked.notify_one();
+    }
+}
+
+struct HoldState {
+    start_sender: Mutex<Option<oneshot::Sender<()>>>,
+    revoked: Notify,
+}
+
+impl HoldState {
+    fn take_start_sender(&self) -> Option<oneshot::Sender<()>> {
+        self.start_sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
 /// Client interface to the storage server.
 #[async_trait]
 pub trait StorageClient: Send + Sync {
@@ -83,6 +159,15 @@ pub trait StorageClient: Send + Sync {
         em_id: ExecutionManagerId,
         session_id: SessionId,
     ) -> Result<ExecutionContext, StorageResponseError>;
+
+    async fn hold_task_instance(
+        &self,
+        job_id: JobId,
+        task_index: TaskIndex,
+        em_id: ExecutionManagerId,
+        session_id: SessionId,
+        max_wait: Duration,
+    ) -> Result<(ExecutionContext, TaskHold), StorageResponseError>;
 
     /// Reports successful execution of a task instance.
     ///

@@ -557,6 +557,7 @@ impl<
                         return Err(not_a_root_job(job_id));
                     }
                     let state = jcb.cancel().await?;
+                    jcb.held_tasks().wait_until_none().await;
                     tracing::info!(
                         job_id = ? job_id,
                         "Job cancelled.",
@@ -837,6 +838,20 @@ impl<
             .job_cache
             .resend_ready_tasks(self.includes_provisional_jobs_in_resends())
             .await
+    }
+
+    pub(super) async fn cached_job(
+        &self,
+        job_id: JobId,
+    ) -> Result<
+        SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+        StorageServerError,
+    > {
+        self.inner
+            .job_cache
+            .get(job_id)
+            .await
+            .ok_or(StorageServerError::JobNotFound(job_id))
     }
 
     /// Creates a task instance for the given task and registers it in the task instance pool.
@@ -1749,7 +1764,7 @@ impl<
     /// ## Returned directly
     ///
     /// * [`StorageServerError::StaleSession`] if the session IDs don't match.
-    fn validate_session(&self, session_id: SessionId) -> Result<(), StorageServerError> {
+    pub(super) fn validate_session(&self, session_id: SessionId) -> Result<(), StorageServerError> {
         if session_id != self.inner.session_id {
             return Err(StorageServerError::StaleSession(self.inner.session_id));
         }
@@ -1943,7 +1958,7 @@ impl<
     /// # Returns
     ///
     /// The error of a handler that the service's shutdown stopped.
-    fn stopping_error() -> StorageServerError {
+    pub(super) fn stopping_error() -> StorageServerError {
         StorageServerError::Stopping("storage is shutting down".to_owned())
     }
 

@@ -135,6 +135,7 @@ impl SchedulerService for GrpcSchedulerService {
                 request.rg_id,
                 request.wait_time,
                 request.prev_assignment,
+                request.is_ahead,
             )
             .await
             .map_err(|error| self.service_error_handler(error, "next_task"))?;

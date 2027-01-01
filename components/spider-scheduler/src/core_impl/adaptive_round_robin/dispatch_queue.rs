@@ -45,6 +45,7 @@ pub(super) struct GroupQueue {
     pub(super) num_shared: AtomicUsize,
     pub(super) num_pinned_waiting: AtomicUsize,
     pub(super) reserved_refill_below: AtomicUsize,
+    num_ahead: AtomicUsize,
     job_rotor: AtomicUsize,
 }
 
@@ -57,6 +58,7 @@ impl GroupQueue {
             num_shared: AtomicUsize::new(0),
             num_pinned_waiting: AtomicUsize::new(0),
             reserved_refill_below: AtomicUsize::new(0),
+            num_ahead: AtomicUsize::new(0),
             job_rotor: AtomicUsize::new(0),
         }
     }
@@ -123,6 +125,7 @@ impl DispatchQueue {
                 num_shared: AtomicUsize::new(0),
                 shared_refill_below: AtomicUsize::new(0),
                 num_general_waiting: AtomicUsize::new(0),
+                num_ahead: AtomicUsize::new(0),
                 num_dead_skipped: AtomicU64::new(0),
                 num_empty_scans: AtomicU64::new(0),
                 #[cfg(test)]
@@ -289,9 +292,60 @@ impl DispatchQueueHandle for DispatchQueue {
             None => self.inner.dequeue_general(deadline).await,
         })
     }
+
+    async fn dequeue_ahead(
+        &self,
+        resource_group_id: Option<ResourceGroupId>,
+        num_executors: usize,
+    ) -> Result<Option<TaskAssignment>, SchedulerError> {
+        Ok(match resource_group_id {
+            Some(rg_id) => self.dequeue_ahead_pinned(rg_id, num_executors),
+            None => self.dequeue_ahead_general(num_executors),
+        })
+    }
 }
 
 impl DispatchQueue {
+    fn dequeue_ahead_general(&self, num_executors: usize) -> Option<TaskAssignment> {
+        let inner = &self.inner;
+        let _guard = WaitGuard::new(&inner.num_ahead);
+        let num_needed = num_executors + inner.num_ahead.load(Ordering::SeqCst);
+        if self.num_shared() < num_needed {
+            return None;
+        }
+        let group = inner.take_shared_of_any(&read(&inner.groups))?;
+        let Some((assignment, is_dead)) = inner.pop_from_lanes(&group, &read(&group.lanes)) else {
+            self.add_shared(&group, 1);
+            self.cover_shared_with_hints();
+            return None;
+        };
+        inner.check_live(assignment, is_dead)
+    }
+
+    fn dequeue_ahead_pinned(
+        &self,
+        rg_id: ResourceGroupId,
+        num_executors: usize,
+    ) -> Option<TaskAssignment> {
+        let group = self.group(rg_id);
+        let _guard = WaitGuard::new(&group.num_ahead);
+        let num_needed = num_executors + group.num_ahead.load(Ordering::SeqCst);
+        if group.reserved.available_permits() < num_needed {
+            return None;
+        }
+        group.reserved.try_acquire().ok()?.forget();
+        fence(Ordering::SeqCst);
+        if group.reserved.available_permits() < group.reserved_refill_below.load(Ordering::SeqCst) {
+            self.inner.signal.raise();
+        }
+        let Some((assignment, is_dead)) = self.inner.pop_from_lanes(&group, &read(&group.lanes))
+        else {
+            group.reserved.add_permits(1);
+            return None;
+        };
+        self.inner.check_live(assignment, is_dead)
+    }
+
     async fn dequeue_pinned(
         &self,
         rg_id: ResourceGroupId,
@@ -349,6 +403,7 @@ struct DispatchQueueInner {
     num_shared: AtomicUsize,
     shared_refill_below: AtomicUsize,
     num_general_waiting: AtomicUsize,
+    num_ahead: AtomicUsize,
     num_dead_skipped: AtomicU64,
     num_empty_scans: AtomicU64,
     #[cfg(test)]
@@ -387,6 +442,11 @@ impl DispatchQueueInner {
     /// * The popped assignment.
     /// * `None` if no group has a shared claim, or if the popped assignment is dead.
     fn take_any(&self, groups: &[Arc<GroupQueue>]) -> Option<TaskAssignment> {
+        self.take_shared_of_any(groups)
+            .and_then(|group| self.pop_live(&group))
+    }
+
+    fn take_shared_of_any(&self, groups: &[Arc<GroupQueue>]) -> Option<Arc<GroupQueue>> {
         let num_groups = groups.len();
         for round in 0..2 * num_groups {
             let index = if round < num_groups {
@@ -396,7 +456,7 @@ impl DispatchQueueInner {
             };
             if try_take(&groups[index].num_shared) {
                 self.after_shared_take();
-                return self.pop_live(&groups[index]);
+                return Some(Arc::clone(&groups[index]));
             }
         }
         self.num_empty_scans.fetch_add(1, Ordering::Relaxed);
@@ -419,6 +479,10 @@ impl DispatchQueueInner {
     /// * `None` if the popped assignment belongs to a closed job or to a stale session.
     fn pop_live(&self, group: &GroupQueue) -> Option<TaskAssignment> {
         let (assignment, is_dead) = self.pop_item(group);
+        self.check_live(assignment, is_dead)
+    }
+
+    fn check_live(&self, assignment: TaskAssignment, is_dead: bool) -> Option<TaskAssignment> {
         if is_dead || assignment.session_id != self.session_tracker.current() {
             self.num_dead_skipped.fetch_add(1, Ordering::Relaxed);
             return None;

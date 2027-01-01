@@ -7,6 +7,7 @@ use spider_core::job::submission::TaskSuccessOutcome;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorMapQuery;
 use spider_core::task::PairOrder;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -22,8 +23,11 @@ use tonic::Code;
 use crate::storage::AddResourceGroupRequest;
 use crate::storage::AggregatorPairOrder;
 use crate::storage::ExecutionManagerIdRequest;
+use crate::storage::HoldTask;
+use crate::storage::HoldTaskInstanceRequest;
 use crate::storage::JobAggregatorMapRequest;
 use crate::storage::JobIdRequest;
+use crate::storage::MAX_TASK_HOLD;
 use crate::storage::PollInboundRequest;
 use crate::storage::PollReadyTasksRequest;
 use crate::storage::RegisterExecutionManagerRequest;
@@ -35,6 +39,7 @@ use crate::storage::ReportTaskSuccessRequest;
 use crate::storage::SubmitJobRequest;
 use crate::storage::VerifyResourceGroupRequest;
 use crate::storage::WaitJobRequest;
+use crate::storage::hold_task_instance_request;
 use crate::unpack::RequestUnpack;
 use crate::unpack::UnpackError;
 use crate::unpack::common::unpack_task_id;
@@ -192,6 +197,33 @@ impl RequestUnpack for RegisterTaskInstanceRequest {
             task_id,
             ExecutionManagerId::from(self.execution_manager_id),
         ))
+    }
+}
+
+impl RequestUnpack for HoldTaskInstanceRequest {
+    type Unpacked = (SessionId, JobId, TaskIndex, ExecutionManagerId, Duration);
+
+    fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
+        let invalid = |message: &str| UnpackError {
+            code: Code::InvalidArgument,
+            message: message.to_owned(),
+        };
+        let Some(hold_task_instance_request::Request::Hold(HoldTask {
+            registration: Some(registration),
+            max_wait_ms,
+        })) = self.request
+        else {
+            return Err(invalid("the first request must hold a task"));
+        };
+        let (session_id, job_id, task_id, em_id) = registration.unpack()?;
+        let TaskId::Index(task_index) = task_id else {
+            return Err(invalid("only regular tasks can be held"));
+        };
+        let max_wait = Duration::from_millis(max_wait_ms);
+        if max_wait > MAX_TASK_HOLD {
+            return Err(invalid("the task would be held for too long"));
+        }
+        Ok((session_id, job_id, task_index, em_id, max_wait))
     }
 }
 

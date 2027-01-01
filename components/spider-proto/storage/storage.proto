@@ -20,6 +20,7 @@ service JobOrchestrationService {
 
 service TaskInstanceManagementService {
   rpc RegisterTaskInstance(RegisterTaskInstanceRequest) returns (RegisterTaskInstanceResponse);
+  rpc HoldTaskInstance(stream HoldTaskInstanceRequest) returns (stream HoldTaskInstanceResponse);
   rpc ReportTaskSuccess(ReportTaskSuccessRequest) returns (common.Void);
   rpc ReportTaskFailure(ReportTaskFailureRequest) returns (common.Void);
 }
@@ -212,6 +213,25 @@ message RegisterTaskInstanceRequest {
 
 message RegisterTaskInstanceResponse {
   ExecutionContext execution_context = 1;
+}
+
+message HoldTaskInstanceRequest {
+  oneof request {
+    HoldTask hold = 1;
+    common.Void start = 2;
+  }
+}
+
+message HoldTask {
+  RegisterTaskInstanceRequest registration = 1;
+  uint64 max_wait_ms = 2;
+}
+
+message HoldTaskInstanceResponse {
+  oneof response {
+    ExecutionContext execution_context = 1;
+    common.Void revoked = 2;
+  }
 }
 
 message ExecutionContext {

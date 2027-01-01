@@ -70,6 +70,7 @@ impl SchedulerClient for GrpcSchedulerClient {
                     prev_assignment: prev_assignment.take().map(Into::into),
                     wait_time_ms,
                     resource_group_id: resource_group_id.map(|id| id.get()),
+                    is_ahead: false,
                 })
                 .await
                 .map_err(|status| status_to_error(&status))?
@@ -81,6 +82,28 @@ impl SchedulerClient for GrpcSchedulerClient {
                 return Ok(assignment);
             }
         }
+    }
+
+    async fn next_task_ahead(
+        &self,
+        em_id: ExecutionManagerId,
+        resource_group_id: Option<ResourceGroupId>,
+        prev_assignment: Option<TaskAssignmentRecord>,
+    ) -> Result<Option<SchedulerResponse>, SchedulerError> {
+        self.connection_pool
+            .get_client()
+            .next_task(scheduler::NextTaskRequest {
+                execution_manager_id: em_id.get(),
+                prev_assignment: prev_assignment.map(Into::into),
+                wait_time_ms: 0,
+                resource_group_id: resource_group_id.map(|id| id.get()),
+                is_ahead: true,
+            })
+            .await
+            .map_err(|status| status_to_error(&status))?
+            .into_inner()
+            .try_into()
+            .map_err(to_protocol_error)
     }
 
     async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerError> {

@@ -41,6 +41,14 @@ pub trait DispatchQueueHandle: Send + Sync {
         resource_group_id: Option<ResourceGroupId>,
         wait_time: Duration,
     ) -> Result<Option<TaskAssignment>, SchedulerError>;
+
+    async fn dequeue_ahead(
+        &self,
+        _resource_group_id: Option<ResourceGroupId>,
+        _num_executors: usize,
+    ) -> Result<Option<TaskAssignment>, SchedulerError> {
+        Ok(None)
+    }
 }
 
 /// The shared handle over a dispatching queue that a scheduler core hands to the

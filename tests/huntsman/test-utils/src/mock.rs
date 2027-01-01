@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use dashmap::DashSet;
 use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::job::submission::TaskSuccessOutcome;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -36,7 +37,11 @@ use spider_execution_manager::client::SchedulerError;
 use spider_execution_manager::client::SchedulerResponse;
 use spider_execution_manager::client::StorageClient;
 use spider_execution_manager::client::StorageResponseError;
+use spider_execution_manager::client::TaskHold;
+use spider_execution_manager::client::TaskHoldRevoker;
 use tokio::sync::Notify;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 /// Mock [`SchedulerClient`].
 #[derive(Clone)]
@@ -57,6 +62,8 @@ impl MockScheduler {
             inner: Arc::new(SchedulerInner {
                 responses: Mutex::new(VecDeque::new()),
                 notify: Notify::new(),
+                ahead_responses: Mutex::new(VecDeque::new()),
+                ahead_call_count: AtomicU64::new(0),
                 call_count: AtomicU64::new(0),
                 resource_group_ids: Mutex::new(Vec::new()),
                 outstanding: DashSet::new(),
@@ -69,6 +76,20 @@ impl MockScheduler {
     pub fn push(&self, response: Result<SchedulerResponse, SchedulerError>) {
         lock(&self.inner.responses).push_back(response);
         self.inner.notify.notify_waiters();
+    }
+
+    /// Queues `response` for the next [`SchedulerClient::next_task_ahead`] call, which is answered
+    /// with no task if there is none.
+    pub fn push_ahead(&self, response: SchedulerResponse) {
+        lock(&self.inner.ahead_responses).push_back(response);
+    }
+
+    /// # Returns
+    ///
+    /// The number of `next_task_ahead` calls.
+    #[must_use]
+    pub fn ahead_call_count(&self) -> u64 {
+        self.inner.ahead_call_count.load(Ordering::Relaxed)
     }
 
     /// # Returns
@@ -145,6 +166,26 @@ impl SchedulerClient for MockScheduler {
         }
     }
 
+    async fn next_task_ahead(
+        &self,
+        _em_id: ExecutionManagerId,
+        _resource_group_id: Option<ResourceGroupId>,
+        prev_assignment: Option<TaskAssignmentRecord>,
+    ) -> Result<Option<SchedulerResponse>, SchedulerError> {
+        if let Some(record) = prev_assignment {
+            self.inner.outstanding.remove(&record);
+        }
+        self.inner.ahead_call_count.fetch_add(1, Ordering::Relaxed);
+        let response = lock(&self.inner.ahead_responses).pop_front();
+        if let Some(assignment) = &response {
+            self.inner.outstanding.insert(TaskAssignmentRecord::new(
+                assignment.task_assignment.id,
+                assignment.scheduler_id,
+            ));
+        }
+        Ok(response)
+    }
+
     async fn heartbeat(&self, _em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
         self.inner.heartbeat_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -195,6 +236,17 @@ pub struct FailureReport {
     pub error_message: String,
 }
 
+/// Storage's side of one `hold_task_instance` call.
+pub struct HeldCall {
+    pub job_id: JobId,
+    pub max_wait: Duration,
+    pub held_at: Instant,
+    pub revoker: TaskHoldRevoker,
+
+    /// Resolves to `Ok` if the task starts, and to `Err` if it is given back.
+    pub start: oneshot::Receiver<()>,
+}
+
 /// Mock [`StorageClient`].
 #[derive(Clone)]
 pub struct MockStorage {
@@ -213,6 +265,8 @@ impl MockStorage {
         Self {
             inner: Arc::new(StorageInner {
                 register_responses: Mutex::new(VecDeque::new()),
+                hold_responses: Mutex::new(VecDeque::new()),
+                held_calls: Mutex::new(VecDeque::new()),
                 success_responses: Mutex::new(VecDeque::new()),
                 failure_responses: Mutex::new(VecDeque::new()),
                 register_calls: Mutex::new(Vec::new()),
@@ -227,6 +281,19 @@ impl MockStorage {
     /// Queues `response` for the next `register_task_instance` call.
     pub fn push_register_response(&self, response: Result<ExecutionContext, StorageResponseError>) {
         lock(&self.inner.register_responses).push_back(response);
+    }
+
+    /// Queues `response` for the next `hold_task_instance` call.
+    pub fn push_hold_response(&self, response: Result<ExecutionContext, StorageResponseError>) {
+        lock(&self.inner.hold_responses).push_back(response);
+    }
+
+    /// # Returns
+    ///
+    /// The oldest `hold_task_instance` call that was answered with a task and not returned before.
+    #[must_use]
+    pub fn pop_held_call(&self) -> Option<HeldCall> {
+        lock(&self.inner.held_calls).pop_front()
     }
 
     /// Makes every subsequent `register_task_instance` call record its arguments and then park
@@ -321,6 +388,28 @@ impl StorageClient for MockStorage {
         }
         let response = lock(&self.inner.register_responses).pop_front();
         response.expect("mock storage exhausted register responses")
+    }
+
+    async fn hold_task_instance(
+        &self,
+        job_id: JobId,
+        _task_index: TaskIndex,
+        _em_id: ExecutionManagerId,
+        _session_id: SessionId,
+        max_wait: Duration,
+    ) -> Result<(ExecutionContext, TaskHold), StorageResponseError> {
+        let response = lock(&self.inner.hold_responses).pop_front();
+        let execution_context = response.expect("mock storage exhausted hold responses")?;
+        let held_at = Instant::now();
+        let (hold, revoker, start) = TaskHold::create(held_at + max_wait);
+        lock(&self.inner.held_calls).push_back(HeldCall {
+            job_id,
+            max_wait,
+            held_at,
+            revoker,
+            start,
+        });
+        Ok((execution_context, hold))
     }
 
     async fn report_task_success(
@@ -542,6 +631,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Shared state behind [`MockScheduler`].
 struct SchedulerInner {
     responses: Mutex<VecDeque<Result<SchedulerResponse, SchedulerError>>>,
+    ahead_responses: Mutex<VecDeque<SchedulerResponse>>,
+    ahead_call_count: AtomicU64,
     notify: Notify,
     call_count: AtomicU64,
     resource_group_ids: Mutex<Vec<Option<ResourceGroupId>>>,
@@ -555,6 +646,8 @@ struct SchedulerInner {
 /// Shared state behind [`MockStorage`].
 struct StorageInner {
     register_responses: Mutex<VecDeque<Result<ExecutionContext, StorageResponseError>>>,
+    hold_responses: Mutex<VecDeque<Result<ExecutionContext, StorageResponseError>>>,
+    held_calls: Mutex<VecDeque<HeldCall>>,
     success_responses: Mutex<VecDeque<Result<(), StorageResponseError>>>,
     failure_responses: Mutex<VecDeque<Result<(), StorageResponseError>>>,
     register_calls: Mutex<Vec<RegisterCall>>,

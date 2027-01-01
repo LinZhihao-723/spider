@@ -2642,6 +2642,27 @@ impl TaskInstanceManagementService for LossyService {
         self.inner.register_task_instance(request).await
     }
 
+    type HoldTaskInstanceStream = <ServiceGrpc as TaskInstanceManagementService>::HoldTaskInstanceStream;
+
+    async fn hold_task_instance(
+        &self,
+        request: Request<tonic::Streaming<storage::HoldTaskInstanceRequest>>,
+    ) -> Result<Response<Self::HoldTaskInstanceStream>, Status> {
+        let kind = rand::random_range(0..5);
+        if kind < 2 {
+            self.num_losses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match kind {
+            0 => {}
+            1 => {
+                let _ = self.inner.hold_task_instance(request).await;
+            }
+            _ => return self.inner.hold_task_instance(request).await,
+        }
+        Err(Status::unavailable("the connection is lost"))
+    }
+
     async fn report_task_success(
         &self,
         request: Request<storage::ReportTaskSuccessRequest>,

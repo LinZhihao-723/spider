@@ -82,6 +82,7 @@ impl SchedulerServiceState {
         rg_id: Option<ResourceGroupId>,
         wait_time: Duration,
         prev_assignment: Option<TaskAssignmentRecord>,
+        is_ahead: bool,
     ) -> Result<Option<TaskAssignment>, SchedulerServiceError> {
         if let Some(prev) = prev_assignment {
             // The previous assignment is handled in a fire-and-forget task. Errors are ignored but
@@ -98,12 +99,14 @@ impl SchedulerServiceState {
             registry.update_heartbeat(em_id).await;
             registry.fleet_tracker().track(em_id, rg_id);
         }
-        match self
-            .inner
-            .dispatch_queue_handle
-            .dequeue(rg_id, wait_time)
-            .await?
-        {
+        let queue = &self.inner.dispatch_queue_handle;
+        let assignment = if is_ahead {
+            let num_executors = registry.fleet_tracker().num_executors(rg_id);
+            queue.dequeue_ahead(rg_id, num_executors).await?
+        } else {
+            queue.dequeue(rg_id, wait_time).await?
+        };
+        match assignment {
             None => {
                 tracing::debug!(
                     scheduler_id = % self.scheduler_id(),
@@ -411,6 +414,7 @@ mod tests {
                 None,
                 Duration::from_millis(1),
                 None,
+                false,
             )
             .await?;
         assert_eq!(result, None);
@@ -432,6 +436,7 @@ mod tests {
                 Some(ResourceGroupId::from(1)),
                 Duration::from_millis(1),
                 None,
+                false,
             )
             .await;
 
@@ -455,7 +460,7 @@ mod tests {
         assert_eq!(service.scheduler_id(), SchedulerId::from(SCHEDULER_ID));
 
         let assignment = service
-            .next_task(em_id, None, Duration::from_millis(1), None)
+            .next_task(em_id, None, Duration::from_millis(1), None, false)
             .await?
             .expect("an assignment should be dequeued");
         assert_eq!(assignment.session_id, SESSION_ID);
@@ -470,6 +475,19 @@ mod tests {
             .expect("the reschedule queue should remain open");
         assert_eq!(rescheduled.id, assignment.id);
         assert!(reschedule_queue_receiver.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_queue_without_support_gives_busy_executors_nothing() -> anyhow::Result<()> {
+        let (service, _reschedule_queue_receiver, _cancellation_token) = build_service(1);
+        let em_id = ExecutionManagerId::from(EM_ID);
+        for (is_ahead, is_assigned) in [(true, false), (false, true)] {
+            let assignment = service
+                .next_task(em_id, None, Duration::ZERO, None, is_ahead)
+                .await?;
+            assert_eq!(assignment.is_some(), is_assigned);
+        }
         Ok(())
     }
 
@@ -497,7 +515,7 @@ mod tests {
 
         service.heartbeat(general_em_id, 4).await?;
         service
-            .next_task(pinned_em_id, Some(RG_ID), Duration::ZERO, None)
+            .next_task(pinned_em_id, Some(RG_ID), Duration::ZERO, None, false)
             .await?;
         assert_eq!(
             fleet_tracker.snapshot(),
@@ -526,15 +544,15 @@ mod tests {
         let em_id = ExecutionManagerId::from(EM_ID);
 
         let assignment_a = service
-            .next_task(em_id, None, Duration::from_millis(1), None)
+            .next_task(em_id, None, Duration::from_millis(1), None, false)
             .await?
             .expect("the first assignment should be dequeued");
         let assignment_b = service
-            .next_task(em_id, None, Duration::from_millis(1), None)
+            .next_task(em_id, None, Duration::from_millis(1), None, false)
             .await?
             .expect("the second assignment should be dequeued");
         let assignment_c = service
-            .next_task(em_id, None, Duration::from_millis(1), None)
+            .next_task(em_id, None, Duration::from_millis(1), None, false)
             .await?
             .expect("the third assignment should be dequeued");
 

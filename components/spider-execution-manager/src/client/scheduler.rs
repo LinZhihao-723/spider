@@ -63,6 +63,13 @@ pub trait SchedulerClient: Send + Sync {
         wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError>;
 
+    async fn next_task_ahead(
+        &self,
+        em_id: ExecutionManagerId,
+        resource_group_id: Option<ResourceGroupId>,
+        prev_assignment: Option<TaskAssignmentRecord>,
+    ) -> Result<Option<SchedulerResponse>, SchedulerError>;
+
     /// Sends a heartbeat to the scheduler to refresh the liveness of the current execution manager.
     ///
     /// # Parameters

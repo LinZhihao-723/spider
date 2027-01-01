@@ -116,6 +116,29 @@ impl SchedulerClient for ServiceScheduler {
         }
     }
 
+    async fn next_task_ahead(
+        &self,
+        _em_id: ExecutionManagerId,
+        _resource_group_id: Option<ResourceGroupId>,
+        _prev_assignment: Option<TaskAssignmentRecord>,
+    ) -> Result<Option<SchedulerResponse>, SchedulerError> {
+        let tasks = self
+            .service
+            .poll_ready_tasks(1, Duration::from_millis(1))
+            .await
+            .map_err(|error| SchedulerError::Server(error.to_string()))?;
+        Ok(tasks.first().map(|entry| SchedulerResponse {
+            task_assignment: TaskAssignment {
+                id: TaskAssignmentId::random(),
+                resource_group_id: entry.resource_group_id,
+                job_id: entry.job_id,
+                task_id: TaskId::Index(entry.task_kind),
+                session_id: self.service.session_id(),
+            },
+            scheduler_id: self.id,
+        }))
+    }
+
     async fn heartbeat(&self, _em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
         Ok(())
     }

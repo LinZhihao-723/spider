@@ -80,7 +80,13 @@ impl Scheduler {
     async fn next(&mut self, wait: Duration) -> anyhow::Result<Option<TaskAssignment>> {
         let assignment = self
             .service
-            .next_task(self.execution_manager_id, None, wait, self.previous.take())
+            .next_task(
+                self.execution_manager_id,
+                None,
+                wait,
+                self.previous.take(),
+                false,
+            )
             .await?;
         self.previous = assignment.map(|assignment| TaskAssignmentRecord {
             id: assignment.id,

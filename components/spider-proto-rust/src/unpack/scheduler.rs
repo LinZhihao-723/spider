@@ -27,6 +27,8 @@ pub struct NextTaskRequestPayload {
 
     /// The previously consumed assignment record, if any.
     pub prev_assignment: Option<TaskAssignmentRecord>,
+
+    pub is_ahead: bool,
 }
 
 /// Unpacks [`NextTaskRequest`] into a [`NextTaskRequestPayload`].
@@ -39,6 +41,7 @@ impl RequestUnpack for NextTaskRequest {
             rg_id: self.resource_group_id.map(ResourceGroupId::from),
             wait_time: Duration::from_millis(self.wait_time_ms),
             prev_assignment: self.prev_assignment.map(ProtoTaskAssignmentRecord::into),
+            is_ahead: self.is_ahead,
         })
     }
 }
@@ -88,6 +91,7 @@ mod tests {
             prev_assignment: Some(ProtoTaskAssignmentRecord { id: 5, from: 9 }),
             wait_time_ms: WAIT_TIME_MS,
             resource_group_id: Some(RESOURCE_GROUP_ID),
+            is_ahead: true,
         };
 
         let payload = request.unpack().expect("the request should unpack");
@@ -104,6 +108,7 @@ mod tests {
             payload.rg_id,
             Some(ResourceGroupId::from(RESOURCE_GROUP_ID))
         );
+        assert!(payload.is_ahead);
         assert_eq!(payload.wait_time, Duration::from_millis(WAIT_TIME_MS));
     }
 
@@ -114,6 +119,7 @@ mod tests {
             prev_assignment: None,
             wait_time_ms: WAIT_TIME_MS,
             resource_group_id: None,
+            is_ahead: false,
         };
 
         let payload = request.unpack().expect("the request should unpack");
@@ -121,6 +127,7 @@ mod tests {
         assert_eq!(payload.em_id, ExecutionManagerId::from(EM_ID));
         assert_eq!(payload.prev_assignment, None);
         assert_eq!(payload.rg_id, None);
+        assert!(!payload.is_ahead);
         assert_eq!(payload.wait_time, Duration::from_millis(WAIT_TIME_MS));
     }
 }

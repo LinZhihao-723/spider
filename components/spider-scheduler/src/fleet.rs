@@ -148,6 +148,13 @@ impl FleetTracker {
         self.inner.version.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn num_executors(&self, rg_id: Option<ResourceGroupId>) -> usize {
+        rg_id.map_or_else(
+            || self.inner.num_general.load(Ordering::SeqCst),
+            |rg_id| self.inner.num_pinned.get(&rg_id).map_or(0, |entry| *entry),
+        )
+    }
+
     pub(crate) fn snapshot(&self) -> FleetSnapshot {
         FleetSnapshot {
             num_general: self.inner.num_general.load(Ordering::SeqCst),

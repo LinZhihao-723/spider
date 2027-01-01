@@ -160,6 +160,11 @@ pub trait TaskInstancePoolConnector: Clone + Send + Sync {
         termination_tcb: SharedTerminationTaskControlBlock,
         registration: TaskInstanceMetadata,
     ) -> Result<(), InternalError>;
+
+    async fn release_task_instance(
+        &self,
+        task_instance_id: TaskInstanceId,
+    ) -> Result<(), InternalError>;
 }
 
 /// A handle to the task instance pool for creating and registering task instances.
@@ -206,6 +211,20 @@ impl TaskInstancePoolConnector for TaskInstancePoolHandle {
                 tcb: Tcb::Termination(termination_tcb),
                 metadata: registration,
             })
+            .await
+            .map_err(|e| {
+                InternalError::TaskInstancePoolCorrupted(format!(
+                    "task instance pool coroutine is dead: {e}"
+                ))
+            })
+    }
+
+    async fn release_task_instance(
+        &self,
+        task_instance_id: TaskInstanceId,
+    ) -> Result<(), InternalError> {
+        self.sender
+            .send(PoolMessage::Release { task_instance_id })
             .await
             .map_err(|e| {
                 InternalError::TaskInstancePoolCorrupted(format!(
@@ -318,6 +337,10 @@ enum PoolMessage {
         tcb: Tcb,
         metadata: TaskInstanceMetadata,
     },
+
+    Release {
+        task_instance_id: TaskInstanceId,
+    },
 }
 
 /// The task instance pool, running as a tokio coroutine.
@@ -425,6 +448,22 @@ impl<
                     tcb,
                     soft_timeout_handled: false,
                 });
+                Ok(())
+            }
+            PoolMessage::Release { task_instance_id } => {
+                let Some(index) = self
+                    .instances
+                    .iter()
+                    .rposition(|entry| entry.metadata.task_instance_id == task_instance_id)
+                else {
+                    return Ok(());
+                };
+                let PoolEntry { metadata, tcb, .. } = self.instances.swap_remove(index);
+                if tcb.force_remove_task_instance(task_instance_id).await
+                    && !tcb.is_terminal().await
+                {
+                    self.re_enqueue_task(&metadata).await?;
+                }
                 Ok(())
             }
         }

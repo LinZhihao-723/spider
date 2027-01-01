@@ -1532,7 +1532,13 @@ impl StressConsumer {
         const WAIT: Duration = Duration::from_secs(60);
         while !self.is_stopped.load(Ordering::Relaxed) {
             let request = dequeue(&self.queue, self.rg_id, WAIT);
-            let assignment = if self.is_cancelling && rand::rng().random_bool(0.5) {
+            let assignment = if rand::rng().random_bool(0.3) {
+                let num_executors = rand::rng().random_range(0..20);
+                self.queue
+                    .dequeue_ahead(self.rg_id, num_executors)
+                    .await
+                    .expect("a dequeue should not fail")
+            } else if self.is_cancelling && rand::rng().random_bool(0.5) {
                 let cancelled_after = Duration::from_micros(rand::rng().random_range(0..3_000));
                 timeout(cancelled_after, request).await.ok().flatten()
             } else {
@@ -1606,4 +1612,126 @@ async fn every_live_task_is_delivered_exactly_once_under_stress() -> anyhow::Res
     }
     println!("{num_rounds} stress rounds passed");
     Ok(())
+}
+
+async fn poll_ahead(
+    queue: &DispatchQueue,
+    fleet: &FleetTracker,
+    rg_id: Option<ResourceGroupId>,
+) -> Option<TaskAssignment> {
+    queue
+        .dequeue_ahead(rg_id, fleet.num_executors(rg_id))
+        .await
+        .expect("a dequeue should not fail")
+}
+
+#[tokio::test]
+async fn a_busy_executor_only_gets_a_task_if_as_many_as_executors_are_left() {
+    const NUM_EXECUTORS: usize = 4;
+    for (num_pinned, rg_id) in [(vec![], None), (vec![(RG_A, NUM_EXECUTORS)], Some(RG_A))] {
+        let num_general = if num_pinned.is_empty() {
+            NUM_EXECUTORS
+        } else {
+            0
+        };
+        for num_tasks in 0..=NUM_EXECUTORS + 2 {
+            let mut core = ManualCore::with_fleet(num_general, &num_pinned);
+            core.apply(ready(RG_A, JOB_A, 0..num_tasks));
+            let mut num_ahead = 0;
+            while poll_ahead(&core.queue, &core.fleet, rg_id).await.is_some() {
+                num_ahead += 1;
+            }
+            assert_eq!(
+                num_ahead,
+                num_tasks.saturating_sub(NUM_EXECUTORS),
+                "{num_tasks} tasks for {rg_id:?}"
+            );
+            for _ in num_ahead..num_tasks {
+                assert!(core.poll(rg_id).await.is_some());
+            }
+            assert!(core.poll(rg_id).await.is_none());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_executors_that_ask_at_once_leave_a_task_for_each_executor() {
+    const NUM_EXECUTORS: usize = 8;
+    for _ in 0..200 {
+        let mut core = ManualCore::with_fleet(NUM_EXECUTORS, &[]);
+        core.apply(ready(RG_A, JOB_A, 0..NUM_EXECUTORS + 3));
+        let requests: Vec<_> = (0..NUM_EXECUTORS)
+            .map(|_| {
+                let (queue, fleet) = (core.queue.clone(), core.fleet.clone());
+                tokio::spawn(async move { poll_ahead(&queue, &fleet, None).await.is_some() })
+            })
+            .collect();
+        let mut num_ahead = 0;
+        for request in requests {
+            num_ahead += usize::from(request.await.expect("a request should not panic"));
+        }
+        assert!(
+            num_ahead <= 3,
+            "{num_ahead} tasks were given to busy executors"
+        );
+        assert_eq!(core.queue.num_shared(), NUM_EXECUTORS + 3 - num_ahead);
+    }
+}
+
+#[tokio::test]
+async fn a_busy_executor_never_gets_a_commit_or_cleanup_task() {
+    const NUM_TASKS: usize = 5;
+    for (num_general, num_pinned, rg_id) in [(2, vec![], None), (0, vec![(RG_A, 2)], Some(RG_A))] {
+        let mut core = ManualCore::with_fleet(num_general, &num_pinned);
+        core.apply(ready(RG_A, JOB_A, 0..NUM_TASKS));
+        core.apply(finalizing(vec![
+            make_entry(RG_A, JOB_B, TaskId::Commit),
+            make_entry(RG_A, JOB_C, TaskId::Cleanup),
+        ]));
+        let empty_fleet = FleetTracker::default();
+        for task_index in 0..NUM_TASKS {
+            assert_eq!(
+                poll_ahead(&core.queue, &empty_fleet, rg_id)
+                    .await
+                    .map(|assignment| assignment.task_id),
+                Some(TaskId::Index(task_index))
+            );
+        }
+        for _ in 0..3 {
+            assert_eq!(poll_ahead(&core.queue, &empty_fleet, rg_id).await, None);
+        }
+        let mut job_ids = Vec::new();
+        while let Some(assignment) = core.poll(rg_id).await {
+            job_ids.push(assignment.job_id);
+        }
+        assert_eq!(job_ids, [JOB_B, JOB_C]);
+        assert_eq!(core.queue.group(RG_A).num_claims(), 0);
+    }
+}
+
+#[tokio::test]
+async fn requests_of_busy_executors_take_turns_between_jobs_and_groups_as_others_do() {
+    const NUM_TASKS: usize = 40;
+    let jobs = [(RG_A, JOB_A), (RG_A, JOB_B), (RG_B, JOB_C)];
+    let mut orders = Vec::new();
+    for ahead_every in [usize::MAX, 2, 1] {
+        let mut core = ManualCore::with_fleet(2, &[]);
+        core.apply(ready_jobs(
+            jobs.map(|(rg_id, job_id)| (rg_id, job_id, 0..NUM_TASKS)),
+        ));
+        let mut order = Vec::new();
+        for index in 0..NUM_TASKS {
+            let assignment = if index % ahead_every == ahead_every - 1 {
+                poll_ahead(&core.queue, &core.fleet, None).await
+            } else {
+                core.poll(None).await
+            };
+            order.push(assignment.map(|assignment| (assignment.job_id, assignment.task_id)));
+            core.run_pass();
+        }
+        assert!(order.iter().all(Option::is_some));
+        orders.push(order);
+    }
+    assert_eq!(orders[0], orders[1]);
+    assert_eq!(orders[0], orders[2]);
 }

@@ -8,8 +8,10 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use prost::Message;
 use spider_core::job::submission::TaskSuccessOutcome;
+use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::SessionId;
@@ -28,6 +30,7 @@ use tonic::transport::Endpoint;
 
 use crate::client::storage::StorageClient;
 use crate::client::storage::StorageResponseError;
+use crate::client::storage::TaskHold;
 
 /// gRPC-backed [`StorageClient`] implementation.
 #[derive(Debug, Clone)]
@@ -107,6 +110,63 @@ impl StorageClient for GrpcStorageClient {
         })?;
         ExecutionContext::try_from(execution_context)
             .map_err(|error| StorageResponseError::Transport(error.to_string()))
+    }
+
+    async fn hold_task_instance(
+        &self,
+        job_id: JobId,
+        task_index: TaskIndex,
+        em_id: ExecutionManagerId,
+        session_id: SessionId,
+        max_wait: Duration,
+    ) -> Result<(ExecutionContext, TaskHold), StorageResponseError> {
+        use storage::hold_task_instance_request::Request as Control;
+        use storage::hold_task_instance_response::Response as Update;
+
+        let (hold, revoker, start_receiver) =
+            TaskHold::create(tokio::time::Instant::now() + max_wait);
+        let first = Control::Hold(storage::HoldTask {
+            registration: Some(storage::RegisterTaskInstanceRequest {
+                job_id: job_id.get(),
+                task_id: Some(common::TaskId::from(TaskId::Index(task_index))),
+                execution_manager_id: em_id.get(),
+                session_id,
+            }),
+            max_wait_ms: u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX),
+        });
+        let start = futures_util::stream::once(start_receiver).filter_map(|result| {
+            std::future::ready(result.ok().map(|()| Control::Start(common::Void {})))
+        });
+        let requests = futures_util::stream::iter([first])
+            .chain(start)
+            .map(|request| storage::HoldTaskInstanceRequest {
+                request: Some(request),
+            });
+        let mut updates = self
+            .connection_pool
+            .get_client()
+            .hold_task_instance(requests)
+            .await
+            .map_err(|status| status_to_error(&status))?
+            .into_inner();
+        let Some(storage::HoldTaskInstanceResponse {
+            response: Some(Update::ExecutionContext(execution_context)),
+        }) = updates
+            .message()
+            .await
+            .map_err(|status| status_to_error(&status))?
+        else {
+            return Err(StorageResponseError::Transport(
+                "hold task instance response missing execution context".to_owned(),
+            ));
+        };
+        tokio::spawn(async move {
+            let _ = updates.message().await;
+            revoker.revoke();
+        });
+        let execution_context = ExecutionContext::try_from(execution_context)
+            .map_err(|error| StorageResponseError::Transport(error.to_string()))?;
+        Ok((execution_context, hold))
     }
 
     async fn report_task_success(
@@ -272,6 +332,15 @@ mod tests {
 
     #[async_trait]
     impl TaskInstanceManagementService for RecordingService {
+        type HoldTaskInstanceStream = tonic::codegen::BoxStream<storage::HoldTaskInstanceResponse>;
+
+        async fn hold_task_instance(
+            &self,
+            _request: Request<tonic::Streaming<storage::HoldTaskInstanceRequest>>,
+        ) -> Result<Response<Self::HoldTaskInstanceStream>, Status> {
+            unreachable!("the test holds no task")
+        }
+
         async fn register_task_instance(
             &self,
             _request: Request<storage::RegisterTaskInstanceRequest>,
@@ -441,6 +510,15 @@ mod tests {
 
     #[async_trait]
     impl TaskInstanceManagementService for SilentService {
+        type HoldTaskInstanceStream = tonic::codegen::BoxStream<storage::HoldTaskInstanceResponse>;
+
+        async fn hold_task_instance(
+            &self,
+            _request: Request<tonic::Streaming<storage::HoldTaskInstanceRequest>>,
+        ) -> Result<Response<Self::HoldTaskInstanceStream>, Status> {
+            unreachable!("the test holds no task")
+        }
+
         async fn register_task_instance(
             &self,
             _request: Request<storage::RegisterTaskInstanceRequest>,

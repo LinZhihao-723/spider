@@ -222,6 +222,43 @@ pub struct RegisterTaskInstanceResponse {
     #[prost(message, optional, tag = "1")]
     pub execution_context: ::core::option::Option<ExecutionContext>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HoldTaskInstanceRequest {
+    #[prost(oneof = "hold_task_instance_request::Request", tags = "1, 2")]
+    pub request: ::core::option::Option<hold_task_instance_request::Request>,
+}
+/// Nested message and enum types in `HoldTaskInstanceRequest`.
+pub mod hold_task_instance_request {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Request {
+        #[prost(message, tag = "1")]
+        Hold(super::HoldTask),
+        #[prost(message, tag = "2")]
+        Start(super::super::common::Void),
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HoldTask {
+    #[prost(message, optional, tag = "1")]
+    pub registration: ::core::option::Option<RegisterTaskInstanceRequest>,
+    #[prost(uint64, tag = "2")]
+    pub max_wait_ms: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HoldTaskInstanceResponse {
+    #[prost(oneof = "hold_task_instance_response::Response", tags = "1, 2")]
+    pub response: ::core::option::Option<hold_task_instance_response::Response>,
+}
+/// Nested message and enum types in `HoldTaskInstanceResponse`.
+pub mod hold_task_instance_response {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Response {
+        #[prost(message, tag = "1")]
+        ExecutionContext(super::ExecutionContext),
+        #[prost(message, tag = "2")]
+        Revoked(super::super::common::Void),
+    }
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExecutionContext {
     #[prost(uint64, tag = "1")]
@@ -1704,6 +1741,37 @@ pub mod task_instance_management_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        pub async fn hold_task_instance(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<
+                Message = super::HoldTaskInstanceRequest,
+            >,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::HoldTaskInstanceResponse>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/storage.TaskInstanceManagementService/HoldTaskInstance",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "storage.TaskInstanceManagementService",
+                        "HoldTaskInstance",
+                    ),
+                );
+            self.inner.streaming(req, path, codec).await
+        }
         pub async fn report_task_success(
             &mut self,
             request: impl tonic::IntoRequest<super::ReportTaskSuccessRequest>,
@@ -1782,6 +1850,22 @@ pub mod task_instance_management_service_server {
             request: tonic::Request<super::RegisterTaskInstanceRequest>,
         ) -> std::result::Result<
             tonic::Response<super::RegisterTaskInstanceResponse>,
+            tonic::Status,
+        >;
+        /// Server streaming response type for the HoldTaskInstance method.
+        type HoldTaskInstanceStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<
+                    super::HoldTaskInstanceResponse,
+                    tonic::Status,
+                >,
+            >
+            + std::marker::Send
+            + 'static;
+        async fn hold_task_instance(
+            &self,
+            request: tonic::Request<tonic::Streaming<super::HoldTaskInstanceRequest>>,
+        ) -> std::result::Result<
+            tonic::Response<Self::HoldTaskInstanceStream>,
             tonic::Status,
         >;
         async fn report_task_success(
@@ -1923,6 +2007,60 @@ pub mod task_instance_management_service_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/storage.TaskInstanceManagementService/HoldTaskInstance" => {
+                    #[allow(non_camel_case_types)]
+                    struct HoldTaskInstanceSvc<T: TaskInstanceManagementService>(
+                        pub Arc<T>,
+                    );
+                    impl<
+                        T: TaskInstanceManagementService,
+                    > tonic::server::StreamingService<super::HoldTaskInstanceRequest>
+                    for HoldTaskInstanceSvc<T> {
+                        type Response = super::HoldTaskInstanceResponse;
+                        type ResponseStream = T::HoldTaskInstanceStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                tonic::Streaming<super::HoldTaskInstanceRequest>,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as TaskInstanceManagementService>::hold_task_instance(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = HoldTaskInstanceSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)
