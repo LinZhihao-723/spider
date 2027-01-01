@@ -89,10 +89,15 @@ impl AheadPlanner {
                     delay: duration.saturating_sub(MIN_MARGIN.max(duration / 4)),
                     max_wait: duration.max(MIN_WAIT).min(self.max_wait),
                 }),
-            _ => Some(AheadPlan {
-                delay: Duration::ZERO,
-                max_wait: (self.max_wait / 5).max(MIN_WAIT).min(self.max_wait),
-            }),
+            other_job => {
+                let max_wait = (self.max_wait / 5).max(MIN_WAIT).min(self.max_wait);
+                other_job
+                    .is_none_or(|(_, duration)| duration <= max_wait)
+                    .then_some(AheadPlan {
+                        delay: Duration::ZERO,
+                        max_wait,
+                    })
+            }
         }
     }
 }
@@ -321,6 +326,8 @@ mod tests {
         assert_eq!(planner.plan(JobId::from(1)), unknown);
         planner.record(JobId::from(1), Duration::from_secs(10));
         assert_eq!(planner.plan(JobId::from(1)), None);
+        assert_eq!(planner.plan(JobId::from(2)), None);
+        planner.record(JobId::from(1), ms(40));
         assert_eq!(planner.plan(JobId::from(2)), unknown);
         assert_eq!(AheadPlanner::new(Duration::ZERO).plan(JobId::from(1)), None);
     }
@@ -329,7 +336,7 @@ mod tests {
     fn a_job_whose_tasks_are_given_back_is_asked_for_less_often() {
         let job_id = JobId::from(1);
         let mut planner = AheadPlanner::new(ms(50));
-        planner.record(job_id, ms(40));
+        planner.record(job_id, ms(5));
         let num_skips = |planner: &mut AheadPlanner| {
             (0..).take_while(|_| planner.plan(job_id).is_none()).count()
         };
