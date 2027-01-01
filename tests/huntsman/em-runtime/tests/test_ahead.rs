@@ -494,9 +494,11 @@ async fn at_most_one_task_waits_for_each_executor() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn a_free_executor_waits_for_the_fetch_of_another_one() -> anyhow::Result<()> {
-    for (hold, num_idle_calls) in [
-        (Ok(()), 2),
-        (Err(StorageResponseError::CacheStale("ended".to_owned())), 3),
+    const LONG_MS: i64 = 1_000;
+
+    for hold in [
+        Ok(()),
+        Err(StorageResponseError::CacheStale("ended".to_owned())),
     ] {
         let is_held = hold.is_ok();
         let job_id = JobId::random();
@@ -509,7 +511,8 @@ async fn a_free_executor_waits_for_the_fetch_of_another_one() -> anyhow::Result<
             Err(StorageResponseError::Transport("lost".to_owned())),
             hold,
         ]);
-        env.push_task(job_id, 1_000, 5_000);
+        env.push_task(job_id, LONG_MS, 5_000);
+        let start = Instant::now();
         env.wait_for_registrations(1).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         env.push_task(job_id, 1, 5_000);
@@ -523,10 +526,9 @@ async fn a_free_executor_waits_for_the_fetch_of_another_one() -> anyhow::Result<
                 env.storage.success_reports().len() == 2
             })
             .await;
-            env.wait_for_idle_calls(3).await;
-        } else {
-            env.wait_for_idle_calls(num_idle_calls).await;
         }
+        env.wait_for_idle_calls(3).await;
+        assert!(start.elapsed() < Duration::from_millis(LONG_MS.unsigned_abs()));
         assert_eq!(env.scheduler.open_requests(), 1);
         env.stop().await?;
     }
@@ -649,4 +651,42 @@ async fn a_lost_answer_of_one_executor_is_told_while_another_one_waits() -> anyh
     env.shutdown_handle.shut_down_gracefully();
     env.join_handle.await??;
     Ok(())
+}
+
+/// The last executor that waited is still registering its task, so it fetches nothing itself.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_fetch_begins_as_soon_as_no_executor_waits() -> anyhow::Result<()> {
+    let job_id = JobId::random();
+    let env = Env::start_pool(2, MAX_WAIT).await?;
+    env.wait_for_idle_calls(2).await;
+    env.push_task(job_id, 500, 5_000);
+    env.wait_for_registrations(1).await;
+    env.storage.block_register();
+    env.scheduler.push_ahead(assign(job_id));
+    env.push_hold_responses(vec![Ok(())]);
+    env.scheduler.push(Ok(assign(job_id)));
+    env.held_call().await;
+    assert!(env.storage.success_reports().is_empty());
+    env.shutdown_handle.shut_down_gracefully();
+    env.join_handle.await??;
+    Ok(())
+}
+
+/// The second task is much shorter than the first one, so it ends before the fetch that was planned
+/// for it.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_fetch_that_is_planned_too_late_never_begins() -> anyhow::Result<()> {
+    let job_id = JobId::random();
+    let env = Env::start(MAX_WAIT, 200, 5_000, Vec::new(), job_id).await?;
+    env.wait_for_idle_calls(2).await;
+    assert_eq!(env.scheduler.ahead_call_count(), 1);
+    env.push_task(job_id, 1, 5_000);
+    env.wait_for_idle_calls(3).await;
+    assert_eq!(env.scheduler.ahead_call_count(), 1);
+    env.push_task(JobId::random(), 400, 5_000);
+    env.wait_for_idle_calls(4).await;
+    assert_eq!(env.scheduler.ahead_call_count(), 2);
+    env.stop().await
 }

@@ -303,9 +303,12 @@ mod tests {
         assert!(fleet.touch(EM_A, Some(RG_B), 2));
         assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_A, 4), (RG_B, 2)]));
 
+        assert!(fleet.touch(EM_A, Some(RG_B), 3));
+        assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_A, 4), (RG_B, 3)]));
+
         fleet.remove(EM_B);
         fleet.remove(EM_B);
-        assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_B, 2)]));
+        assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_B, 3)]));
         assert!(!fleet.touch(EM_B, None, 4));
     }
 

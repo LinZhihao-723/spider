@@ -221,7 +221,133 @@ fn to_protocol_error(error: impl std::fmt::Display) -> SchedulerError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use spider_core::types::scheduler::RequestNumbers;
+    use spider_proto_rust::common;
+    use spider_proto_rust::scheduler::SchedulerService;
+    use spider_proto_rust::scheduler::SchedulerServiceServer;
+    use spider_proto_rust::scheduler::next_task_response;
+    use tonic::Request;
+    use tonic::Response;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+
     use super::*;
+
+    /// What a request or a heartbeat says: the numbers of its requests and of its executors, and
+    /// whether the execution manager takes only control tasks.
+    type Message = (RequestNumbers, Option<u32>, bool);
+
+    /// Records the messages and has no task.
+    #[derive(Clone, Default)]
+    struct RecordingScheduler {
+        messages: Arc<Mutex<Vec<Message>>>,
+    }
+
+    impl RecordingScheduler {
+        fn record(
+            &self,
+            num_requests: u64,
+            open_requests: Vec<u64>,
+            num_executors: Option<u32>,
+            is_control_only: bool,
+        ) {
+            let requests = RequestNumbers {
+                num_requests,
+                open_requests,
+            };
+            self.messages
+                .lock()
+                .expect("no test panics with the lock")
+                .push((requests, num_executors, is_control_only));
+        }
+    }
+
+    #[async_trait]
+    impl SchedulerService for RecordingScheduler {
+        async fn next_task(
+            &self,
+            request: Request<scheduler::NextTaskRequest>,
+        ) -> Result<Response<scheduler::NextTaskResponse>, Status> {
+            let request = request.into_inner();
+            self.record(
+                request.num_requests,
+                request.open_requests,
+                request.num_executors,
+                request.is_control_only,
+            );
+            // A poll is repeated until there is a task.
+            if !request.is_ahead {
+                return Err(Status::internal("no task"));
+            }
+            Ok(Response::new(scheduler::NextTaskResponse {
+                result: Some(next_task_response::Result::NoTask(common::Void {})),
+            }))
+        }
+
+        async fn heartbeat(
+            &self,
+            request: Request<scheduler::HeartbeatRequest>,
+        ) -> Result<Response<common::Void>, Status> {
+            let request = request.into_inner();
+            self.record(
+                request.num_requests,
+                request.open_requests,
+                request.num_executors,
+                request.is_control_only,
+            );
+            Ok(Response::new(common::Void {}))
+        }
+
+        async fn shutdown(
+            &self,
+            _request: Request<scheduler::ShutdownRequest>,
+        ) -> Result<Response<common::Void>, Status> {
+            Ok(Response::new(common::Void {}))
+        }
+    }
+
+    #[tokio::test]
+    async fn every_message_tells_the_executors_and_the_open_requests() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+        let server = RecordingScheduler::default();
+        tokio::spawn(
+            Server::builder()
+                .add_service(SchedulerServiceServer::new(server.clone()))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+        let client = GrpcSchedulerClient::connect(endpoint, NonZeroUsize::MIN, true).await?;
+        let em_id = ExecutionManagerId::random();
+        let num_executors = NonZeroUsize::MIN.saturating_add(3);
+        let progress = RequestProgress {
+            requests: RequestNumbers {
+                num_requests: 5,
+                open_requests: vec![2, 5],
+            },
+            prev_assignments: Vec::new(),
+        };
+        assert!(
+            client
+                .next_task(em_id, None, num_executors, progress.clone(), 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .next_task_ahead(em_id, None, num_executors, progress.clone())
+                .await?
+                .is_none()
+        );
+        client
+            .heartbeat(em_id, num_executors, progress.clone())
+            .await?;
+        let messages = server.messages.lock().expect("no test panics").clone();
+        assert_eq!(messages, vec![(progress.requests, Some(4), true); 3]);
+        Ok(())
+    }
 
     #[test]
     fn status_maps_unavailable_to_transport() {

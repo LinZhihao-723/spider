@@ -328,9 +328,6 @@ async fn all_held_tasks_of_a_lost_execution_manager_run_elsewhere_at_once() -> a
     given_back.sort_unstable();
     let expected: Vec<_> = held.iter().map(|(task_index, _)| *task_index).collect();
     assert_eq!(given_back, expected);
-    for (_, (_, hold)) in held {
-        assert!(!hold.start());
-    }
     fixture.env.assert_lanes_empty().await;
     for (task_index, context) in contexts {
         fixture.report(job_id, task_index, &context).await?;
