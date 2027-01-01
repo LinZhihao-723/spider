@@ -134,6 +134,7 @@ impl SpiderClient {
             )
             .await
     }
+
     /// Starts a registered job.
     ///
     /// # Returns
