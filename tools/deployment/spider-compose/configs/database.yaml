@@ -4,3 +4,9 @@ configs:
       docker_process_sql <<EOSQL
       GRANT PROCESS ON *.* TO '$$(docker_sql_escape_string_literal "$${MARIADB_USER}")'@'%';
       EOSQL
+      docker_process_sql <<EOSQL
+      CREATE TABLE redo_log_filler (data LONGBLOB NOT NULL);
+      INSERT INTO redo_log_filler SELECT REPEAT(MD5(seq), 32768) FROM seq_1_to_65536
+        WHERE seq <= @@innodb_log_file_size DIV 1048576 + 1;
+      DROP TABLE redo_log_filler;
+      EOSQL
