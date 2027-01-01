@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use spider_core::task::TaskClass;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -360,6 +361,7 @@ impl RgSchedulingState {
             job_id,
             task_id,
             session_id,
+            class: TaskClass::Regular,
         };
         self.writer
             .try_send(assignment)

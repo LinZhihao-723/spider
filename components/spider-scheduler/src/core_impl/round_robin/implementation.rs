@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use spider_core::task::TaskClass;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SessionId;
@@ -554,6 +555,7 @@ impl<SchedulerStorageClientType: SchedulerStorageClient + 'static>
                 resource_group_id: assignment.resource_group_id,
                 job_id: assignment.job_id,
                 task_id: assignment.task_id,
+                class: TaskClass::Regular,
             };
             match &assignment.task_id {
                 TaskId::Index(_) => {
@@ -825,6 +827,7 @@ impl<SchedulerStorageClientType: SchedulerStorageClient + 'static>
                             resource_group_id,
                             task_id: TaskId::Cleanup,
                             session_id: self.storage_session_id,
+                            class: TaskClass::Regular,
                         })
                         .await?;
                     self.buffered_tasks.remove(&(job_id, TaskId::Cleanup));
@@ -846,6 +849,7 @@ impl<SchedulerStorageClientType: SchedulerStorageClient + 'static>
                                 resource_group_id,
                                 task_id: TaskId::Commit,
                                 session_id: self.storage_session_id,
+                                class: TaskClass::Regular,
                             })
                             .await?;
                         self.buffered_tasks.remove(&(job_id, TaskId::Commit));
@@ -866,6 +870,7 @@ impl<SchedulerStorageClientType: SchedulerStorageClient + 'static>
                                 resource_group_id: job_entry.resource_group_id,
                                 task_id,
                                 session_id: self.storage_session_id,
+                                class: TaskClass::Regular,
                             })
                             .await?;
                         self.buffered_tasks.remove(&(job_id, task_id));

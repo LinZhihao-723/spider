@@ -49,7 +49,15 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
         .inspect_err(
             |error| tracing::error!(error = % error, "Failed to connect to liveness gRPC service."),
         )?;
-    let scheduler_client = GrpcSchedulerClient::connect(scheduler_endpoint, pool_size).await.inspect_err(|error| tracing::error!(error = % error, "Failed to connect to scheduler gRPC service."))?;
+    let scheduler_client = GrpcSchedulerClient::connect(
+        scheduler_endpoint,
+        pool_size,
+        config.is_control_only,
+    )
+    .await
+    .inspect_err(
+        |error| tracing::error!(error = % error, "Failed to connect to scheduler gRPC service."),
+    )?;
 
     let (runtime, shutdown_handle) = Runtime::create(
         scheduler_client,

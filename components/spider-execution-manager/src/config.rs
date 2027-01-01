@@ -37,6 +37,11 @@ pub struct Config {
 
     #[serde(default = "default_next_task_max_wait_ms")]
     pub next_task_max_wait_ms: u64,
+
+    /// Whether this execution manager takes only control tasks. Such tasks are short, so it can
+    /// run beside execution managers that use all cores.
+    #[serde(default)]
+    pub is_control_only: bool,
 }
 
 impl Config {
@@ -68,8 +73,11 @@ impl Config {
                 self.liveness.scheduler_heartbeat_interval_sec.get(),
             ),
             scheduler_poll_wait_ms: self.scheduler_poll_wait_ms,
-            next_task_max_wait: Duration::from_millis(self.next_task_max_wait_ms)
-                .min(MAX_TASK_HOLD),
+            next_task_max_wait: if self.is_control_only {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(self.next_task_max_wait_ms).min(MAX_TASK_HOLD)
+            },
             executor_binary_path: self.task_executor.bin_path.clone(),
             package_dir: self.task_executor.package_dir.clone(),
             max_log_line_bytes: self.task_executor.max_log_line_bytes,

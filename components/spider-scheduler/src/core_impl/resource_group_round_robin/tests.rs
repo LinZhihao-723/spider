@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::bail;
 use spider_core::session::SessionTracker;
+use spider_core::task::TaskClass;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -384,6 +385,7 @@ const fn make_unused_assignment(
         job_id,
         task_id,
         session_id,
+        class: TaskClass::Regular,
     }
 }
 

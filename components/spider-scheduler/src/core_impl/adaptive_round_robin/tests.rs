@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use rand::Rng;
 use spider_core::session::SessionTracker;
+use spider_core::task::TaskClass;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
@@ -39,6 +40,7 @@ use super::AdaptiveRoundRobinConfig;
 use super::core::AdaptiveRoundRobin;
 use super::core::Event;
 use super::dispatch_queue::DispatchQueue;
+use super::dispatch_queue::MAX_TURNS_TAKEN;
 use super::job_table::Phase;
 use super::levels::Level;
 use crate::core::SchedulerCore;
@@ -212,6 +214,26 @@ fn ready_jobs<Jobs: IntoIterator<Item = (ResourceGroupId, JobId, Range<TaskIndex
     }
 }
 
+fn control(rg_id: ResourceGroupId, job_id: JobId, task_indices: Range<TaskIndex>) -> InboundUpdate {
+    InboundUpdate {
+        control: control_entries(rg_id, job_id, task_indices),
+        ..InboundUpdate::default()
+    }
+}
+
+fn control_entries(
+    rg_id: ResourceGroupId,
+    job_id: JobId,
+    task_indices: Range<TaskIndex>,
+) -> Vec<InboundEntry> {
+    task_indices
+        .map(|task_index| InboundEntry {
+            class: TaskClass::Control,
+            ..make_entry(rg_id, job_id, TaskId::Index(task_index))
+        })
+        .collect()
+}
+
 fn terminated(job_id: JobId) -> InboundUpdate {
     InboundUpdate {
         terminated_job_ids: vec![job_id],
@@ -246,6 +268,24 @@ async fn dequeue(
         .dequeue(rg_id, wait)
         .await
         .expect("a dequeue should not fail")
+}
+
+async fn dequeue_control(
+    queue: &DispatchQueue,
+    rg_id: Option<ResourceGroupId>,
+    wait: Duration,
+) -> Option<TaskAssignment> {
+    queue
+        .dequeue_control(rg_id, wait)
+        .await
+        .expect("a dequeue should not fail")
+}
+
+async fn poll_control(
+    queue: &DispatchQueue,
+    rg_id: Option<ResourceGroupId>,
+) -> Option<TaskAssignment> {
+    dequeue_control(queue, rg_id, Duration::ZERO).await
 }
 
 async fn poll(queue: &DispatchQueue, rg_id: Option<ResourceGroupId>) -> Option<TaskAssignment> {
@@ -283,6 +323,11 @@ fn assert_idle_queue_is_consistent(queue: &DispatchQueue, rg_ids: &[ResourceGrou
     for rg_id in rg_ids {
         let group = queue.group(*rg_id);
         assert_eq!(group.num_items(), group.num_claims(), "group {rg_id}");
+        assert_eq!(
+            group.num_control_items(),
+            group.num_control(),
+            "group {rg_id}"
+        );
         assert_eq!(group.num_pinned_waiting.load(Ordering::SeqCst), 0);
         num_shared += group.num_shared.load(Ordering::SeqCst);
     }
@@ -1388,6 +1433,7 @@ type StressTask = (SessionId, JobId, TaskIndex);
 struct StressRound {
     num_general: usize,
     num_pinned: Vec<usize>,
+    num_control_only: usize,
     is_cancelling: bool,
 }
 
@@ -1404,6 +1450,9 @@ impl StressRound {
         let delivered: Arc<Mutex<HashMap<StressTask, usize>>> = Arc::default();
         let is_stopped = Arc::new(AtomicBool::new(false));
         let num_misrouted = Arc::new(AtomicUsize::new(0));
+        let control_only = (0..self.num_control_only)
+            .map(|index| ((index % 3 == 2).then_some(RG_A), true))
+            .collect::<Vec<_>>();
         let consumers: Vec<_> = std::iter::repeat_n(None, self.num_general)
             .chain(
                 rg_ids
@@ -1411,10 +1460,13 @@ impl StressRound {
                     .zip(&self.num_pinned)
                     .flat_map(|(rg_id, num_pinned)| std::iter::repeat_n(Some(*rg_id), *num_pinned)),
             )
-            .map(|rg_id| {
+            .map(|rg_id| (rg_id, false))
+            .chain(control_only)
+            .map(|(rg_id, is_control_only)| {
                 let consumer = StressConsumer {
                     queue: core.queue.clone(),
                     rg_id,
+                    is_control_only,
                     is_cancelling: self.is_cancelling,
                     delivered: Arc::clone(&delivered),
                     num_misrouted: Arc::clone(&num_misrouted),
@@ -1482,8 +1534,15 @@ impl StressRound {
             } else {
                 rand::rng().random_range(1..40)
             };
+            let num_control_tasks = if rand::rng().random_bool(0.5) {
+                rand::rng().random_range(1..4)
+            } else {
+                0
+            };
+            let tasks = 0..num_tasks + num_control_tasks;
             core.send(InboundUpdate {
                 session_id,
+                control: control_entries(rg_ids[group], job_id, num_tasks..tasks.end),
                 ..ready(rg_ids[group], job_id, 0..num_tasks)
             })
             .await;
@@ -1495,7 +1554,7 @@ impl StressRound {
                 })
                 .await;
             } else {
-                expected.extend((0..num_tasks).map(|task_index| (session_id, job_id, task_index)));
+                expected.extend(tasks.map(|task_index| (session_id, job_id, task_index)));
             }
             if rand::rng().random_bool(0.1) {
                 self.set_random_fleet(&core.fleet, rg_ids);
@@ -1520,6 +1579,7 @@ impl StressRound {
 struct StressConsumer {
     queue: DispatchQueue,
     rg_id: Option<ResourceGroupId>,
+    is_control_only: bool,
     is_cancelling: bool,
     delivered: Arc<Mutex<HashMap<StressTask, usize>>>,
     num_misrouted: Arc<AtomicUsize>,
@@ -1531,8 +1591,14 @@ impl StressConsumer {
         /// Longer than a round, so that a stranded assignment is not found by a new request.
         const WAIT: Duration = Duration::from_secs(60);
         while !self.is_stopped.load(Ordering::Relaxed) {
-            let request = dequeue(&self.queue, self.rg_id, WAIT);
-            let assignment = if rand::rng().random_bool(0.3) {
+            let request = async {
+                if self.is_control_only {
+                    dequeue_control(&self.queue, self.rg_id, WAIT).await
+                } else {
+                    dequeue(&self.queue, self.rg_id, WAIT).await
+                }
+            };
+            let assignment = if !self.is_control_only && rand::rng().random_bool(0.3) {
                 let num_executors = rand::rng().random_range(0..20);
                 self.queue
                     .dequeue_ahead(self.rg_id, num_executors)
@@ -1554,6 +1620,7 @@ impl StressConsumer {
             if self
                 .rg_id
                 .is_some_and(|rg_id| rg_id != assignment.resource_group_id)
+                || (self.is_control_only && assignment.class != TaskClass::Control)
             {
                 self.num_misrouted.fetch_add(1, Ordering::Relaxed);
             }
@@ -1599,14 +1666,17 @@ async fn every_live_task_is_delivered_exactly_once_under_stress() -> anyhow::Res
     while Instant::now() < deadline {
         for (num_general, num_pinned) in &shapes {
             for is_cancelling in [false, true] {
-                StressRound {
-                    num_general: *num_general,
-                    num_pinned: num_pinned.clone(),
-                    is_cancelling,
+                for num_control_only in [0, 1, 6] {
+                    StressRound {
+                        num_general: *num_general,
+                        num_pinned: num_pinned.clone(),
+                        num_control_only,
+                        is_cancelling,
+                    }
+                    .run()
+                    .await?;
+                    num_rounds += 1;
                 }
-                .run()
-                .await?;
-                num_rounds += 1;
             }
         }
     }
@@ -1734,4 +1804,256 @@ async fn requests_of_busy_executors_take_turns_between_jobs_and_groups_as_others
     }
     assert_eq!(orders[0], orders[1]);
     assert_eq!(orders[0], orders[2]);
+}
+
+/// # Returns
+///
+/// The jobs of the next assignments of requests of `rg_id`, with the class of each task.
+async fn next_jobs(
+    core: &mut ManualCore,
+    rg_id: Option<ResourceGroupId>,
+    num_requests: usize,
+) -> Vec<Option<(JobId, TaskClass)>> {
+    let mut jobs = Vec::new();
+    for _ in 0..num_requests {
+        let assignment = core.poll(rg_id).await;
+        jobs.push(assignment.map(|assignment| (assignment.job_id, assignment.class)));
+        core.run_pass();
+    }
+    jobs
+}
+
+#[tokio::test]
+async fn a_control_task_goes_before_all_queued_tasks_of_all_groups() {
+    const NUM_GROUPS: u64 = 50;
+    for (num_general, rg_id) in [(16, None), (0, Some(RG_A))] {
+        let mut core = ManualCore::with_fleet(num_general, &[(RG_A, 16 - num_general)]);
+        core.apply(ready_jobs((0..NUM_GROUPS).map(|group| {
+            (ResourceGroupId::from(group), JobId::from(group), 0..1_000)
+        })));
+        assert!(core.poll(rg_id).await.is_some());
+        for (job_id, num_before) in [(JOB_A, 0), (JOB_B, 7)] {
+            let _ = next_jobs(&mut core, rg_id, num_before).await;
+            core.apply(control(RG_A, job_id, 0..1));
+            assert_eq!(
+                next_jobs(&mut core, rg_id, 1).await,
+                [Some((job_id, TaskClass::Control))]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_tasks_never_take_more_than_the_turns_of_their_group() {
+    const NUM_REQUESTS: usize = 1_200;
+    const NUM_JOBS: u64 = 1_000;
+    let job = |group: u64, index: u64| JobId::from(10_000 * (group + 1) + index);
+    for num_groups in [1, 2, 3, 10] {
+        let mut core = ManualCore::with_fleet(16, &[]);
+        core.apply(ready_jobs((0..num_groups).map(|group| {
+            (ResourceGroupId::from(group), job(group, 0), 0..10_000)
+        })));
+        for index in 1..=NUM_JOBS {
+            core.apply(control(RG_A, job(0, index), 0..1));
+        }
+        let jobs = next_jobs(&mut core, None, NUM_REQUESTS).await;
+        let num_regular_of = |group| {
+            jobs.iter()
+                .filter(|taken| **taken == Some((job(group, 0), TaskClass::Regular)))
+                .count()
+        };
+        let num_per_group = NUM_REQUESTS / usize::try_from(num_groups).expect("small value");
+        for group in 1..num_groups {
+            assert!(
+                num_regular_of(group).abs_diff(num_per_group) <= MAX_TURNS_TAKEN,
+                "group {group} of {num_groups} got {}",
+                num_regular_of(group)
+            );
+        }
+        if num_groups == 1 {
+            assert_eq!(num_regular_of(0), (NUM_REQUESTS - MAX_TURNS_TAKEN) / 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_tasks_leave_every_other_turn_of_a_pinned_group_to_regular_ones() {
+    let mut core = ManualCore::with_fleet(0, &[(RG_A, 4)]);
+    core.apply(ready(RG_A, JOB_A, 0..1_000));
+    core.apply(control(RG_A, JOB_B, 0..500));
+    let jobs = next_jobs(&mut core, Some(RG_A), 400).await;
+    let num_regular = jobs
+        .iter()
+        .filter(|taken| **taken == Some((JOB_A, TaskClass::Regular)))
+        .count();
+    assert_eq!(num_regular, (400 - MAX_TURNS_TAKEN) / 2);
+    assert!(jobs.iter().all(Option::is_some));
+}
+
+#[tokio::test]
+async fn control_tasks_of_jobs_and_groups_take_turns() {
+    let mut core = ManualCore::with_fleet(16, &[]);
+    core.apply(control(RG_A, JOB_A, 0..100));
+    core.apply(control(RG_A, JOB_B, 0..1));
+    core.apply(control(RG_B, JOB_C, 0..1));
+    let mut first_jobs = HashSet::new();
+    for _ in 0..4 {
+        let assignment = poll_control(&core.queue, None).await;
+        first_jobs.extend(assignment.map(|assignment| assignment.job_id));
+    }
+    assert_eq!(first_jobs, HashSet::from([JOB_A, JOB_B, JOB_C]));
+}
+
+#[tokio::test]
+async fn a_control_only_request_gets_no_other_task() {
+    let mut core = ManualCore::with_fleet(4, &[]);
+    core.apply(ready(RG_A, JOB_A, 0..10));
+    core.apply(finalizing(vec![make_entry(RG_A, JOB_B, TaskId::Commit)]));
+    for rg_id in [None, Some(RG_A)] {
+        assert_eq!(poll_control(&core.queue, rg_id).await, None);
+        core.apply(control(RG_A, JOB_C, 0..1));
+        assert_eq!(
+            poll_control(&core.queue, rg_id)
+                .await
+                .map(|assignment| (assignment.job_id, assignment.class)),
+            Some((JOB_C, TaskClass::Control))
+        );
+        core.apply(control(RG_B, JOB_C, 0..1));
+        assert_eq!(poll_control(&core.queue, Some(RG_A)).await, None);
+        assert!(poll_control(&core.queue, None).await.is_some());
+    }
+}
+
+#[tokio::test]
+async fn control_tasks_of_an_ended_job_or_session_are_dropped() {
+    let mut core = ManualCore::with_fleet(4, &[]);
+    core.apply(control(RG_A, JOB_A, 0..3));
+    core.apply(control(RG_A, JOB_B, 0..1));
+    core.apply(terminated(JOB_A));
+    core.apply(control(RG_A, JOB_A, 3..4));
+    assert_eq!(
+        next_jobs(&mut core, None, 2).await,
+        [Some((JOB_B, TaskClass::Control)), None]
+    );
+
+    core.apply(control(RG_A, JOB_B, 1..3));
+    core.apply(InboundUpdate {
+        session_id: DEFAULT_SESSION_ID + 1,
+        ..control(RG_A, JOB_C, 0..1)
+    });
+    assert_eq!(
+        next_jobs(&mut core, None, 2).await,
+        [Some((JOB_C, TaskClass::Control)), None]
+    );
+    core.run_pass();
+    assert_idle_queue_is_consistent(&core.queue, &[RG_A, RG_B]);
+}
+
+#[tokio::test]
+async fn a_rescheduled_control_task_is_a_control_task_again() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(4, &[]).start();
+    core.send(ready(RG_A, JOB_A, 0..100)).await;
+    core.send(control(RG_A, JOB_B, 0..1)).await;
+    let assignment = dequeue_control(&core.queue, None, SERVED_WAIT)
+        .await
+        .expect("the control task should be dispatched");
+    core.reschedule_queue_sender.send(assignment)?;
+    let again = dequeue_control(&core.queue, None, SERVED_WAIT).await;
+    assert_eq!(
+        again.map(|again| TaskAssignment {
+            id: assignment.id,
+            ..again
+        }),
+        Some(assignment)
+    );
+    core.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_control_only_request_goes_before_waiting_general_ones() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(4, &[]).start();
+    let queue = core.queue.clone();
+    let general = tokio::spawn(async move { dequeue(&queue, None, SERVED_WAIT).await });
+    wait_until(|| core.queue.num_general_waiting() == 1).await?;
+    for task_index in 0..20 {
+        let queue = core.queue.clone();
+        let control_only =
+            tokio::spawn(async move { dequeue_control(&queue, None, SERVED_WAIT).await });
+        wait_until(|| core.queue.num_control_waiting() == 1).await?;
+        core.send(control(RG_A, JOB_A, task_index..task_index + 1))
+            .await;
+        assert!(control_only.await?.is_some());
+        assert_eq!(core.queue.num_general_waiting(), 1);
+    }
+    core.send(control(RG_A, JOB_A, 20..21)).await;
+    assert!(general.await?.is_some());
+    core.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_pinned_requests_get_an_arriving_control_task() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(4, &[(RG_A, 1)]).start();
+    for is_control_only in [false, true] {
+        let queue = core.queue.clone();
+        let request = tokio::spawn(async move {
+            if is_control_only {
+                dequeue_control(&queue, Some(RG_A), SERVED_WAIT).await
+            } else {
+                dequeue(&queue, Some(RG_A), SERVED_WAIT).await
+            }
+        });
+        settle().await;
+        core.send(control(RG_B, JOB_B, 0..1)).await;
+        core.send(control(RG_A, JOB_A, 0..1)).await;
+        assert_eq!(
+            request.await?.map(|assignment| assignment.job_id),
+            Some(JOB_A)
+        );
+    }
+    core.stop().await
+}
+
+#[tokio::test]
+async fn a_control_only_request_that_ends_with_a_task_on_its_way_wakes_the_core() {
+    let mut core = ManualCore::with_fleet(4, &[]);
+    {
+        let queue = core.queue.clone();
+        let mut request = pin!(dequeue_control(&queue, None, SERVED_WAIT));
+        assert!(
+            request
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        core.apply(control(RG_A, JOB_A, 0..1));
+        assert_eq!(core.poll(None).await, None);
+        assert!(core.queue.signal().is_armed());
+    }
+    assert!(!core.queue.signal().is_armed());
+    core.run_pass();
+    assert!(core.poll(None).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_control_only_request_leaves_its_task_to_a_general_one() -> anyhow::Result<()> {
+    let core = ManualCore::with_fleet(1, &[]).start();
+    for task_index in 0..500 {
+        let queue = core.queue.clone();
+        let general = tokio::spawn(async move { dequeue(&queue, None, SERVED_WAIT).await });
+        let queue = core.queue.clone();
+        let wait = Duration::from_micros(rand::rng().random_range(1_000..2_000));
+        let control_only = tokio::spawn(async move { dequeue_control(&queue, None, wait).await });
+        tokio::time::sleep(Duration::from_micros(
+            rand::rng().random_range(1_000..2_000),
+        ))
+        .await;
+        core.send(control(RG_A, JOB_A, task_index..task_index + 1))
+            .await;
+        if control_only.await?.is_some() {
+            core.send(control(RG_A, JOB_A, task_index..task_index + 1))
+                .await;
+        }
+        assert!(general.await?.is_some(), "task {task_index} is stranded");
+    }
+    core.stop().await
 }

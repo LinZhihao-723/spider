@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use spider_core::task::AggregatorId;
+use spider_core::task::TaskClass;
 use spider_core::task::TdlContext;
 use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::JobId;
@@ -68,6 +69,7 @@ fn assignment_with_session(session_id: u64) -> SchedulerResponse {
             job_id: JobId::random(),
             task_id: TaskId::Index(0),
             session_id,
+            class: TaskClass::Regular,
         },
         scheduler_id: SchedulerId::random(),
     }
@@ -873,7 +875,8 @@ async fn reports_children_only_after_successful_execution() -> anyhow::Result<()
     assert_eq!(decode_single_output::<u64>(outputs), CHILD_COUNT);
     assert_eq!(u64::try_from(success.children.len())?, CHILD_COUNT);
     for (index, child) in (0..CHILD_COUNT).zip(&success.children) {
-        let graph = TaskGraph::from_zstd_compressed_json(&child.job.compressed_serialized_task_graph)?;
+        let graph =
+            TaskGraph::from_zstd_compressed_json(&child.job.compressed_serialized_task_graph)?;
         assert_eq!(graph.get_num_tasks(), 1);
         let task = graph
             .get_task(0)

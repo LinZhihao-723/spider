@@ -463,6 +463,7 @@ mod tests {
 
     use async_trait::async_trait;
     use spider_core::job::JobState;
+    use spider_core::task::TaskClass;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::id::SchedulerId;
@@ -637,6 +638,7 @@ mod tests {
             resource_group_id: RG_ID,
             job_id: JobId::from(job_id),
             task_id,
+            class: TaskClass::Regular,
         }
     }
 

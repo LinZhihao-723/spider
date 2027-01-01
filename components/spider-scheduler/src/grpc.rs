@@ -1,6 +1,7 @@
 //! gRPC service adapter for the scheduler service.
 
 use async_trait::async_trait;
+use spider_core::task::TaskClass;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::scheduler::TaskAssignment;
 use spider_proto_rust::common;
@@ -136,6 +137,7 @@ impl SchedulerService for GrpcSchedulerService {
                 request.wait_time,
                 request.progress,
                 request.is_ahead,
+                request.is_control_only,
             )
             .await
             .map_err(|error| self.service_error_handler(error, "next_task"))?;
@@ -159,6 +161,7 @@ impl SchedulerService for GrpcSchedulerService {
             .and_then(|num_executors| usize::try_from(num_executors).ok())
             .unwrap_or(1)
             .max(1);
+        let is_control_only = request.is_control_only;
         let (em_id, progress) = request.unpack()?;
         tracing::debug!(
             em_id = em_id.get(),
@@ -166,7 +169,7 @@ impl SchedulerService for GrpcSchedulerService {
         );
 
         self.inner
-            .heartbeat(em_id, num_executors, progress)
+            .heartbeat(em_id, num_executors, progress, is_control_only)
             .await
             .map_err(|error| self.service_error_handler(error, "heartbeat"))?;
         Ok(Response::new(common::Void {}))
@@ -206,6 +209,7 @@ fn make_next_task_response(
                 task_id: Some(common::TaskId::from(assignment.task_id)),
                 scheduler_id: scheduler_id.get(),
                 session_id: assignment.session_id,
+                is_control: assignment.class == TaskClass::Control,
             },
         )),
     }

@@ -560,6 +560,7 @@ mod tests {
     use std::time::Instant;
 
     use spider_core::session::SessionTracker;
+    use spider_core::task::TaskClass;
     use spider_core::task::TaskIndex;
     use spider_core::types::id::JobId;
     use spider_core::types::id::TaskAssignmentId;
@@ -617,6 +618,7 @@ mod tests {
             job_id: JOB_ID,
             task_id: TaskId::Index(task_index),
             session_id,
+            class: TaskClass::Regular,
         }
     }
 

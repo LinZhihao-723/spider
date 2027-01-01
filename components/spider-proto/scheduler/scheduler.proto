@@ -17,6 +17,8 @@ message NextTaskRequest {
   optional uint64 resource_group_id = 4;
   bool is_ahead = 5;
   uint64 num_ended_requests = 6;
+  // Whether the execution manager takes only control tasks. All its requests and heartbeats say so.
+  bool is_control_only = 7;
 }
 
 message NextTaskResponse {
@@ -36,6 +38,7 @@ message HeartbeatRequest {
   optional uint32 num_executors = 2;
   repeated TaskAssignmentRecord prev_assignments = 3;
   uint64 num_ended_requests = 4;
+  bool is_control_only = 5;
 }
 
 message ShutdownRequest {
@@ -50,4 +53,5 @@ message SchedulerAssignment {
   common.TaskId task_id = 4;
   uint64 scheduler_id = 5;
   uint64 session_id = 6;
+  bool is_control = 7;
 }

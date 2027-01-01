@@ -356,6 +356,7 @@ pub(super) mod test_harness {
     use anyhow::bail;
     use async_trait::async_trait;
     use spider_core::job::JobState;
+    use spider_core::task::TaskClass;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::id::SchedulerId;
@@ -618,6 +619,7 @@ pub(super) mod test_harness {
             resource_group_id,
             job_id,
             task_id,
+            class: TaskClass::Regular,
         }
     }
 

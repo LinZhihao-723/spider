@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use spider_core::job::JobState;
+use spider_core::task::TaskClass;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
@@ -418,6 +419,11 @@ fn ready_task_to_inbound_entry(
         resource_group_id: ResourceGroupId::from(task.resource_group_id),
         job_id: JobId::from(task.job_id),
         task_id,
+        class: if task.is_control && matches!(task_id, TaskId::Index(_)) {
+            TaskClass::Control
+        } else {
+            TaskClass::Regular
+        },
     })
 }
 
@@ -649,6 +655,7 @@ mod tests {
                         resource_group_id: ResourceGroupId::from(RESOURCE_GROUP_ID),
                         job_id: JobId::from(JOB_ID),
                         task_id,
+                        class: TaskClass::Regular,
                     })
                     .to_vec(),
             }
@@ -864,6 +871,7 @@ mod tests {
                 resource_group_id: ResourceGroupId::from(RESOURCE_GROUP_ID),
                 job_id: JobId::from(JOB_ID),
                 task_id: TaskId::Index(TASK_INDEX),
+                class: TaskClass::Regular,
             }]
         );
     }

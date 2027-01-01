@@ -18,6 +18,7 @@ use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
 use spider_core::task::MapResult;
 use spider_core::task::PairOrder;
+use spider_core::task::TaskClass;
 use spider_core::task::TaskDescriptor;
 use spider_core::task::TdlContext;
 use spider_core::task::TerminationTaskDescriptor;
@@ -123,6 +124,7 @@ impl SchedulerClient for ServiceScheduler {
                         job_id,
                         task_id,
                         session_id: self.service.session_id(),
+                        class: TaskClass::Regular,
                     },
                     scheduler_id: self.id,
                 });
@@ -148,6 +150,7 @@ impl SchedulerClient for ServiceScheduler {
                 job_id: entry.job_id,
                 task_id: TaskId::Index(entry.task_kind),
                 session_id: self.service.session_id(),
+                class: TaskClass::Regular,
             },
             scheduler_id: self.id,
         }))

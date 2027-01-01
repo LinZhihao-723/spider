@@ -30,6 +30,9 @@ pub struct NextTaskRequestPayload {
     pub progress: RequestProgress,
 
     pub is_ahead: bool,
+
+    /// Whether the execution manager takes only control tasks.
+    pub is_control_only: bool,
 }
 
 /// Unpacks [`NextTaskRequest`] into a [`NextTaskRequestPayload`].
@@ -50,6 +53,7 @@ impl RequestUnpack for NextTaskRequest {
                     .collect(),
             },
             is_ahead: self.is_ahead,
+            is_control_only: self.is_control_only,
         })
     }
 }
@@ -114,6 +118,7 @@ mod tests {
             resource_group_id: Some(RESOURCE_GROUP_ID),
             is_ahead: true,
             num_ended_requests: 4,
+            is_control_only: true,
         };
 
         let payload = request.unpack().expect("the request should unpack");
@@ -134,6 +139,7 @@ mod tests {
             Some(ResourceGroupId::from(RESOURCE_GROUP_ID))
         );
         assert!(payload.is_ahead);
+        assert!(payload.is_control_only);
         assert_eq!(payload.wait_time, Duration::from_millis(WAIT_TIME_MS));
     }
 
@@ -146,6 +152,7 @@ mod tests {
             resource_group_id: None,
             is_ahead: false,
             num_ended_requests: 0,
+            is_control_only: false,
         };
 
         let payload = request.unpack().expect("the request should unpack");
@@ -154,6 +161,7 @@ mod tests {
         assert_eq!(payload.progress, RequestProgress::default());
         assert_eq!(payload.rg_id, None);
         assert!(!payload.is_ahead);
+        assert!(!payload.is_control_only);
         assert_eq!(payload.wait_time, Duration::from_millis(WAIT_TIME_MS));
     }
 }

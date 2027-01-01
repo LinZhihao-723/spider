@@ -1,6 +1,7 @@
 //! The dispatch queue of the adaptive round-robin scheduler, shared by the core, which is its only
 //! publisher, and by every task request.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::RwLock;
@@ -17,6 +18,7 @@ use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
 use spider_core::session::SessionTracker;
 use spider_core::types::id::ResourceGroupId;
+use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
@@ -36,7 +38,7 @@ pub(super) struct JobLane {
 /// The queued assignments of one resource group.
 ///
 /// An assignment may only be popped by the holder of a claim, which is either one permit of
-/// `reserved` or one unit of `num_shared`.
+/// `reserved` or one unit of `num_shared`, or one unit of `num_control` for a control task.
 #[derive(Debug)]
 pub(super) struct GroupQueue {
     pub(super) finalizations: SegQueue<TaskAssignment>,
@@ -47,6 +49,17 @@ pub(super) struct GroupQueue {
     pub(super) reserved_refill_below: AtomicUsize,
     num_ahead: AtomicUsize,
     job_rotor: AtomicUsize,
+    control_lanes: RwLock<Vec<Arc<JobLane>>>,
+    num_control: AtomicUsize,
+    control_arrival: Notify,
+    control_job_rotor: AtomicUsize,
+
+    /// The number of the group's next turns among general requests that control tasks have taken.
+    num_turns_taken: AtomicUsize,
+
+    /// The number of the next turns of the group's regular tasks among pinned requests that
+    /// control tasks have taken.
+    num_pinned_turns_taken: AtomicUsize,
 }
 
 impl GroupQueue {
@@ -60,12 +73,19 @@ impl GroupQueue {
             reserved_refill_below: AtomicUsize::new(0),
             num_ahead: AtomicUsize::new(0),
             job_rotor: AtomicUsize::new(0),
+            control_lanes: RwLock::new(Vec::new()),
+            num_control: AtomicUsize::new(0),
+            control_arrival: Notify::new(),
+            control_job_rotor: AtomicUsize::new(0),
+            num_turns_taken: AtomicUsize::new(0),
+            num_pinned_turns_taken: AtomicUsize::new(0),
         }
     }
 
     /// # Returns
     ///
-    /// The number of queued assignments, including those whose claim is already held.
+    /// The number of queued assignments that aren't control tasks, including those whose claim is
+    /// already held.
     pub(super) fn num_items(&self) -> usize {
         self.finalizations.len()
             + read(&self.lanes)
@@ -76,9 +96,21 @@ impl GroupQueue {
 
     /// # Returns
     ///
-    /// The number of claims not held by a request.
+    /// The number of claims not held by a request, without those of control tasks.
     pub(super) fn num_claims(&self) -> usize {
         self.reserved.available_permits() + self.num_shared.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn num_control_items(&self) -> usize {
+        read(&self.control_lanes)
+            .iter()
+            .map(|lane| lane.queue.len())
+            .sum()
+    }
+
+    pub(super) fn num_control(&self) -> usize {
+        self.num_control.load(Ordering::SeqCst)
     }
 
     /// # Returns
@@ -93,10 +125,11 @@ impl GroupQueue {
     }
 
     pub(super) fn set_lanes(&self, lanes: Vec<Arc<JobLane>>) {
-        let mut guard = self.lanes.write().unwrap_or_else(PoisonError::into_inner);
-        let replaced = std::mem::replace(&mut *guard, lanes);
-        drop(guard);
-        drop(replaced);
+        replace(&self.lanes, lanes);
+    }
+
+    pub(super) fn set_control_lanes(&self, lanes: Vec<Arc<JobLane>>) {
+        replace(&self.control_lanes, lanes);
     }
 }
 
@@ -126,6 +159,10 @@ impl DispatchQueue {
                 shared_refill_below: AtomicUsize::new(0),
                 num_general_waiting: AtomicUsize::new(0),
                 num_ahead: AtomicUsize::new(0),
+                num_control: AtomicUsize::new(0),
+                num_control_waiting: AtomicUsize::new(0),
+                control_arrival: Notify::new(),
+                control_group_rotor: AtomicUsize::new(0),
                 num_dead_skipped: AtomicU64::new(0),
                 num_empty_scans: AtomicU64::new(0),
                 #[cfg(test)]
@@ -202,6 +239,29 @@ impl DispatchQueue {
         num_taken
     }
 
+    /// Adds claims for control tasks that are already in the group's control lanes, and wakes the
+    /// requests that wait for control tasks. The group must be among those that general requests
+    /// rotate over.
+    pub(super) fn add_control(&self, group: &GroupQueue, num_claims: usize) {
+        self.inner
+            .num_control
+            .fetch_add(num_claims, Ordering::SeqCst);
+        group.num_control.fetch_add(num_claims, Ordering::SeqCst);
+        for _ in 0..num_claims {
+            self.inner.control_arrival.notify_one();
+            group.control_arrival.notify_one();
+        }
+    }
+
+    /// # Returns
+    ///
+    /// The number of claims for control tasks taken from the group, which is at most `max_claims`.
+    pub(super) fn take_control(&self, group: &GroupQueue, max_claims: usize) -> usize {
+        (0..max_claims)
+            .take_while(|_| self.inner.try_take_control(group))
+            .count()
+    }
+
     /// Turns the claims reserved in the group into shared ones until at most `max_reserved` are
     /// left.
     pub(super) fn share_reserved_above(&self, group: &GroupQueue, max_reserved: usize) {
@@ -214,13 +274,17 @@ impl DispatchQueue {
         }
     }
 
-    /// Issues hints until there is at least one per shared claim.
-    pub(super) fn cover_shared_with_hints(&self) {
+    /// Issues hints until there is at least one per shared claim, and per claim for a control task
+    /// that no waiting control-only request will take.
+    pub(super) fn cover_claims_with_hints(&self) {
         // The claims must be sampled before the hints: a hint spent in between is then replaced.
-        let num_shared = self.num_shared();
+        let num_control = self.inner.num_control.load(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let num_claims = self.num_shared()
+            + num_control.saturating_sub(self.inner.num_control_waiting.load(Ordering::SeqCst));
         fence(Ordering::SeqCst);
         let num_missing =
-            num_shared.saturating_sub(self.inner.num_living_hints.load(Ordering::SeqCst));
+            num_claims.saturating_sub(self.inner.num_living_hints.load(Ordering::SeqCst));
         if num_missing > 0 {
             self.inner
                 .num_living_hints
@@ -242,6 +306,8 @@ impl DispatchQueue {
         });
         for group in groups {
             self.take_shared(group, usize::MAX);
+            self.take_control(group, usize::MAX);
+            group.control_arrival.notify_waiters();
         }
         let num_forgotten = self.inner.hints.forget_permits(usize::MAX);
         self.inner
@@ -260,6 +326,11 @@ impl DispatchQueue {
     #[cfg(test)]
     pub(super) fn num_living_hints(&self) -> usize {
         self.inner.num_living_hints.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn num_control_waiting(&self) -> usize {
+        self.inner.num_control_waiting.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -303,6 +374,19 @@ impl DispatchQueueHandle for DispatchQueue {
             None => self.dequeue_ahead_general(num_executors),
         })
     }
+
+    async fn dequeue_control(
+        &self,
+        resource_group_id: Option<ResourceGroupId>,
+        wait_time: Duration,
+    ) -> Result<Option<TaskAssignment>, SchedulerError> {
+        let deadline =
+            (!wait_time.is_zero()).then(|| Instant::now() + wait_time.min(MAX_WAIT_TIME));
+        Ok(match resource_group_id {
+            Some(rg_id) => self.dequeue_control_pinned(rg_id, deadline).await,
+            None => self.inner.dequeue_control_general(deadline).await,
+        })
+    }
 }
 
 impl DispatchQueue {
@@ -314,9 +398,11 @@ impl DispatchQueue {
             return None;
         }
         let group = inner.take_shared_of_any(&read(&inner.groups))?;
-        let Some((assignment, is_dead)) = inner.pop_from_lanes(&group, &read(&group.lanes)) else {
+        let Some((assignment, is_dead)) =
+            inner.pop_from_lanes(&read(&group.lanes), &group.job_rotor)
+        else {
             self.add_shared(&group, 1);
-            self.cover_shared_with_hints();
+            self.cover_claims_with_hints();
             return None;
         };
         inner.check_live(assignment, is_dead)
@@ -338,8 +424,10 @@ impl DispatchQueue {
         if group.reserved.available_permits() < group.reserved_refill_below.load(Ordering::SeqCst) {
             self.inner.signal.raise();
         }
-        let Some((assignment, is_dead)) = self.inner.pop_from_lanes(&group, &read(&group.lanes))
-        else {
+        let popped = self
+            .inner
+            .pop_from_lanes(&read(&group.lanes), &group.job_rotor);
+        let Some((assignment, is_dead)) = popped else {
             group.reserved.add_permits(1);
             return None;
         };
@@ -353,6 +441,19 @@ impl DispatchQueue {
     ) -> Option<TaskAssignment> {
         loop {
             let group = self.group(rg_id);
+            let has_regular = group.num_claims() > 0;
+            let has_turn = group.num_pinned_turns_taken.load(Ordering::SeqCst) < MAX_TURNS_TAKEN;
+            if (has_turn || !has_regular) && self.inner.try_take_control(&group) {
+                if has_regular {
+                    group.num_pinned_turns_taken.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(assignment) = self.inner.pop_live_control(&group) {
+                    return Some(assignment);
+                }
+                continue;
+            }
+
+            try_take(&group.num_pinned_turns_taken);
             if let Ok(permit) = group.reserved.try_acquire() {
                 permit.forget();
             } else if try_take(&group.num_shared) {
@@ -364,11 +465,18 @@ impl DispatchQueue {
                 };
                 let _guard = WaitGuard::new(&group.num_pinned_waiting);
                 self.inner.signal.raise_if_work();
-                tokio::time::timeout_at(deadline, group.reserved.acquire())
-                    .await
-                    .ok()?
-                    .ok()?
-                    .forget();
+                let mut control_arrival = pin!(group.control_arrival.notified());
+                control_arrival.as_mut().enable();
+                if group.num_control() > 0 {
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    acquired = tokio::time::timeout_at(deadline, group.reserved.acquire()) => {
+                        acquired.ok()?.ok()?.forget();
+                    }
+                    () = control_arrival => continue,
+                }
                 unclaimed.signal = None;
             }
 
@@ -383,10 +491,32 @@ impl DispatchQueue {
             }
         }
     }
+
+    async fn dequeue_control_pinned(
+        &self,
+        rg_id: ResourceGroupId,
+        deadline: Option<Instant>,
+    ) -> Option<TaskAssignment> {
+        loop {
+            let group = self.group(rg_id);
+            let mut arrival = pin!(group.control_arrival.notified());
+            arrival.as_mut().enable();
+            if self.inner.try_take_control(&group) {
+                if let Some(assignment) = self.inner.pop_live_control(&group) {
+                    return Some(assignment);
+                }
+            } else if !group.reserved.is_closed() {
+                tokio::time::timeout_at(deadline?, arrival).await.ok()?;
+            }
+        }
+    }
 }
 
 /// The longest time a request may wait.
 const MAX_WAIT_TIME: Duration = Duration::from_hours(24);
+
+/// The number of turns that the control tasks of a group can take in advance.
+pub(super) const MAX_TURNS_TAKEN: usize = 8;
 
 /// The number of rounds a claim holder rescans its group before it yields its thread.
 const NUM_ROUNDS_PER_YIELD: usize = 64;
@@ -404,6 +534,13 @@ struct DispatchQueueInner {
     shared_refill_below: AtomicUsize,
     num_general_waiting: AtomicUsize,
     num_ahead: AtomicUsize,
+    num_control: AtomicUsize,
+
+    /// The number of waiting requests that take the control tasks of any group and nothing else.
+    num_control_waiting: AtomicUsize,
+
+    control_arrival: Notify,
+    control_group_rotor: AtomicUsize,
     num_dead_skipped: AtomicU64,
     num_empty_scans: AtomicU64,
     #[cfg(test)]
@@ -435,32 +572,96 @@ impl DispatchQueueInner {
         }
     }
 
-    /// Takes one shared claim of any of the groups and pops the assignment it stands for.
+    async fn dequeue_control_general(&self, deadline: Option<Instant>) -> Option<TaskAssignment> {
+        let take = || self.take_control_of_any(&read(&self.groups), false);
+        loop {
+            let mut taken = take();
+            if taken.is_none() {
+                let deadline = deadline?;
+                let _guard = ControlWaitGuard::new(self);
+                let mut arrival = pin!(self.control_arrival.notified());
+                arrival.as_mut().enable();
+                taken = take();
+                if taken.is_none() {
+                    tokio::time::timeout_at(deadline, arrival).await.ok()?;
+                    taken = take();
+                }
+            }
+            if let Some(group) = taken
+                && let Some(assignment) = self.pop_live_control(&group)
+            {
+                return Some(assignment);
+            }
+        }
+    }
+
+    /// Takes one claim of any of the groups and pops the assignment it stands for. A control task
+    /// goes first, for which its group gives up one of its next turns. A group that has already
+    /// given up [`MAX_TURNS_TAKEN`] has to wait for its turn.
     ///
     /// # Returns
     ///
     /// * The popped assignment.
-    /// * `None` if no group has a shared claim, or if the popped assignment is dead.
+    /// * `None` if no group has a claim, or if the popped assignment is dead.
     fn take_any(&self, groups: &[Arc<GroupQueue>]) -> Option<TaskAssignment> {
-        self.take_shared_of_any(groups)
-            .and_then(|group| self.pop_live(&group))
+        if let Some(group) = self.take_control_of_any(groups, true) {
+            if self.num_shared.load(Ordering::SeqCst) > 0 {
+                group.num_turns_taken.fetch_add(1, Ordering::SeqCst);
+            }
+            return self.pop_live_control(&group);
+        }
+        if let Some(group) = self.take_shared_of_any(groups) {
+            return self.pop_live(&group);
+        }
+        self.take_control_of_any(groups, false)
+            .and_then(|group| self.pop_live_control(&group))
     }
 
     fn take_shared_of_any(&self, groups: &[Arc<GroupQueue>]) -> Option<Arc<GroupQueue>> {
-        let num_groups = groups.len();
-        for round in 0..2 * num_groups {
-            let index = if round < num_groups {
-                self.group_rotor.fetch_add(1, Ordering::Relaxed) % num_groups
-            } else {
-                round - num_groups
-            };
-            if try_take(&groups[index].num_shared) {
-                self.after_shared_take();
-                return Some(Arc::clone(&groups[index]));
+        let group = take_turns(&self.group_rotor, groups, |group, is_in_turn| {
+            if is_in_turn && try_take(&group.num_turns_taken) {
+                return None;
             }
+            try_take(&group.num_shared).then(|| Arc::clone(group))
+        });
+        if group.is_some() {
+            self.after_shared_take();
+        } else {
+            self.num_empty_scans.fetch_add(1, Ordering::Relaxed);
         }
-        self.num_empty_scans.fetch_add(1, Ordering::Relaxed);
-        None
+        group
+    }
+
+    fn take_control_of_any(
+        &self,
+        groups: &[Arc<GroupQueue>],
+        needs_turn: bool,
+    ) -> Option<Arc<GroupQueue>> {
+        if self.num_control.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        take_turns(&self.control_group_rotor, groups, |group, _| {
+            if needs_turn && MAX_TURNS_TAKEN <= group.num_turns_taken.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.try_take_control(group).then(|| Arc::clone(group))
+        })
+    }
+
+    fn try_take_control(&self, group: &GroupQueue) -> bool {
+        let is_taken = try_take(&group.num_control);
+        if is_taken {
+            self.num_control.fetch_sub(1, Ordering::SeqCst);
+        }
+        is_taken
+    }
+
+    /// Like [`Self::pop_live`], for the claim of a control task.
+    fn pop_live_control(&self, group: &GroupQueue) -> Option<TaskAssignment> {
+        let (assignment, is_dead) = retry_until_some(|| {
+            self.pop_from_lanes(&read(&group.control_lanes), &group.control_job_rotor)
+        });
+        self.check_live(assignment, is_dead)
     }
 
     fn after_shared_take(&self) {
@@ -499,50 +700,32 @@ impl DispatchQueueInner {
     /// * The popped assignment.
     /// * Whether the job of the assignment is closed.
     fn pop_item(&self, group: &GroupQueue) -> (TaskAssignment, bool) {
-        let mut num_rounds: usize = 0;
-        loop {
-            if let Some(assignment) = group.finalizations.pop() {
-                return (assignment, false);
-            }
-            let popped = self.pop_from_lanes(group, &read(&group.lanes));
-            if let Some(popped) = popped {
-                return popped;
-            }
-            num_rounds += 1;
-            if num_rounds.is_multiple_of(NUM_ROUNDS_PER_YIELD) {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-        }
+        retry_until_some(|| {
+            group
+                .finalizations
+                .pop()
+                .map(|assignment| (assignment, false))
+                .or_else(|| self.pop_from_lanes(&read(&group.lanes), &group.job_rotor))
+        })
     }
 
     fn pop_from_lanes(
         &self,
-        group: &GroupQueue,
         lanes: &[Arc<JobLane>],
+        rotor: &AtomicUsize,
     ) -> Option<(TaskAssignment, bool)> {
-        let num_lanes = lanes.len();
-        for round in 0..2 * num_lanes {
-            let index = if round < num_lanes {
-                group.job_rotor.fetch_add(1, Ordering::Relaxed) % num_lanes
-            } else {
-                round - num_lanes
-            };
-            let lane = &lanes[index];
-            if let Some(assignment) = lane.queue.pop() {
-                #[cfg(test)]
-                if let Some(hook) = self.after_pop.get() {
-                    (hook.callback)();
-                }
-                let refill_below = lane.refill_below.load(Ordering::SeqCst);
-                if refill_below > 0 && lane.queue.len() < refill_below {
-                    self.signal.raise();
-                }
-                return Some((assignment, lane.is_closed.load(Ordering::Acquire)));
+        take_turns(rotor, lanes, |lane, _| {
+            let assignment = lane.queue.pop()?;
+            #[cfg(test)]
+            if let Some(hook) = self.after_pop.get() {
+                (hook.callback)();
             }
-        }
-        None
+            let refill_below = lane.refill_below.load(Ordering::SeqCst);
+            if refill_below > 0 && lane.queue.len() < refill_below {
+                self.signal.raise();
+            }
+            Some((assignment, lane.is_closed.load(Ordering::Acquire)))
+        })
     }
 }
 
@@ -561,6 +744,31 @@ impl<'counter> WaitGuard<'counter> {
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
         self.num_waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts a waiting control-only request for as long as it lives, and wakes the core if the request
+/// ends while there are control tasks, since general requests may have got no hint for them.
+struct ControlWaitGuard<'queue> {
+    queue: &'queue DispatchQueueInner,
+}
+
+impl<'queue> ControlWaitGuard<'queue> {
+    fn new(queue: &'queue DispatchQueueInner) -> Self {
+        queue.num_control_waiting.fetch_add(1, Ordering::SeqCst);
+        Self { queue }
+    }
+}
+
+impl Drop for ControlWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.queue
+            .num_control_waiting
+            .fetch_sub(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if self.queue.num_control.load(Ordering::SeqCst) > 0 {
+            self.queue.signal.raise();
+        }
     }
 }
 
@@ -588,6 +796,44 @@ impl std::fmt::Debug for AfterPopHook {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("AfterPopHook")
     }
+}
+
+/// Calls `take` with the entries whose turn it is by `rotor` and whether it is their turn, until it
+/// returns something. If a whole round returned nothing, each entry is tried once more in order.
+fn take_turns<EntryType, TakenType>(
+    rotor: &AtomicUsize,
+    entries: &[EntryType],
+    take: impl Fn(&EntryType, bool) -> Option<TakenType>,
+) -> Option<TakenType> {
+    let num_entries = entries.len();
+    (0..num_entries)
+        .find_map(|_| {
+            let index = rotor.fetch_add(1, Ordering::Relaxed) % num_entries;
+            take(&entries[index], true)
+        })
+        .or_else(|| entries.iter().find_map(|entry| take(entry, false)))
+}
+
+fn retry_until_some<ValueType>(attempt: impl Fn() -> Option<ValueType>) -> ValueType {
+    let mut num_rounds: usize = 0;
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        num_rounds += 1;
+        if num_rounds.is_multiple_of(NUM_ROUNDS_PER_YIELD) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn replace<ValueType>(lock: &RwLock<ValueType>, value: ValueType) {
+    let mut guard = lock.write().unwrap_or_else(PoisonError::into_inner);
+    let replaced = std::mem::replace(&mut *guard, value);
+    drop(guard);
+    drop(replaced);
 }
 
 fn read<ValueType>(lock: &RwLock<ValueType>) -> RwLockReadGuard<'_, ValueType> {

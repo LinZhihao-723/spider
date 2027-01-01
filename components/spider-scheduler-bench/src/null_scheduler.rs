@@ -103,6 +103,7 @@ impl SchedulerService for NullScheduler {
                     task_id: task.task_id,
                     scheduler_id: 1,
                     session_id: 1,
+                    is_control: false,
                 })
             }
             _ => next_task_response::Result::NoTask(common::Void {}),

@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use spider_core::task::TaskClass;
 use spider_core::task::TdlContext;
 use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::JobId;
@@ -127,6 +128,7 @@ fn assign(job_id: JobId) -> SchedulerResponse {
             job_id,
             task_id: TaskId::Index(0),
             session_id: SESSION_ID,
+            class: TaskClass::Regular,
         },
         scheduler_id: SchedulerId::random(),
     }

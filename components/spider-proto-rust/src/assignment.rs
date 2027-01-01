@@ -1,5 +1,6 @@
 //! Conversions between protobuf task-assignment messages and their Spider core representations.
 
+use spider_core::task::TaskClass;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
@@ -47,6 +48,11 @@ impl TryFrom<NextTaskResponse> for Option<SchedulerResponse> {
                         job_id: JobId::from(assignment.job_id),
                         task_id,
                         session_id: assignment.session_id,
+                        class: if assignment.is_control {
+                            TaskClass::Control
+                        } else {
+                            TaskClass::Regular
+                        },
                     },
                     scheduler_id: SchedulerId::from(assignment.scheduler_id),
                 }))
@@ -98,6 +104,7 @@ mod tests {
                     }),
                     scheduler_id: 4,
                     session_id: 5,
+                    is_control: true,
                 },
             )),
         };
@@ -118,6 +125,7 @@ mod tests {
         assert_eq!(scheduler_response.task_assignment.task_id, TaskId::Index(7));
         assert_eq!(scheduler_response.scheduler_id, SchedulerId::from(4));
         assert_eq!(scheduler_response.task_assignment.session_id, 5);
+        assert_eq!(scheduler_response.task_assignment.class, TaskClass::Control);
     }
 
     #[test]
@@ -153,6 +161,7 @@ mod tests {
                     task_id: None,
                     scheduler_id: 4,
                     session_id: 5,
+                    is_control: true,
                 },
             )),
         };

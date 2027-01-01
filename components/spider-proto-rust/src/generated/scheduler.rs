@@ -13,6 +13,9 @@ pub struct NextTaskRequest {
     pub is_ahead: bool,
     #[prost(uint64, tag = "6")]
     pub num_ended_requests: u64,
+    /// Whether the execution manager takes only control tasks. All its requests and heartbeats say so.
+    #[prost(bool, tag = "7")]
+    pub is_control_only: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NextTaskResponse {
@@ -46,6 +49,8 @@ pub struct HeartbeatRequest {
     pub prev_assignments: ::prost::alloc::vec::Vec<TaskAssignmentRecord>,
     #[prost(uint64, tag = "4")]
     pub num_ended_requests: u64,
+    #[prost(bool, tag = "5")]
+    pub is_control_only: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ShutdownRequest {
@@ -68,6 +73,8 @@ pub struct SchedulerAssignment {
     pub scheduler_id: u64,
     #[prost(uint64, tag = "6")]
     pub session_id: u64,
+    #[prost(bool, tag = "7")]
+    pub is_control: bool,
 }
 /// Generated client implementations.
 pub mod scheduler_service_client {

@@ -24,11 +24,13 @@ use crate::client::grpc::keep_alive;
 #[derive(Debug, Clone)]
 pub struct GrpcSchedulerClient {
     connection_pool: ConnectionPool<SchedulerServiceClient<Channel>>,
+    is_control_only: bool,
 }
 
 impl GrpcSchedulerClient {
-    /// Connects a pool of `pool_size` connections to the scheduler gRPC endpoint. A connection whose
-    /// peer stops responding is closed, which fails its open calls.
+    /// Connects a pool of `pool_size` connections to the scheduler gRPC endpoint. A connection
+    /// whose peer stops responding is closed, which fails its open calls. If `is_control_only` is
+    /// set, the scheduler is asked only for control tasks.
     ///
     /// # Returns
     ///
@@ -43,13 +45,17 @@ impl GrpcSchedulerClient {
     pub async fn connect(
         endpoint: Endpoint,
         pool_size: NonZeroUsize,
+        is_control_only: bool,
     ) -> Result<Self, SchedulerError> {
         let connection_pool =
             ConnectionPool::connect(keep_alive(endpoint), pool_size, SchedulerServiceClient::new)
                 .await
                 .map_err(to_transport_error)?;
 
-        Ok(Self { connection_pool })
+        Ok(Self {
+            connection_pool,
+            is_control_only,
+        })
     }
 }
 
@@ -80,6 +86,7 @@ impl SchedulerClient for GrpcSchedulerClient {
                     resource_group_id: resource_group_id.map(|id| id.get()),
                     is_ahead: false,
                     num_ended_requests,
+                    is_control_only: self.is_control_only,
                 })
                 .await
                 .map_err(|status| status_to_error(&status))?
@@ -112,6 +119,7 @@ impl SchedulerClient for GrpcSchedulerClient {
                 resource_group_id: resource_group_id.map(|id| id.get()),
                 is_ahead: true,
                 num_ended_requests: progress.num_ended_requests,
+                is_control_only: self.is_control_only,
             })
             .await
             .map_err(|status| status_to_error(&status))?
@@ -136,6 +144,7 @@ impl SchedulerClient for GrpcSchedulerClient {
                     .map(Into::into)
                     .collect(),
                 num_ended_requests: progress.num_ended_requests,
+                is_control_only: self.is_control_only,
             })
             .await
             .map_err(|status| status_to_error(&status))?;

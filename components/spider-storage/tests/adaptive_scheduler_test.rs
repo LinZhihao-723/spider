@@ -10,7 +10,10 @@ use std::time::Instant;
 
 use spider_core::job::JobState;
 use spider_core::task::AggregatorDescriptor;
+use spider_core::task::ExecutionPolicy;
 use spider_core::task::MapResult;
+use spider_core::task::TaskClass;
+use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::SchedulerId;
@@ -25,6 +28,7 @@ use spider_scheduler::GrpcSchedulerStorageClient;
 use spider_scheduler::SchedulerRuntimeError;
 use spider_scheduler::SchedulerServiceState;
 use spider_storage::grpc::GrpcServiceState;
+use spider_storage::task_instance_pool::TaskInstancePoolConfig;
 use spider_storage::test_hooks::HookFilter;
 use spider_storage::test_hooks::HookPoint;
 use tokio::net::TcpListener;
@@ -40,6 +44,7 @@ use crate::map_aggregator_test::Report;
 use crate::map_aggregator_test::TIMEOUT;
 use crate::map_aggregator_test::all_keys;
 use crate::map_aggregator_test::range;
+use crate::runtime_infra::JobShape;
 use crate::runtime_infra::TestEnv;
 use crate::runtime_infra::assert_job_result;
 use crate::runtime_infra::reached;
@@ -55,6 +60,7 @@ struct Scheduler {
     service: SchedulerServiceState,
     execution_manager_id: ExecutionManagerId,
     progress: RequestProgress,
+    is_control_only: bool,
 }
 
 impl Scheduler {
@@ -76,6 +82,7 @@ impl Scheduler {
             service,
             execution_manager_id: env.execution_manager_id,
             progress: RequestProgress::default(),
+            is_control_only: false,
         })
     }
 
@@ -88,6 +95,7 @@ impl Scheduler {
                 wait,
                 self.progress.clone(),
                 false,
+                self.is_control_only,
             )
             .await?;
         self.progress.num_ended_requests += 1;
@@ -206,7 +214,7 @@ async fn tasks_whose_answers_are_lost_are_assigned_again() -> anyhow::Result<()>
                 let progress = scheduler.progress.clone();
                 scheduler
                     .service
-                    .heartbeat(scheduler.execution_manager_id, 1, progress)
+                    .heartbeat(scheduler.execution_manager_id, 1, progress, false)
                     .await?;
             }
             let assignment = scheduler
@@ -220,6 +228,116 @@ async fn tasks_whose_answers_are_lost_are_assigned_again() -> anyhow::Result<()>
         scheduler.assert_quiet("no task is left").await?;
         env.finish().await;
     }
+    Ok(())
+}
+
+/// The control tasks of a job go to a request that takes only them, and before the tasks of an
+/// earlier job, whatever published them: the start of the job, a success, a failure, a lost answer,
+/// a soft timeout and a restart of storage. Those of a cancelled job go nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn control_tasks_stay_control_tasks() -> anyhow::Result<()> {
+    const NUM_REGULAR_TASKS: usize = 300;
+
+    let env = TestEnv::start_with_task_instance_pool(TaskInstancePoolConfig {
+        gc_interval_sec: 1,
+        ..TaskInstancePoolConfig::default()
+    })
+    .await;
+    let (port, server) = serve(&env, 0).await?;
+    let mut scheduler = Scheduler::start(&env, port).await?;
+    let start = async |env: &TestEnv, shape: &JobShape| -> anyhow::Result<JobId> {
+        let (graph, inputs) = shape.build();
+        let job_id = env.register_job(&graph, &inputs).await;
+        env.service.start_job(job_id).await?;
+        Ok(job_id)
+    };
+    let regular = JobShape {
+        num_tasks: NUM_REGULAR_TASKS,
+        ..JobShape::ONE_TASK
+    };
+    start(&env, &regular).await?;
+    let first = scheduler.next(TIMEOUT).await?.expect("a task is ready");
+    assert_eq!(first.class, TaskClass::Regular);
+
+    let control = JobShape {
+        num_tasks: 3,
+        is_chain: true,
+        execution_policy: Some(ExecutionPolicy {
+            max_num_retry: 5,
+            max_num_instances: 2,
+            timeout_policy: TimeoutPolicy {
+                soft_timeout_ms: 1_000,
+                hard_timeout_ms: 30_000,
+            },
+            class: TaskClass::Control,
+        }),
+        ..JobShape::ONE_TASK
+    };
+    let job_id = start(&env, &control).await?;
+    let assert_next = async |scheduler: &mut Scheduler, task_index, what: &str| {
+        let assignment = scheduler.next(TIMEOUT).await.expect("a request succeeds");
+        assert_eq!(
+            assignment.map(|next| (next.job_id, next.task_id, next.class)),
+            Some((job_id, TaskId::Index(task_index), TaskClass::Control)),
+            "{what}"
+        );
+    };
+    tokio::time::sleep(QUIET_TIME).await;
+    assert_next(&mut scheduler, 0, "a general request, after the start").await;
+    let instance_id = env.create_instance(job_id, TaskId::Index(0)).await;
+    env.task_failure(job_id, TaskId::Index(0), instance_id, "failure")
+        .await?;
+    scheduler.is_control_only = true;
+    scheduler.lose_next().await?;
+    assert_next(&mut scheduler, 0, "after a failure and a lost answer").await;
+    env.create_instance(job_id, TaskId::Index(0)).await;
+    assert_next(&mut scheduler, 0, "after the soft timeout").await;
+    let instance_id = env.create_instance(job_id, TaskId::Index(0)).await;
+    env.task_success(job_id, 0, instance_id, b"0", Vec::new())
+        .await?;
+    // The task may have been sent again more than once before it succeeded.
+    while let Some(next) = scheduler.next(TIMEOUT).await? {
+        assert_eq!(next.class, TaskClass::Control);
+        if next.task_id == TaskId::Index(1) {
+            break;
+        }
+    }
+
+    env.runtime.get_shutdown_handle().shut_down_gracefully();
+    server.await??;
+    let env = env.restart().await;
+    let (_, _server) = serve(&env, port).await?;
+    let again = loop {
+        let next = scheduler.next(TIMEOUT).await?.expect("a task is ready");
+        if next.session_id == env.service.session_id() {
+            break next;
+        }
+    };
+    assert_eq!(
+        (again.job_id, again.task_id, again.class),
+        (job_id, TaskId::Index(0), TaskClass::Control)
+    );
+
+    let cancelled = start(
+        &env,
+        &JobShape {
+            is_chain: false,
+            ..control
+        },
+    )
+    .await?;
+    tokio::time::sleep(QUIET_TIME).await;
+    env.cancel(cancelled).await?;
+    tokio::time::sleep(QUIET_TIME).await;
+    scheduler
+        .assert_quiet("the other job was cancelled")
+        .await?;
+    scheduler.is_control_only = false;
+    let next = scheduler.next(TIMEOUT).await?.expect("a task is ready");
+    assert_eq!(next.class, TaskClass::Regular);
+    scheduler.runtime.stop().await?;
+    env.finish().await;
     Ok(())
 }
 

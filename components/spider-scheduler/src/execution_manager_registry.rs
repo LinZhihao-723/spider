@@ -476,6 +476,7 @@ impl ExecutionManagerStateInner {
 mod tests {
     use std::collections::HashSet;
 
+    use spider_core::task::TaskClass;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::id::SessionId;
@@ -567,6 +568,7 @@ mod tests {
             job_id: JobId::random(),
             task_id: TaskId::Index(0),
             session_id: SessionId::default(),
+            class: TaskClass::Regular,
         }
     }
 

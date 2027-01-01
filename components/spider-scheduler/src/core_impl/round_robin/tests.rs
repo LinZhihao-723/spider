@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::bail;
 use async_trait::async_trait;
 use spider_core::job::JobState;
+use spider_core::task::TaskClass;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
@@ -249,6 +250,7 @@ fn make_ready_batch(
                 resource_group_id,
                 job_id,
                 task_id: TaskId::Index(task_index),
+                class: TaskClass::Regular,
             };
             entries.push(entry);
             num_emitted += 1;
@@ -272,6 +274,7 @@ fn make_finalizing_batch(jobs: &[(JobId, ResourceGroupId)], task_id: TaskId) -> 
             resource_group_id,
             job_id,
             task_id,
+            class: TaskClass::Regular,
         })
         .collect()
 }
@@ -296,6 +299,7 @@ fn make_reschedule_assignment(
         job_id: job.0,
         task_id,
         session_id,
+        class: TaskClass::Regular,
     }
 }
 

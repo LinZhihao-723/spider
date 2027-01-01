@@ -49,6 +49,17 @@ pub trait DispatchQueueHandle: Send + Sync {
     ) -> Result<Option<TaskAssignment>, SchedulerError> {
         Ok(None)
     }
+
+    /// Like [`Self::dequeue`], for an execution manager that takes only control tasks. There is
+    /// never one unless the implementation treats them apart from regular tasks.
+    async fn dequeue_control(
+        &self,
+        _resource_group_id: Option<ResourceGroupId>,
+        wait_time: Duration,
+    ) -> Result<Option<TaskAssignment>, SchedulerError> {
+        tokio::time::sleep(wait_time).await;
+        Ok(None)
+    }
 }
 
 /// The shared handle over a dispatching queue that a scheduler core hands to the
@@ -204,6 +215,7 @@ mod tests {
     use anyhow::Result;
     use dashmap::DashMap;
     use dashmap::DashSet;
+    use spider_core::task::TaskClass;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::id::SessionId;
@@ -244,6 +256,7 @@ mod tests {
             job_id: JobId::random(),
             task_id,
             session_id,
+            class: TaskClass::Regular,
         }
     }
 

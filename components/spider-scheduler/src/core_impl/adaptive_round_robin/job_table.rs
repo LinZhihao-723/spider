@@ -96,6 +96,9 @@ pub(super) struct Group {
     pub(super) lane_share: usize,
     pub(super) wanted_reserved: usize,
     pub(super) next_job: usize,
+
+    /// The queued control tasks of each job that has some.
+    pub(super) control_lanes: Vec<(JobId, Arc<JobLane>)>,
 }
 
 impl Group {
@@ -113,6 +116,7 @@ impl Group {
             lane_share: 0,
             wanted_reserved: 0,
             next_job: 0,
+            control_lanes: Vec::new(),
         }
     }
 

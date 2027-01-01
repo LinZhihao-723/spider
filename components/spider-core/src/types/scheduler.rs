@@ -1,5 +1,6 @@
 use spider_utils::config::Host;
 
+use crate::task::TaskClass;
 use crate::types::id::JobId;
 use crate::types::id::ResourceGroupId;
 use crate::types::id::SchedulerId;
@@ -32,6 +33,9 @@ pub struct TaskAssignment {
 
     /// The scheduler's view of storage's session when the assignment was produced.
     pub session_id: SessionId,
+
+    /// The class of the task, which is always [`TaskClass::Regular`] for a commit or cleanup task.
+    pub class: TaskClass,
 }
 
 /// A record of a task assignment previously produced by the scheduler.
@@ -54,8 +58,8 @@ impl TaskAssignmentRecord {
 /// What an execution manager has done with the scheduler's answers so far.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestProgress {
-    /// The number of requests for tasks whose answers the execution manager has dealt with or given
-    /// up on. At most one more is under way.
+    /// The number of requests for tasks whose answers the execution manager has dealt with or
+    /// given up on. At most one more is under way.
     pub num_ended_requests: u64,
 
     /// The assignments the execution manager has consumed, which may have been reported before.

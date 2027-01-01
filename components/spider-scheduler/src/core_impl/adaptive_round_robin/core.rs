@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use slotmap::SlotMap;
 use spider_core::session::SessionTracker;
+use spider_core::task::TaskClass;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -43,6 +44,7 @@ use crate::core::TaskAssignmentIdIssuer;
 use crate::error::SchedulerError;
 use crate::fleet::FleetSnapshot;
 use crate::fleet::FleetTracker;
+use crate::types::InboundEntry;
 use crate::types::InboundUpdate;
 use crate::types::TaskAssignment;
 
@@ -67,6 +69,10 @@ pub(super) struct AdaptiveRoundRobin {
     id_issuer: TaskAssignmentIdIssuer,
     pub(super) jobs: SlotMap<JobKey, Job>,
     job_keys: JobMap<JobKey>,
+
+    /// The control lanes of all groups, with the indices of the groups.
+    control_lanes: HashMap<JobId, (usize, Arc<JobLane>)>,
+
     pub(super) groups: Vec<Group>,
     group_indices: HashMap<ResourceGroupId, usize>,
 
@@ -120,6 +126,7 @@ impl AdaptiveRoundRobin {
             id_issuer,
             jobs,
             job_keys: JobMap::default(),
+            control_lanes: HashMap::new(),
             groups: Vec::new(),
             group_indices: HashMap::new(),
             listed: Vec::new(),
@@ -218,6 +225,7 @@ impl AdaptiveRoundRobin {
     /// Stops scheduling the regular tasks of a job.
     pub(super) fn close_job(&mut self, job_id: JobId, phase: Phase) {
         self.tombstones.raise(job_id, phase);
+        self.close_control_lane(job_id);
         let Some(key) = self.job_keys.shard_mut(job_id).remove(&job_id) else {
             return;
         };
@@ -247,6 +255,21 @@ impl AdaptiveRoundRobin {
                 } else {
                     group.queue.reserved.add_permits(1);
                 }
+                break;
+            }
+        }
+    }
+
+    /// Takes back the queued control tasks of a job as [`Self::close_job`] does the regular ones.
+    fn close_control_lane(&mut self, job_id: JobId) {
+        let Some((group_index, lane)) = self.control_lanes.remove(&job_id) else {
+            return;
+        };
+        let group = &self.groups[group_index];
+        lane.is_closed.store(true, Ordering::SeqCst);
+        while self.queue.take_control(&group.queue, 1) == 1 {
+            if lane.queue.pop().is_none() {
+                self.queue.add_control(&group.queue, 1);
                 break;
             }
         }
@@ -394,6 +417,8 @@ impl AdaptiveRoundRobin {
             }
         }
 
+        self.queue_control_tasks(&update.control);
+
         for batch in update.ready {
             self.refill_if_due().await;
             self.buffer_tasks(batch.resource_group_id, batch.job_id, &batch.task_indices);
@@ -407,6 +432,15 @@ impl AdaptiveRoundRobin {
                 continue;
             }
             self.refill_if_due().await;
+            if assignment.class == TaskClass::Control {
+                self.queue_control_tasks(&[InboundEntry {
+                    resource_group_id: assignment.resource_group_id,
+                    job_id: assignment.job_id,
+                    task_id: assignment.task_id,
+                    class: assignment.class,
+                }]);
+                continue;
+            }
             match assignment.task_id {
                 TaskId::Index(task_index) => self.buffer_tasks(
                     assignment.resource_group_id,
@@ -452,6 +486,7 @@ impl AdaptiveRoundRobin {
             .reset(self.groups.iter().map(|group| &*group.queue));
         self.jobs.clear();
         self.job_keys.clear();
+        self.control_lanes.clear();
         self.groups.clear();
         self.group_indices.clear();
         self.listed.clear();
@@ -481,10 +516,53 @@ impl AdaptiveRoundRobin {
             job_id,
             task_id,
             session_id: self.session_tracker.current(),
+            class: TaskClass::Regular,
         });
         self.queue.add_shared(&group.queue, 1);
         self.is_refill_due |= group.num_buffered == 0;
         self.stats.num_published += 1;
+    }
+
+    /// Queues control tasks at once, whatever the depth of the queue, each in the control lane of
+    /// its job.
+    fn queue_control_tasks(&mut self, entries: &[InboundEntry]) {
+        let session_id = self.session_tracker.current();
+        let mut num_queued: HashMap<usize, usize> = HashMap::new();
+        for entry in entries {
+            if self.tombstones.hit(entry.job_id).is_some() {
+                continue;
+            }
+            let group_index = self.get_or_create_group(entry.resource_group_id);
+            self.list_group(group_index);
+            let (_, lane) = self.control_lanes.entry(entry.job_id).or_insert_with(|| {
+                let lane = Arc::<JobLane>::default();
+                self.groups[group_index]
+                    .control_lanes
+                    .push((entry.job_id, Arc::clone(&lane)));
+                (group_index, lane)
+            });
+            lane.queue.push(TaskAssignment {
+                id: self.id_issuer.next(),
+                resource_group_id: entry.resource_group_id,
+                job_id: entry.job_id,
+                task_id: entry.task_id,
+                session_id,
+                class: TaskClass::Control,
+            });
+            *num_queued.entry(group_index).or_default() += 1;
+        }
+        if num_queued.is_empty() {
+            return;
+        }
+
+        self.sync_listed_groups();
+        for (group_index, num_tasks) in num_queued {
+            let group = &self.groups[group_index];
+            sync_control_lanes(group);
+            self.queue.add_control(&group.queue, num_tasks);
+            self.stats.num_published += u64::try_from(num_tasks).unwrap_or(u64::MAX);
+        }
+        self.queue.cover_claims_with_hints();
     }
 
     fn buffer_tasks(&mut self, rg_id: ResourceGroupId, job_id: JobId, task_indices: &[TaskIndex]) {
@@ -620,7 +698,7 @@ impl AdaptiveRoundRobin {
         if self.num_buffered == 0 {
             self.release_reserved(num_general_waiting);
         }
-        self.queue.cover_shared_with_hints();
+        self.queue.cover_claims_with_hints();
         // A request that took a claim before the level was raised has not compared with it.
         if self.queue.num_shared() < self.write_shared_refill_level()
             || (is_promotion_cut_short && self.has_room_for_pending_jobs())
@@ -924,6 +1002,7 @@ impl AdaptiveRoundRobin {
                 job_id: job.id,
                 task_id: TaskId::Index(task_index),
                 session_id,
+                class: TaskClass::Regular,
             });
             true
         };
@@ -1018,6 +1097,7 @@ impl AdaptiveRoundRobin {
             listed,
             config,
             spare_lanes,
+            control_lanes,
             ..
         } = self;
         listed.retain(|group_index| {
@@ -1050,11 +1130,25 @@ impl AdaptiveRoundRobin {
                 sync_lanes(jobs, group);
             }
 
+            let num_control_lanes = group.control_lanes.len();
+            group.control_lanes.retain(|(job_id, lane)| {
+                let is_kept = !lane.queue.is_empty();
+                if !is_kept {
+                    control_lanes.remove(job_id);
+                }
+                is_kept
+            });
+            if group.control_lanes.len() != num_control_lanes {
+                sync_control_lanes(group);
+            }
+
             if group.num_buffered > 0 {
                 return true;
             }
             group.queue.reserved_refill_below.store(0, Ordering::SeqCst);
-            group.is_listed = group.queue.num_claims() > 0 || group.queue.num_items() > 0;
+            group.is_listed = group.queue.num_claims() > 0
+                || group.queue.num_items() > 0
+                || !group.control_lanes.is_empty();
             group.is_listed
         });
         self.is_list_changed |= self.listed.len() != num_listed;
@@ -1332,7 +1426,7 @@ impl PublishedBatch {
             &group.queue,
             num_published - self.num_exposed - num_reserved,
         );
-        queue.cover_shared_with_hints();
+        queue.cover_claims_with_hints();
         self.num_exposed = num_published;
     }
 }
@@ -1345,6 +1439,17 @@ fn sync_lanes(jobs: &SlotMap<JobKey, Job>, group: &Group) {
         .map(|key| Arc::clone(&jobs[*key].lane))
         .collect();
     group.queue.set_lanes(lanes);
+}
+
+/// Lets requests know the control lanes of a group.
+fn sync_control_lanes(group: &Group) {
+    group.queue.set_control_lanes(
+        group
+            .control_lanes
+            .iter()
+            .map(|(_, lane)| Arc::clone(lane))
+            .collect(),
+    );
 }
 
 fn margin_of(depth: usize, floor: usize) -> i64 {

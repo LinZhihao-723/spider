@@ -8,6 +8,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use spider_core::session::SessionTracker;
+use spider_core::task::TaskClass;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SessionId;
@@ -265,6 +266,7 @@ impl<SchedulerStorageClientType: SchedulerStorageClient + 'static>
                 resource_group_id: assignment.resource_group_id,
                 job_id: assignment.job_id,
                 task_id: assignment.task_id,
+                class: TaskClass::Regular,
             });
         }
         entries

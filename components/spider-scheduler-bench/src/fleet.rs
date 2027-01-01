@@ -76,6 +76,7 @@ impl ManualEm {
             resource_group_id: self.pinned_rg,
             is_ahead: false,
             num_ended_requests: 0,
+            is_control_only: false,
         };
         let mut client = self.client.clone();
         let requested_at = Instant::now();
@@ -349,6 +350,7 @@ impl ExecutionManager {
                     resource_group_id: self.pinned_rg,
                     is_ahead: false,
                     num_ended_requests: 0,
+                    is_control_only: false,
                 })
                 .await;
             let received_at = Instant::now();
@@ -422,6 +424,7 @@ async fn send_heartbeats(execution_manager_id: u64, mut client: Client) {
                 num_executors: None,
                 prev_assignments: Vec::new(),
                 num_ended_requests: 0,
+                is_control_only: false,
             })
             .await;
     }

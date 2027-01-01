@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 
+use spider_core::task::TaskClass;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -28,6 +29,9 @@ pub struct InboundEntry {
 
     /// The ready task.
     pub task_id: TaskId,
+
+    /// The class of the task, which is always [`TaskClass::Regular`] for a commit or cleanup task.
+    pub class: TaskClass,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,12 +64,14 @@ pub struct InboundUpdate {
     pub session_id: SessionId,
     pub terminated_job_ids: Vec<JobId>,
     pub finalizations: Vec<InboundEntry>,
+    pub control: Vec<InboundEntry>,
     pub ready: Vec<ReadyJobBatch>,
 }
 
 impl From<InboundBatch> for InboundUpdate {
     fn from(batch: InboundBatch) -> Self {
         let mut finalizations = Vec::new();
+        let mut control = Vec::new();
         let mut ready: Vec<ReadyJobBatch> = Vec::new();
         let mut ready_positions: HashMap<JobId, usize> = HashMap::new();
         for entry in batch.entries {
@@ -73,6 +79,10 @@ impl From<InboundBatch> for InboundUpdate {
                 finalizations.push(entry);
                 continue;
             };
+            if entry.class == TaskClass::Control {
+                control.push(entry);
+                continue;
+            }
             let position = *ready_positions.entry(entry.job_id).or_insert_with(|| {
                 ready.push(ReadyJobBatch {
                     resource_group_id: entry.resource_group_id,
@@ -92,6 +102,7 @@ impl From<InboundBatch> for InboundUpdate {
             session_id: batch.session_id,
             terminated_job_ids: batch.terminated_job_ids,
             finalizations,
+            control,
             ready,
         }
     }
@@ -114,7 +125,12 @@ mod tests {
                 resource_group_id,
                 job_id,
                 task_id,
+                class: TaskClass::Regular,
             }
+        };
+        let control_entry = InboundEntry {
+            class: TaskClass::Control,
+            ..entry(RG_A, JOB_A, TaskId::Index(8))
         };
         let batch = InboundBatch {
             session_id: 3,
@@ -126,6 +142,7 @@ mod tests {
                 entry(RG_A, JOB_A, TaskId::Index(3)),
                 entry(RG_A, JOB_C, TaskId::Commit),
                 entry(RG_B, JOB_B, TaskId::Index(5)),
+                control_entry,
                 entry(RG_A, JOB_A, TaskId::Index(3)),
             ],
         };
@@ -139,6 +156,7 @@ mod tests {
                     entry(RG_A, JOB_C, TaskId::Cleanup),
                     entry(RG_A, JOB_C, TaskId::Commit),
                 ],
+                control: vec![control_entry],
                 ready: vec![
                     ReadyJobBatch {
                         resource_group_id: RG_B,
