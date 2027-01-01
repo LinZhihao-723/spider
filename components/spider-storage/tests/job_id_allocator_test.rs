@@ -212,6 +212,7 @@ async fn a_job_id_handed_out_twice_is_corruption_and_writes_nothing() -> anyhow:
                     depth: 1,
                     resource_group_id,
                     is_continuation: false,
+                    state: JobState::Running,
                     compressed_job_submission: Arc::new(compressed_job_submission),
                 }],
             },

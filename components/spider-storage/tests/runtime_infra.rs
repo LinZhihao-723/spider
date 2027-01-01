@@ -1384,10 +1384,11 @@ impl TestEnv {
     /// * Every non-terminal row is cached.
     /// * Every child row's ID is above its parent's.
     /// * Every cached job has its row's continuation.
-    /// * The continuation of a [`JobState::BlockingOnChildren`] row is its only active child.
+    /// * The continuation of a [`JobState::BlockingOnChildren`] row is its only active child, or
+    ///   waits in [`JobState::Ready`] beside another one. No other child is [`JobState::Ready`].
     /// * Every [`JobState::BlockingOnChildren`] row has an active child, and each of its children
-    ///   is active or [`JobState::Succeeded`]. An active job is one in [`JobState::Running`],
-    ///   [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`].
+    ///   is active or [`JobState::Succeeded`]. An active job is one in [`JobState::Ready`],
+    ///   [`JobState::Running`], [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`].
     /// * The service has not shut down fatally.
     ///
     /// # Panics
@@ -1451,9 +1452,22 @@ impl TestEnv {
         let is_active = |state: JobState| {
             matches!(
                 state,
-                JobState::Running | JobState::BlockingOnChildren | JobState::CommitReady
+                JobState::Ready
+                    | JobState::Running
+                    | JobState::BlockingOnChildren
+                    | JobState::CommitReady
             )
         };
+        for row in rows.iter().filter(|row| row.state == JobState::Ready) {
+            if let Some(parent_id) = row.parent_id {
+                assert_eq!(
+                    continuation_ids.get(&parent_id).copied().flatten(),
+                    Some(row.id),
+                    "audit: the ready child {} should be the continuation of {parent_id}",
+                    row.id
+                );
+            }
+        }
         for row in rows
             .iter()
             .filter(|row| row.state == JobState::BlockingOnChildren)
@@ -1469,11 +1483,13 @@ impl TestEnv {
                 row.id
             );
             if let Some(continuation_id) = row.continuation_id {
-                assert_eq!(
-                    active_child_ids.get(&row.id).map(Vec::as_slice),
-                    Some(&[continuation_id][..]),
-                    "audit: the continuation of the blocking job {} should be its only active \
-                     child",
+                let active_child_ids = active_child_ids.get(&row.id).map_or_default(Vec::as_slice);
+                let is_waiting = row_states.get(&continuation_id) == Some(&JobState::Ready);
+                assert!(
+                    active_child_ids.contains(&continuation_id)
+                        && is_waiting == (active_child_ids.len() > 1),
+                    "audit: the continuation {continuation_id} of the blocking job {} waits: \
+                     {is_waiting}, and the active children are {active_child_ids:?}",
                     row.id
                 );
             }
@@ -1716,6 +1732,10 @@ pub struct JobShape {
     /// The execution policy of each of the job's tasks, commit task and cleanup task, or [`None`]
     /// for the default policy.
     pub execution_policy: Option<ExecutionPolicy>,
+
+    /// Whether each of the job's tasks reads the stage result after its value, which only the tasks
+    /// of a continuation can.
+    pub reads_stage_result: bool,
 }
 
 impl JobShape {
@@ -1726,6 +1746,7 @@ impl JobShape {
         with_commit: false,
         with_cleanup: false,
         execution_policy: None,
+        reads_stage_result: false,
     };
 
     /// Builds a job of this shape.
@@ -1755,6 +1776,10 @@ impl JobShape {
         )
         .expect("task graph creation should succeed");
         let bytes_type = DataTypeDescriptor::Value(ValueTypeDescriptor::bytes());
+        let mut input_types = vec![bytes_type.clone()];
+        if self.reads_stage_result {
+            input_types.push(graph.stage_result());
+        }
         let mut inputs = TaskGraphInputBuilder::new();
         for task_index in 0..self.num_tasks {
             graph
@@ -1764,7 +1789,7 @@ impl JobShape {
                         task_func: format!("task{task_index}"),
                     },
                     execution_policy: self.execution_policy.clone(),
-                    inputs: vec![bytes_type.clone()],
+                    inputs: input_types.clone(),
                     outputs: vec![bytes_type.clone()],
                     input_sources: task_index.checked_sub(1).filter(|_| self.is_chain).map(
                         |previous_task_index| {
@@ -2322,7 +2347,7 @@ struct StateRow {
 /// # Panics
 ///
 /// Panics if `rpc` doesn't finish within [`RPC_TIMEOUT`].
-async fn bounded_rpc<OutputType>(rpc: impl Future<Output = OutputType>) -> OutputType {
+pub async fn bounded_rpc<OutputType>(rpc: impl Future<Output = OutputType>) -> OutputType {
     tokio::time::timeout(RPC_TIMEOUT, rpc)
         .await
         .expect("the RPC should be answered within the timeout")

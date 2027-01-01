@@ -866,7 +866,7 @@ mod tests {
         registered_at: SystemTime,
     ) -> JobId {
         let _ = tcb
-            .register_task_instance(task_instance_id, &JobAggregators::default())
+            .register_task_instance(task_instance_id, &JobAggregators::default(), None)
             .await
             .expect("TCB registration should succeed");
         let metadata = make_task_instance_metadata(
@@ -903,7 +903,7 @@ mod tests {
         let tcb = build_single_task_tcb().await;
         let task_instance_id = 1;
         let _ = tcb
-            .register_task_instance(task_instance_id, &JobAggregators::default())
+            .register_task_instance(task_instance_id, &JobAggregators::default(), None)
             .await
             .expect("TCB registration should succeed");
         let metadata = make_task_instance_metadata(
@@ -1034,7 +1034,7 @@ mod tests {
         let tcb = build_single_task_tcb().await;
         let task_instance_id = 1;
         let _ = tcb
-            .register_task_instance(task_instance_id, &JobAggregators::default())
+            .register_task_instance(task_instance_id, &JobAggregators::default(), None)
             .await
             .expect("TCB registration should succeed");
         let metadata = make_task_instance_metadata(
@@ -1077,7 +1077,7 @@ mod tests {
             },
         )?;
         let tcb = build_single_task_tcb().await;
-        tcb.register_task_instance(1, &JobAggregators::default())
+        tcb.register_task_instance(1, &JobAggregators::default(), None)
             .await?;
         let metadata = make_task_instance_metadata(
             TaskId::Index(0),

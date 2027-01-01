@@ -190,6 +190,7 @@ async fn create_and_end_a_tree(
                         depth: 1,
                         resource_group_id,
                         is_continuation: false,
+                        state: JobState::Running,
                         compressed_job_submission: Arc::new(
                             submission_with_input(&incompressible(2_000 + index))
                                 .into_parts()

@@ -132,6 +132,7 @@ async fn create_and_end_a_tree_and_check_its_logs(
                     depth: 1,
                     resource_group_id,
                     is_continuation: false,
+                    state: JobState::Running,
                     compressed_job_submission: child_submission,
                 }],
             },

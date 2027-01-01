@@ -30,6 +30,8 @@ pub(super) const ROOT_ROW: RecoveredRow = RecoveredRow {
     has_commit: false,
     has_cleanup: false,
     continuation_id: None,
+    reads_stage_result: false,
+    outputs_size: 0,
 };
 
 /// The only output of a job whose regular tasks are done in [`registration`].

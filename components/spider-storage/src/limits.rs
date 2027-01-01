@@ -36,6 +36,11 @@ pub const MAX_REPORT_OUTPUTS_SIZE: u64 = 4 * 1024 * 1024;
 
 pub const MAX_TASK_INPUTS_SIZE: u64 = 4 * 1024 * 1024 - 64 * 1024;
 
+/// The maximum number of bytes of a stage result, counted with
+/// [`stage_result_size_of`](spider_core::types::io::stage_result_size_of) for each sibling of the
+/// continuation that reads it.
+pub const MAX_STAGE_RESULT_SIZE: u64 = MAX_TASK_INPUTS_SIZE;
+
 /// The maximum number of events that one round of a tree's committer plans.
 pub const MAX_EVENTS_PER_ROUND: usize = 256;
 

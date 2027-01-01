@@ -11,6 +11,7 @@ pub use mariadb::MariaDbStorageConnector;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use mariadb::num_leaked_transactions;
 pub use protocol::ChildJobInsertion;
+pub use protocol::ChildResult;
 pub use protocol::ChildStateCount;
 pub use protocol::DbStorage;
 pub use protocol::ExecutionManagerLivenessManagement;

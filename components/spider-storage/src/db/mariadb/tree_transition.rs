@@ -1594,8 +1594,8 @@ fn bind_continuation_ids(
     Ok(())
 }
 
-/// Builds the multi-row child job `INSERT` of `chunk`, which inserts each row under its ID in
-/// [`JobState::Running`].
+/// Builds the multi-row child job `INSERT` of `chunk`, which inserts each row under its ID in the
+/// state of its insertion.
 ///
 /// # Returns
 ///
@@ -1609,7 +1609,7 @@ fn build_child_insertion_query(chunk: &[ChildJobRow]) -> QueryBuilder<'_, MySql>
             .push_bind(row.insertion.parent_id)
             .push_bind(row.insertion.root_id)
             .push_bind(row.depth)
-            .push_bind(JobState::Running)
+            .push_bind(row.insertion.state)
             .push_bind(
                 row.insertion
                     .compressed_job_submission
@@ -1626,7 +1626,7 @@ fn build_child_insertion_query(chunk: &[ChildJobRow]) -> QueryBuilder<'_, MySql>
 }
 
 /// Writes the multi-row child job `INSERT` of `chunk` for a text batch:
-/// [`build_child_insertion_query`]'s statement with its IDs, depths and state as literals and its
+/// [`build_child_insertion_query`]'s statement with its IDs, depths and states as literals and its
 /// payloads as hexadecimal literals.
 ///
 /// # Type Parameters
@@ -1656,7 +1656,7 @@ fn write_child_insertion_text<TextType: StatementText>(chunk: &[ChildJobRow]) ->
             .sql(", ")
             .decimal(u64::from(row.depth))
             .sql(", ")
-            .job_state(JobState::Running)
+            .job_state(row.insertion.state)
             .sql(", ")
             .hex(submission.compressed_serialized_task_graph())
             .sql(", ")
@@ -2201,6 +2201,7 @@ mod tests {
                             depth,
                             resource_group_id: ResourceGroupId::from(5),
                             is_continuation: false,
+                            state: JobState::Running,
                             compressed_job_submission: Arc::clone(submission),
                         })
                         .collect(),
@@ -2669,6 +2670,7 @@ mod tests {
                 depth: 1,
                 resource_group_id: ResourceGroupId::random(),
                 is_continuation: false,
+                state: JobState::Running,
                 compressed_job_submission: Arc::clone(child.submission()),
             })
             .collect();
@@ -2770,6 +2772,7 @@ mod tests {
                         depth: 1,
                         resource_group_id: ResourceGroupId::from(ids[index + 2].get()),
                         is_continuation: false,
+                        state: JobState::Running,
                         compressed_job_submission: Arc::clone(submission),
                     },
                 })
@@ -2934,6 +2937,7 @@ mod tests {
                     depth: 1,
                     resource_group_id: ResourceGroupId::from(5),
                     is_continuation: false,
+                    state: JobState::Running,
                     compressed_job_submission: Arc::clone(&submission),
                 })
                 .collect(),
@@ -3015,6 +3019,7 @@ mod tests {
                 depth: 1,
                 resource_group_id: ResourceGroupId::from(5),
                 is_continuation: false,
+                state: JobState::Running,
                 compressed_job_submission: Arc::clone(child.submission()),
             }],
         };
@@ -3048,6 +3053,7 @@ mod tests {
             depth: 1,
             resource_group_id: ResourceGroupId::from(5),
             is_continuation,
+            state: JobState::Running,
             compressed_job_submission: Arc::clone(child.submission()),
         };
         let registering = |job_id| JobStateUpdate {
@@ -3220,6 +3226,7 @@ mod tests {
             depth: 1,
             resource_group_id: ResourceGroupId::from(5),
             is_continuation: false,
+            state: JobState::Running,
             compressed_job_submission: Arc::clone(child.submission()),
         };
         let many_ids = |from: JobState, to: JobState| {
@@ -3320,6 +3327,7 @@ mod tests {
             depth: 1,
             resource_group_id: ResourceGroupId::from(5),
             is_continuation: false,
+            state: JobState::Running,
             compressed_job_submission: Arc::clone(child.submission()),
         };
 
@@ -3606,6 +3614,7 @@ mod tests {
                         depth: 1,
                         resource_group_id,
                         is_continuation: false,
+                        state: JobState::Running,
                         compressed_job_submission: Arc::clone(oversized.submission()),
                     }],
                 },
@@ -3672,6 +3681,7 @@ mod tests {
                     depth: 1,
                     resource_group_id: ResourceGroupId::from(5),
                     is_continuation: false,
+                    state: JobState::Running,
                     compressed_job_submission: Arc::clone(submission),
                 },
             })
@@ -4026,6 +4036,7 @@ mod tests {
                     depth: u32::from(depth),
                     resource_group_id,
                     is_continuation: false,
+                    state: JobState::Running,
                     compressed_job_submission: Arc::clone(submission),
                 },
             })

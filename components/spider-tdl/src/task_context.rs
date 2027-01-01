@@ -131,7 +131,9 @@ impl TaskContext {
     /// this job's result in place of this job's outputs. A job has at most one, over all of its
     /// tasks, and it counts toward the limits of child jobs.
     ///
-    /// The continuation must be the job's only child.
+    /// The continuation starts once all other children of the job have succeeded, or at once if
+    /// there are none. Its tasks can read the results of the other children with an input of the
+    /// type [`TaskGraph::stage_result`].
     ///
     /// # Errors
     ///
@@ -432,6 +434,8 @@ impl TaskSubmissionSender {
     /// ## Returned directly
     ///
     /// * [`TdlError::InvalidTaskContext`] if the receiver has closed.
+    /// * [`TdlError::StageResultOutsideContinuation`] if the submission isn't a continuation, but a
+    ///   task of it reads the stage result.
     /// * [`TdlError::ContinuationAlreadySubmitted`] if this is a second continuation.
     /// * [`TdlError::ChildJobSubmissionLimitExceeded`] if the submission would exceed the child
     ///   count or compressed size limit.
@@ -451,6 +455,9 @@ impl TaskSubmissionSender {
         task_graph_input: &TaskGraphInput,
         is_continuation: bool,
     ) -> Result<(), TdlError> {
+        if !is_continuation && task_graph.reads_stage_result() {
+            return Err(TdlError::StageResultOutsideContinuation);
+        }
         let submission = ChildJobSubmission {
             job: CompressedJobSubmission {
                 compressed_serialized_task_graph: task_graph
@@ -925,6 +932,31 @@ mod tests {
                 expected_input
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_continuation_can_read_the_stage_result() -> anyhow::Result<()> {
+        let (ctx, receiver) = create_context(TaskId::Index(0));
+        let mut graph = ctx.new_child_task_graph(None, None)?;
+        graph.insert_task(spider_core::task::TaskDescriptor {
+            tdl_context: spider_core::task::TdlContext {
+                package: "package".to_owned(),
+                task_func: "task".to_owned(),
+            },
+            execution_policy: None,
+            inputs: vec![graph.stage_result()],
+            outputs: Vec::new(),
+            input_sources: None,
+            wait_for: Vec::new(),
+        })?;
+        let input = spider_core::types::io::TaskGraphInputBuilder::new().build();
+        assert_eq!(
+            ctx.create_child_job_submission(&graph, &input),
+            Err(TdlError::StageResultOutsideContinuation)
+        );
+        ctx.create_continuation_submission(&graph, &input)?;
+        assert_eq!(receiver.take().0.len(), 1);
         Ok(())
     }
 

@@ -104,6 +104,7 @@ use spider_storage::cache::job::SharedJobControlBlock;
 use spider_storage::cache::task::SharedTaskControlBlock;
 use spider_storage::cache::task::SharedTerminationTaskControlBlock;
 use spider_storage::cache::tree::TreeControlBlock;
+use spider_storage::db::ChildResult;
 use spider_storage::db::ChildStateCount;
 use spider_storage::db::DbError;
 use spider_storage::db::InternalJobOrchestration;
@@ -278,6 +279,10 @@ impl InternalJobOrchestration for NoopDbConnector {
         &self,
         _ancestor_ids: &[JobId],
     ) -> Result<Vec<StoredContribution>, DbError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_child_results(&self, _parent_id: JobId) -> Result<Vec<ChildResult>, DbError> {
         Ok(Vec::new())
     }
 }

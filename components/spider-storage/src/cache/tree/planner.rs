@@ -10,6 +10,7 @@ use spider_core::types::io::TaskOutput;
 use crate::cache::error::InternalError;
 use crate::cache::error::StaleStateError;
 use crate::cache::tree::ChildJobUsage;
+use crate::cache::tree::ResultSizes;
 use crate::cache::tree::TreeEvent;
 use crate::cache::tree::TreeEventKind;
 use crate::cache::tree::TreeEventOutcome;
@@ -19,6 +20,7 @@ use crate::db::JobStateUpdate;
 use crate::limits::MAX_ERROR_MESSAGE_CHARS;
 use crate::limits::MAX_PROPAGATED_MESSAGE_CHARS;
 use crate::limits::MAX_ROUND_PAYLOAD;
+use crate::limits::MAX_STAGE_RESULT_SIZE;
 
 /// The plan of a round of events.
 #[derive(Debug, Default)]
@@ -32,6 +34,10 @@ pub struct Plan {
     /// The new number of active children of each parent that the round's successes decrement.
     pub num_active_children: HashMap<JobId, usize>,
 
+    /// The new result sizes of each job whose outputs the round stores, or that has a child which
+    /// the round makes succeed.
+    pub result_sizes: HashMap<JobId, ResultSizes>,
+
     /// The outcome of each event of the round, in the round's order.
     pub outcomes: Vec<RoundOutcome>,
 
@@ -44,7 +50,8 @@ impl Plan {
     ///
     /// Whether `event_plan` can join this plan:
     ///
-    /// * [`Admission::JobConflict`] if it changes a job that this plan changes.
+    /// * If it changes a job that this plan changes: [`Admission::AbortConflict`] if it is the
+    ///   plan of a success that aborts the tree, otherwise [`Admission::JobConflict`].
     /// * [`Admission::PayloadBudgetExceeded`] if it writes payload, this plan writes payload too,
     ///   and the payload of both exceeds [`MAX_ROUND_PAYLOAD`].
     /// * [`Admission::Admitted`] otherwise.
@@ -54,7 +61,11 @@ impl Plan {
                 .iter()
                 .any(|planned_update| planned_update.job_id == update.job_id)
         }) {
-            return Admission::JobConflict(update.job_id);
+            return if event_plan.is_aborting_success {
+                Admission::AbortConflict
+            } else {
+                Admission::JobConflict(update.job_id)
+            };
         }
         let payload_size = event_plan.payload_size();
         if payload_size == 0
@@ -68,7 +79,8 @@ impl Plan {
     }
 
     /// Adds `event_plan`, the plan of the round's next event, to this plan, except for its numbers
-    /// of active children: the overlay keeps them until the round's planning finishes.
+    /// of active children and its result sizes: the overlay keeps them until the round's planning
+    /// finishes.
     fn merge(&mut self, event_plan: EventPlan) {
         self.payload_size += event_plan.payload_size();
         self.outcomes.push(RoundOutcome::Planned {
@@ -124,6 +136,9 @@ pub enum Publication {
         task_indices: Vec<TaskIndex>,
     },
 
+    /// The ready tasks of a continuation that waited for its siblings.
+    Continuation(JobId),
+
     /// The commit task of a job.
     Commit(JobId),
 
@@ -138,7 +153,10 @@ impl Publication {
     #[must_use]
     pub const fn job_id(&self) -> JobId {
         match self {
-            Self::Ready { job_id, .. } | Self::Commit(job_id) | Self::Cleanup(job_id) => *job_id,
+            Self::Ready { job_id, .. }
+            | Self::Continuation(job_id)
+            | Self::Commit(job_id)
+            | Self::Cleanup(job_id) => *job_id,
         }
     }
 }
@@ -151,6 +169,10 @@ pub(super) enum Admission {
 
     /// Nothing is applied: the event's plan changes the carried job, which the round also changes.
     JobConflict(JobId),
+
+    /// The event is deferred to a later round, which plans it before every other success: it aborts
+    /// the tree, including jobs that the round changes.
+    AbortConflict,
 
     /// The event is deferred to a later round: its outputs and children would push the round's
     /// payload over [`MAX_ROUND_PAYLOAD`].
@@ -185,7 +207,8 @@ impl<'structure_lifetime> RoundPlanner<'structure_lifetime> {
     /// Plans `event` against the overlay, then applies its admission:
     ///
     /// * An admitted event's plan is merged into the round's plan and the overlay.
-    /// * An event over the payload budget is deferred.
+    /// * An event over the payload budget is deferred, and so is a success that aborts jobs which
+    ///   the round changes.
     /// * A job conflict applies nothing.
     ///
     /// # Returns
@@ -206,7 +229,7 @@ impl<'structure_lifetime> RoundPlanner<'structure_lifetime> {
                 self.plan.merge(event_plan);
             }
             Admission::JobConflict(_) => {}
-            Admission::PayloadBudgetExceeded => {
+            Admission::AbortConflict | Admission::PayloadBudgetExceeded => {
                 self.plan.defer();
             }
         }
@@ -215,10 +238,12 @@ impl<'structure_lifetime> RoundPlanner<'structure_lifetime> {
 
     /// # Returns
     ///
-    /// The plan of the round's planned events, including the overlay's numbers of active children.
+    /// The plan of the round's planned events, including the overlay's numbers of active children
+    /// and result sizes.
     pub(super) fn finish(self) -> Plan {
         Plan {
             num_active_children: self.overlay.planned_num_active_children,
+            result_sizes: self.overlay.planned_result_sizes,
             ..self.plan
         }
     }
@@ -234,6 +259,7 @@ struct Overlay<'structure_lifetime> {
     structure: &'structure_lifetime TreeStructure,
     planned_states: HashMap<JobId, JobState>,
     planned_num_active_children: HashMap<JobId, usize>,
+    planned_result_sizes: HashMap<JobId, ResultSizes>,
 }
 
 impl<'structure_lifetime> Overlay<'structure_lifetime> {
@@ -247,6 +273,7 @@ impl<'structure_lifetime> Overlay<'structure_lifetime> {
             structure,
             planned_states: HashMap::new(),
             planned_num_active_children: HashMap::new(),
+            planned_result_sizes: HashMap::new(),
         }
     }
 
@@ -303,12 +330,14 @@ impl<'structure_lifetime> Overlay<'structure_lifetime> {
         }
         self.planned_num_active_children
             .extend(&event_plan.num_active_children);
+        self.planned_result_sizes.extend(&event_plan.result_sizes);
     }
 
     /// # Returns
     ///
-    /// The node of the tree's job `job_id`, with the state and the number of active children that
-    /// the round's earlier events plan for it, or [`None`] if the job is not in the tree.
+    /// The node of the tree's job `job_id`, with the state, the number of active children and the
+    /// result sizes that the round's earlier events plan for it, or [`None`] if the job is not in
+    /// the tree.
     fn node(&self, job_id: JobId) -> Option<TreeNode> {
         let node = self.structure.node(job_id)?;
         Some(self.planned(job_id, node))
@@ -326,8 +355,8 @@ impl<'structure_lifetime> Overlay<'structure_lifetime> {
 
     /// # Returns
     ///
-    /// The structure's node `node` of the tree's job `job_id`, with the state and the number of
-    /// active children that the round's earlier events plan for it.
+    /// The structure's node `node` of the tree's job `job_id`, with the state, the number of active
+    /// children and the result sizes that the round's earlier events plan for it.
     fn planned(&self, job_id: JobId, node: &TreeNode) -> TreeNode {
         TreeNode {
             state: self
@@ -340,6 +369,11 @@ impl<'structure_lifetime> Overlay<'structure_lifetime> {
                 .get(&job_id)
                 .copied()
                 .unwrap_or(node.num_active_children),
+            result_sizes: self
+                .planned_result_sizes
+                .get(&job_id)
+                .copied()
+                .unwrap_or(node.result_sizes),
             ..*node
         }
     }
@@ -357,8 +391,13 @@ struct EventPlan {
     updates: Vec<JobStateUpdate>,
     publications: Vec<Publication>,
     num_active_children: HashMap<JobId, usize>,
+    result_sizes: HashMap<JobId, ResultSizes>,
     outcome: TreeEventOutcome,
     registration: Option<ChildJobUsage>,
+
+    /// Whether the event is a success whose result brings a stage result over its limit, so that
+    /// the plan aborts the tree.
+    is_aborting_success: bool,
 }
 
 impl EventPlan {
@@ -403,9 +442,9 @@ impl EventPlan {
     /// * [`InternalError::ChildrenOverJobLimits`] if the event is a
     ///   [`TreeEventKind::RegularTasksDone`] whose children exceed the limits of one job (see
     ///   [`ChildJobUsage::is_within_job_limits`]), and the job's state accepts it.
-    /// * [`InternalError::ContinuationNotAlone`] if the event is a
-    ///   [`TreeEventKind::RegularTasksDone`] with a continuation beside other children, and the
-    ///   job's state accepts it.
+    /// * [`InternalError::SecondContinuation`] if the event is a
+    ///   [`TreeEventKind::RegularTasksDone`] with more than one continuation, and the job's state
+    ///   accepts it.
     ///
     /// ## Forwarded from calls
     ///
@@ -443,8 +482,8 @@ impl EventPlan {
                         size: children.size,
                     });
                 }
-                if children.num_continuations > 0 && children.count > 1 {
-                    return Err(InternalError::ContinuationNotAlone(job_id));
+                if children.num_continuations > 1 {
+                    return Err(InternalError::SecondContinuation(job_id));
                 }
                 Self::register_children(job_id, outputs.clone(), children)
             }
@@ -493,13 +532,17 @@ impl EventPlan {
         } else {
             Vec::new()
         };
-        Self::applying_and_publishing(
-            JobStateUpdate {
-                outputs: Some(outputs),
-                ..JobStateUpdate::new(job_id, JobState::Running, to)
-            },
-            publications,
-        )
+        let result_sizes = ResultSizes::of_outputs(&outputs);
+        Self {
+            result_sizes: HashMap::from([(job_id, result_sizes)]),
+            ..Self::applying_and_publishing(
+                JobStateUpdate {
+                    outputs: Some(outputs),
+                    ..JobStateUpdate::new(job_id, JobState::Running, to)
+                },
+                publications,
+            )
+        }
     }
 
     /// Factory function.
@@ -509,8 +552,10 @@ impl EventPlan {
     /// The plan of the regular tasks of `job_id` being done with `children` to register: the job
     /// stores `outputs` and moves from [`JobState::Running`] to [`JobState::BlockingOnChildren`].
     fn register_children(job_id: JobId, outputs: Vec<TaskOutput>, children: ChildJobUsage) -> Self {
+        let result_sizes = ResultSizes::of_outputs(&outputs);
         Self {
             registration: Some(children),
+            result_sizes: HashMap::from([(job_id, result_sizes)]),
             ..Self::applying(JobStateUpdate {
                 outputs: Some(outputs),
                 ..JobStateUpdate::new(job_id, JobState::Running, JobState::BlockingOnChildren)
@@ -582,13 +627,39 @@ impl EventPlan {
     ///   * A cancel or a failure has already deactivated its parent (see
     ///     [`Overlay::blocking_parent`]), as it has for every non-root [`JobState::CleanupReady`]
     ///     job.
-    /// * Otherwise, every ancestor moves from [`JobState::BlockingOnChildren`] to
-    ///   [`JobState::Failed`] with the message `descendant job {job_id} failed: {message}`, cut to
-    ///   [`MAX_PROPAGATED_MESSAGE_CHARS`] characters.
+    /// * Otherwise, every ancestor fails too (see [`Self::fail_ancestors`]).
     /// * Then, every other abortable job of the tree is deactivated (see
     ///   [`Self::deactivate_rest`]).
     ///
     /// No cleanup task of a failed job is published.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::fail_ancestors`]'s errors.
+    fn fail_and_abort(
+        job_id: JobId,
+        node: &TreeNode,
+        message: &str,
+        overlay: &Overlay<'_>,
+    ) -> Result<Self, InternalError> {
+        let mut event_plan = Self::fail_job(job_id, node.state, message);
+        if event_plan.fail_ancestors(job_id, message, overlay)? {
+            event_plan.deactivate_rest(overlay);
+        }
+        Ok(event_plan)
+    }
+
+    /// Adds to this plan, which fails the tree's job `job_id` with `message`, the failure of every
+    /// ancestor of the job, read against `overlay`: from [`JobState::BlockingOnChildren`] to
+    /// [`JobState::Failed`] with the message `descendant job {job_id} failed: {message}`, cut to
+    /// [`MAX_PROPAGATED_MESSAGE_CHARS`] characters.
+    ///
+    /// # Returns
+    ///
+    /// Whether the job has a parent that blocks on its children, on success. Otherwise, nothing is
+    /// added.
     ///
     /// # Errors
     ///
@@ -601,13 +672,12 @@ impl EventPlan {
     /// ## Forwarded from calls
     ///
     /// * [`Overlay::blocking_parent`]'s errors.
-    fn fail_and_abort(
+    fn fail_ancestors(
+        &mut self,
         job_id: JobId,
-        node: &TreeNode,
         message: &str,
         overlay: &Overlay<'_>,
-    ) -> Result<Self, InternalError> {
-        let mut event_plan = Self::fail_job(job_id, node.state, message);
+    ) -> Result<bool, InternalError> {
         let Some(BlockingParent {
             id: mut ancestor_id,
             node: mut ancestor,
@@ -615,7 +685,7 @@ impl EventPlan {
         else {
             // The job is the root, or a cancel or a failure has already deactivated its tree, as it
             // has for every cleanup failure.
-            return Ok(event_plan);
+            return Ok(false);
         };
         let mut propagated_message = format!("descendant job {job_id} failed: {message}");
         let propagated_message_len =
@@ -625,7 +695,7 @@ impl EventPlan {
         // on its children too, so an ancestor in any other state, or a missing one, is a broken
         // invariant.
         loop {
-            event_plan.updates.push(JobStateUpdate {
+            self.updates.push(JobStateUpdate {
                 error_message: Some(propagated_message.clone()),
                 ..JobStateUpdate::new(ancestor_id, JobState::BlockingOnChildren, JobState::Failed)
             });
@@ -645,8 +715,7 @@ impl EventPlan {
             ancestor_id = parent_id;
             ancestor = parent;
         }
-        event_plan.deactivate_rest(overlay);
-        Ok(event_plan)
+        Ok(true)
     }
 
     /// Factory function.
@@ -664,7 +733,9 @@ impl EventPlan {
             updates: Vec::new(),
             publications: Vec::new(),
             num_active_children: HashMap::new(),
+            result_sizes: HashMap::new(),
             registration: None,
+            is_aborting_success: false,
         };
         event_plan.deactivate(root_id, root);
         event_plan.deactivate_rest(overlay);
@@ -714,6 +785,8 @@ impl EventPlan {
             updates: Vec::new(),
             publications: Vec::new(),
             num_active_children: HashMap::new(),
+            result_sizes: HashMap::new(),
+            is_aborting_success: false,
             outcome: TreeEventOutcome::Stale(error),
             registration: None,
         }
@@ -730,6 +803,8 @@ impl EventPlan {
             updates: Vec::new(),
             publications: Vec::new(),
             num_active_children: HashMap::new(),
+            result_sizes: HashMap::new(),
+            is_aborting_success: false,
             outcome: TreeEventOutcome::Untracked,
             registration: None,
         }
@@ -757,7 +832,9 @@ impl EventPlan {
             updates: vec![update],
             publications,
             num_active_children: HashMap::new(),
+            result_sizes: HashMap::new(),
             registration: None,
+            is_aborting_success: false,
         }
     }
 
@@ -766,9 +843,15 @@ impl EventPlan {
     ///
     /// For each parent on the way up:
     ///
-    /// 1. The parent's number of active children goes down by one.
-    /// 2. If the parent still has active children, the climb stops.
-    /// 3. Otherwise, the parent leaves [`JobState::BlockingOnChildren`]:
+    /// 1. The size of the child's result becomes that of the parent if the child is the parent's
+    ///    continuation. Otherwise, it is added to the parent's stage result, if a continuation
+    ///    waits to read that. If the stage result is then over [`MAX_STAGE_RESULT_SIZE`], the
+    ///    parent fails, and so does its tree (see [`Self::fail_over_stage_result`]).
+    /// 2. The parent's number of active children goes down by one.
+    /// 3. If the parent still has active children, the climb stops. If only its continuation is
+    ///    left, which has waited in [`JobState::Ready`], it moves to [`JobState::Running`] with its
+    ///    ready tasks published.
+    /// 4. Otherwise, the parent leaves [`JobState::BlockingOnChildren`]:
     ///    * With a commit task, it moves to [`JobState::CommitReady`] with the commit task
     ///      published, and the climb stops.
     ///    * Without one, it moves to [`JobState::Succeeded`], and the climb goes on to its parent.
@@ -780,18 +863,30 @@ impl EventPlan {
     ///
     /// ## Returned directly
     ///
+    /// * [`InternalError::JobNotFound`] if `job_id` is not in the tree.
     /// * [`InternalError::BlockingJobWithoutActiveChild`] if a parent that blocks on its children
     ///   counts no active child.
     ///
     /// ## Forwarded from calls
     ///
     /// * [`Overlay::blocking_parent`]'s errors.
+    /// * [`Self::fail_over_stage_result`]'s errors.
     fn climb_after_success(
         &mut self,
         overlay: &Overlay<'_>,
         job_id: JobId,
     ) -> Result<(), InternalError> {
         let mut succeeded_job_id = job_id;
+        let mut result_size = match self.result_sizes.get(&job_id) {
+            Some(result_sizes) => result_sizes.result,
+            None => {
+                overlay
+                    .node(job_id)
+                    .ok_or(InternalError::JobNotFound(job_id))?
+                    .result_sizes
+                    .result
+            }
+        };
         while let Some(BlockingParent {
             id: parent_id,
             node: parent,
@@ -801,9 +896,37 @@ impl EventPlan {
                 .num_active_children
                 .checked_sub(1)
                 .ok_or(InternalError::BlockingJobWithoutActiveChild(parent_id))?;
+            let mut result_sizes = parent.result_sizes;
+            if parent.continuation_id == Some(succeeded_job_id) {
+                result_sizes.result = result_size;
+            } else if let Some(stage) = &mut result_sizes.stage {
+                *stage += result_size;
+                if *stage > MAX_STAGE_RESULT_SIZE {
+                    return self.fail_over_stage_result(parent_id, overlay);
+                }
+            }
+            let waiting_continuation_id = parent.continuation_id.filter(|continuation_id| {
+                num_active_children == 1
+                    && overlay
+                        .node(*continuation_id)
+                        .is_some_and(|continuation| continuation.state == JobState::Ready)
+            });
+            if waiting_continuation_id.is_some() {
+                result_sizes.stage = None;
+            }
+            self.result_sizes.insert(parent_id, result_sizes);
             self.num_active_children
                 .insert(parent_id, num_active_children);
             if num_active_children > 0 {
+                if let Some(continuation_id) = waiting_continuation_id {
+                    self.updates.push(JobStateUpdate::new(
+                        continuation_id,
+                        JobState::Ready,
+                        JobState::Running,
+                    ));
+                    self.publications
+                        .push(Publication::Continuation(continuation_id));
+                }
                 return Ok(());
             }
             let to = parent.completion_target();
@@ -817,7 +940,37 @@ impl EventPlan {
                 return Ok(());
             }
             succeeded_job_id = parent_id;
+            result_size = result_sizes.result;
         }
+        Ok(())
+    }
+
+    /// Adds to this plan, the plan of a success, the failure of `job_id`, which blocks on its
+    /// children, because their results are over [`MAX_STAGE_RESULT_SIZE`]. Every ancestor fails too
+    /// (see [`Self::fail_ancestors`]), and every other abortable job of the tree is deactivated
+    /// (see [`Self::deactivate_rest`]).
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::fail_ancestors`]'s errors.
+    fn fail_over_stage_result(
+        &mut self,
+        job_id: JobId,
+        overlay: &Overlay<'_>,
+    ) -> Result<(), InternalError> {
+        let message = format!(
+            "the results of the job's children exceed the limit of {MAX_STAGE_RESULT_SIZE} bytes \
+             for the stage result that its continuation reads"
+        );
+        self.is_aborting_success = true;
+        self.updates.push(JobStateUpdate {
+            error_message: Some(message.clone()),
+            ..JobStateUpdate::new(job_id, JobState::BlockingOnChildren, JobState::Failed)
+        });
+        self.fail_ancestors(job_id, &message, overlay)?;
+        self.deactivate_rest(overlay);
         Ok(())
     }
 
@@ -880,6 +1033,8 @@ mod tests {
                 has_cleanup: false,
                 num_active_children: 0,
                 continuation_id: None,
+                reads_stage_result: false,
+                result_sizes: crate::cache::tree::ResultSizes::default(),
             },
             vec![
                 vec![0; first_output_size],

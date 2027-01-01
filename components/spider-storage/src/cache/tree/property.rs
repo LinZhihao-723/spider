@@ -142,8 +142,8 @@ fn generate_tree(rng: &mut StdRng) -> BTreeMap<u64, GeneratedRow> {
 }
 
 /// Adds children under the generated job `parent_id` at `depth`, consistently with its state, and
-/// their subtrees, numbering every new job after the last one. An only child is often the
-/// continuation.
+/// their subtrees, numbering every new job after the last one. One child is often the continuation,
+/// which waits if another child is active.
 ///
 /// # Panics
 ///
@@ -189,10 +189,21 @@ fn add_generated_children(
     if is_blocking && states.iter().all(|state| *state == JobState::Succeeded) {
         states[0] = JobState::Running;
     }
-    let has_continuation = states.len() == 1 && rng.random_bool(0.7);
-    for state in states {
+    let continuation_index =
+        (!states.is_empty() && rng.random_bool(0.7)).then(|| rng.random_range(0..states.len()));
+    if let Some(index) = continuation_index
+        && is_blocking
+    {
+        let has_active_sibling = states.iter().enumerate().any(|(sibling_index, state)| {
+            sibling_index != index && *state != JobState::Succeeded
+        });
+        if has_active_sibling {
+            states[index] = JobState::Ready;
+        }
+    }
+    for (index, state) in states.into_iter().enumerate() {
         let id = u64::try_from(rows.len()).expect("`usize` always fits in `u64`") + 1;
-        if has_continuation {
+        if continuation_index == Some(index) {
             rows.get_mut(&parent_id)
                 .expect("the parent should exist")
                 .continuation_id = Some(JobId::from(id));
@@ -270,6 +281,8 @@ fn load_trees(rows: &BTreeMap<u64, GeneratedRow>) -> Vec<LoadedTree> {
                 has_commit: row.has_commit,
                 has_cleanup: row.has_cleanup,
                 continuation_id: row.continuation_id,
+                reads_stage_result: false,
+                outputs_size: 0,
             };
             let child_states = rows
                 .values()
@@ -336,7 +349,9 @@ fn write_tree_failure(
 /// * A job is commit-ready with a child that has not succeeded.
 /// * A ready or running job has a child row.
 /// * A ready or running job has a continuation.
-/// * The continuation of a job that blocks on its children is not the job's only active child.
+/// * The continuation of a job that blocks on its children waits without another active child, or
+///   has started beside one.
+/// * A ready job has a parent of which it isn't the continuation.
 /// * A non-terminal job's non-terminal parent or root is in another tree.
 fn assert_rows_consistent_after_failures(rows: &BTreeMap<u64, GeneratedRow>) {
     for tree in load_trees(rows) {
@@ -390,14 +405,22 @@ fn assert_rows_consistent_after_failures(rows: &BTreeMap<u64, GeneratedRow>) {
                     })
                     .map(|(child_id, _)| *child_id)
                     .collect();
-                assert_eq!(
-                    active_child_ids,
-                    [continuation_id.get()],
-                    "the active children of the job {id} with the continuation {continuation_id} \
-                     after the failures: {rows:?}"
+                let is_waiting = rows[&continuation_id.get()].state == JobState::Ready;
+                assert!(
+                    active_child_ids.contains(&continuation_id.get())
+                        && is_waiting == (active_child_ids.len() > 1),
+                    "the active children {active_child_ids:?} of the job {id} with the \
+                     continuation {continuation_id} after the failures: {rows:?}"
                 );
             }
             _ => {}
+        }
+        if let (JobState::Ready, Some(parent_id)) = (row.state, row.parent_id()) {
+            assert_eq!(
+                rows[&parent_id].continuation_id,
+                Some(JobId::from(*id)),
+                "the ready job {id} after the failures: {rows:?}"
+            );
         }
         for linked_id in row
             .lineage

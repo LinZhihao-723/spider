@@ -298,8 +298,8 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
     ///   children of the job's succeeded tasks leave no room for `reported_children`.
     /// * [`ReportRejection::SecondContinuation`], as [`CacheError::ReportRejected`], if the job
     ///   would have more than one continuation.
-    /// * [`ReportRejection::ContinuationWithSiblings`], as [`CacheError::ReportRejected`], if the
-    ///   job would have a continuation and other children.
+    /// * [`ReportRejection::StageResultOutsideContinuation`], as [`CacheError::ReportRejected`], if
+    ///   a child that isn't the continuation reads the stage result.
     /// * [`tokio::task::JoinError`] if the blocking task that decodes the children fails, mapped
     ///   into [`CacheError::ServiceStopping`] if the runtime shuts down before the children are
     ///   decoded, and into [`InternalError::ChildDecodingPanicked`] if decoding the children
@@ -326,14 +326,20 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
         if usage.num_continuations > 1 {
             return Err(ReportRejection::SecondContinuation.into());
         }
-        if usage.num_continuations == 1 && usage.count > 1 {
-            return Err(ReportRejection::ContinuationWithSiblings.into());
-        }
         let validated_submissions = tokio::task::spawn_blocking(move || {
             reported_children.decode(MAX_CHILD_JOB_DECOMPRESSED_SIZE)
         })
         .await
         .map_err(decoding_join_error_to_cache_error)??;
+        if let Some(index) =
+            validated_submissions
+                .iter()
+                .position(|(validated_submission, is_continuation)| {
+                    !is_continuation && validated_submission.task_graph().reads_stage_result()
+                })
+        {
+            return Err(ReportRejection::StageResultOutsideContinuation { index }.into());
+        }
         let mut children = Vec::with_capacity(validated_submissions.len());
         for (validated_submission, is_continuation) in validated_submissions {
             // Building a child is CPU-bound and its awaits complete immediately, so without this
@@ -425,6 +431,9 @@ mod tests {
 
     use spider_core::compression::decode_zstd_bytes;
     use spider_core::compression::encode_zstd_bytes;
+    use spider_core::task::TaskDescriptor;
+    use spider_core::task::TaskGraph;
+    use spider_core::task::TdlContext;
     use spider_core::types::io::TaskGraphInputBuilder;
 
     use super::*;
@@ -641,18 +650,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_continuation_is_the_only_child_over_all_reports_of_its_job() -> anyhow::Result<()> {
+    async fn a_job_has_one_continuation_over_all_its_reports_and_only_that_reads_the_stage_result()
+    -> anyhow::Result<()> {
         let child = || create_test_child_submission(0);
         let continuation = || ChildJobSubmission {
             is_continuation: true,
             ..child()
         };
-        for (applied, reported, is_second) in [
-            (None, vec![continuation(), continuation()], true),
-            (Some(continuation()), vec![continuation()], true),
-            (None, vec![child(), continuation()], false),
-            (Some(child()), vec![continuation()], false),
-            (Some(continuation()), vec![child()], false),
+        let reader = |is_continuation| {
+            let mut graph = TaskGraph::default();
+            graph
+                .insert_task(TaskDescriptor {
+                    tdl_context: TdlContext {
+                        package: "package".to_owned(),
+                        task_func: "task".to_owned(),
+                    },
+                    execution_policy: None,
+                    inputs: vec![graph.stage_result()],
+                    outputs: Vec::new(),
+                    input_sources: None,
+                    wait_for: Vec::new(),
+                })
+                .expect("the task should be valid");
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: compress_task_graph(&graph),
+                    compressed_serialized_job_inputs: compress_job_inputs(
+                        &TaskGraphInputBuilder::new().build(),
+                    ),
+                },
+                is_continuation,
+            }
+        };
+        let second = || Some(ReportRejection::SecondContinuation.to_string());
+        let outside =
+            |index| Some(ReportRejection::StageResultOutsideContinuation { index }.to_string());
+        for (applied, reported, expected_error) in [
+            (None, vec![continuation(), continuation()], second()),
+            (Some(continuation()), vec![continuation()], second()),
+            (None, vec![child(), continuation()], None),
+            (Some(child()), vec![continuation()], None),
+            (Some(continuation()), vec![child()], None),
+            (None, vec![child(), reader(true)], None),
+            (None, vec![reader(true)], None),
+            (None, vec![reader(false)], outside(0)),
+            (None, vec![continuation(), child(), reader(false)], outside(2)),
         ] {
             let what = format!("{applied:?}, then {reported:?}");
             let quota = ChildJobQuota::default();
@@ -674,18 +716,12 @@ mod tests {
                 .prepare_children(reported_children(reported))
                 .await
                 .map(drop);
-            assert!(
-                match &result {
-                    Err(CacheError::ReportRejected(ReportRejection::SecondContinuation)) => {
-                        is_second
-                    }
-                    Err(CacheError::ReportRejected(
-                        ReportRejection::ContinuationWithSiblings,
-                    )) => !is_second,
-                    _ => false,
-                },
-                "{what}: {result:?}"
-            );
+            let error = match result {
+                Ok(()) => None,
+                Err(CacheError::ReportRejected(rejection)) => Some(rejection.to_string()),
+                Err(error) => panic!("{what}: {error:?}"),
+            };
+            assert_eq!(error, expected_error, "{what}");
             assert_eq!(quota.applied_usage(), usage);
         }
         Ok(())

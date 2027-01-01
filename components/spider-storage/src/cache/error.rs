@@ -123,8 +123,8 @@ pub enum InternalError {
     },
 
     /// A broken invariant, which the same check as for [`Self::ChildrenOverJobLimits`] rules out.
-    #[error("job {0:?} registers a continuation that is not its only child")]
-    ContinuationNotAlone(JobId),
+    #[error("job {0:?} registers more than one continuation")]
+    SecondContinuation(JobId),
 
     #[error("task index out of bound")]
     TaskIndexOutOfBound,
@@ -365,8 +365,8 @@ pub enum ReportRejection {
     #[error("the job would have more than one continuation")]
     SecondContinuation,
 
-    #[error("the job would have a continuation beside other child jobs, which isn't supported")]
-    ContinuationWithSiblings,
+    #[error("child job {index} reads the stage result, but isn't the continuation of the job")]
+    StageResultOutsideContinuation { index: usize },
 
     #[error("child job {index} decompresses to more than the limit of {limit} bytes")]
     ChildDecompressedTooLarge { index: usize, limit: u64 },

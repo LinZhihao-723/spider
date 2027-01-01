@@ -69,8 +69,8 @@ impl<
         let task_id = TaskId::Index(task_index);
         let jcb = self.cached_job(job_id).await?;
         let _guard = jcb.held_tasks().hold();
-        let execution_context = jcb
-            .create_task_instance(task_id, execution_manager_id)
+        let execution_context = self
+            .create_instance(&jcb, task_id, execution_manager_id)
             .await?;
         let task_instance_id = execution_context.task_instance_id;
         tracing::info!(

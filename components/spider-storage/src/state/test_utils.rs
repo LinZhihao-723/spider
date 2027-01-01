@@ -56,6 +56,7 @@ use crate::cache::task::SharedTaskControlBlock;
 use crate::cache::task::SharedTerminationTaskControlBlock;
 use crate::cache::tree::EventReceivers;
 use crate::cache::tree::TreeControlBlock;
+use crate::db::ChildResult;
 use crate::db::ChildStateCount;
 use crate::db::DbError;
 use crate::db::DbStorage;
@@ -244,6 +245,9 @@ pub struct MockDbConnector {
 
     /// The continuation of every job that has one.
     pub continuations: Arc<DashMap<JobId, JobId>>,
+
+    /// How often the results of the children of a job were read.
+    pub num_child_result_reads: Arc<AtomicUsize>,
 
     /// The root of every inserted child job's tree.
     pub roots: Arc<DashMap<JobId, JobId>>,
@@ -777,7 +781,7 @@ impl InternalJobOrchestration for MockDbConnector {
             }
         }
         for (insertion, id) in transition.child_insertions.iter().zip(child_ids) {
-            self.insert_job(id, JobState::Running)?;
+            self.insert_job(id, insertion.state)?;
             self.parents.insert(id, insertion.parent_id);
             if insertion.is_continuation {
                 self.continuations.insert(insertion.parent_id, id);
@@ -946,6 +950,22 @@ impl InternalJobOrchestration for MockDbConnector {
             }
         }
         Ok(contributions)
+    }
+
+    async fn get_child_results(&self, parent_id: JobId) -> Result<Vec<ChildResult>, DbError> {
+        self.num_child_result_reads.fetch_add(1, Ordering::Relaxed);
+        let mut results = Vec::new();
+        let mut child_ids = self.get_child_ids(parent_id).await?;
+        child_ids.sort_unstable_by_key(JobId::get);
+        for job_id in child_ids {
+            let outputs = if self.get_state(job_id).await? == JobState::Succeeded {
+                Some(self.get_outputs(job_id).await?)
+            } else {
+                None
+            };
+            results.push(ChildResult { job_id, outputs });
+        }
+        Ok(results)
     }
 }
 
@@ -1118,6 +1138,7 @@ impl Default for MockDbConnector {
             aggregator_states: Arc::new(DashMap::new()),
             parents: Arc::new(DashMap::new()),
             continuations: Arc::new(DashMap::new()),
+            num_child_result_reads: Arc::default(),
             roots: Arc::new(DashMap::new()),
             child_owner_ids: Arc::new(DashMap::new()),
             submissions: Arc::new(DashMap::new()),

@@ -306,6 +306,7 @@ impl TestDb {
                 depth: 1,
                 resource_group_id: self.rg_id,
                 is_continuation: false,
+                state: JobState::Running,
                 compressed_job_submission: Arc::clone(
                     create_test_prepared_child(0).await.submission(),
                 ),

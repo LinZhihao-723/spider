@@ -284,6 +284,16 @@ pub struct ChildStateCount {
     pub num_children: u64,
 }
 
+/// A child of a job, with its result.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ChildResult {
+    pub job_id: JobId,
+
+    /// The child's outputs, or those of the last job in its chain of continuations. [`None`] if the
+    /// child hasn't succeeded.
+    pub outputs: Option<Vec<TaskOutput>>,
+}
+
 /// One guarded job state update of a tree transition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobStateUpdate {
@@ -334,7 +344,7 @@ impl JobStateUpdate {
     }
 }
 
-/// One child job row to insert in [`JobState::Running`] in a tree transition, under `parent_id` at
+/// One child job row to insert in `state` in a tree transition, under `parent_id` at
 /// `depth` in the tree of `root_id`. Its compressed job submission is stored verbatim.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChildJobInsertion {
@@ -345,6 +355,10 @@ pub struct ChildJobInsertion {
 
     /// Whether the child is the continuation of its parent, whose row names it.
     pub is_continuation: bool,
+
+    /// [`JobState::Running`], or [`JobState::Ready`] for a continuation that waits for its
+    /// siblings.
+    pub state: JobState,
 
     pub compressed_job_submission: Arc<ValidatedCompressedJobSubmission>,
 }
@@ -367,6 +381,7 @@ impl std::fmt::Debug for ChildJobInsertion {
             .field("depth", &self.depth)
             .field("resource_group_id", &self.resource_group_id)
             .field("is_continuation", &self.is_continuation)
+            .field("state", &self.state)
             .field(
                 "compressed_serialized_task_graph_size",
                 &self
@@ -1173,6 +1188,31 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
         &self,
         ancestor_ids: &[JobId],
     ) -> Result<Vec<StoredContribution>, DbError>;
+
+    /// Gets the children of a job with the results of those that have succeeded.
+    ///
+    /// This method doesn't guarantee atomicity, which a result doesn't need, since it never
+    /// changes.
+    ///
+    /// # Parameters
+    ///
+    /// * `parent_id` - The ID of the job.
+    ///
+    /// # Returns
+    ///
+    /// The children on success, in ascending order of their IDs, which is the order in which the
+    /// job's tasks submitted them.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if a child has succeeded, but a job in its chain of
+    ///   continuations is missing, hasn't succeeded, or has no outputs, or if the chain is longer
+    ///   than a tree is deep.
+    /// * [`DbError::ValueDeserializationFailure`] if the outputs of a job are invalid.
+    /// * [`DbError::Sql`] if a DB operation fails.
+    async fn get_child_results(&self, parent_id: JobId) -> Result<Vec<ChildResult>, DbError>;
 }
 
 /// Defines the storage interface for resource group management in the database.

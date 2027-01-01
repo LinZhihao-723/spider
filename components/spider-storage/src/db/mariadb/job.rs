@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use const_format::formatcp;
+use futures_util::TryStreamExt;
 use spider_core::job::JobState;
 use spider_core::task::AggregatorMapPage;
 use spider_core::task::AggregatorMapQuery;
@@ -27,6 +28,7 @@ use sqlx::query::Query;
 
 use crate::aggregator::JobAggregatorState;
 use crate::aggregator::StoredContribution;
+use crate::db::ChildResult;
 use crate::db::ChildStateCount;
 use crate::db::DbError;
 use crate::db::ExternalJobOrchestration;
@@ -64,6 +66,33 @@ use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
 use crate::limits::MAX_DEPTH;
 use crate::job_submission::split_merged_payload;
+
+/// # Returns
+///
+/// The outputs of the succeeded job `job_id`, whose row holds `serialized_outputs`, on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::CorruptedDbState`] if `serialized_outputs` is [`None`].
+///
+/// ## Forwarded from calls
+///
+/// * [`SerializedTaskOutputs::deserialize_from_raw`]'s errors, as
+///   [`DbError::ValueDeserializationFailure`].
+fn deserialize_outputs(
+    job_id: JobId,
+    serialized_outputs: Option<Vec<u8>>,
+) -> Result<Vec<TaskOutput>, DbError> {
+    let serialized_outputs = serialized_outputs.ok_or_else(|| {
+        DbError::CorruptedDbState(format!(
+            "job `{job_id}` succeeded but has no serialized outputs"
+        ))
+    })?;
+    SerializedTaskOutputs::deserialize_from_raw(&serialized_outputs)
+        .map_err(|e| DbError::ValueDeserializationFailure(Box::new(e)))
+}
 
 /// The error message of an insert with the fence in its statement that wrote no row although the
 /// fence holds this connector's session.
@@ -422,14 +451,7 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
             result_job_id = continuation_id;
         };
 
-        let outputs_bytes = serialized_outputs.ok_or_else(|| {
-            DbError::CorruptedDbState(format!(
-                "job `{result_job_id}` succeeded but has no serialized outputs"
-            ))
-        })?;
-        let outputs = SerializedTaskOutputs::deserialize_from_raw(&outputs_bytes)
-            .map_err(|e| DbError::ValueDeserializationFailure(Box::new(e)))?;
-        Ok(outputs)
+        deserialize_outputs(result_job_id, serialized_outputs)
     }
 
     async fn get_aggregator_state(
@@ -864,6 +886,97 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
             parent_ids = child_ids;
         }
         Ok(contributions)
+    }
+
+    async fn get_child_results(&self, parent_id: JobId) -> Result<Vec<ChildResult>, DbError> {
+        const COLUMNS: &str = formatcp!(
+            "SELECT `id`, `state`, `continuation_id`, IF(`state` = '{succeeded_state}' AND \
+             `continuation_id` IS NULL, `serialized_job_outputs`, NULL) FROM `{table}`",
+            table = JOBS_TABLE_NAME,
+            succeeded_state = JobState::Succeeded.as_str(),
+        );
+        const CHILDREN_QUERY: &str = formatcp!(
+            "{COLUMNS} FORCE INDEX (`job_parent`) WHERE `parent_id` = ? ORDER BY `id`;"
+        );
+        const CONTINUATIONS_QUERY_PREFIX: &str =
+            formatcp!("{COLUMNS} FORCE INDEX (PRIMARY) WHERE `id` IN (");
+
+        type Row = (JobId, JobState, Option<JobId>, Option<Vec<u8>>);
+
+        let mut results = Vec::new();
+        // The child whose result is that of each job of the next query.
+        let mut awaited: HashMap<JobId, usize> = HashMap::new();
+        let mut rows = sqlx::query_as::<_, Row>(CHILDREN_QUERY)
+            .bind(parent_id)
+            .fetch(&self.pool);
+        while let Some((job_id, state, continuation_id, serialized_outputs)) =
+            rows.try_next().await?
+        {
+            let mut result = ChildResult {
+                job_id,
+                outputs: None,
+            };
+            if state == JobState::Succeeded {
+                if let Some(continuation_id) = continuation_id {
+                    awaited.insert(continuation_id, results.len());
+                } else {
+                    result.outputs = Some(deserialize_outputs(job_id, serialized_outputs)?);
+                }
+            }
+            results.push(result);
+        }
+        drop(rows);
+
+        for _ in 0..MAX_DEPTH {
+            let job_ids: Vec<JobId> = awaited.keys().copied().collect();
+            let mut awaited_next = HashMap::new();
+            for job_id_chunk in job_ids.chunks(IN_LIST_MAX_IDS) {
+                let mut query_builder = QueryBuilder::<MySql>::new(CONTINUATIONS_QUERY_PREFIX);
+                let mut separated_job_ids = query_builder.separated(",");
+                for job_id in job_id_chunk {
+                    separated_job_ids.push_bind(job_id);
+                }
+                query_builder.push(");");
+                let mut rows = query_builder
+                    .build_query_as::<Row>()
+                    .persistent(false)
+                    .fetch(&self.pool);
+                while let Some((job_id, state, continuation_id, serialized_outputs)) =
+                    rows.try_next().await?
+                {
+                    if state != JobState::Succeeded {
+                        return Err(DbError::CorruptedDbState(format!(
+                            "job `{job_id}` is {state}, but the job that it continues has \
+                             succeeded"
+                        )));
+                    }
+                    let Some(index) = awaited.remove(&job_id) else {
+                        continue;
+                    };
+                    if let Some(continuation_id) = continuation_id {
+                        awaited_next.insert(continuation_id, index);
+                    } else {
+                        results[index].outputs =
+                            Some(deserialize_outputs(job_id, serialized_outputs)?);
+                    }
+                }
+            }
+            if let Some(job_id) = awaited.keys().next() {
+                return Err(DbError::CorruptedDbState(format!(
+                    "job `{job_id}` is missing, but the job that it continues has succeeded"
+                )));
+            }
+            awaited = awaited_next;
+            if awaited.is_empty() {
+                break;
+            }
+        }
+        if let Some(job_id) = awaited.keys().next() {
+            return Err(DbError::CorruptedDbState(format!(
+                "job `{job_id}` ends a chain of continuations of more than {MAX_DEPTH} jobs"
+            )));
+        }
+        Ok(results)
     }
 }
 

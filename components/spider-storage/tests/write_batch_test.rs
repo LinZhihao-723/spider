@@ -172,6 +172,7 @@ impl Fixture {
                         depth: 1,
                         resource_group_id: self.resource_group_id,
                         is_continuation: false,
+                        state: JobState::Running,
                         compressed_job_submission: Arc::new(submission),
                     }],
                 },

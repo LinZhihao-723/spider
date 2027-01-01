@@ -5,6 +5,8 @@ use std::collections::HashSet;
 
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
+use spider_core::types::io::TaskOutput;
+use spider_core::types::io::stage_result_size_of;
 
 use crate::cache::error::InternalError;
 use crate::cache::tree::Plan;
@@ -88,8 +90,9 @@ impl TreeStructure {
     }
 
     /// Inserts `children`, the registered children of the tree's job `parent_id`, into the tree,
-    /// and sets the parent's number of active children to the number of `children`, and the parent's
-    /// continuation to `continuation_id`, which is one of the children if given.
+    /// and sets the parent's number of active children to the number of `children`, and the
+    /// parent's continuation to `continuation_id`, which is one of the children if given. If the
+    /// continuation waits to read the stage result, the parent counts the size of that from now on.
     ///
     /// # Errors
     ///
@@ -104,10 +107,13 @@ impl TreeStructure {
         continuation_id: Option<JobId>,
     ) -> Result<(), InternalError> {
         let mut child_ids = HashSet::with_capacity(children.len());
-        for (child_id, _) in &children {
+        let mut is_stage_result_awaited = false;
+        for (child_id, child) in &children {
             if self.nodes.contains_key(child_id) || !child_ids.insert(*child_id) {
                 return Err(InternalError::JobAlreadyExists(*child_id));
             }
+            is_stage_result_awaited |=
+                Some(*child_id) == continuation_id && child.awaits_stage_result();
         }
         let parent = self
             .nodes
@@ -115,6 +121,7 @@ impl TreeStructure {
             .ok_or(InternalError::JobNotFound(parent_id))?;
         parent.num_active_children = children.len();
         parent.continuation_id = continuation_id;
+        parent.result_sizes.stage = is_stage_result_awaited.then_some(0);
         self.nodes.extend(children);
         Ok(())
     }
@@ -135,6 +142,25 @@ impl TreeStructure {
             .get_mut(&job_id)
             .ok_or(InternalError::JobNotFound(job_id))?
             .num_active_children = num_active_children;
+        Ok(())
+    }
+
+    /// Sets the result sizes of the tree's job `job_id` to `result_sizes`.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::JobNotFound`] if `job_id` is not in the tree.
+    pub fn apply_result_sizes(
+        &mut self,
+        job_id: JobId,
+        result_sizes: ResultSizes,
+    ) -> Result<(), InternalError> {
+        self.nodes
+            .get_mut(&job_id)
+            .ok_or(InternalError::JobNotFound(job_id))?
+            .result_sizes = result_sizes;
         Ok(())
     }
 
@@ -207,13 +233,15 @@ impl TreeStructure {
     /// * [`Violation::TerminalJobInTree`] if the structure holds a terminal job.
     /// * [`Violation::RootWithParent`] if the root has a parent.
     /// * [`Violation::NonRootWithoutParent`] if a job other than the root has no parent.
-    /// * [`Violation::ReadyNonRoot`] if a job other than the root is [`JobState::Ready`].
+    /// * [`Violation::ReadyNonRoot`] if a job other than the root is [`JobState::Ready`], and isn't
+    ///   its parent's continuation.
     /// * [`Violation::ChildIdNotAboveParent`] if a job's ID is not above its parent's.
     /// * [`Violation::AbortableJobOfInactiveRoot`] if the root is [`JobState::CleanupReady`] or
     ///   terminal and a job is abortable (see [`TreeNode::is_abortable`]).
     /// * [`Violation::ActiveJobWithoutBlockingParent`] if a job other than the root is
-    ///   [`JobState::Running`], [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`], and
-    ///   its parent is not in the tree as [`JobState::BlockingOnChildren`].
+    ///   [`JobState::Ready`], [`JobState::Running`], [`JobState::BlockingOnChildren`] or
+    ///   [`JobState::CommitReady`], and its parent is not in the tree as
+    ///   [`JobState::BlockingOnChildren`].
     /// * [`Violation::InactiveChildOfBlockingJob`] if a job is [`JobState::CleanupReady`] and its
     ///   parent blocks on its children.
     /// * [`Violation::CleanupReadyJobOfActiveRoot`] if the root is in the tree and not
@@ -228,7 +256,9 @@ impl TreeStructure {
     /// * [`Violation::MissingContinuation`] if the continuation of a job that blocks on its children
     ///   is not a child of the job in the tree.
     /// * [`Violation::ContinuationBesideActiveChild`] if the continuation of a job that blocks on
-    ///   its children is not the job's only active child.
+    ///   its children is not [`JobState::Ready`], and not the job's only active child.
+    /// * [`Violation::WaitingContinuationWithoutSibling`] if the continuation of a job that blocks
+    ///   on its children is [`JobState::Ready`], and the job's only active child.
     pub(super) fn check_invariants(&self) -> Result<(), Violation> {
         let is_root_inactive = self
             .nodes
@@ -245,7 +275,13 @@ impl TreeStructure {
             match (job_id == self.root_id, node.parent) {
                 (true, Some(_)) => return Err(Violation::RootWithParent(job_id)),
                 (false, None) => return Err(Violation::NonRootWithoutParent(job_id)),
-                (false, Some(_)) if node.state == JobState::Ready => {
+                (false, Some(parent_id))
+                    if node.state == JobState::Ready
+                        && self
+                            .nodes
+                            .get(&parent_id)
+                            .is_some_and(|parent| parent.continuation_id != Some(job_id)) =>
+                {
                     return Err(Violation::ReadyNonRoot(job_id));
                 }
                 (false, Some(parent_id)) if parent_id.get() >= job_id.get() => {
@@ -283,17 +319,21 @@ impl TreeStructure {
                         return Err(Violation::ContinuationOfUnregisteredJob(job_id));
                     }
                     JobState::BlockingOnChildren => {
-                        if self
+                        let Some(continuation) = self
                             .nodes
                             .get(&continuation_id)
-                            .is_none_or(|continuation| continuation.parent != Some(job_id))
-                        {
+                            .filter(|continuation| continuation.parent == Some(job_id))
+                        else {
                             return Err(Violation::MissingContinuation {
                                 job_id,
                                 continuation_id,
                             });
+                        };
+                        let is_waiting = continuation.state == JobState::Ready;
+                        if is_waiting && node.num_active_children == 1 {
+                            return Err(Violation::WaitingContinuationWithoutSibling(job_id));
                         }
-                        if node.num_active_children > 1 {
+                        if !is_waiting && node.num_active_children > 1 {
                             return Err(Violation::ContinuationBesideActiveChild(job_id));
                         }
                     }
@@ -328,6 +368,9 @@ impl TreeStructure {
     ///   flags.
     /// * Each node counts its children among the rows that are not [`JobState::CleanupReady`] as
     ///   its active children.
+    /// * Each node has the size of its job's stored outputs as the size of its result. A node whose
+    ///   continuation waits to read the stage result counts the size of that, which is 0. What jobs
+    ///   that have succeeded add to both isn't in the rows.
     ///
     /// # Returns
     ///
@@ -349,6 +392,11 @@ impl TreeStructure {
                         has_cleanup: row.has_cleanup,
                         num_active_children: 0,
                         continuation_id: row.continuation_id,
+                        reads_stage_result: row.reads_stage_result,
+                        result_sizes: ResultSizes {
+                            result: row.outputs_size,
+                            stage: None,
+                        },
                     },
                 )
             })
@@ -362,6 +410,12 @@ impl TreeStructure {
                 .and_then(|lineage| nodes.get_mut(&lineage.parent_id))
             {
                 parent.num_active_children += 1;
+                if parent.continuation_id == Some(row.id)
+                    && row.state == JobState::Ready
+                    && row.reads_stage_result
+                {
+                    parent.result_sizes.stage = Some(0);
+                }
             }
         }
         Self { root_id, nodes }
@@ -379,6 +433,10 @@ pub struct TreeNode {
 
     /// The child whose result is the job's, if any.
     pub continuation_id: Option<JobId>,
+
+    /// Whether a task of the job reads the stage result.
+    pub reads_stage_result: bool,
+    pub result_sizes: ResultSizes,
 }
 
 impl TreeNode {
@@ -398,12 +456,15 @@ impl TreeNode {
     ///
     /// Whether an abort of the tree deactivates the job in its walk over the jobs that it has not
     /// already planned to change (see `EventPlan::deactivate_rest`): whether it is
-    /// [`JobState::Running`], [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`].
+    /// [`JobState::Ready`], [`JobState::Running`], [`JobState::BlockingOnChildren`] or
+    /// [`JobState::CommitReady`].
     pub(super) const fn is_abortable(&self) -> bool {
         match self.state {
-            JobState::Running | JobState::BlockingOnChildren | JobState::CommitReady => true,
             JobState::Ready
-            | JobState::CleanupReady
+            | JobState::Running
+            | JobState::BlockingOnChildren
+            | JobState::CommitReady => true,
+            JobState::CleanupReady
             | JobState::Succeeded
             | JobState::Failed
             | JobState::Cancelled => false,
@@ -423,6 +484,38 @@ impl TreeNode {
             JobState::CleanupReady
         }
     }
+
+    /// # Returns
+    ///
+    /// Whether the job hasn't started and reads the stage result once it has.
+    const fn awaits_stage_result(&self) -> bool {
+        matches!(self.state, JobState::Ready) && self.reads_stage_result
+    }
+}
+
+/// The sizes of the results that reach the stage result of a continuation (see
+/// [`stage_result_size_of`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResultSizes {
+    /// The size of the job's outputs once they are stored, and of its continuation's result once
+    /// the continuation has succeeded.
+    pub result: u64,
+
+    /// The size of the results of the job's children that have succeeded, if the job's continuation
+    /// waits to read them.
+    pub stage: Option<u64>,
+}
+
+impl ResultSizes {
+    /// # Returns
+    ///
+    /// The sizes of a job whose outputs are `outputs`, and whose children haven't succeeded.
+    pub(super) fn of_outputs(outputs: &[TaskOutput]) -> Self {
+        Self {
+            result: stage_result_size_of(outputs),
+            stage: None,
+        }
+    }
 }
 
 /// A tree invariant that a tree breaks.
@@ -440,7 +533,7 @@ pub enum Violation {
     #[error("I1: the non-root job {0} has no parent")]
     NonRootWithoutParent(JobId),
 
-    /// A job other than the root is [`JobState::Ready`].
+    /// A job other than the root is [`JobState::Ready`], and isn't its parent's continuation.
     #[error("I1: the non-root job {0} is ready")]
     ReadyNonRoot(JobId),
 
@@ -456,8 +549,9 @@ pub enum Violation {
     #[error("I1: the job {0} has child rows without having registered children")]
     ChildRowsOfUnregisteredJob(JobId),
 
-    /// A job other than the root is [`JobState::Running`], [`JobState::BlockingOnChildren`] or
-    /// [`JobState::CommitReady`], and its parent does not block on its children.
+    /// A job other than the root is [`JobState::Ready`], [`JobState::Running`],
+    /// [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`], and its parent does not block
+    /// on its children.
     #[error(
         "I3: the active job {job_id} has a parent {parent_id} that does not block on its children"
     )]
@@ -492,7 +586,6 @@ pub enum Violation {
         num_counted_children: usize,
     },
 
-    /// A job is abortable while the root is [`JobState::CleanupReady`] or terminal.
     #[error("I1: the job {0} has a continuation without having registered children")]
     ContinuationOfUnregisteredJob(JobId),
 
@@ -505,6 +598,10 @@ pub enum Violation {
     #[error("I2: the continuation of the job {0} has started beside another active child")]
     ContinuationBesideActiveChild(JobId),
 
+    #[error("I2: the continuation of the job {0} waits without an active sibling")]
+    WaitingContinuationWithoutSibling(JobId),
+
+    /// A job is abortable while the root is [`JobState::CleanupReady`] or terminal.
     #[error("I4: the job {0} is abortable while its root is cleanup-ready or terminal")]
     AbortableJobOfInactiveRoot(JobId),
 
@@ -530,6 +627,7 @@ mod tests {
     use crate::cache::tree::Lane;
     use crate::cache::tree::Plan;
     use crate::cache::tree::Publication;
+    use crate::cache::tree::ResultSizes;
     use crate::cache::tree::RoundOutcome;
     use crate::cache::tree::TreeEvent;
     use crate::cache::tree::TreeEventKind;
@@ -557,6 +655,11 @@ mod tests {
     use crate::state::test_utils::create_test_prepared_child_from_submission;
     use crate::state::test_utils::create_test_prepared_children;
 
+    const NO_RESULTS: ResultSizes = ResultSizes {
+        result: 0,
+        stage: None,
+    };
+
     const PLAIN_NODE: TreeNode = TreeNode {
         state: JobState::Ready,
         parent: None,
@@ -564,12 +667,19 @@ mod tests {
         has_cleanup: false,
         num_active_children: 0,
         continuation_id: None,
+        reads_stage_result: false,
+        result_sizes: NO_RESULTS,
     };
 
     const CHILD_NODE: TreeNode = TreeNode {
         state: JobState::Running,
         parent: Some(ROOT_ID),
         ..PLAIN_NODE
+    };
+
+    const WAITING_NODE: TreeNode = TreeNode {
+        state: JobState::Ready,
+        ..CHILD_NODE
     };
 
     const BLOCKING_ROOT: TreeNode = TreeNode {
@@ -721,6 +831,8 @@ mod tests {
             has_cleanup: false,
             num_active_children,
             continuation_id: None,
+            reads_stage_result: false,
+            result_sizes: NO_RESULTS,
         };
         let nodes: Vec<(JobId, &TreeNode)> = structure.nodes().collect();
         assert_eq!(
@@ -2399,6 +2511,38 @@ mod tests {
                 Err(Violation::ContinuationBesideActiveChild(ROOT_ID)),
             ),
             (
+                "a waiting continuation beside an active child",
+                tree_with_continuation(blocking, 3, vec![(2, CHILD_NODE), (3, WAITING_NODE)]),
+                Ok(()),
+            ),
+            (
+                "a waiting continuation without a sibling",
+                tree_with_continuation(blocking, 2, vec![(2, WAITING_NODE)]),
+                Err(Violation::WaitingContinuationWithoutSibling(ROOT_ID)),
+            ),
+            (
+                "a waiting child that is not the continuation",
+                tree_with_continuation(
+                    blocking,
+                    4,
+                    vec![(2, CHILD_NODE), (3, WAITING_NODE), (4, WAITING_NODE)],
+                ),
+                Err(Violation::ReadyNonRoot(JobId::from(3))),
+            ),
+            (
+                "a waiting continuation of a commit-ready root",
+                tree_with_continuation(JobState::CommitReady, 2, vec![(2, WAITING_NODE)]),
+                Err(Violation::ActiveJobWithoutBlockingParent {
+                    job_id: JobId::from(2),
+                    parent_id: ROOT_ID,
+                }),
+            ),
+            (
+                "a waiting continuation of a cleanup-ready root",
+                tree_with_continuation(JobState::CleanupReady, 2, vec![(2, WAITING_NODE)]),
+                Err(Violation::AbortableJobOfInactiveRoot(JobId::from(2))),
+            ),
+            (
                 "a continuation of a running root",
                 tree_with_continuation(JobState::Running, 2, Vec::new()),
                 Err(Violation::ContinuationOfUnregisteredJob(ROOT_ID)),
@@ -2414,7 +2558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_continuation_is_registered_only_without_siblings() -> anyhow::Result<()> {
+    async fn a_job_registers_at_most_one_continuation() -> anyhow::Result<()> {
         let continuation = || async {
             create_test_prepared_child_from_submission(ChildJobSubmission {
                 is_continuation: true,
@@ -2429,28 +2573,29 @@ mod tests {
                 ..PLAIN_NODE
             },
         );
-        let plan = structure.plan_events(&[root_event(registration(vec![continuation().await]))])?;
-        assert!(
-            matches!(
-                plan.outcomes.as_slice(),
-                [RoundOutcome::Planned {
-                    outcome: TreeEventOutcome::Applied(JobState::BlockingOnChildren),
-                    has_child_registration: true,
-                }]
-            ),
-            "the registration of an only child gave {:?}",
-            plan.outcomes
-        );
         for children in [
-            vec![continuation().await, continuation().await],
+            vec![continuation().await],
             vec![create_test_prepared_child(0).await, continuation().await],
         ] {
-            let result = structure.plan_events(&[root_event(registration(children))]);
+            let plan = structure.plan_events(&[root_event(registration(children))])?;
             assert!(
-                matches!(result, Err(InternalError::ContinuationNotAlone(ROOT_ID))),
-                "the registration of a continuation with a sibling gave {result:?}"
+                matches!(
+                    plan.outcomes.as_slice(),
+                    [RoundOutcome::Planned {
+                        outcome: TreeEventOutcome::Applied(JobState::BlockingOnChildren),
+                        has_child_registration: true,
+                    }]
+                ),
+                "the registration gave {:?}",
+                plan.outcomes
             );
         }
+        let children = vec![continuation().await, continuation().await];
+        let result = structure.plan_events(&[root_event(registration(children))]);
+        assert!(
+            matches!(result, Err(InternalError::SecondContinuation(ROOT_ID))),
+            "the registration of two continuations gave {result:?}"
+        );
         Ok(())
     }
 

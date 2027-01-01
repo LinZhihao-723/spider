@@ -106,6 +106,13 @@ pub enum HookPoint {
     /// In a round of a tree's committer, after the round's database write, before its apply.
     CommitterRoundAfterDbWrite,
 
+    /// In a round of a tree's committer that starts a continuation which waited for its siblings,
+    /// after the round's apply and answers, before the continuation's ready tasks are published.
+    CommitterBeforeContinuationPublish,
+
+    /// Before the stage result is read from the database for the first task instance that needs it.
+    StageResultBeforeRead,
+
     /// In a round of a tree's committer, before it computes from stored pairs what a map leaves
     /// behind.
     CommitterBeforeMapOutcome,

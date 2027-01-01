@@ -49,6 +49,9 @@ pub enum TdlError {
 
     #[error("the task has already submitted a continuation of its job")]
     ContinuationAlreadySubmitted,
+
+    #[error("only tasks of a continuation can read the stage result")]
+    StageResultOutsideContinuation,
 }
 
 /// Failure to decode a successful task result.
@@ -91,6 +94,7 @@ mod tests {
                 size_limit: 16 * 1024 * 1024,
             },
             TdlError::ContinuationAlreadySubmitted,
+            TdlError::StageResultOutsideContinuation,
             TdlError::UnknownAggregator {
                 aggregator: AggregatorId::new(3),
                 num_aggregators: 3,

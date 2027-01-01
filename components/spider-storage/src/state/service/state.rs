@@ -24,6 +24,7 @@ use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::TaskOutput;
 use spider_core::types::io::TaskOutputsSerializer;
+use spider_core::types::io::serialize_stage_result;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use spider_core::types::scheduler::RegisteredScheduler;
 use spider_map_aggregator::store::MapStore;
@@ -872,7 +873,7 @@ impl<
     ///
     /// * [`Self::validate_session`]'s errors.
     /// * [`Self::spawn_body`]'s errors.
-    /// * [`SharedJobControlBlock::create_task_instance`]'s errors.
+    /// * [`Self::create_instance`]'s errors.
     pub async fn create_task_instance(
         &self,
         session_id: SessionId,
@@ -889,8 +890,8 @@ impl<
                 .get(job_id)
                 .await
                 .ok_or(StorageServerError::JobNotFound(job_id))?;
-            let exe_context = jcb
-                .create_task_instance(task_id, execution_manager_id)
+            let exe_context = this
+                .create_instance(&jcb, task_id, execution_manager_id)
                 .await?;
             tracing::info!(
                 job_id = ? job_id,
@@ -1632,6 +1633,97 @@ impl<
         Ok(state)
     }
 
+    /// Creates an instance of the task `task_id` of `jcb` and registers it in the task instance
+    /// pool, after the job's stage result is read if it is the first instance that needs it.
+    ///
+    /// # Returns
+    ///
+    /// The execution context for the created task instance on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::read_stage_result`]'s errors.
+    /// * [`SharedJobControlBlock::create_task_instance`]'s errors.
+    pub(super) async fn create_instance(
+        &self,
+        jcb: &SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+        task_id: TaskId,
+        execution_manager_id: ExecutionManagerId,
+    ) -> Result<ExecutionContext, StorageServerError> {
+        if let Some(stage_result) = jcb.stage_result_of_task(task_id).await {
+            stage_result.read_once(self.read_stage_result(jcb)).await?;
+        }
+        Ok(jcb
+            .create_task_instance(task_id, execution_manager_id)
+            .await?)
+    }
+
+    /// Reads the stage result of `jcb`, a running continuation, from the database. A failed read is
+    /// repeated up to [`MAX_STAGE_RESULT_READS`] times in all.
+    ///
+    /// # Returns
+    ///
+    /// The payload of a task input with the results of the job's siblings on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`DbError::CorruptedDbState`] if the job has no parent, or a sibling that hasn't
+    ///   succeeded.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::get_child_results`]'s errors.
+    async fn read_stage_result(
+        &self,
+        jcb: &SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+    ) -> Result<Vec<u8>, StorageServerError> {
+        let job_id = jcb.id();
+        let parent_id = jcb.parent_id().ok_or_else(|| {
+            DbError::CorruptedDbState(format!("the root `{job_id}` reads a stage result"))
+        })?;
+        // A pause that the service's shutdown ends lets the read go on, as it would without the
+        // hook.
+        let _ = self
+            .inner
+            .hooks
+            .hit(HookPoint::StageResultBeforeRead, || HookContext::job(job_id))
+            .await;
+        let mut num_reads = 1;
+        let children = loop {
+            match self.inner.db.get_child_results(parent_id).await {
+                Err(DbError::Sql(error)) if num_reads < MAX_STAGE_RESULT_READS => {
+                    tracing::warn!(
+                        job_id = job_id.get(),
+                        num_reads,
+                        error = % error,
+                        "Failed to read the stage result. Retrying."
+                    );
+                    tokio::time::sleep(STAGE_RESULT_READ_RETRY_DELAY * num_reads).await;
+                    num_reads += 1;
+                }
+                result => break result?,
+            }
+        };
+        let results = children
+            .into_iter()
+            .filter(|child| child.job_id != job_id)
+            .map(|child| {
+                child.outputs.ok_or_else(|| {
+                    DbError::CorruptedDbState(format!(
+                        "job `{job_id}` reads the stage result, but its sibling `{}` hasn't \
+                         succeeded",
+                        child.job_id
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(serialize_stage_result(&results))
+    }
+
     /// Gets the result of `jcb`, a cached job: its outputs, or those of the last job in its chain of
     /// continuations. The rest of the chain is read from the database from the first job on that has
     /// left the cache.
@@ -2053,11 +2145,22 @@ const MAX_TASKS_PER_BATCH: usize = 8192;
 
 const MAX_TERMINATIONS_PER_BATCH: usize = 4096;
 
+/// How often the stage result is read from the database before its error is returned.
+const MAX_STAGE_RESULT_READS: u32 = 5;
+
+/// How long a failed read of the stage result waits before it is repeated, times the number of the
+/// reads so far.
+const STAGE_RESULT_READ_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 /// # Returns
 ///
 /// The validated submission of a root job on success.
 ///
 /// # Errors
+///
+/// ## Returned directly
+///
+/// * [`StorageServerError::BadRequest`] if a task reads the stage result.
 ///
 /// ## Forwarded from calls
 ///
@@ -2074,6 +2177,11 @@ fn validate_root_submission(
     })
     .map_err(|e| StorageServerError::BadRequest(e.to_string()))?;
     let task_graph = job_submission.task_graph();
+    if task_graph.reads_stage_result() {
+        return Err(StorageServerError::BadRequest(
+            TdlError::StageResultOutsideContinuation.to_string(),
+        ));
+    }
     JobAggregators::default()
         .check_child(
             task_graph.get_first_aggregator_id(),

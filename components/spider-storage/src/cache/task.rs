@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use spider_core::job::JobState;
 use spider_core::task::AggregatorConnections;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
@@ -18,6 +19,7 @@ use spider_core::task::TimeoutPolicy;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::TaskGraphInput;
+use spider_core::types::io::TaskInput;
 use spider_core::types::io::TaskInputsSerializer;
 use spider_core::types::io::TaskOutput;
 use spider_map_aggregator::store::Prepared;
@@ -193,6 +195,14 @@ impl TaskGraph {
     #[must_use]
     pub const fn has_cleanup_task(&self) -> bool {
         self.cleanup_task.is_some()
+    }
+
+    /// # Returns
+    ///
+    /// Whether a task of the graph reads the stage result.
+    #[must_use]
+    pub fn reads_stage_result(&self) -> bool {
+        self.tasks.iter().any(SharedTaskControlBlock::reads_stage_result)
     }
 
     /// Creates a new task graph from a submitted task graph and its job inputs, which must be
@@ -393,6 +403,20 @@ impl PreparedChild {
 
     /// # Returns
     ///
+    /// The state in which the child is inserted beside `num_siblings` other children of its parent:
+    /// [`JobState::Ready`] for a continuation that waits for its siblings, otherwise
+    /// [`JobState::Running`].
+    #[must_use]
+    pub const fn initial_state(&self, num_siblings: usize) -> JobState {
+        if self.is_continuation && num_siblings > 0 {
+            JobState::Ready
+        } else {
+            JobState::Running
+        }
+    }
+
+    /// # Returns
+    ///
     /// Whether the child is the continuation of its parent.
     #[must_use]
     pub const fn is_continuation(&self) -> bool {
@@ -447,23 +471,45 @@ impl PreparedChild {
     }
 }
 
+#[cfg(test)]
+impl PreparedChild {
+    /// # Returns
+    ///
+    /// Whether the child's task graph has a commit task, a cleanup task, and a task that reads the
+    /// stage result.
+    pub(crate) fn graph_flags(&self) -> (bool, bool, bool) {
+        (
+            self.graph.has_commit_task(),
+            self.graph.has_cleanup_task(),
+            self.graph.reads_stage_result(),
+        )
+    }
+}
+
 /// A shareable control block for a task in the task graph, defining thread-safe operations to
 /// manipulate task execution state.
 #[derive(Clone)]
 pub struct SharedTaskControlBlock {
     index: TaskIndex,
+    reads_stage_result: bool,
     inner: Arc<tokio::sync::Mutex<TaskControlBlock>>,
 }
 
 impl SharedTaskControlBlock {
     /// Registers a new task instance to the control block. The instance reads the task's
-    /// aggregators from `aggregators`, those of the task's job.
+    /// aggregators from `aggregators`, those of the task's job, and the stage result, if the task
+    /// reads it, from `stage_result`.
     ///
     /// # Returns
     ///
     /// The execution context for the newly registered task instance on success.
     ///
     /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::TaskInputNotReady`], as [`CacheError::Internal`], if the task reads the
+    ///   stage result, but `stage_result` is [`None`].
     ///
     /// ## Forwarded from calls
     ///
@@ -474,10 +520,16 @@ impl SharedTaskControlBlock {
         &self,
         instance_id: TaskInstanceId,
         aggregators: &JobAggregators,
+        stage_result: Option<&[u8]>,
     ) -> Result<ExecutionContext, CacheError> {
+        let stage_result = if self.reads_stage_result {
+            Some(stage_result.ok_or(InternalError::TaskInputNotReady)?)
+        } else {
+            None
+        };
         let mut tcb = self.inner.lock().await;
         tcb.base.ensure_registrable()?;
-        let serialized_task_io = tcb.fetch_inputs(aggregators).await?;
+        let serialized_task_io = tcb.fetch_inputs(aggregators, stage_result).await?;
         tcb.base.ensure_inputs_fit(&serialized_task_io)?;
         tcb.base.add_task_instance(instance_id);
         Ok(ExecutionContext {
@@ -554,6 +606,13 @@ impl SharedTaskControlBlock {
     #[must_use]
     pub(super) const fn index(&self) -> TaskIndex {
         self.index
+    }
+
+    /// # Returns
+    ///
+    /// Whether the task reads the stage result.
+    pub(super) const fn reads_stage_result(&self) -> bool {
+        self.reads_stage_result
     }
 
     /// Checks that the task instance `instance_id` can still succeed with a report of
@@ -805,6 +864,7 @@ impl SharedTaskControlBlock {
 
         Ok(Self {
             index,
+            reads_stage_result: task.reads_stage_result(),
             inner: Arc::new(tokio::sync::Mutex::new(tcb)),
         })
     }
@@ -1373,8 +1433,8 @@ impl TaskControlBlock {
     /// # Returns
     ///
     /// The serialized [`spider_core::types::io::TaskInput`]s read from the input readers defined in
-    /// the task control block, followed by the values that the task reads from `aggregators`, which
-    /// are those of the task's job.
+    /// the task control block, followed by `stage_result`, if given, and the values that the task
+    /// reads from `aggregators`, which are those of the task's job.
     ///
     /// # Errors
     ///
@@ -1386,11 +1446,20 @@ impl TaskControlBlock {
     ///
     /// [`AggregatorState::append_as_task_input`]:
     ///     crate::aggregator::AggregatorState::append_as_task_input
-    async fn fetch_inputs(&self, aggregators: &JobAggregators) -> Result<Vec<u8>, CacheError> {
+    async fn fetch_inputs(
+        &self,
+        aggregators: &JobAggregators,
+        stage_result: Option<&[u8]>,
+    ) -> Result<Vec<u8>, CacheError> {
         let mut serializer = TaskInputsSerializer::new();
         for input_reader in &self.inputs {
             serializer
                 .append(input_reader.read_as_task_input().await?)
+                .map_err(InternalError::from)?;
+        }
+        if let Some(stage_result) = stage_result {
+            serializer
+                .append(TaskInput::ValuePayload(stage_result.to_vec()))
                 .map_err(InternalError::from)?;
         }
         for state in aggregators.read(self.aggregator_connections.get_inputs()) {
@@ -1834,7 +1903,7 @@ mod tests {
             .expect("task should exist");
         let id = next_instance_id();
         let ctx = tcb
-            .register_task_instance(id, &JobAggregators::default())
+            .register_task_instance(id, &JobAggregators::default(), None)
             .await
             .expect("register should succeed");
         let expected: Vec<TaskInput> = expected_inputs
@@ -1865,7 +1934,7 @@ mod tests {
         tokio::spawn(async move {
             let id = next_instance_id();
             let ctx = tcb
-                .register_task_instance(id, &JobAggregators::default())
+                .register_task_instance(id, &JobAggregators::default(), None)
                 .await
                 .expect("register should succeed");
             let expected: Vec<TaskInput> = expected_inputs
@@ -2281,7 +2350,7 @@ mod tests {
                     .expect("task 0 should exist")
             },
             register(tcb, id) =>
-                tcb.register_task_instance(id, &JobAggregators::default()).await,
+                tcb.register_task_instance(id, &JobAggregators::default(), None).await,
             succeed(tcb, id) => succeed_instance(tcb, id, vec![vec![0u8; 4]]).await,
         }
     }
@@ -2506,7 +2575,7 @@ mod tests {
             .expect("task 0 should exist");
 
         let id_a = next_instance_id();
-        tcb.register_task_instance(id_a, &JobAggregators::default())
+        tcb.register_task_instance(id_a, &JobAggregators::default(), None)
             .await
             .expect("registration A should succeed");
 
@@ -2532,7 +2601,7 @@ mod tests {
 
         // A new instance can still be registered.
         let id_b = next_instance_id();
-        tcb.register_task_instance(id_b, &JobAggregators::default())
+        tcb.register_task_instance(id_b, &JobAggregators::default(), None)
             .await
             .expect("registration after force_remove should succeed");
     }
@@ -2548,10 +2617,10 @@ mod tests {
 
         let id_a = next_instance_id();
         let id_b = next_instance_id();
-        tcb.register_task_instance(id_a, &JobAggregators::default())
+        tcb.register_task_instance(id_a, &JobAggregators::default(), None)
             .await
             .expect("registration A should succeed");
-        tcb.register_task_instance(id_b, &JobAggregators::default())
+        tcb.register_task_instance(id_b, &JobAggregators::default(), None)
             .await
             .expect("registration B should succeed");
 
@@ -2598,7 +2667,7 @@ mod tests {
             .expect("task 0 should exist");
         let live_instance_id = next_instance_id();
         running_tcb
-            .register_task_instance(live_instance_id, &JobAggregators::default())
+            .register_task_instance(live_instance_id, &JobAggregators::default(), None)
             .await?;
 
         let succeeded_task_graph = build_task_graph_with_single_tcb(2, 0, 1, 1).await;
@@ -2608,10 +2677,10 @@ mod tests {
         let succeeded_instance_id = next_instance_id();
         let surviving_instance_id = next_instance_id();
         succeeded_tcb
-            .register_task_instance(succeeded_instance_id, &JobAggregators::default())
+            .register_task_instance(succeeded_instance_id, &JobAggregators::default(), None)
             .await?;
         succeeded_tcb
-            .register_task_instance(surviving_instance_id, &JobAggregators::default())
+            .register_task_instance(surviving_instance_id, &JobAggregators::default(), None)
             .await?;
         succeed_instance(&succeeded_tcb, succeeded_instance_id, vec![vec![0u8; 4]]).await?;
 
@@ -2693,7 +2762,7 @@ mod tests {
             .get_task_control_block(0)
             .expect("task 0 should exist");
         let instance_id = next_instance_id();
-        tcb.register_task_instance(instance_id, &JobAggregators::default())
+        tcb.register_task_instance(instance_id, &JobAggregators::default(), None)
             .await?;
 
         let result = succeed_instance_with_children(
@@ -2723,7 +2792,7 @@ mod tests {
             .expect("task 0 should exist");
         let cancelled_instance_id = next_instance_id();
         cancelled_tcb
-            .register_task_instance(cancelled_instance_id, &JobAggregators::default())
+            .register_task_instance(cancelled_instance_id, &JobAggregators::default(), None)
             .await?;
         cancelled_tcb.cancel_non_terminal().await;
         let result = succeed_instance_with_children(
@@ -2798,7 +2867,7 @@ mod tests {
                 .get_task_control_block(task_index)
                 .expect("the task should exist");
             let instance_id = next_instance_id();
-            tcb.register_task_instance(instance_id, &JobAggregators::default())
+            tcb.register_task_instance(instance_id, &JobAggregators::default(), None)
                 .await?;
             succeed_instance_with_children(
                 &tcb,

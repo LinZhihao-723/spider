@@ -178,10 +178,10 @@ impl<
     ///    child jobs, caches them as provisional and publishes their ready tasks while the
     ///    transaction opens (see [`Self::open_and_publish`]). Then, once the transaction is open,
     ///    writes the state changes and the child jobs in it.
-    /// 3. Updates the numbers of active children in the tree's structure, then applies the state
-    ///    changes to the cache, deepest job first and root last, and adds the registered child jobs
-    ///    to the tree: with early publication, marks them committed; otherwise, builds and caches
-    ///    them.
+    /// 3. Updates the numbers of active children and the result sizes in the tree's structure, then
+    ///    applies the state changes to the cache, deepest job first and root last, and adds the
+    ///    registered child jobs to the tree: with early publication, marks them committed;
+    ///    otherwise, builds and caches them.
     /// 4. Answers each planned event and publishes the ready work.
     ///
     /// On return, `in_flight` holds the events that the committer puts back at the front of the
@@ -210,6 +210,7 @@ impl<
     /// * [`InternalJobOrchestration::write_tree_transition`]'s errors.
     /// * [`Self::build_registered_children`]'s errors.
     /// * [`TreeStructure::apply_num_active_children`]'s errors.
+    /// * [`TreeStructure::apply_result_sizes`]'s errors.
     /// * [`Self::apply_to_cache`]'s errors.
     /// * [`Self::insert_registered_children_into_tree`]'s errors.
     /// * [`JobCache::insert_many`](crate::state::JobCache::insert_many)'s errors.
@@ -223,6 +224,7 @@ impl<
             mut updates,
             mut publications,
             num_active_children,
+            result_sizes,
             outcomes,
             ..
         } = self
@@ -286,6 +288,10 @@ impl<
                 self.structure
                     .apply_num_active_children(job_id, new_num_active_children)?;
             }
+            for (job_id, new_result_sizes) in result_sizes {
+                self.structure
+                    .apply_result_sizes(job_id, new_result_sizes)?;
+            }
             for transition in transitions {
                 self.apply_to_cache(transition).await?;
             }
@@ -302,10 +308,15 @@ impl<
                     .job_cache
                     .insert_many(children.iter().map(|child| child.jcb.clone()).collect())
                     .await?;
-                publications.extend(children.into_iter().map(|child| Publication::Ready {
-                    job_id: child.jcb.id(),
-                    task_indices: child.ready_task_indices,
-                }));
+                publications.extend(
+                    children
+                        .into_iter()
+                        .filter(|child| !child.ready_task_indices.is_empty())
+                        .map(|child| Publication::Ready {
+                            job_id: child.jcb.id(),
+                            task_indices: child.ready_task_indices,
+                        }),
+                );
             }
         }
 
@@ -573,12 +584,14 @@ impl<
             .flat_map(|(parent_id, children)| {
                 let parent = self.jcb(parent_id);
                 let (depth, resource_group_id) = (parent.child_depth(), parent.owner_id());
+                let num_siblings = children.len() - 1;
                 children.iter().map(move |child| ChildJobInsertion {
                     parent_id,
                     root_id,
                     depth,
                     resource_group_id,
                     is_continuation: child.is_continuation(),
+                    state: child.initial_state(num_siblings),
                     compressed_job_submission: Arc::clone(child.submission()),
                 })
             })
@@ -601,12 +614,10 @@ impl<
     ///
     /// * [`InternalError::RegistrationMismatch`] if a registering event carries more children than
     ///   `child_ids` has left.
-    /// * [`InternalError::TaskGraphCorrupted`], as [`CacheError::Internal`], if a registered child
-    ///   has no ready task.
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
+    /// * [`Self::ready_tasks_to_publish`]'s errors.
     async fn build_registered_children(
         &self,
         round: &mut PlannedRound<'_>,
@@ -633,24 +644,25 @@ impl<
             let mut children = Vec::with_capacity(child_set_ids.len());
             let mut nodes = Vec::with_capacity(child_set_ids.len());
             let mut continuation_id = None;
+            let num_siblings = prepared_children.len().saturating_sub(1);
             for (&child_id, prepared_child) in child_set_ids.iter().zip(prepared_children) {
                 if prepared_child.is_continuation() {
                     continuation_id = Some(child_id);
                 }
+                let state = prepared_child.initial_state(num_siblings);
                 let jcb = SharedJobControlBlock::from_prepared_child(
                     child_id,
                     parent,
                     prepared_child,
+                    state,
                     visibility,
                 )
                 .await;
-                let ready_task_indices = jcb.get_ready_task_indices().await?;
-                if ready_task_indices.is_empty() {
-                    return Err(InternalError::TaskGraphCorrupted(format!(
-                        "the registered child {child_id:?} has no ready task"
-                    ))
-                    .into());
-                }
+                let ready_task_indices = if state == JobState::Ready {
+                    Vec::new()
+                } else {
+                    Self::ready_tasks_to_publish(&jcb).await?
+                };
                 nodes.push((child_id, jcb.tree_node().await));
                 children.push(RegisteredChild {
                     jcb,
@@ -667,9 +679,37 @@ impl<
         Ok(child_sets)
     }
 
+    /// # Returns
+    ///
+    /// The ready tasks of `jcb`, a running job whose tasks haven't been published, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::TaskGraphCorrupted`], as [`CacheError::Internal`], if the job has no
+    ///   ready task.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SharedJobControlBlock::get_ready_task_indices`]'s errors.
+    async fn ready_tasks_to_publish(
+        jcb: &SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+    ) -> Result<Vec<TaskIndex>, CacheError> {
+        let ready_task_indices = jcb.get_ready_task_indices().await?;
+        if ready_task_indices.is_empty() {
+            return Err(InternalError::TaskGraphCorrupted(format!(
+                "the job {:?} has no ready task to start with",
+                jcb.id()
+            ))
+            .into());
+        }
+        Ok(ready_task_indices)
+    }
+
     /// Publishes the built children of `child_sets` before the database write that inserts them:
-    /// caches every child, then hands each child's ready tasks over to its lane of the inbound
-    /// queue, in order, leaving the child with none.
+    /// caches every child, then hands each running child's ready tasks over to its lane of the
+    /// inbound queue, in order, leaving the child with none.
     ///
     /// # Errors
     ///
@@ -696,6 +736,9 @@ impl<
             .await?;
         for child_set in child_sets {
             for child in &mut child_set.children {
+                if child.ready_task_indices.is_empty() {
+                    continue;
+                }
                 self.env
                     .inbound_queue_sender
                     .send_task_ready(
@@ -766,6 +809,7 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`Self::ready_tasks_to_publish`]'s errors.
     /// * [`InboundQueueSender::send_task_ready`]'s errors.
     /// * [`InboundQueueSender::send_commit_ready`]'s errors.
     /// * [`InboundQueueSender::send_cleanup_ready`]'s errors.
@@ -784,6 +828,22 @@ impl<
                 inbound_queue_sender
                     .send_task_ready(owner_id, job_id, task_indices)
                     .await?;
+            }
+            Publication::Continuation(job_id) => {
+                let task_indices = Self::ready_tasks_to_publish(self.jcb(job_id)).await?;
+                // A pause that the service's shutdown ends lets the round go on, as the round would
+                // without the hook.
+                let _ = self
+                    .env
+                    .hooks
+                    .hit(HookPoint::CommitterBeforeContinuationPublish, || {
+                        HookContext::job(job_id)
+                    })
+                    .await;
+                inbound_queue_sender
+                    .send_task_ready(owner_id, job_id, task_indices)
+                    .await?;
+                tracing::info!(job_id = job_id.get(), "Continuation started.");
             }
             Publication::Commit(job_id) => {
                 inbound_queue_sender
@@ -890,6 +950,9 @@ struct RegisteredChild<
     TaskInstancePoolConnectorType: TaskInstancePoolConnector,
 > {
     jcb: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+
+    /// The child's ready tasks that aren't published. Empty for a continuation that waits for its
+    /// siblings.
     ready_task_indices: Vec<TaskIndex>,
 }
 

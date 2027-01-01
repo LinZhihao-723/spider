@@ -12,6 +12,8 @@ mod planner;
 #[cfg(test)]
 mod property;
 mod recovery;
+#[cfg(test)]
+mod round_property;
 mod structure;
 #[cfg(test)]
 mod test_utils;
@@ -31,6 +33,7 @@ pub use planner::Publication;
 pub use planner::RoundOutcome;
 pub(crate) use recovery::LoadedTree;
 pub(crate) use recovery::TreeFailure;
+pub use structure::ResultSizes;
 pub use structure::TreeNode;
 pub use structure::TreeStructure;
 pub(crate) use structure::Violation;

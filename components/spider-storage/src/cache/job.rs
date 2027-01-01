@@ -43,6 +43,7 @@ use crate::cache::task::SharedTaskControlBlock;
 use crate::cache::task::SucceededTask;
 use crate::cache::task::TaskGraph;
 use crate::cache::tree::Lane;
+use crate::cache::tree::ResultSizes;
 use crate::cache::tree::TreeControlBlock;
 use crate::cache::tree::TreeEvent;
 use crate::cache::tree::TreeEventKind;
@@ -185,10 +186,10 @@ impl<
 
     /// Factory function.
     ///
-    /// Creates the control block of a child of `parent` from its prepared child: a
-    /// [`JobState::Running`] job with `visibility`, one level below `parent`, owned by `parent`'s
-    /// owner, in `parent`'s tree. The child's aggregators must be numbered after those of `parent`
-    /// (see [`JobAggregators::check_child`]).
+    /// Creates the control block of a child of `parent` from its prepared child: a job in `state`,
+    /// [`JobState::Running`] or [`JobState::Ready`], with `visibility`, one level below `parent`,
+    /// owned by `parent`'s owner, in `parent`'s tree. The child's aggregators must be numbered
+    /// after those of `parent` (see [`JobAggregators::check_child`]).
     ///
     /// # Returns
     ///
@@ -197,6 +198,7 @@ impl<
         id: JobId,
         parent: &Self,
         prepared_child: PreparedChild,
+        state: JobState,
         visibility: Visibility,
     ) -> Self {
         let parent_jcb = &parent.inner;
@@ -208,7 +210,7 @@ impl<
         let (task_graph, num_tasks, descriptors) = prepared_child.into_parts();
         let aggregators = JobAggregators::create(id, &descriptors, Some(&parent_jcb.aggregators));
         let job_execution_state = JobExecutionState {
-            state: JobState::Running,
+            state,
             task_graph,
             num_incomplete_tasks: AtomicUsize::new(num_tasks),
             inbound_queue_sender,
@@ -223,6 +225,7 @@ impl<
                 is_committed: AtomicBool::new(visibility == Visibility::Committed),
                 child_job_quota: ChildJobQuota::default(),
                 continuation_id: OnceLock::new(),
+                stage_result: StageResult::default(),
                 maps: JobMaps::create(id, num_tasks, &aggregators, &parent_jcb.tree, visibility),
                 aggregators,
                 hooks: parent_jcb.hooks.clone(),
@@ -344,6 +347,7 @@ impl<
                 is_committed: AtomicBool::new(true),
                 child_job_quota: ChildJobQuota::default(),
                 continuation_id: continuation_id.map_or_else(OnceLock::new, OnceLock::from),
+                stage_result: StageResult::default(),
                 maps: JobMaps::create(
                     id,
                     num_incomplete_tasks,
@@ -455,18 +459,35 @@ impl<
         self.inner.continuation_id.get().copied()
     }
 
+    /// # Returns
+    ///
+    /// The job's stage result, which must be read before an instance of the task `task_id` is
+    /// created, or [`None`] if the job isn't running, or the task doesn't read the stage result.
+    pub(crate) async fn stage_result_of_task(&self, task_id: TaskId) -> Option<&StageResult> {
+        let TaskId::Index(task_index) = task_id else {
+            return None;
+        };
+        let job = self.inner.job_execution_state.read_running().await.ok()?;
+        let reads_stage_result = job
+            .task_graph
+            .get_task_control_block(task_index)
+            .is_some_and(|tcb| tcb.reads_stage_result());
+        drop(job);
+        reads_stage_result.then_some(&self.inner.stage_result)
+    }
+
     /// Makes the job's child `continuation_id` its continuation.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`InternalError::ContinuationNotAlone`] if the job already has a continuation.
+    /// * [`InternalError::SecondContinuation`] if the job already has a continuation.
     pub(crate) fn set_continuation(&self, continuation_id: JobId) -> Result<(), InternalError> {
         self.inner
             .continuation_id
             .set(continuation_id)
-            .map_err(|_| InternalError::ContinuationNotAlone(self.inner.id))
+            .map_err(|_| InternalError::SecondContinuation(self.inner.id))
     }
 
     /// # Returns
@@ -1128,8 +1149,9 @@ impl<
 
     /// # Returns
     ///
-    /// The job as a node of its tree, without an active child: its state, its parent, its
-    /// continuation and whether it has a commit task and a cleanup task.
+    /// The job as a node of its tree, without an active child or a stored result: its state, its
+    /// parent, its continuation and whether it has a commit task, a cleanup task and a task that
+    /// reads the stage result.
     pub(crate) async fn tree_node(&self) -> TreeNode {
         let job = self.inner.job_execution_state.read().await;
         let node = TreeNode {
@@ -1139,6 +1161,8 @@ impl<
             has_cleanup: job.task_graph.has_cleanup_task(),
             num_active_children: 0,
             continuation_id: self.continuation_id(),
+            reads_stage_result: job.task_graph.reads_stage_result(),
+            result_sizes: ResultSizes::default(),
         };
         drop(job);
         node
@@ -1164,9 +1188,9 @@ impl<
     /// job.
     ///
     /// A job that the transition deactivates gets its non-terminal tasks cancelled; a job that
-    /// leaves [`JobState::Running`] or is deactivated drops its tasks' prepared children and
-    /// releases its regular tasks. A job that doesn't succeed any more drops its maps, and wakes
-    /// the cleaner that deletes those that are stored.
+    /// leaves [`JobState::Running`] or is deactivated drops its tasks' prepared children and the
+    /// stage result, and releases its regular tasks. A job that doesn't succeed any more drops its
+    /// maps, and wakes the cleaner that deletes those that are stored.
     ///
     /// # Errors
     ///
@@ -1215,6 +1239,7 @@ impl<
         if from == JobState::Running || is_deactivated {
             job.task_graph.clear_prepared_children().await;
             job.task_graph.finalize();
+            jcb.stage_result.clear();
         }
         drop(job);
         if from == JobState::Running {
@@ -1263,6 +1288,7 @@ impl<
                 is_committed: AtomicBool::new(false),
                 child_job_quota: ChildJobQuota::default(),
                 continuation_id: OnceLock::new(),
+                stage_result: StageResult::default(),
                 maps: JobMaps::create(id, num_tasks, &aggregators, &tree, visibility),
                 aggregators,
                 hooks,
@@ -1609,7 +1635,11 @@ impl<
             .task_instance_pool_connector
             .get_next_available_task_instance_id();
         let execution_context = tcb
-            .register_task_instance(task_instance_id, &jcb.aggregators)
+            .register_task_instance(
+                task_instance_id,
+                &jcb.aggregators,
+                jcb.stage_result.get().as_deref(),
+            )
             .await?;
 
         let partial_mutation_guard =
@@ -1767,6 +1797,55 @@ impl<
     }
 }
 
+/// The stage result of a job, which is read for the first task instance that needs it, and kept
+/// while the job runs.
+#[derive(Default)]
+pub(crate) struct StageResult {
+    is_reading: tokio::sync::Mutex<()>,
+    payload: std::sync::Mutex<Option<Arc<[u8]>>>,
+}
+
+impl StageResult {
+    /// Reads the payload of the task input with `read`, unless it is there already. Callers that
+    /// come meanwhile wait for the running read.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ErrorType` - The type of the error of `read`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * The error of `read`.
+    pub(crate) async fn read_once<ErrorType>(
+        &self,
+        read: impl Future<Output = Result<Vec<u8>, ErrorType>>,
+    ) -> Result<(), ErrorType> {
+        let is_reading = self.is_reading.lock().await;
+        if self.get().is_none() {
+            let payload = read.await?;
+            *self.lock() = Some(payload.into());
+        }
+        drop(is_reading);
+        Ok(())
+    }
+
+    fn get(&self) -> Option<Arc<[u8]>> {
+        self.lock().clone()
+    }
+
+    fn clear(&self) {
+        *self.lock() = None;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<[u8]>>> {
+        self.payload
+            .lock()
+            .expect("the payload's mutex should not be poisoned")
+    }
+}
+
 /// Whether a cached job is visible to client job requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
@@ -1803,6 +1882,8 @@ struct JobControlBlock<
     /// The child whose result is the job's. Set when the job's children join its tree, if one of
     /// them is the continuation.
     continuation_id: OnceLock<JobId>,
+
+    stage_result: StageResult,
 
     aggregators: JobAggregators,
     maps: Option<JobMaps>,
@@ -2771,6 +2852,7 @@ mod tests {
             CHILD_ID,
             &parent,
             create_test_prepared_child(0).await,
+            JobState::Running,
             Visibility::Provisional,
         )
         .await;
@@ -2781,6 +2863,7 @@ mod tests {
                 create_test_child_submission_with_independent_tasks(2),
             )
             .await,
+            JobState::Running,
             Visibility::Committed,
         )
         .await;
@@ -2885,6 +2968,8 @@ mod tests {
                 has_cleanup: true,
                 num_active_children: 0,
                 continuation_id: None,
+                reads_stage_result: false,
+                result_sizes: crate::cache::tree::ResultSizes::default(),
             }
         );
         let execution_state = jcb.inner.job_execution_state.read().await;
@@ -2919,6 +3004,7 @@ mod tests {
                 create_test_child_submission_with_independent_tasks(2),
             )
             .await,
+            JobState::Running,
             Visibility::Committed,
         )
         .await;
@@ -2957,7 +3043,7 @@ mod tests {
     ) -> Result<(), CacheError> {
         task_control_block(jcb, task_index)
             .await
-            .register_task_instance(task_instance_id, &JobAggregators::default())
+            .register_task_instance(task_instance_id, &JobAggregators::default(), None)
             .await?;
         Ok(())
     }

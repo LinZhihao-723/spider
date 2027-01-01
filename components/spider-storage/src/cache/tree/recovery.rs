@@ -7,8 +7,10 @@ use std::collections::HashSet;
 
 use spider_core::job::JobState;
 use spider_core::types::id::JobId;
+use spider_core::types::io::stage_result_size_of;
 
 use crate::aggregator::StoredContribution;
+use crate::cache::tree::ResultSizes;
 use crate::cache::tree::TreeStructure;
 use crate::cache::tree::Violation;
 use crate::db::ChildStateCount;
@@ -17,6 +19,7 @@ use crate::db::InternalJobOrchestration;
 use crate::db::JobLineage;
 use crate::db::JobStateUpdate;
 use crate::db::RecoverableJobContext;
+use crate::db::RecoverableJobState;
 
 /// The failure of a tree that breaks a tree invariant.
 #[derive(Debug)]
@@ -182,6 +185,59 @@ impl LoadedTree {
             violation,
             updates,
         })
+    }
+
+    /// Adds to the result sizes of `structure`, the tree's rebuilt structure (see [`Self::check`]),
+    /// what succeeded jobs add to them, if a continuation waits to read a stage result:
+    ///
+    /// * The sizes of the results of each waiting continuation's siblings that have succeeded.
+    /// * The size of the continuation's result as that of each [`JobState::CommitReady`] job that
+    ///   has one.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `DbConnectorType` - The database connector type.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`InternalJobOrchestration::get_child_results`]'s errors.
+    pub(crate) async fn load_result_sizes<DbConnectorType: InternalJobOrchestration>(
+        db: &DbConnectorType,
+        structure: &mut TreeStructure,
+    ) -> Result<(), DbError> {
+        if structure
+            .nodes()
+            .all(|(_, node)| node.result_sizes.stage.is_none())
+        {
+            return Ok(());
+        }
+        let incomplete: Vec<(JobId, ResultSizes, Option<JobId>)> = structure
+            .nodes()
+            .filter(|(_, node)| {
+                node.result_sizes.stage.is_some()
+                    || node.state == JobState::CommitReady && node.continuation_id.is_some()
+            })
+            .map(|(job_id, node)| (job_id, node.result_sizes, node.continuation_id))
+            .collect();
+        for (job_id, mut result_sizes, continuation_id) in incomplete {
+            for child in db.get_child_results(job_id).await? {
+                let Some(outputs) = child.outputs else {
+                    continue;
+                };
+                let size = stage_result_size_of(&outputs);
+                if Some(child.job_id) == continuation_id {
+                    result_sizes.result = size;
+                } else if let Some(stage) = &mut result_sizes.stage {
+                    *stage += size;
+                }
+            }
+            structure
+                .apply_result_sizes(job_id, result_sizes)
+                .expect("the job should be in the structure that lists it");
+        }
+        Ok(())
     }
 
     /// # Returns
@@ -368,6 +424,10 @@ pub(super) struct RecoveredRow {
     pub(super) has_commit: bool,
     pub(super) has_cleanup: bool,
     pub(super) continuation_id: Option<JobId>,
+    pub(super) reads_stage_result: bool,
+
+    /// The size of the job's stored outputs (see [`stage_result_size_of`]), or 0 if it has none.
+    pub(super) outputs_size: u64,
 }
 
 impl From<&RecoverableJobContext> for RecoveredRow {
@@ -380,6 +440,14 @@ impl From<&RecoverableJobContext> for RecoveredRow {
             has_commit: task_graph.get_commit_task_descriptor().is_some(),
             has_cleanup: task_graph.get_cleanup_task_descriptor().is_some(),
             continuation_id: context.continuation_id(),
+            reads_stage_result: task_graph.reads_stage_result(),
+            outputs_size: match context.state() {
+                RecoverableJobState::BlockingOnChildren { outputs, .. }
+                | RecoverableJobState::CommitReady { outputs, .. } => stage_result_size_of(outputs),
+                RecoverableJobState::Ready
+                | RecoverableJobState::Running
+                | RecoverableJobState::CleanupReady { .. } => 0,
+            },
         }
     }
 }

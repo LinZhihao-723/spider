@@ -289,6 +289,7 @@ async fn child_insertions_are_written_under_their_ids_across_chunks() -> anyhow:
                         depth: 1,
                         resource_group_id,
                         is_continuation: false,
+                        state: JobState::Running,
                         compressed_job_submission: Arc::clone(job_submission),
                     })
                     .collect(),
@@ -390,6 +391,7 @@ async fn recoverable_jobs_carry_their_tree_and_child_rows_are_counted_by_state_a
                         depth: 1,
                         resource_group_id,
                         is_continuation: false,
+                        state: JobState::Running,
                         compressed_job_submission: Arc::clone(&compressed_job_submission),
                     })
                     .collect(),
@@ -484,6 +486,7 @@ async fn a_grandchild_carries_its_parent_root_and_depth_and_a_childs_children_ar
         depth,
         resource_group_id,
         is_continuation: false,
+        state: JobState::Running,
         compressed_job_submission: Arc::clone(&compressed_job_submission),
     };
     let child_ids = reserve_job_ids(&storage, 2).await?;
@@ -601,6 +604,7 @@ async fn a_child_insertion_over_the_row_payload_is_too_large_and_writes_nothing(
                             depth: 1,
                             resource_group_id,
                             is_continuation: false,
+                            state: JobState::Running,
                             compressed_job_submission: Arc::new(compressed_job_submission),
                         }
                     })

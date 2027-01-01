@@ -90,9 +90,10 @@ impl<
 ///    trees by their roots (see [`LoadedTree::load_from_db`]).
 /// 2. Checks every tree, and rebuilds the structure of each healthy one (see
 ///    [`LoadedTree::check`]).
-/// 3. Starts recovering each healthy tree as soon as it passes its check, each in its own task (see
-///    [`recover_tree`]). The healthy trees recover in parallel, and may recover while the failures
-///    of the broken trees are written.
+/// 3. Starts recovering each healthy tree as soon as it passes its check, and the sizes of the
+///    results that a waiting continuation reads are loaded (see [`LoadedTree::load_result_sizes`]),
+///    each in its own task (see [`recover_tree`]). The healthy trees recover in parallel, and may
+///    recover while the failures of the broken trees are written.
 /// 4. Fails every broken tree as a whole, all in one fenced transaction (see [`fail_trees`]).
 /// 5. Waits for the recoveries of the healthy trees.
 ///
@@ -123,6 +124,7 @@ impl<
 /// ## Forwarded from calls
 ///
 /// * [`LoadedTree::load_from_db`]'s errors.
+/// * [`LoadedTree::load_result_sizes`]'s errors.
 /// * [`fail_trees`]'s errors.
 /// * [`join_fail_fast`]'s errors, with [`recover_tree`]'s errors as the errors of the tasks.
 pub(super) async fn recover_trees<
@@ -144,7 +146,8 @@ pub(super) async fn recover_trees<
     let mut failures = Vec::new();
     for tree in LoadedTree::load_from_db(db).await? {
         match tree.check() {
-            Ok(structure) => {
+            Ok(mut structure) => {
+                LoadedTree::load_result_sizes(db, &mut structure).await?;
                 tree_recoveries.spawn(recover_tree(
                     tree,
                     structure,
