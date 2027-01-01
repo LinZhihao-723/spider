@@ -1,3 +1,7 @@
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use spider_core::session::SessionTracker;
@@ -8,8 +12,9 @@ use spider_core::types::id::TaskId;
 use spider_core::types::io::ExecutionContext;
 use spider_utils::grpc::retry::backoff;
 use spider_utils::shutdown::ShutdownHandle;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::sync::DropGuard;
+use tokio_util::task::TaskTracker;
 
 use crate::client::SchedulerClient;
 use crate::client::SchedulerResponse;
@@ -19,19 +24,33 @@ use crate::client::TaskHold;
 use crate::ledger::RequestLedger;
 use crate::liveness::LivenessHandle;
 use crate::runtime::MAX_BACKOFF;
+use crate::shelf::TaskShelf;
 
 pub struct HeldTask {
     pub response: SchedulerResponse,
     pub execution_context: ExecutionContext,
     pub hold: TaskHold,
+    pub planner: Arc<Mutex<AheadPlanner>>,
 }
 
 impl HeldTask {
     pub fn start(self) -> Option<(SchedulerResponse, ExecutionContext)> {
-        self.hold
-            .start()
-            .then_some((self.response, self.execution_context))
+        let has_started = self.hold.start();
+        record_hold(&self.planner, has_started);
+        has_started.then_some((self.response, self.execution_context))
     }
+
+    pub fn give_back(self) {
+        drop(self.hold);
+        record_hold(&self.planner, false);
+    }
+}
+
+fn record_hold(planner: &Mutex<AheadPlanner>, has_started: bool) {
+    planner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .record_hold(has_started);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,41 +127,63 @@ const MIN_WAIT: Duration = Duration::from_millis(10);
 
 const MAX_NUM_SKIPS: u32 = 16;
 
-#[derive(Clone)]
 pub struct AheadFetcher<SchedulerClientType, StorageClientType> {
     pub em_id: ExecutionManagerId,
     pub resource_group_id: Option<ResourceGroupId>,
+    pub num_executors: NonZeroUsize,
     pub scheduler_client: SchedulerClientType,
     pub storage_client: StorageClientType,
     pub session_tracker: SessionTracker,
     pub liveness_handle: LivenessHandle,
     pub request_ledger: RequestLedger,
+    pub shelf: TaskShelf,
+    pub planner: Arc<Mutex<AheadPlanner>>,
     pub shutdown_handle: ShutdownHandle,
 }
 
 impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageClient + 'static>
     AheadFetcher<SchedulerClientType, StorageClientType>
 {
-    pub fn spawn(self, plan: AheadPlan) -> AheadFetch {
+    pub fn spawn(self, plan: AheadPlan, tracker: &TaskTracker) -> DropGuard {
         let is_late = CancellationToken::new();
-        AheadFetch {
-            is_late: is_late.clone(),
-            join_handle: tokio::spawn(self.fetch(plan, is_late)),
+        tracker.spawn(self.run(plan, is_late.clone()));
+        is_late.drop_guard()
+    }
+
+    async fn run(self, plan: AheadPlan, is_late: CancellationToken) {
+        let begin = async {
+            if !plan.delay.is_zero() {
+                tokio::time::sleep(plan.delay).await;
+            }
+            self.shelf.begin_fetch().await
+        };
+        let guard = tokio::select! {
+            biased;
+            () = is_late.cancelled() => return,
+            () = self.shutdown_handle.cancelled() => return,
+            guard = begin => guard,
+        };
+        let held = match self.fetch(plan.max_wait).await {
+            Ok(Some(held)) => held,
+            result => {
+                guard.end(result.map(|_| ()));
+                return;
+            }
+        };
+        let hold_ended = held.hold.ended();
+        let Some(place) = guard.put(held) else {
+            return;
+        };
+        tokio::select! {
+            () = self.shutdown_handle.cancelled() => {}
+            () = hold_ended => {}
+        }
+        if let Some(held) = self.shelf.remove(place) {
+            held.give_back();
         }
     }
 
-    async fn fetch(
-        self,
-        plan: AheadPlan,
-        is_late: CancellationToken,
-    ) -> Result<Option<HeldTask>, StorageResponseError> {
-        if !plan.delay.is_zero() {
-            tokio::select! {
-                biased;
-                () = is_late.cancelled() => return Ok(None),
-                () = tokio::time::sleep(plan.delay) => {}
-            }
-        }
+    async fn fetch(&self, max_wait: Duration) -> Result<Option<HeldTask>, StorageResponseError> {
         let (request, progress) = self.request_ledger.begin_request();
         let result = tokio::select! {
             biased;
@@ -150,6 +191,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             result = self.scheduler_client.next_task_ahead(
                 self.em_id,
                 self.resource_group_id,
+                self.num_executors,
                 progress.clone(),
             ) => result,
         };
@@ -167,11 +209,11 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             self.request_ledger.end_request(request, None);
             return Ok(None);
         };
-        if !admit_session(&response, &self.session_tracker, &self.liveness_handle).await {
+        if !admit_session(&response, &self.session_tracker, &self.liveness_handle) {
             self.request_ledger.end_request(request, Some(&response));
             return Ok(None);
         }
-        self.hold(request, response, plan.max_wait).await
+        self.hold(request, response, max_wait).await
     }
 
     async fn hold(
@@ -206,6 +248,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
                         response,
                         execution_context,
                         hold,
+                        planner: Arc::clone(&self.planner),
                     }));
                 }
                 Err(StorageResponseError::Transport(message)) => {
@@ -227,7 +270,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             num_repeats += 1;
         };
         if matches!(error, StorageResponseError::StaleSession(_)) {
-            self.liveness_handle.refresh().await;
+            self.liveness_handle.refresh();
         } else if !matches!(error, StorageResponseError::CacheStale(_)) {
             return Err(error);
         }
@@ -242,25 +285,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
     }
 }
 
-pub struct AheadFetch {
-    is_late: CancellationToken,
-    join_handle: JoinHandle<Result<Option<HeldTask>, StorageResponseError>>,
-}
-
-impl AheadFetch {
-    pub async fn finished(&mut self) -> Result<Option<HeldTask>, StorageResponseError> {
-        (&mut self.join_handle)
-            .await
-            .expect("fetching a task ahead should never panic")
-    }
-
-    pub async fn finish(mut self) -> Result<Option<HeldTask>, StorageResponseError> {
-        self.is_late.cancel();
-        self.finished().await
-    }
-}
-
-pub async fn admit_session(
+pub fn admit_session(
     response: &SchedulerResponse,
     session_tracker: &SessionTracker,
     liveness_handle: &LivenessHandle,
@@ -282,7 +307,7 @@ pub async fn admit_session(
             new_session = assignment.session_id,
             "Observed a newer session via the scheduler. Refreshing liveness."
         );
-        liveness_handle.refresh().await;
+        liveness_handle.refresh();
     }
     true
 }

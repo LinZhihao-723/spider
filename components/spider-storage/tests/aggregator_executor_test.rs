@@ -69,6 +69,7 @@ impl SchedulerClient for ServiceScheduler {
         &self,
         _em_id: ExecutionManagerId,
         _resource_group_id: Option<ResourceGroupId>,
+        _num_executors: NonZeroUsize,
         _progress: RequestProgress,
         _wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError> {
@@ -136,6 +137,7 @@ impl SchedulerClient for ServiceScheduler {
         &self,
         _em_id: ExecutionManagerId,
         _resource_group_id: Option<ResourceGroupId>,
+        _num_executors: NonZeroUsize,
         _progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError> {
         let tasks = self
@@ -159,6 +161,7 @@ impl SchedulerClient for ServiceScheduler {
     async fn heartbeat(
         &self,
         _em_id: ExecutionManagerId,
+        _num_executors: NonZeroUsize,
         _progress: RequestProgress,
     ) -> Result<(), SchedulerError> {
         Ok(())
@@ -586,6 +589,7 @@ async fn run_with_a_real_execution_manager(
             scheduler_heartbeat_interval: Duration::from_secs(1),
             scheduler_poll_wait_ms: 1000,
             next_task_max_wait: Duration::from_millis(50),
+            num_executors: NonZeroUsize::MIN,
             executor_binary_path: task_executor_bin(),
             package_dir: tdl_package_dir(),
             max_log_line_bytes: NonZeroUsize::MIN.saturating_add(64 * 1024),

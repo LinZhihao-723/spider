@@ -65,6 +65,7 @@ impl SchedulerClient for GrpcSchedulerClient {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
         wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError> {
@@ -88,6 +89,7 @@ impl SchedulerClient for GrpcSchedulerClient {
                     is_control_only: self.is_control_only,
                     num_requests: requests.num_requests,
                     open_requests: requests.open_requests.clone(),
+                    num_executors: Some(to_u32(num_executors)),
                 })
                 .await
                 .map_err(|status| status_to_error(&status))?
@@ -105,6 +107,7 @@ impl SchedulerClient for GrpcSchedulerClient {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError> {
         self.connection_pool
@@ -122,6 +125,7 @@ impl SchedulerClient for GrpcSchedulerClient {
                 is_control_only: self.is_control_only,
                 num_requests: progress.requests.num_requests,
                 open_requests: progress.requests.open_requests,
+                num_executors: Some(to_u32(num_executors)),
             })
             .await
             .map_err(|status| status_to_error(&status))?
@@ -133,13 +137,14 @@ impl SchedulerClient for GrpcSchedulerClient {
     async fn heartbeat(
         &self,
         em_id: ExecutionManagerId,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
     ) -> Result<(), SchedulerError> {
         self.connection_pool
             .get_client()
             .heartbeat(scheduler::HeartbeatRequest {
                 execution_manager_id: em_id.get(),
-                num_executors: None,
+                num_executors: Some(to_u32(num_executors)),
                 prev_assignments: progress
                     .prev_assignments
                     .into_iter()
@@ -175,6 +180,10 @@ impl SchedulerClient for GrpcSchedulerClient {
             );
         }
     }
+}
+
+fn to_u32(num_executors: NonZeroUsize) -> u32 {
+    u32::try_from(num_executors.get()).unwrap_or(u32::MAX)
 }
 
 /// Maps a scheduler gRPC [`Status`] to a [`SchedulerError`].

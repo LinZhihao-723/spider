@@ -23,6 +23,8 @@ message NextTaskRequest {
   uint64 num_requests = 8;
   // The numbers of the requests up to this one that are under way, this one included.
   repeated uint64 open_requests = 9;
+  // The number of tasks that the execution manager runs concurrently, 1 if not set.
+  optional uint32 num_executors = 10;
 }
 
 message NextTaskResponse {

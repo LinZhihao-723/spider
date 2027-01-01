@@ -13,6 +13,8 @@
 //!   duration then echoes its `Vec<String>` payload back. Used by the overhead bench so the
 //!   non-sleep portion of the executor's reported FFI time isolates the in-executor input/output
 //!   serde cost, while the parent-side delta isolates IPC framing cost.
+//! * [`task_decl::signal_and_wait`] — blocks on files, so a test controls when tasks run and
+//!   overlap.
 //! * [`task_decl::assert_outputs_sum_zero`] — commit task: reads the job's task-graph outputs from
 //!   its [`TaskContext`](spider_tdl::TaskContext) and asserts the `i64` outputs sum to zero.
 //! * [`task_decl::echo_nullable`] — nullable inputs and outputs, as for positions connected to
@@ -29,8 +31,8 @@
 //! * [`task_decl::update_aggregators_along_a_chain`] — updates by a map that the task passes on to
 //!   the child that it submits.
 //! * [`task_decl::add_maps`] — maps for aggregators, for each way a task can end.
-//! * [`task_decl::add_maps_and_updates`] — maps and updates together, for an instance that panics or
-//!   not.
+//! * [`task_decl::add_maps_and_updates`] — maps and updates together, for an instance that panics
+//!   or not.
 //! * [`task_decl::add_generated_map`] — a map of a given size for an aggregator.
 //! * [`task_decl::assert_initialized`] — confirms the package's init hook ran on load.
 //!
@@ -47,6 +49,7 @@ mod task_decl {
     use std::cmp::Reverse;
     use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
+    use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::thread::sleep;
@@ -217,6 +220,30 @@ mod task_decl {
         Ok(millis)
     }
 
+    /// Creates the file `signal`, then blocks until every file in `awaited` exists.
+    ///
+    /// # Returns
+    ///
+    /// The ID of the executor process that ran the task on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`std::fs::write`]'s errors, as [`TdlError::ExecutionError`].
+    #[task(name = "signal_and_wait")]
+    pub fn signal_and_wait(
+        _ctx: TaskContext,
+        signal: String,
+        awaited: Vec<String>,
+    ) -> Result<u32, TdlError> {
+        std::fs::write(signal, []).map_err(|e| TdlError::ExecutionError(e.to_string()))?;
+        while !awaited.iter().all(|path| Path::new(path).exists()) {
+            sleep(Duration::from_millis(1));
+        }
+        Ok(std::process::id())
+    }
+
     /// Commit task that reads the job's task-graph outputs and asserts that the `i64` values they
     /// carry sum to zero.
     #[task(name = "assert_outputs_sum_zero")]
@@ -347,8 +374,8 @@ mod task_decl {
         end(&ending)
     }
 
-    /// Adds maps like [`add_maps`] and updates aggregators, then panics if `marker` is the name of a
-    /// file that doesn't exist yet, which it creates.
+    /// Adds maps like [`add_maps`] and updates aggregators, then panics if `marker` is the name of
+    /// a file that doesn't exist yet, which it creates.
     ///
     /// # Errors
     ///
@@ -604,9 +631,14 @@ mod task_decl {
     ) -> Result<(int64, int64), TdlError> {
         let is_in_order = (0..num_siblings).eq(stage.iter().map(|sibling| sibling.number));
         if !is_in_order {
-            return Err(TdlError::ExecutionError("the stage is out of order".to_owned()));
+            return Err(TdlError::ExecutionError(
+                "the stage is out of order".to_owned(),
+            ));
         }
-        Ok((num_siblings, stage.iter().map(|sibling| sibling.square).sum()))
+        Ok((
+            num_siblings,
+            stage.iter().map(|sibling| sibling.square).sum(),
+        ))
     }
 
     /// Succeeds only if the package's init hook set the [`INITIALIZED`] flag on load.
@@ -642,6 +674,10 @@ mod task_decl {
     fn end(ending: &str) -> Result<(), TdlError> {
         match ending {
             "success" => Ok(()),
+            "sleep" => {
+                sleep(Duration::from_millis(200));
+                Ok(())
+            }
             "panic" => panic!("intentional panic after aggregator updates"),
             "hang" => {
                 sleep(Duration::from_secs(60));
@@ -749,6 +785,7 @@ spider_tdl::register_tdl_package! {
         task_decl::create_children_then_panic,
         task_decl::sleep_and_echo,
         task_decl::sleep_for,
+        task_decl::signal_and_wait,
         task_decl::assert_outputs_sum_zero,
         task_decl::echo_nullable,
         task_decl::report_largest_values,

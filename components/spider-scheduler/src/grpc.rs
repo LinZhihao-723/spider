@@ -134,6 +134,7 @@ impl SchedulerService for GrpcSchedulerService {
             .next_task(
                 request.em_id,
                 request.rg_id,
+                request.num_executors,
                 request.wait_time,
                 request.progress,
                 request.is_ahead,
@@ -156,13 +157,8 @@ impl SchedulerService for GrpcSchedulerService {
         request: Request<scheduler::HeartbeatRequest>,
     ) -> Result<Response<common::Void>, Status> {
         let request = request.into_inner();
-        let num_executors = request
-            .num_executors
-            .and_then(|num_executors| usize::try_from(num_executors).ok())
-            .unwrap_or(1)
-            .max(1);
         let is_control_only = request.is_control_only;
-        let (em_id, progress) = request.unpack()?;
+        let (em_id, num_executors, progress) = request.unpack()?;
         tracing::debug!(
             em_id = em_id.get(),
             "Execution manager heartbeat request received."

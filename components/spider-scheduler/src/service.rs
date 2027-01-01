@@ -57,7 +57,7 @@ impl SchedulerServiceState {
         self.inner.scheduler_id
     }
 
-    /// Hands the next task assignment to an execution manager.
+    /// Hands the next task assignment to an execution manager that runs `num_executors` executors.
     ///
     /// The service first takes over `progress`: it completes the consumed assignments in the
     /// registry, and reschedules those that never reached the execution manager. It then drains the
@@ -80,10 +80,12 @@ impl SchedulerServiceState {
     /// ## Forwarded from calls
     ///
     /// * [`crate::DispatchQueueHandle::dequeue`]'s errors.
+    #[allow(clippy::too_many_arguments)]
     pub async fn next_task(
         &self,
         em_id: ExecutionManagerId,
         rg_id: Option<ResourceGroupId>,
+        num_executors: usize,
         wait_time: Duration,
         progress: RequestProgress,
         is_ahead: bool,
@@ -91,14 +93,15 @@ impl SchedulerServiceState {
     ) -> Result<Option<TaskAssignment>, SchedulerServiceError> {
         let registry = &self.inner.registry;
         self.update_progress(em_id, &progress).await;
-        if !is_control_only && !registry.fleet_tracker().touch(em_id, rg_id) {
-            registry.fleet_tracker().track(em_id, rg_id);
+        let fleet_tracker = registry.fleet_tracker();
+        if !is_control_only && !fleet_tracker.touch(em_id, rg_id, num_executors) {
+            fleet_tracker.track(em_id, rg_id, num_executors);
         }
         let queue = &self.inner.dispatch_queue_handle;
         let assignment = if is_control_only {
             queue.dequeue_control(rg_id, wait_time).await?
         } else if is_ahead {
-            let num_executors = registry.fleet_tracker().num_executors(rg_id);
+            let num_executors = fleet_tracker.num_executors(rg_id);
             queue.dequeue_ahead(rg_id, num_executors).await?
         } else {
             queue.dequeue(rg_id, wait_time).await?
@@ -434,6 +437,7 @@ mod tests {
             .next_task(
                 ExecutionManagerId::from(EM_ID),
                 None,
+                1,
                 Duration::from_millis(1),
                 RequestProgress::default(),
                 false,
@@ -457,6 +461,7 @@ mod tests {
             .next_task(
                 ExecutionManagerId::from(EM_ID),
                 Some(ResourceGroupId::from(1)),
+                1,
                 Duration::from_millis(1),
                 RequestProgress::default(),
                 false,
@@ -487,6 +492,7 @@ mod tests {
             .next_task(
                 em_id,
                 None,
+                1,
                 Duration::from_millis(1),
                 RequestProgress::default(),
                 false,
@@ -521,6 +527,7 @@ mod tests {
                 .next_task(
                     em_id,
                     None,
+                    1,
                     Duration::ZERO,
                     RequestProgress::default(),
                     false,
@@ -543,6 +550,7 @@ mod tests {
                 .next_task(
                     em_id,
                     None,
+                    1,
                     Duration::ZERO,
                     RequestProgress::default(),
                     is_ahead,
@@ -585,6 +593,7 @@ mod tests {
             .next_task(
                 pinned_em_id,
                 Some(RG_ID),
+                3,
                 Duration::ZERO,
                 RequestProgress::default(),
                 false,
@@ -595,7 +604,7 @@ mod tests {
             fleet_tracker.snapshot(),
             FleetSnapshot {
                 num_general: 4,
-                num_pinned: HashMap::from([(RG_ID, 1)]),
+                num_pinned: HashMap::from([(RG_ID, 3)]),
             }
         );
 
@@ -621,6 +630,7 @@ mod tests {
             .next_task(
                 em_id,
                 None,
+                1,
                 Duration::from_millis(1),
                 RequestProgress::default(),
                 false,
@@ -632,6 +642,7 @@ mod tests {
             .next_task(
                 em_id,
                 None,
+                1,
                 Duration::from_millis(1),
                 RequestProgress::default(),
                 false,
@@ -643,6 +654,7 @@ mod tests {
             .next_task(
                 em_id,
                 None,
+                1,
                 Duration::from_millis(1),
                 RequestProgress::default(),
                 false,
@@ -685,6 +697,7 @@ mod tests {
                 .next_task(
                     em_id,
                     None,
+                    1,
                     Duration::ZERO,
                     progress.clone(),
                     is_ahead,

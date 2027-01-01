@@ -24,6 +24,9 @@ pub struct NextTaskRequestPayload {
     /// to express no preference.
     pub rg_id: Option<ResourceGroupId>,
 
+    /// The number of tasks that the execution manager runs concurrently.
+    pub num_executors: usize,
+
     /// The maximum duration to wait for an assignment.
     pub wait_time: Duration,
 
@@ -44,6 +47,7 @@ impl RequestUnpack for NextTaskRequest {
         Ok(NextTaskRequestPayload {
             em_id: ExecutionManagerId::from(self.execution_manager_id),
             rg_id: self.resource_group_id.map(ResourceGroupId::from),
+            num_executors: unpack_num_executors(self.num_executors),
             wait_time: Duration::from_millis(self.wait_time_ms),
             progress: RequestProgress {
                 requests: RequestNumbers {
@@ -65,13 +69,15 @@ impl RequestUnpack for NextTaskRequest {
 /// Unpacks [`HeartbeatRequest`] into a tuple containing:
 ///
 /// * The execution manager ID.
+/// * The number of tasks that the execution manager runs concurrently.
 /// * What the execution manager has done with the answers to its requests so far.
 impl RequestUnpack for HeartbeatRequest {
-    type Unpacked = (ExecutionManagerId, RequestProgress);
+    type Unpacked = (ExecutionManagerId, usize, RequestProgress);
 
     fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
         Ok((
             ExecutionManagerId::from(self.execution_manager_id),
+            unpack_num_executors(self.num_executors),
             RequestProgress {
                 requests: RequestNumbers {
                     num_requests: self.num_requests,
@@ -105,6 +111,13 @@ impl RequestUnpack for ShutdownRequest {
     }
 }
 
+fn unpack_num_executors(num_executors: Option<u32>) -> usize {
+    num_executors
+        .and_then(|num_executors| usize::try_from(num_executors).ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use spider_core::types::id::SchedulerId;
@@ -127,6 +140,7 @@ mod tests {
             is_control_only: true,
             num_requests: 4,
             open_requests: vec![2, 4],
+            num_executors: Some(6),
         };
 
         let payload = request.unpack().expect("the request should unpack");
@@ -149,6 +163,7 @@ mod tests {
             payload.rg_id,
             Some(ResourceGroupId::from(RESOURCE_GROUP_ID))
         );
+        assert_eq!(payload.num_executors, 6);
         assert!(payload.is_ahead);
         assert!(payload.is_control_only);
         assert_eq!(payload.wait_time, Duration::from_millis(WAIT_TIME_MS));
@@ -165,6 +180,7 @@ mod tests {
             is_control_only: false,
             num_requests: 0,
             open_requests: Vec::new(),
+            num_executors: None,
         };
 
         let payload = request.unpack().expect("the request should unpack");
@@ -172,6 +188,7 @@ mod tests {
         assert_eq!(payload.em_id, ExecutionManagerId::from(EM_ID));
         assert_eq!(payload.progress, RequestProgress::default());
         assert_eq!(payload.rg_id, None);
+        assert_eq!(payload.num_executors, 1);
         assert!(!payload.is_ahead);
         assert!(!payload.is_control_only);
         assert_eq!(payload.wait_time, Duration::from_millis(WAIT_TIME_MS));

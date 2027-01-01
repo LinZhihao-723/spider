@@ -78,6 +78,7 @@ impl ManualEm {
             is_control_only: false,
             num_requests: 0,
             open_requests: Vec::new(),
+            num_executors: None,
         };
         let mut client = self.client.clone();
         let requested_at = Instant::now();
@@ -353,6 +354,7 @@ impl ExecutionManager {
                     is_control_only: false,
                     num_requests: 0,
                     open_requests: Vec::new(),
+                    num_executors: None,
                 })
                 .await;
             let received_at = Instant::now();

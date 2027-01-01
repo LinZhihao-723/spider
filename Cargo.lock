@@ -2552,6 +2552,7 @@ name = "task-executor-tests"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "futures-util",
  "integration-test-tasks",
  "rmp-serde",
  "spider-core",

@@ -2,6 +2,8 @@
 //!
 //! The execution manager acquires tasks from the scheduler through [`SchedulerClient`].
 
+use std::num::NonZeroUsize;
+
 use async_trait::async_trait;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::ResourceGroupId;
@@ -39,6 +41,7 @@ pub trait SchedulerClient: Send + Sync {
     /// * `em_id` - The identity of the calling execution manager.
     /// * `resource_group_id` - The resource group ID the execution manager is pinned to, or `None`
     ///   if the execution manager is not dedicated to any resource group.
+    /// * `num_executors` - The number of tasks the execution manager runs concurrently.
     /// * `progress` - What the execution manager has done with the scheduler's answers so far.
     /// * `wait_time_ms` - The maximum duration, in milliseconds, the scheduler may block this call
     ///   waiting for a task assignment before returning `NoTask`.
@@ -59,6 +62,7 @@ pub trait SchedulerClient: Send + Sync {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
         wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError>;
@@ -67,6 +71,7 @@ pub trait SchedulerClient: Send + Sync {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError>;
 
@@ -75,6 +80,7 @@ pub trait SchedulerClient: Send + Sync {
     /// # Parameters
     ///
     /// * `em_id` - The identity of the calling execution manager.
+    /// * `num_executors` - The number of tasks the execution manager runs concurrently.
     /// * `progress` - What the execution manager has done with the scheduler's answers so far.
     ///
     /// # Errors
@@ -86,6 +92,7 @@ pub trait SchedulerClient: Send + Sync {
     async fn heartbeat(
         &self,
         em_id: ExecutionManagerId,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
     ) -> Result<(), SchedulerError>;
 

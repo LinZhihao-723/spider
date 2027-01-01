@@ -186,8 +186,7 @@ fn set_fleet(fleet: &FleetTracker, num_general: usize, num_pinned: &[(ResourceGr
     for (rg_id, num_executors) in num_pinned {
         let em_id = ExecutionManagerId::from(1000 + rg_id.get());
         if *num_executors > 0 {
-            fleet.track(em_id, Some(*rg_id));
-            fleet.heartbeat(em_id, *num_executors);
+            fleet.track(em_id, Some(*rg_id), *num_executors);
         } else {
             fleet.remove(em_id);
         }

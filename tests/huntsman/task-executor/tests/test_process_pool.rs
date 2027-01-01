@@ -10,9 +10,14 @@
 //!
 //! Each of those paths is followed by a second `execute` that asserts the pool transparently
 //! respawned the child and is ready to serve again.
+//!
+//! The tests of pools with several executors use `signal_and_wait` tasks to make executions
+//! overlap.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use spider_core::task::AggregatorId;
@@ -33,6 +38,7 @@ use spider_core::types::io::TaskInputsSerializer;
 use spider_core::types::io::TaskOutputsSerializer;
 use spider_execution_manager::executor_log_collection::{self};
 use spider_execution_manager::process_pool::ExecuteRequest;
+use spider_execution_manager::process_pool::InternalError;
 use spider_execution_manager::process_pool::Outcome;
 use spider_execution_manager::process_pool::ProcessPool;
 use spider_execution_manager::process_pool::ProcessPoolConfig;
@@ -40,10 +46,13 @@ use spider_task_executor::ExecutorError;
 use spider_tdl::TdlError;
 use spider_utils::shutdown::ShutdownHandle;
 use test_utils::PACKAGE_NAME;
+use test_utils::SignalDir;
 use test_utils::decode_single_output;
 use test_utils::single_input;
 use test_utils::task_executor_bin;
 use test_utils::tdl_package_dir;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::BufReader;
 
 /// Generous timeout for tasks expected to finish quickly.
 const NORMAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,13 +84,27 @@ const SLOW_FIB_INDEX: u64 = 45;
 fn build_pool() -> ProcessPool {
     let (log_handle, _log_join) =
         executor_log_collection::spawn(tokio::io::sink(), ShutdownHandle::new());
-    let config = ProcessPoolConfig {
-        executor_binary_path: task_executor_bin(),
+    ProcessPool::new(pool_config(1, task_executor_bin()), log_handle).expect("construct pool")
+}
+
+/// Builds the configuration of a pool that runs `num_executors` instances of
+/// `executor_binary_path`.
+///
+/// # Returns
+///
+/// The pool configuration.
+///
+/// # Panics
+///
+/// Panics if `num_executors` is zero.
+fn pool_config(num_executors: usize, executor_binary_path: PathBuf) -> ProcessPoolConfig {
+    ProcessPoolConfig {
+        num_executors: NonZeroUsize::new(num_executors).expect("non-zero executor count"),
+        executor_binary_path,
         package_dir: tdl_package_dir(),
         max_log_line_bytes: NonZeroUsize::new(MAX_LOG_LINE_BYTES).expect("non-zero line cap"),
         inherited_env: Vec::new(),
-    };
-    ProcessPool::new(config, log_handle).expect("construct pool")
+    }
 }
 
 /// Builds an [`ExecuteRequest`] targeting `task_func` in the integration package.
@@ -160,15 +183,7 @@ exec "$directory/real-executor"
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
     let (log_handle, _log_join) =
         executor_log_collection::spawn(tokio::io::sink(), ShutdownHandle::new());
-    let pool = ProcessPool::new(
-        ProcessPoolConfig {
-            executor_binary_path: script,
-            package_dir: tdl_package_dir(),
-            max_log_line_bytes: NonZeroUsize::new(MAX_LOG_LINE_BYTES).expect("non-zero line cap"),
-            inherited_env: Vec::new(),
-        },
-        log_handle,
-    )?;
+    let pool = ProcessPool::new(pool_config(1, script), log_handle)?;
     let outcome = pool
         .execute(
             make_request("fibonacci", single_input(&7_u64)),
@@ -513,6 +528,82 @@ async fn only_a_successful_task_updates_aggregators() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn concurrent_executions_run_on_distinct_executors() -> anyhow::Result<()> {
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+
+    let signals = SignalDir::new();
+    let (log_handle, _log_join) =
+        executor_log_collection::spawn(tokio::io::sink(), ShutdownHandle::new());
+    let pool = ProcessPool::new(pool_config(NAMES.len(), task_executor_bin()), log_handle)?;
+
+    // Every task waits for all the tasks to start, so none of them succeeds unless all overlap.
+    let executions = NAMES.map(|name| {
+        pool.execute(
+            make_request("signal_and_wait", signals.task_inputs(name, &NAMES)),
+            NORMAL_TIMEOUT,
+        )
+    });
+    let mut process_ids = HashSet::new();
+    for outcome in futures_util::future::try_join_all(executions).await? {
+        let Outcome::Success { outputs, .. } = outcome else {
+            panic!("expected Success, got {outcome:?}");
+        };
+        process_ids.insert(decode_single_output::<u32>(&outputs));
+    }
+    assert_eq!(process_ids.len(), NAMES.len());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn failed_respawn_keeps_other_executions_running() -> anyhow::Result<()> {
+    let signals = SignalDir::new();
+    let directory = std::env::temp_dir().join(format!("spider-failed-respawn-{}", JobId::random()));
+    std::fs::create_dir(&directory)?;
+    let executor = directory.join("executor");
+    std::os::unix::fs::symlink(task_executor_bin(), &executor)?;
+    let (log_handle, _log_join) =
+        executor_log_collection::spawn(tokio::io::sink(), ShutdownHandle::new());
+    let pool = ProcessPool::new(pool_config(2, executor), log_handle)?;
+    std::fs::remove_dir_all(directory)?;
+
+    let running = pool.execute(
+        make_request(
+            "signal_and_wait",
+            signals.task_inputs("started", &["release"]),
+        ),
+        NORMAL_TIMEOUT,
+    );
+    let failing = async {
+        assert!(signals.wait_for("started", NORMAL_TIMEOUT).await);
+        let crashed = pool
+            .execute(make_request("always_panic", vec![]), NORMAL_TIMEOUT)
+            .await;
+        let rejected = pool
+            .execute(make_request("always_fail", vec![]), NORMAL_TIMEOUT)
+            .await;
+        signals.raise("release");
+        (crashed, rejected)
+    };
+    let (outcome, (crashed, rejected)) = tokio::join!(running, failing);
+    assert!(
+        matches!(crashed, Err(InternalError::ExecutorCreationFailure(_))),
+        "got {crashed:?}"
+    );
+    assert!(
+        matches!(rejected, Err(InternalError::NotRunning)),
+        "got {rejected:?}"
+    );
+    assert!(
+        matches!(outcome, Ok(Outcome::Success { .. })),
+        "got {outcome:?}"
+    );
+    Ok(())
+}
+
 /// # Returns
 ///
 /// The map of the task `add_generated_map`.
@@ -582,7 +673,10 @@ async fn only_a_successful_task_adds_maps() -> anyhow::Result<()> {
     let id = AggregatorId::new;
     let maps = [
         (id(4), vec![("dropped", 9)]),
-        (id(0), vec![("a", 1), ("b", 2), ("a", 10), ("zero", 3), ("zero", -3)]),
+        (
+            id(0),
+            vec![("a", 1), ("b", 2), ("a", 10), ("zero", 3), ("zero", -3)],
+        ),
         (id(4), vec![("", -7), ("\0", i64::MAX - 7)]),
         (id(2), vec![]),
     ];
@@ -712,5 +806,63 @@ async fn maps_up_to_the_limit_survive_the_executor_protocol() -> anyhow::Result<
         assert_eq!(aggregator_maps.len(), expected.to_bytes().len());
         assert!(decode_frame(&aggregator_maps) == decode_frame(&expected.to_bytes()));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn logs_of_every_executor_are_forwarded() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const NUM_EXECUTORS: usize = 3;
+    const PIPE_CAPACITY: usize = 64;
+
+    let directory = std::env::temp_dir().join(format!("spider-executor-logs-{}", JobId::random()));
+    std::fs::create_dir(&directory)?;
+    let script = directory.join("executor");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"started $$\" >&2\nexec '{}'\n",
+            task_executor_bin().display()
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+    let (writer, reader) = tokio::io::duplex(PIPE_CAPACITY);
+    let (log_handle, _log_join) = executor_log_collection::spawn(writer, ShutdownHandle::new());
+    let mut lines = BufReader::new(reader).lines();
+    let pool = ProcessPool::new(pool_config(NUM_EXECUTORS, script), log_handle)?;
+
+    // The executors may also log through the same stream, depending on `RUST_LOG`.
+    let mut next_started_line = async || {
+        loop {
+            let line = tokio::time::timeout(NORMAL_TIMEOUT, lines.next_line())
+                .await
+                .expect("the executor should log in time")
+                .expect("log stream should be readable")
+                .expect("log stream should stay open");
+            if line.starts_with("started ") {
+                return line;
+            }
+        }
+    };
+    let mut started = HashSet::new();
+    for _ in 0..NUM_EXECUTORS {
+        assert!(started.insert(next_started_line().await));
+    }
+
+    // The replacement's logs are forwarded like those of the initial executors.
+    let (outcome, line) = tokio::join!(
+        pool.execute(make_request("always_panic", vec![]), NORMAL_TIMEOUT),
+        next_started_line()
+    );
+    assert!(started.insert(line));
+    assert!(
+        matches!(outcome, Ok(Outcome::ExecutorCrash { .. })),
+        "got {outcome:?}"
+    );
+    drop(pool);
+    std::fs::remove_dir_all(directory)?;
     Ok(())
 }

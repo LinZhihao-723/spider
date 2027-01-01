@@ -95,6 +95,7 @@ impl Scheduler {
             .next_task(
                 self.execution_manager_id,
                 None,
+                1,
                 wait,
                 self.progress.clone(),
                 false,

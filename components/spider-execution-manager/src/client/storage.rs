@@ -87,10 +87,14 @@ impl TaskHold {
                 .is_some_and(|start_sender| start_sender.send(()).is_ok())
     }
 
-    pub async fn ended(&self) {
-        tokio::select! {
-            () = self.state.revoked.notified() => {}
-            () = tokio::time::sleep_until(self.deadline) => {}
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        let state = Arc::clone(&self.state);
+        let deadline = self.deadline;
+        async move {
+            tokio::select! {
+                () = state.revoked.notified() => {}
+                () = tokio::time::sleep_until(deadline) => {}
+            }
         }
     }
 }

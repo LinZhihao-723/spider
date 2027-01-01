@@ -87,23 +87,31 @@ impl FleetTracker {
         }
     }
 
-    /// Updates the resource group of an already tracked execution manager.
+    /// Updates an already tracked execution manager that requests tasks of `rg_id`.
     ///
     /// # Returns
     ///
     /// Whether the execution manager is tracked.
     #[must_use]
-    pub fn touch(&self, em_id: ExecutionManagerId, rg_id: Option<ResourceGroupId>) -> bool {
-        let Some(tracked_rg_id) = self.inner.ems.get(&em_id).map(|em| em.rg_id) else {
+    pub fn touch(
+        &self,
+        em_id: ExecutionManagerId,
+        rg_id: Option<ResourceGroupId>,
+        num_executors: usize,
+    ) -> bool {
+        let updated = EmInfo {
+            rg_id,
+            num_executors,
+        };
+        let Some(tracked) = self.inner.ems.get(&em_id).map(|em| *em) else {
             return false;
         };
-        if tracked_rg_id == rg_id {
+        if tracked == updated {
             return true;
         }
         let Some(mut em) = self.inner.ems.get_mut(&em_id) else {
             return false;
         };
-        let updated = EmInfo { rg_id, ..*em };
         self.inner.replace(*em, updated);
         *em = updated;
         drop(em);
@@ -112,10 +120,15 @@ impl FleetTracker {
     }
 
     /// Tracks an execution manager that requests tasks of `rg_id`.
-    pub fn track(&self, em_id: ExecutionManagerId, rg_id: Option<ResourceGroupId>) {
-        self.upsert(em_id, |em| EmInfo {
+    pub fn track(
+        &self,
+        em_id: ExecutionManagerId,
+        rg_id: Option<ResourceGroupId>,
+        num_executors: usize,
+    ) {
+        self.upsert(em_id, |_| EmInfo {
             rg_id,
-            num_executors: em.map_or(1, |em| em.num_executors),
+            num_executors,
         });
     }
 
@@ -274,35 +287,35 @@ mod tests {
     #[test]
     fn executors_are_counted_by_their_latest_group() {
         let fleet = FleetTracker::default();
-        assert!(!fleet.touch(EM_A, None));
+        assert!(!fleet.touch(EM_A, None, 1));
         assert_eq!(fleet.snapshot(), snapshot(0, &[]));
 
         fleet.heartbeat(EM_A, 1);
         assert_eq!(fleet.snapshot(), snapshot(1, &[]));
-        assert!(fleet.touch(EM_A, Some(RG_A)));
+        assert!(fleet.touch(EM_A, Some(RG_A), 1));
         assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_A, 1)]));
 
-        fleet.track(EM_B, None);
+        fleet.track(EM_B, None, 2);
         fleet.heartbeat(EM_B, 4);
         assert_eq!(fleet.snapshot(), snapshot(4, &[(RG_A, 1)]));
-        assert!(fleet.touch(EM_B, Some(RG_A)));
+        assert!(fleet.touch(EM_B, Some(RG_A), 4));
         assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_A, 5)]));
-        assert!(fleet.touch(EM_A, Some(RG_B)));
-        assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_A, 4), (RG_B, 1)]));
+        assert!(fleet.touch(EM_A, Some(RG_B), 2));
+        assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_A, 4), (RG_B, 2)]));
 
         fleet.remove(EM_B);
         fleet.remove(EM_B);
-        assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_B, 1)]));
-        assert!(!fleet.touch(EM_B, None));
+        assert_eq!(fleet.snapshot(), snapshot(0, &[(RG_B, 2)]));
+        assert!(!fleet.touch(EM_B, None, 4));
     }
 
     #[test]
     fn only_a_change_advances_the_version() {
         let fleet = FleetTracker::default();
-        fleet.track(EM_A, Some(RG_A));
+        fleet.track(EM_A, Some(RG_A), 1);
         let version = fleet.version();
-        assert!(fleet.touch(EM_A, Some(RG_A)));
-        fleet.track(EM_A, Some(RG_A));
+        assert!(fleet.touch(EM_A, Some(RG_A), 1));
+        fleet.track(EM_A, Some(RG_A), 1);
         fleet.heartbeat(EM_A, 1);
         assert_eq!(fleet.version(), version);
         fleet.heartbeat(EM_A, 2);

@@ -20,6 +20,9 @@ pub struct NextTaskRequest {
     /// The numbers of the requests up to this one that are under way, this one included.
     #[prost(uint64, repeated, tag = "9")]
     pub open_requests: ::prost::alloc::vec::Vec<u64>,
+    /// The number of tasks that the execution manager runs concurrently, 1 if not set.
+    #[prost(uint32, optional, tag = "10")]
+    pub num_executors: ::core::option::Option<u32>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NextTaskResponse {

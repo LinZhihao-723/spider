@@ -58,16 +58,21 @@ impl Env {
         holds: Vec<Result<(), StorageResponseError>>,
         job_id: JobId,
     ) -> anyhow::Result<Self> {
+        let env = Self::start_pool(1, next_task_max_wait).await?;
+        if !holds.is_empty() {
+            env.scheduler.push_ahead(assign(job_id));
+        }
+        env.push_hold_responses(holds);
+        env.push_task(job_id, first_ms, hard_timeout_ms);
+        Ok(env)
+    }
+
+    async fn start_pool(
+        num_executors: usize,
+        next_task_max_wait: Duration,
+    ) -> anyhow::Result<Self> {
         let scheduler = MockScheduler::new();
         let storage = MockStorage::new();
-        scheduler.push(Ok(assign(job_id)));
-        storage.push_register_response(Ok(sleep_for(first_ms, hard_timeout_ms)));
-        if !holds.is_empty() {
-            scheduler.push_ahead(assign(job_id));
-        }
-        for hold in holds {
-            storage.push_hold_response(hold.map(|()| sleep_for(1, 5_000)));
-        }
         let (runtime, shutdown_handle) = Runtime::create(
             scheduler.clone(),
             storage.clone(),
@@ -77,6 +82,7 @@ impl Env {
                 scheduler_heartbeat_interval: Duration::from_secs(1),
                 scheduler_poll_wait_ms: 1_000,
                 next_task_max_wait,
+                num_executors: NonZeroUsize::new(num_executors).expect("no executor"),
                 executor_binary_path: task_executor_bin(),
                 package_dir: tdl_package_dir(),
                 max_log_line_bytes: NonZeroUsize::MIN.saturating_add(64 * 1024),
@@ -91,6 +97,26 @@ impl Env {
             shutdown_handle,
             join_handle: tokio::spawn(runtime.run()),
         })
+    }
+
+    fn push_task(&self, job_id: JobId, millis: i64, hard_timeout_ms: u64) {
+        self.storage
+            .push_register_response(Ok(sleep_for(millis, hard_timeout_ms)));
+        self.scheduler.push(Ok(assign(job_id)));
+    }
+
+    fn push_hold_responses(&self, holds: Vec<Result<(), StorageResponseError>>) {
+        for hold in holds {
+            self.storage
+                .push_hold_response(hold.map(|()| sleep_for(1, 5_000)));
+        }
+    }
+
+    async fn wait_for_registrations(&self, num_registrations: usize) {
+        wait_until("the tasks are registered", || {
+            self.storage.register_calls().len() == num_registrations
+        })
+        .await;
     }
 
     async fn held_call(&self) -> HeldCall {
@@ -372,5 +398,250 @@ async fn a_task_ahead_is_taken_only_once_storage_holds_it() -> anyhow::Result<()
     env.shutdown_handle.shut_down_gracefully();
     env.join_handle.await??;
     assert_eq!(env.scheduler.outstanding().len(), 1);
+    Ok(())
+}
+
+/// The task lies with the manager, not with the executor that fetched it, which runs for much
+/// longer. Nothing is fetched while the other executor waits for a task.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_held_task_goes_to_the_first_free_executor() -> anyhow::Result<()> {
+    const LONG_MS: i64 = 1_500;
+
+    let job_id = JobId::random();
+    let env = Env::start_pool(2, 5 * MAX_WAIT).await?;
+    env.wait_for_idle_calls(2).await;
+    env.scheduler.push_ahead(assign(job_id));
+    env.push_hold_responses(vec![Ok(())]);
+    env.push_task(job_id, LONG_MS, 5_000);
+    let start = Instant::now();
+    env.wait_for_registrations(1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(env.scheduler.ahead_call_count(), 0);
+    assert_eq!(env.scheduler.open_requests(), 1);
+
+    env.push_task(job_id, 100, 5_000);
+    let held = env.held_call().await;
+    held.start.await?;
+    assert!(held.held_at.elapsed() >= Duration::from_millis(50));
+    wait_until("the short tasks are reported", || {
+        env.storage.success_reports().len() == 2
+    })
+    .await;
+    env.wait_for_idle_calls(3).await;
+    assert!(start.elapsed() < Duration::from_millis(LONG_MS.unsigned_abs()));
+    assert_eq!(env.storage.register_calls().len(), 2);
+    assert_eq!(
+        env.scheduler.num_executors(),
+        &[NonZeroUsize::new(2).expect("not zero")]
+    );
+    env.stop().await
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn an_executor_whose_task_ends_while_another_waits_fetches_nothing_ahead()
+-> anyhow::Result<()> {
+    let job_id = JobId::random();
+    let env = Env::start_pool(2, MAX_WAIT).await?;
+    env.wait_for_idle_calls(2).await;
+    env.scheduler.push_ahead(assign(job_id));
+    for num_idle_calls in 3..6 {
+        env.push_task(job_id, 20, 5_000);
+        env.wait_for_idle_calls(num_idle_calls).await;
+    }
+    assert_eq!(env.scheduler.ahead_call_count(), 0);
+    env.stop().await
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn at_most_one_task_waits_for_each_executor() -> anyhow::Result<()> {
+    const NUM_EXECUTORS: usize = 3;
+
+    let job_id = JobId::random();
+    let env = Env::start_pool(NUM_EXECUTORS, 5 * MAX_WAIT).await?;
+    for _ in 0..2 * NUM_EXECUTORS {
+        env.scheduler.push_ahead(assign(job_id));
+        env.push_hold_responses(vec![Ok(())]);
+    }
+    for _ in 0..NUM_EXECUTORS {
+        env.push_task(job_id, 300, 5_000);
+    }
+    let mut held = Vec::new();
+    for _ in 0..NUM_EXECUTORS {
+        held.push(env.held_call().await);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(env.storage.pop_held_call().is_none());
+    assert_eq!(env.scheduler.ahead_call_count(), 3);
+    for held in held {
+        held.start.await?;
+    }
+    env.shutdown_handle.shut_down_gracefully();
+    env.join_handle.await??;
+    assert_eq!(env.storage.register_calls().len(), NUM_EXECUTORS);
+    Ok(())
+}
+
+/// A free executor waits for what another one is fetching, as it gets a task or the turn to ask
+/// the scheduler.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_free_executor_waits_for_the_fetch_of_another_one() -> anyhow::Result<()> {
+    for (hold, num_idle_calls) in [
+        (Ok(()), 2),
+        (Err(StorageResponseError::CacheStale("ended".to_owned())), 3),
+    ] {
+        let is_held = hold.is_ok();
+        let job_id = JobId::random();
+        let env = Env::start_pool(2, MAX_WAIT).await?;
+        env.wait_for_idle_calls(2).await;
+        env.scheduler.push_ahead(assign(job_id));
+        // The first answer about the held task is lost, so that the repeat comes after the end of
+        // the short task.
+        env.push_hold_responses(vec![
+            Err(StorageResponseError::Transport("lost".to_owned())),
+            hold,
+        ]);
+        env.push_task(job_id, 1_000, 5_000);
+        env.wait_for_registrations(1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        env.push_task(job_id, 1, 5_000);
+        env.wait_for_registrations(2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(env.storage.success_reports().len(), 1);
+        assert_eq!(env.scheduler.call_count(), 2);
+        if is_held {
+            env.held_call().await.start.await?;
+            wait_until("the held task is reported", || {
+                env.storage.success_reports().len() == 2
+            })
+            .await;
+            env.wait_for_idle_calls(3).await;
+        } else {
+            env.wait_for_idle_calls(num_idle_calls).await;
+        }
+        assert_eq!(env.scheduler.open_requests(), 1);
+        env.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn an_error_of_a_hold_ends_the_manager_after_all_running_tasks() -> anyhow::Result<()> {
+    let job_id = JobId::random();
+    let env = Env::start_pool(2, MAX_WAIT).await?;
+    env.wait_for_idle_calls(2).await;
+    env.scheduler.push_ahead(assign(job_id));
+    env.push_hold_responses(vec![Err(StorageResponseError::InvalidInput(
+        "no such task".to_owned(),
+    ))]);
+    env.push_task(job_id, 500, 5_000);
+    env.wait_for_registrations(1).await;
+    env.push_task(job_id, 200, 5_000);
+    wait_until("the short task is reported", || {
+        env.storage.success_reports().len() == 1
+    })
+    .await;
+    wait_until("the manager stops", || env.shutdown_handle.is_cancelled()).await;
+    assert_eq!(env.storage.success_reports().len(), 1);
+    assert!(matches!(
+        env.join_handle.await?,
+        Err(RuntimeError::StorageResponse(
+            StorageResponseError::InvalidInput(_)
+        ))
+    ));
+    assert_eq!(env.storage.success_reports().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_shutdown_gives_all_held_tasks_back_before_the_running_ones_end() -> anyhow::Result<()> {
+    const NUM_EXECUTORS: usize = 3;
+
+    let job_id = JobId::random();
+    let env = Env::start_pool(NUM_EXECUTORS, 5 * MAX_WAIT).await?;
+    env.storage
+        .set_success_report_delay(Duration::from_millis(200));
+    for _ in 0..NUM_EXECUTORS {
+        env.scheduler.push_ahead(assign(job_id));
+        env.push_hold_responses(vec![Ok(())]);
+        env.push_task(job_id, 400, 5_000);
+    }
+    let mut held = Vec::new();
+    for _ in 0..NUM_EXECUTORS {
+        held.push(env.held_call().await);
+    }
+    env.shutdown_handle.shut_down_gracefully();
+    for held in held {
+        assert!(held.start.await.is_err(), "the task should be given back");
+        assert!(held.held_at.elapsed() < Duration::from_millis(300));
+    }
+    wait_until("the manager leaves the scheduler", || {
+        env.scheduler.outstanding().is_empty()
+    })
+    .await;
+    assert!(env.storage.success_reports().is_empty());
+    let storage = env.storage.clone();
+    env.stop().await?;
+    assert_eq!(storage.success_reports().len(), NUM_EXECUTORS);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_killed_task_disturbs_neither_the_held_task_nor_the_other_executor() -> anyhow::Result<()>
+{
+    let job_id = JobId::random();
+    let env = Env::start_pool(2, 5 * MAX_WAIT).await?;
+    env.wait_for_idle_calls(2).await;
+    env.scheduler.push_ahead(assign(job_id));
+    env.push_hold_responses(vec![Ok(())]);
+    env.push_task(job_id, 800, 5_000);
+    env.push_task(job_id, 60_000, 100);
+    env.held_call().await.start.await?;
+    wait_until("the held task is reported", || {
+        env.storage.success_reports().len() == 1
+    })
+    .await;
+    assert_eq!(env.storage.failure_reports().len(), 1);
+    wait_until("the long task is reported", || {
+        env.storage.success_reports().len() == 2
+    })
+    .await;
+    env.stop().await
+}
+
+/// One executor's request ends while that of the other one stays open.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_lost_answer_of_one_executor_is_told_while_another_one_waits() -> anyhow::Result<()> {
+    let lost = || Err(SchedulerError::Transport("connection reset".to_owned()));
+    let env = Env::start_pool(2, MAX_WAIT).await?;
+    env.wait_for_idle_calls(2).await;
+    let mut open_requests = env.scheduler.progress().requests.open_requests;
+    open_requests.sort_unstable();
+    assert_eq!(open_requests, [1, 2]);
+
+    env.scheduler.push(lost());
+    env.wait_for_idle_calls(3).await;
+    let requests = env.scheduler.progress().requests;
+    assert_eq!(requests.num_requests, 3);
+    assert_eq!(requests.open_requests.len(), 2);
+    assert!(requests.open_requests.contains(&3));
+    assert_eq!(env.scheduler.num_ended_requests(), 1);
+
+    // The first repeat comes at once, the others after a pause.
+    for _ in 0..50 {
+        env.scheduler.push(lost());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let num_calls = env.scheduler.call_count();
+    assert!((6..20).contains(&num_calls), "{num_calls} calls");
+    env.shutdown_handle.shut_down_gracefully();
+    env.join_handle.await??;
     Ok(())
 }

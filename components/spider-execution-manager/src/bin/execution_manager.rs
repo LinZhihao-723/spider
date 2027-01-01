@@ -37,18 +37,21 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
     let scheduler_endpoint = config.scheduler.endpoint().inspect_err(
         |error| tracing::error!(error = % error, "Failed to parse scheduler endpoint."),
     )?;
-    let pool_size = config.connection_pool_size;
+    let pool_size = config.task_connection_pool_size();
 
     let storage_client = GrpcStorageClient::connect(storage_endpoint.clone(), pool_size)
         .await
         .inspect_err(
             |error| tracing::error!(error = % error, "Failed to connect to storage gRPC service."),
         )?;
-    let liveness_client = GrpcLivenessClient::connect(storage_endpoint, pool_size)
-        .await
-        .inspect_err(
-            |error| tracing::error!(error = % error, "Failed to connect to liveness gRPC service."),
-        )?;
+    let liveness_client = GrpcLivenessClient::connect(
+        storage_endpoint,
+        config.connection_pool_size,
+    )
+    .await
+    .inspect_err(
+        |error| tracing::error!(error = % error, "Failed to connect to liveness gRPC service."),
+    )?;
     let scheduler_client = GrpcSchedulerClient::connect(
         scheduler_endpoint,
         pool_size,

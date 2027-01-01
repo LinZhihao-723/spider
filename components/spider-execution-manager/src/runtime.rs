@@ -1,10 +1,11 @@
-//! Runtime — the execution manager's main loop.
+//! Runtime — the execution manager's main loops.
 
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -18,18 +19,20 @@ use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_utils::grpc::retry::backoff;
 use spider_utils::shutdown::ShutdownGuard;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
+use tokio_util::sync::DropGuard;
+use tokio_util::task::TaskTracker;
 
-use crate::ahead::AheadFetch;
 use crate::ahead::AheadFetcher;
 use crate::ahead::AheadPlanner;
-use crate::ahead::HeldTask;
 use crate::ahead::admit_session;
 use crate::client::LivenessClient;
 use crate::client::LivenessResponseError;
@@ -46,6 +49,9 @@ use crate::process_pool::Outcome;
 use crate::process_pool::ProcessPool;
 use crate::process_pool::ProcessPoolConfig;
 use crate::process_pool::{self};
+use crate::shelf::NextTask;
+use crate::shelf::PollGuard;
+use crate::shelf::TaskShelf;
 
 /// Static configuration for a [`Runtime`]. Supplied once at bootstrap and never mutated.
 #[derive(Debug, Clone)]
@@ -66,6 +72,10 @@ pub struct RuntimeConfig {
 
     pub next_task_max_wait: Duration,
 
+    /// Number of `spider-task-executor` processes in the process pool, and of tasks the runtime
+    /// runs concurrently.
+    pub num_executors: NonZeroUsize,
+
     /// Absolute path to the `spider-task-executor` binary the process pool spawns.
     pub executor_binary_path: PathBuf,
 
@@ -81,7 +91,7 @@ pub struct RuntimeConfig {
     pub inherited_env: Vec<String>,
 }
 
-/// Errors returned by [`Runtime`] during bootstrap or the main loop.
+/// Errors returned by [`Runtime`] during bootstrap or the main loops.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     /// Boot-time registration with storage failed.
@@ -97,11 +107,11 @@ pub enum RuntimeError {
     StorageResponse(#[from] StorageResponseError),
 }
 
-/// The execution manager runtime: the main loop plus all the state it owns.
+/// The execution manager runtime: the main loops plus all the state they share.
 ///
 /// # Type Parameters
 ///
-/// * `SchedulerClientType` - Concrete [`SchedulerClient`] the main loop pulls task assignments
+/// * `SchedulerClientType` - Concrete [`SchedulerClient`] the main loops pull task assignments
 ///   from.
 /// * `StorageClientType` - Concrete [`StorageClient`] used to register task instances and report
 ///   their outcome.
@@ -110,22 +120,11 @@ pub struct Runtime<
     StorageClientType: StorageClient + Clone + 'static,
 > {
     em_id: ExecutionManagerId,
-    resource_group_id: Option<ResourceGroupId>,
-    scheduler_client: SchedulerClientType,
-    storage_client: StorageClientType,
-    process_pool: ProcessPool,
-    session_tracker: SessionTracker,
-    liveness_handle: LivenessHandle,
+    task_runner: Arc<TaskRunner<SchedulerClientType, StorageClientType>>,
     liveness_join: JoinHandle<()>,
     scheduler_heartbeat_join: JoinHandle<()>,
     log_join: JoinHandle<()>,
-    scheduler_poll_wait_ms: u64,
-    request_ledger: RequestLedger,
-    ahead_planner: AheadPlanner,
-
-    /// Its only permit belongs to the report with aggregator maps that has no answer yet.
-    map_report_slot: Arc<Semaphore>,
-
+    report_tracker: TaskTracker,
     shutdown_handle: ShutdownHandle,
     _shutdown_guard: ShutdownGuard,
 }
@@ -189,6 +188,7 @@ impl<
 
         let process_pool = ProcessPool::new(
             ProcessPoolConfig {
+                num_executors: config.num_executors,
                 executor_binary_path: config.executor_binary_path,
                 package_dir: config.package_dir,
                 max_log_line_bytes: config.max_log_line_bytes,
@@ -209,6 +209,7 @@ impl<
         let scheduler_heartbeat_client = scheduler_client.clone();
         let scheduler_heartbeat_ledger = request_ledger.clone();
         let scheduler_heartbeat_interval = config.scheduler_heartbeat_interval;
+        let num_executors = process_pool.get_num_executors();
         let scheduler_heartbeat_shutdown_handle = shutdown_handle.clone();
         let scheduler_heartbeat_join = tokio::spawn(async move {
             let mut interval = tokio::time::interval(scheduler_heartbeat_interval);
@@ -220,13 +221,10 @@ impl<
                     }
                     _ = interval.tick() => {
                         let progress = scheduler_heartbeat_ledger.progress();
-                        let result = tokio::select! {
-                            biased;
-                            () = scheduler_heartbeat_shutdown_handle.cancelled() => continue,
-                            result = scheduler_heartbeat_client
-                                .heartbeat(em_id, progress.clone()) => result,
-                        };
-                        match result {
+                        match scheduler_heartbeat_client
+                            .heartbeat(em_id, num_executors, progress.clone())
+                            .await
+                        {
                             Ok(()) => scheduler_heartbeat_ledger.acknowledge(&progress),
                             // Will continue to try on the next tick (if the runtime is not
                             // cancelled).
@@ -241,21 +239,29 @@ impl<
             }
         });
 
+        let report_tracker = TaskTracker::new();
         let runtime = Self {
             em_id,
-            resource_group_id: registration.resource_group_id,
-            scheduler_client,
-            storage_client,
-            process_pool,
-            session_tracker,
-            liveness_handle,
+            task_runner: Arc::new(TaskRunner {
+                em_id,
+                resource_group_id: registration.resource_group_id,
+                scheduler_client,
+                storage_client,
+                process_pool,
+                session_tracker,
+                liveness_handle,
+                scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
+                next_task_max_wait: config.next_task_max_wait,
+                request_ledger,
+                shelf: TaskShelf::default(),
+                dispatch_tracker: TaskTracker::new(),
+                report_tracker: report_tracker.clone(),
+                shutdown_handle: shutdown_handle.clone(),
+            }),
             liveness_join,
             scheduler_heartbeat_join,
             log_join,
-            scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
-            request_ledger,
-            ahead_planner: AheadPlanner::new(config.next_task_max_wait),
-            map_report_slot: Arc::new(Semaphore::new(1)),
+            report_tracker,
             shutdown_handle: shutdown_handle.clone(),
             _shutdown_guard: shutdown_handle.drop_guard(),
         };
@@ -265,33 +271,61 @@ impl<
     /// # Returns
     ///
     /// The ID of the registered execution manager.
+    #[must_use]
     pub const fn get_em_id(&self) -> ExecutionManagerId {
         self.em_id
     }
 
-    /// Runs the main loop until the runtime is cancelled, then tears it down.
+    /// Runs one main loop per executor until the runtime is cancelled, then tears it down.
     ///
     /// # Returns
     ///
-    /// `Ok(())` if the main loop stopped without an error. Check [`ShutdownHandle::is_fatal`] after
-    /// shutdown to determine whether a background task failed.
+    /// `Ok(())` if every main loop stopped without an error. Check [`ShutdownHandle::is_fatal`]
+    /// after shutdown to determine whether a main loop panicked or a background task failed.
     ///
     /// # Errors
     ///
-    /// ## Forwarded from calls
+    /// ## Forwarded from values
     ///
-    /// * [`Self::main_loop`]'s errors.
-    pub async fn run(mut self) -> Result<(), RuntimeError> {
-        tracing::info!(em_id = ? self.em_id, "Runtime main loop starting.");
-        let result = self.main_loop().await;
+    /// * [`TaskRunner::run_main_loops`]'s errors.
+    pub async fn run(self) -> Result<(), RuntimeError> {
+        tracing::info!(em_id = ? self.em_id, "Runtime main loops starting.");
+        let mut scheduler_heartbeat_join = self.scheduler_heartbeat_join;
+        let leave_scheduler = async {
+            // Upper bound on how long the shutdown path waits for a silent scheduler, which notices
+            // the missing heartbeats by itself.
+            const SCHEDULER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-        tracing::info!(em_id = ? self.em_id, "Runtime main loop exited. Shutting down.");
-        self.shutdown_handle.shut_down_gracefully();
+            self.shutdown_handle.cancelled().await;
+            let leave = async {
+                match (&mut scheduler_heartbeat_join).await {
+                    Ok(()) => {
+                        tracing::info!("Scheduler heartbeat task stopped.");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ? e, "Scheduler heartbeat task exited on panic.");
+                        self.shutdown_handle.shut_down_fatally();
+                    }
+                }
+                let prev_assignments = self.task_runner.drain_prev_assignments().await;
+                self.task_runner
+                    .scheduler_client
+                    .shutdown(self.em_id, prev_assignments)
+                    .await;
+            };
+            if timeout(SCHEDULER_SHUTDOWN_TIMEOUT, leave).await.is_err() {
+                tracing::warn!("Scheduler gave no answer to the shutdown notification.");
+                scheduler_heartbeat_join.abort();
+            }
+        };
+        let (result, ()) = tokio::join!(self.task_runner.run_main_loops(), leave_scheduler);
+        tracing::info!(em_id = ? self.em_id, "Runtime main loops exited. Shutting down.");
 
-        // NOTE: The process pool is dropped before the executor log actor is joined: the pool holds
-        // an [`executor_log_collection::ExecutorLogHandle`], which must be closed to terminate the
-        // log actor.
-        drop(self.process_pool);
+        // NOTE: The task runner is dropped before the liveness actor and the executor log actor are
+        // joined: it holds a [`LivenessHandle`] and, through the process pool, an
+        // [`executor_log_collection::ExecutorLogHandle`], which must be closed to terminate the
+        // actors.
+        drop(self.task_runner);
 
         let join_liveness_actor = async {
             match self.liveness_join.await {
@@ -300,18 +334,6 @@ impl<
                 }
                 Err(e) => {
                     tracing::error!(error = ? e, "Liveness actor exited on panic.");
-                    self.shutdown_handle.shut_down_fatally();
-                }
-            }
-        };
-
-        let join_scheduler_heartbeat = async {
-            match self.scheduler_heartbeat_join.await {
-                Ok(()) => {
-                    tracing::info!("Scheduler heartbeat task stopped.");
-                }
-                Err(e) => {
-                    tracing::error!(error = ? e, "Scheduler heartbeat task exited on panic.");
                     self.shutdown_handle.shut_down_fatally();
                 }
             }
@@ -340,32 +362,95 @@ impl<
             }
         };
 
-        let notify_scheduler = async {
-            // Upper bound on how long the shutdown path waits for a silent scheduler, which
-            // notices the missing heartbeats by itself.
-            const SCHEDULER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+        self.report_tracker.close();
+        let join_reports = async {
+            const REPORT_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-            let prev_assignments = self.request_ledger.progress().prev_assignments;
-            let notification = self.scheduler_client.shutdown(self.em_id, prev_assignments);
-            if timeout(SCHEDULER_SHUTDOWN_TIMEOUT, notification)
+            if timeout(REPORT_JOIN_TIMEOUT, self.report_tracker.wait())
                 .await
                 .is_err()
             {
-                tracing::warn!("Scheduler gave no answer to the shutdown notification.");
+                tracing::warn!(
+                    num_reports = self.report_tracker.len(),
+                    "Task outcome reports timed out. Dropping the reports."
+                );
             }
         };
 
-        tokio::join!(
-            join_liveness_actor,
-            join_scheduler_heartbeat,
-            join_log_actor,
-            notify_scheduler
-        );
+        tokio::join!(join_liveness_actor, join_log_actor, join_reports);
 
+        // yscope-linter: allow(errors-doc-opaque): the main loops' result, documented under
+        // `Forwarded from values`
+        result
+    }
+}
+
+/// The state shared by the runtime's concurrent main loops, each of which runs one task at a time.
+///
+/// # Type Parameters
+///
+/// * `SchedulerClientType` - Concrete [`SchedulerClient`] the main loops pull task assignments
+///   from.
+/// * `StorageClientType` - Concrete [`StorageClient`] used to register task instances and report
+///   their outcome.
+struct TaskRunner<
+    SchedulerClientType: SchedulerClient + Clone + 'static,
+    StorageClientType: StorageClient + Clone + 'static,
+> {
+    em_id: ExecutionManagerId,
+    resource_group_id: Option<ResourceGroupId>,
+    scheduler_client: SchedulerClientType,
+    storage_client: StorageClientType,
+    process_pool: ProcessPool,
+    session_tracker: SessionTracker,
+    liveness_handle: LivenessHandle,
+    scheduler_poll_wait_ms: u64,
+    next_task_max_wait: Duration,
+    request_ledger: RequestLedger,
+    shelf: TaskShelf,
+    dispatch_tracker: TaskTracker,
+    report_tracker: TaskTracker,
+    shutdown_handle: ShutdownHandle,
+}
+
+impl<
+    SchedulerClientType: SchedulerClient + Clone + 'static,
+    StorageClientType: StorageClient + Clone + 'static,
+> TaskRunner<SchedulerClientType, StorageClientType>
+{
+    /// Runs one main loop per executor. As soon as one exits, the runtime is cancelled, and the
+    /// others finish the tasks they are running.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from values
+    ///
+    /// * [`Self::main_loop`]'s error, from the first main loop that returns one.
+    async fn run_main_loops(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        let mut main_loops = JoinSet::new();
+        for _ in 0..self.process_pool.get_num_executors().get() {
+            main_loops.spawn(Arc::clone(self).main_loop());
+        }
+
+        let mut result = Ok(());
+        while let Some(join_result) = main_loops.join_next().await {
+            match join_result {
+                Ok(main_loop_result) => {
+                    self.shutdown_handle.shut_down_gracefully();
+                    result = result.and(main_loop_result);
+                }
+                Err(e) => {
+                    tracing::error!(error = ? e, "Runtime main loop exited on panic.");
+                    self.shutdown_handle.shut_down_fatally();
+                }
+            }
+        }
+        // yscope-linter: allow(errors-doc-opaque): the first main loop's error, documented under
+        // `Forwarded from values`
         result
     }
 
-    /// Iterates the main loop. Each iteration takes the task that was fetched during the last one,
+    /// Iterates the main loop of one executor. Each iteration takes a task that was fetched ahead,
     /// or else pulls a task assignment from the scheduler, and runs it through the local
     /// pipeline. Returns when the runtime is cancelled or a fatal error occurs.
     ///
@@ -377,29 +462,26 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::fetch_task`]'s errors.
-    /// * [`finish_ahead`]'s errors.
+    /// * [`Self::next_task`]'s errors.
     /// * [`ProcessPool::execute`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
     ///
     /// # Panics
     ///
-    /// Never: [`Self::map_report_slot`] is never closed.
-    async fn main_loop(&mut self) -> Result<(), RuntimeError> {
-        let mut held: Option<HeldTask> = None;
+    /// Never: the semaphore for reports with maps is never closed.
+    async fn main_loop(self: Arc<Self>) -> Result<(), RuntimeError> {
+        let ahead_planner = Arc::new(Mutex::new(AheadPlanner::new(self.next_task_max_wait)));
+
+        // Its only permit belongs to the executor's report with aggregator maps that has no answer
+        // yet.
+        let map_report_slot = Arc::new(Semaphore::new(1));
+
+        let mut num_failed_polls = 0;
         loop {
             if self.shutdown_handle.is_cancelled() {
                 return Ok(());
             }
-            let started = held.take().and_then(|held| {
-                let started = held.start();
-                self.ahead_planner.record_hold(started.is_some());
-                started
-            });
-            let task = match started {
-                Some(task) => Some(task),
-                None => self.fetch_task().await?,
-            };
-            let Some((response, execution_context)) = task else {
+            let Some((response, execution_context)) = self.next_task(&mut num_failed_polls).await?
+            else {
                 continue;
             };
             let task_instance_id = execution_context.task_instance_id;
@@ -413,40 +495,21 @@ impl<
                 ctx: execution_context,
             };
             let started_at = Instant::now();
-            let job_id = response.task_assignment.job_id;
-            let mut fetch = self
-                .ahead_planner
-                .plan(job_id)
-                .map(|plan| self.create_ahead_fetcher().spawn(plan));
-            let mut ahead = Ok(None);
-            let mut execution = pin!(self.process_pool.execute(request, hard_timeout));
-            let outcome = loop {
-                tokio::select! {
-                    biased;
-                    outcome = &mut execution => break outcome,
-                    result = async { fetch.as_mut().expect("a fetch").finished().await },
-                        if fetch.is_some() =>
-                    {
-                        fetch = None;
-                        ahead = result;
-                    }
-                    () = async { held_task(&ahead).expect("a held task").hold.ended().await },
-                        if held_task(&ahead).is_some() =>
-                    {
-                        ahead = Ok(None);
-                        self.ahead_planner.record_hold(false);
-                    }
-                }
-            };
-            self.ahead_planner.record(job_id, started_at.elapsed());
-            let outcome = outcome.inspect_err(|err| {
-                tracing::error!(
-                    err = ? err,
-                    job_id = ? response.task_assignment.job_id,
-                    task_id = ? response.task_assignment.task_id,
-                    "Process pool failed to dispatch task. Bailing out."
-                );
-            })?;
+            let fetch = self.fetch_ahead(response.task_assignment.job_id, &ahead_planner);
+            let outcome = self
+                .process_pool
+                .execute(request, hard_timeout)
+                .await
+                .inspect_err(|err| {
+                    tracing::error!(
+                        err = ? err,
+                        job_id = ? response.task_assignment.job_id,
+                        task_id = ? response.task_assignment.task_id,
+                        "Process pool failed to dispatch task. Bailing out."
+                    );
+                })?;
+            drop(fetch);
+            lock(&ahead_planner).record(response.task_assignment.job_id, started_at.elapsed());
 
             let current_session = self.session_tracker.current();
             if response.task_assignment.session_id < current_session {
@@ -457,7 +520,6 @@ impl<
                     task_id = ? response.task_assignment.task_id,
                     "Dropping stale task assignment's outcome."
                 );
-                held = finish_ahead(fetch, ahead).await?;
                 continue;
             }
 
@@ -471,6 +533,7 @@ impl<
             let map_report_permit = if outcome.has_aggregator_maps() {
                 let permit = tokio::select! {
                     biased;
+                    permit = Arc::clone(&map_report_slot).acquire_owned() => permit,
                     () = self.shutdown_handle.cancelled() => {
                         tracing::warn!(
                             job_id = ? target.job,
@@ -479,7 +542,6 @@ impl<
                         );
                         return Ok(());
                     }
-                    permit = Arc::clone(&self.map_report_slot).acquire_owned() => permit,
                 };
                 Some(permit.expect("the semaphore should never be closed"))
             } else {
@@ -488,7 +550,7 @@ impl<
 
             // Fire-and-forget the outcome report so the main loop can dispatch the next task
             // without waiting on storage. Errors are logged inside `report_outcome`.
-            tokio::spawn(report_outcome(
+            self.report_tracker.spawn(report_outcome(
                 self.storage_client.clone(),
                 target,
                 outcome,
@@ -496,47 +558,85 @@ impl<
                 self.shutdown_handle.clone(),
                 map_report_permit,
             ));
-            held = finish_ahead(fetch, ahead).await?;
         }
     }
 
-    fn create_ahead_fetcher(&self) -> AheadFetcher<SchedulerClientType, StorageClientType> {
-        AheadFetcher {
+    /// # Returns
+    ///
+    /// A guard that stops the fetch when dropped, unless the scheduler was already asked.
+    fn fetch_ahead(
+        &self,
+        job_id: JobId,
+        ahead_planner: &Arc<Mutex<AheadPlanner>>,
+    ) -> Option<DropGuard> {
+        let plan = lock(ahead_planner).plan(job_id)?;
+        let fetcher = AheadFetcher {
             em_id: self.em_id,
             resource_group_id: self.resource_group_id,
+            num_executors: self.process_pool.get_num_executors(),
             scheduler_client: self.scheduler_client.clone(),
             storage_client: self.storage_client.clone(),
             session_tracker: self.session_tracker.clone(),
             liveness_handle: self.liveness_handle.clone(),
             request_ledger: self.request_ledger.clone(),
+            shelf: self.shelf.clone(),
+            planner: Arc::clone(ahead_planner),
             shutdown_handle: self.shutdown_handle.clone(),
+        };
+        Some(fetcher.spawn(plan, &self.dispatch_tracker))
+    }
+
+    async fn next_task(
+        &self,
+        num_failed_polls: &mut usize,
+    ) -> Result<Option<(SchedulerResponse, ExecutionContext)>, RuntimeError> {
+        let _dispatch_token = self.dispatch_tracker.token();
+        let next = tokio::select! {
+            biased;
+            () = self.shutdown_handle.cancelled() => return Ok(None),
+            next = self.shelf.next() => next?,
+        };
+        match next {
+            NextTask::Held(held) => Ok(held.start()),
+            NextTask::Poll(guard) => self.poll_scheduler(guard, num_failed_polls).await,
         }
     }
 
-    async fn fetch_task(
-        &mut self,
+    async fn poll_scheduler(
+        &self,
+        guard: PollGuard,
+        num_failed_polls: &mut usize,
     ) -> Result<Option<(SchedulerResponse, ExecutionContext)>, RuntimeError> {
         let (request, progress) = self.request_ledger.begin_request();
-        let response = tokio::select! {
+        let result = tokio::select! {
             biased;
             () = self.shutdown_handle.cancelled() => return Ok(None),
             result = self.scheduler_client.next_task(
                 self.em_id,
                 self.resource_group_id,
+                self.process_pool.get_num_executors(),
                 progress.clone(),
                 self.scheduler_poll_wait_ms,
-            ) => {
-                match result {
-                    Ok(response) => {
-                        self.request_ledger.acknowledge(&progress);
-                        response
-                    }
-                    Err(e) => {
-                        tracing::warn!(err = ? e, "Scheduler returned an error. Retrying.");
-                        self.request_ledger.end_request(request, None);
-                        return Ok(None);
+            ) => result,
+        };
+        drop(guard);
+        let response = match result {
+            Ok(response) => {
+                *num_failed_polls = 0;
+                self.request_ledger.acknowledge(&progress);
+                response
+            }
+            Err(e) => {
+                tracing::warn!(err = ? e, "Scheduler returned an error. Retrying.");
+                self.request_ledger.end_request(request, None);
+                if let Some(num_repeats) = num_failed_polls.checked_sub(1) {
+                    tokio::select! {
+                        () = self.shutdown_handle.cancelled() => {}
+                        () = tokio::time::sleep(backoff(num_repeats, MAX_BACKOFF)) => {}
                     }
                 }
+                *num_failed_polls += 1;
+                return Ok(None);
             }
         };
 
@@ -547,7 +647,7 @@ impl<
             "Received a new task assignment from the scheduler."
         );
 
-        if !admit_session(&response, &self.session_tracker, &self.liveness_handle).await {
+        if !admit_session(&response, &self.session_tracker, &self.liveness_handle) {
             self.request_ledger.end_request(request, Some(&response));
             return Ok(None);
         }
@@ -578,7 +678,7 @@ impl<
     /// * [`RuntimeError::StorageResponse`] if storage client returns an error that cannot be
     ///   handled by the runtime.
     async fn register_task_instance(
-        &mut self,
+        &self,
         request: u64,
         response: SchedulerResponse,
     ) -> Result<Option<ExecutionContext>, RuntimeError> {
@@ -626,7 +726,7 @@ impl<
                         task_id = ? response.task_assignment.task_id,
                         "Storage rejected task registration as stale. Dropping the assignment."
                     );
-                    self.liveness_handle.refresh().await;
+                    self.liveness_handle.refresh();
                     self.request_ledger.end_request(request, Some(&response));
                     Ok(None)
                 }
@@ -652,20 +752,25 @@ impl<
             },
         }
     }
-}
 
-fn held_task(ahead: &Result<Option<HeldTask>, StorageResponseError>) -> Option<&HeldTask> {
-    ahead.as_ref().ok().and_then(Option::as_ref)
-}
-
-async fn finish_ahead(
-    fetch: Option<AheadFetch>,
-    ahead: Result<Option<HeldTask>, StorageResponseError>,
-) -> Result<Option<HeldTask>, StorageResponseError> {
-    match fetch {
-        Some(fetch) => fetch.finish().await,
-        None => ahead,
+    /// Waits until no main loop is polling the scheduler or registering a task instance, and
+    /// nothing is being fetched ahead.
+    ///
+    /// The runtime must be cancelled first. The main loops then consume no further assignment, even
+    /// if they are still running tasks.
+    ///
+    /// # Returns
+    ///
+    /// The records of the consumed assignments that are not yet acknowledged to the scheduler.
+    async fn drain_prev_assignments(&self) -> Vec<TaskAssignmentRecord> {
+        self.dispatch_tracker.close();
+        self.dispatch_tracker.wait().await;
+        self.request_ledger.progress().prev_assignments
     }
+}
+
+fn lock(ahead_planner: &Mutex<AheadPlanner>) -> std::sync::MutexGuard<'_, AheadPlanner> {
+    ahead_planner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The longest delay before a request without an answer from storage is repeated.
@@ -910,8 +1015,8 @@ async fn wait_for_newer_session(session_tracker: &SessionTracker, session: Sessi
 }
 
 /// Reports a single task outcome to storage. Designed to run as a detached background task spawned
-/// by [`Runtime::main_loop`] so reporting overlaps with the next round of task dispatching; errors
-/// are logged rather than propagated.
+/// by [`TaskRunner::main_loop`] so reporting overlaps with the next round of task dispatching;
+/// errors are logged rather than propagated.
 ///
 /// `_map_report_permit` is held until the report isn't sent any more.
 ///

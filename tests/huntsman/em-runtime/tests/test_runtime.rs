@@ -5,8 +5,12 @@
 //! the TDL package staging directory are read from the same env vars the rest of the huntsman
 //! integration suite uses (`SPIDER_TASK_EXECUTOR_BIN`, `SPIDER_TDL_PACKAGE_DIR`).
 //!
+//! The tests with several executors use `signal_and_wait` tasks, which block on files, to control
+//! when tasks run and overlap.
+//!
 //! All tests are `#[ignore]` so the workspace's plain `cargo test` doesn't run them.
 
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,14 +41,17 @@ use spider_execution_manager::client::StorageResponseError;
 use spider_execution_manager::runtime::Runtime;
 use spider_execution_manager::runtime::RuntimeConfig;
 use spider_execution_manager::runtime::RuntimeError;
+use spider_utils::shutdown::ShutdownHandle;
 use test_utils::MockLiveness;
 use test_utils::MockScheduler;
 use test_utils::MockStorage;
 use test_utils::PACKAGE_NAME;
+use test_utils::SignalDir;
 use test_utils::decode_single_output;
 use test_utils::single_input;
 use test_utils::task_executor_bin;
 use test_utils::tdl_package_dir;
+use tokio::task::JoinHandle;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 const SLOW_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -54,6 +61,191 @@ const SCHEDULER_POLL_WAIT_MS: u64 = 2_000;
 
 /// Maximum length, in bytes, of a captured executor log line.
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+
+/// A running [`Runtime`] with several executors, and the mocks it is connected to.
+struct RunningRuntime {
+    scheduler: MockScheduler,
+    storage: MockStorage,
+    liveness: MockLiveness,
+    shutdown_handle: ShutdownHandle,
+    join_handle: JoinHandle<Result<(), RuntimeError>>,
+}
+
+impl RunningRuntime {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A running runtime with `num_executors` executors on success. Storage is in session
+    /// `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Runtime::create`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `num_executors` is zero.
+    async fn start(
+        num_executors: usize,
+        session_id: SessionId,
+        heartbeat_interval: Duration,
+    ) -> anyhow::Result<Self> {
+        let scheduler = MockScheduler::new();
+        let storage = MockStorage::new();
+        let liveness = MockLiveness::with_initial_session(session_id);
+        let config = RuntimeConfig {
+            num_executors: NonZeroUsize::new(num_executors).expect("non-zero executor count"),
+            ..runtime_config(heartbeat_interval)
+        };
+        let (runtime, shutdown_handle) = Runtime::create(
+            scheduler.clone(),
+            storage.clone(),
+            Arc::new(liveness.clone()),
+            config,
+        )
+        .await?;
+        Ok(Self {
+            scheduler,
+            storage,
+            liveness,
+            shutdown_handle,
+            join_handle: tokio::spawn(runtime.run()),
+        })
+    }
+
+    /// Queues an assignment of the storage's session, whose registration returns `context` with
+    /// `task_instance_id`.
+    ///
+    /// # Returns
+    ///
+    /// The queued assignment.
+    fn push_task(
+        &self,
+        session_id: SessionId,
+        task_instance_id: u64,
+        mut context: ExecutionContext,
+    ) -> SchedulerResponse {
+        context.task_instance_id = task_instance_id;
+        self.storage.push_register_response(Ok(context));
+        let response = assignment_with_session(session_id);
+        self.scheduler.push(Ok(response));
+        response
+    }
+
+    /// Queues one task per name in `names`, waits until all of them run, and leaves them blocked
+    /// until `release` is raised. The task instance IDs count up from `1`.
+    ///
+    /// # Returns
+    ///
+    /// The queued assignments.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a task doesn't start within [`BOUNDED_WAIT`].
+    async fn run_blocked_tasks(
+        &self,
+        session_id: SessionId,
+        signals: &SignalDir,
+        names: &[&str],
+        release: &str,
+    ) -> Vec<SchedulerResponse> {
+        let mut responses = Vec::new();
+        for (task_instance_id, name) in (1..).zip(names) {
+            responses.push(self.push_task(
+                session_id,
+                task_instance_id,
+                execution_context("signal_and_wait", signals.task_inputs(name, &[release])),
+            ));
+        }
+        for name in names {
+            assert!(
+                signals.wait_for(name, BOUNDED_WAIT).await,
+                "task {name} did not start"
+            );
+        }
+        responses
+    }
+
+    /// # Returns
+    ///
+    /// The ID of the executor process that ran each successful `signal_and_wait` task.
+    fn successful_process_ids(&self) -> Vec<u32> {
+        self.storage
+            .success_reports()
+            .iter()
+            .map(|report| {
+                decode_single_output(
+                    report
+                        .serialized_outputs
+                        .as_ref()
+                        .expect("success report should carry outputs"),
+                )
+            })
+            .collect()
+    }
+
+    /// Asserts that the runtime acknowledged each assignment in `responses` exactly once, and no
+    /// other assignment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the assertion fails.
+    fn assert_acknowledged_exactly_once(&self, responses: &[SchedulerResponse]) {
+        let acknowledgements = self.scheduler.acknowledgements();
+        assert_eq!(acknowledgements.len(), responses.len());
+        assert_eq!(
+            acknowledgements.into_iter().collect::<HashSet<_>>(),
+            responses.iter().map(assignment_record).collect()
+        );
+    }
+
+    /// Asserts that the runtime, while it still runs the tasks assigned by `responses`, has left
+    /// the scheduler, acknowledged exactly these assignments, and keeps sending heartbeats to the
+    /// storage.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the assertion fails or doesn't hold within [`BOUNDED_WAIT`].
+    async fn assert_draining(&self, responses: &[SchedulerResponse]) {
+        const NUM_HEARTBEATS: u64 = 3;
+
+        assert!(
+            wait_until(|| !self.scheduler.is_em_registered(), BOUNDED_WAIT).await,
+            "the runtime did not leave the scheduler"
+        );
+        self.assert_acknowledged_exactly_once(responses);
+        assert!(
+            self.liveness
+                .wait_for_heartbeats(
+                    self.liveness.heartbeat_count() + NUM_HEARTBEATS,
+                    BOUNDED_WAIT
+                )
+                .await,
+            "the storage heartbeats stopped"
+        );
+        assert!(!self.scheduler.is_em_registered());
+        assert!(!self.join_handle.is_finished());
+    }
+
+    /// Waits for [`Runtime::run`] to return, bounded by [`BOUNDED_WAIT`].
+    ///
+    /// # Returns
+    ///
+    /// The result of [`Runtime::run`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Runtime::run`] panicked or doesn't return in time.
+    async fn join(&mut self) -> Result<(), RuntimeError> {
+        tokio::time::timeout(BOUNDED_WAIT, &mut self.join_handle)
+            .await
+            .expect("run should return within bounded time")
+            .expect("run task should not panic")
+    }
+}
 
 /// Builds a [`SchedulerResponse`] tagged with `session_id` and fresh ids for the rest.
 ///
@@ -138,12 +330,20 @@ fn runtime_config(heartbeat_interval: Duration) -> RuntimeConfig {
         scheduler_heartbeat_interval: heartbeat_interval,
         scheduler_poll_wait_ms: SCHEDULER_POLL_WAIT_MS,
         next_task_max_wait: Duration::ZERO,
+        num_executors: NonZeroUsize::MIN,
         executor_binary_path: task_executor_bin(),
         package_dir: tdl_package_dir(),
         max_log_line_bytes: NonZeroUsize::new(MAX_LOG_LINE_BYTES).expect("non-zero line cap"),
         inherited_env: Vec::new(),
         resource_group_credentials: None,
     }
+}
+
+/// # Returns
+///
+/// The record that acknowledges `response`'s assignment.
+fn assignment_record(response: &SchedulerResponse) -> TaskAssignmentRecord {
+    TaskAssignmentRecord::new(response.task_assignment.id, response.scheduler_id)
 }
 
 #[tokio::test]
@@ -1030,6 +1230,73 @@ async fn one_report_with_maps_is_repeated_at_a_time() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No report with maps gets an answer. Each executor may have one such report, whatever the others
+/// do.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn every_executor_has_a_place_for_a_report_with_maps() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_EXECUTORS: usize = 3;
+
+    let mut runtime = RunningRuntime::start(NUM_EXECUTORS, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    runtime.storage.set_success_report_delay(BOUNDED_WAIT);
+    let maps = [(AggregatorId::new(0), [("key", 1_i64)])];
+    for task_instance_id in 1..=u64::try_from(2 * NUM_EXECUTORS)? {
+        let mut inputs = single_input(&maps);
+        inputs.extend(single_input(&"success"));
+        let mut context = execution_context("add_maps", inputs);
+        context.num_aggregators = 1;
+        runtime.push_task(SESSION_ID, task_instance_id, context);
+    }
+    // The executors only register these tasks if none of them waits for the report of another one.
+    assert!(
+        wait_until(
+            || runtime.storage.register_calls().len() == 2 * NUM_EXECUTORS,
+            BOUNDED_WAIT / 2
+        )
+        .await,
+        "only {} tasks were registered",
+        runtime.storage.register_calls().len()
+    );
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    Ok(())
+}
+
+/// The tasks end after the shutdown began.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_shutdown_waits_for_a_report_with_maps_of_each_executor() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_EXECUTORS: usize = 3;
+
+    let mut runtime = RunningRuntime::start(NUM_EXECUTORS, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    runtime
+        .storage
+        .set_success_report_delay(Duration::from_millis(200));
+    let maps = [(AggregatorId::new(0), [("key", 1_i64)])];
+    for task_instance_id in 1..=u64::try_from(NUM_EXECUTORS)? {
+        let mut inputs = single_input(&maps);
+        inputs.extend(single_input(&"sleep"));
+        let mut context = execution_context("add_maps", inputs);
+        context.num_aggregators = 1;
+        runtime.push_task(SESSION_ID, task_instance_id, context);
+    }
+    assert!(
+        wait_until(
+            || runtime.storage.register_calls().len() == NUM_EXECUTORS,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    assert_eq!(runtime.storage.success_reports().len(), NUM_EXECUTORS);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn a_report_without_an_answer_blocks_neither_other_reports_nor_the_shutdown()
@@ -1184,7 +1451,7 @@ async fn drop_guard_cancels_token_when_run_future_dropped() -> anyhow::Result<()
     assert!(liveness.wait_for_heartbeats(2, BOUNDED_WAIT).await);
 
     // Dropping the `runtime.run()` future inside a short timeout drops the Runtime itself, which
-    // fires the `ShutdownGuard` and cancels the token the liveness actor watches.
+    // fires the `ShutdownGuard` and closes the liveness actor's command channel.
     let timeout_result = tokio::time::timeout(Duration::from_millis(150), runtime.run()).await;
     assert!(
         timeout_result.is_err(),
@@ -1194,7 +1461,7 @@ async fn drop_guard_cancels_token_when_run_future_dropped() -> anyhow::Result<()
     assert!(shutdown_handle.is_cancelled());
     assert!(!shutdown_handle.is_fatal());
 
-    // Give the actor a moment to observe cancellation and drain any in-flight heartbeat call.
+    // Give the actor a moment to observe the closed channel and drain any in-flight heartbeat call.
     tokio::time::sleep(2 * HEARTBEAT_INTERVAL).await;
     let snapshot = liveness.heartbeat_count();
 
@@ -1236,15 +1503,15 @@ async fn liveness_and_scheduler_heartbeats_advance_in_lockstep() -> anyhow::Resu
     scheduler.push(Ok(assignment_with_session(SESSION_ID)));
     storage.push_register_response(Err(StorageResponseError::CacheStale("skip".to_owned())));
 
-    // Dropping the `run` future fires the `ShutdownGuard`, which cancels the liveness actor and the
-    // scheduler heartbeat task at the same point.
+    // Dropping the `run` future stops the liveness actor and the scheduler heartbeat task at the
+    // same point.
     let timeout_result = tokio::time::timeout(RUN_WINDOW, runtime.run()).await;
     assert!(
         timeout_result.is_err(),
         "run unexpectedly returned within the window: {timeout_result:?}"
     );
 
-    // Let both tasks observe cancellation and stop before sampling their counters.
+    // Let both tasks stop before sampling their counters.
     tokio::time::sleep(2 * HEARTBEAT_INTERVAL).await;
 
     let liveness_beats = liveness.heartbeat_count();
@@ -1347,5 +1614,581 @@ async fn invalid_executor_response_reports_failure() -> anyhow::Result<()> {
     shutdown_handle.shut_down_gracefully();
     join.await??;
     std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn tasks_overlap_on_distinct_executors_under_one_identity() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+
+    let signals = SignalDir::new();
+    let mut runtime = RunningRuntime::start(NAMES.len(), SESSION_ID, HEARTBEAT_INTERVAL).await?;
+
+    // Every task waits for all the tasks to start, so none of them succeeds unless all overlap.
+    let responses: Vec<_> = (1..)
+        .zip(NAMES)
+        .map(|(task_instance_id, name)| {
+            runtime.push_task(
+                SESSION_ID,
+                task_instance_id,
+                execution_context("signal_and_wait", signals.task_inputs(name, &NAMES)),
+            )
+        })
+        .collect();
+    assert!(
+        wait_until(
+            || runtime.storage.success_reports().len() == NAMES.len(),
+            BOUNDED_WAIT
+        )
+        .await,
+        "failures: {:?}",
+        runtime.storage.failure_reports()
+    );
+    let process_ids: HashSet<_> = runtime.successful_process_ids().into_iter().collect();
+    assert_eq!(process_ids.len(), NAMES.len());
+
+    assert!(
+        wait_until(
+            || runtime.scheduler.open_requests() == NAMES.len(),
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert_eq!(runtime.scheduler.max_open_requests(), NAMES.len());
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    runtime.assert_acknowledged_exactly_once(&responses);
+    assert_eq!(runtime.liveness.register_calls().len(), 1);
+    assert_eq!(runtime.scheduler.em_ids(), &[runtime.liveness.em_id()]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn single_executor_runs_one_task_at_a_time() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+
+    let signals = SignalDir::new();
+    let mut runtime = RunningRuntime::start(1, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    let mut responses = runtime
+        .run_blocked_tasks(SESSION_ID, &signals, &["first"], "release")
+        .await;
+    responses.push(runtime.push_task(
+        SESSION_ID,
+        2,
+        execution_context("signal_and_wait", signals.task_inputs("second", &[])),
+    ));
+
+    assert!(!signals.wait_for("second", TIGHT_WAIT).await);
+    assert_eq!(runtime.scheduler.call_count(), 1);
+    assert!(
+        !runtime
+            .scheduler
+            .acknowledgements()
+            .contains(&assignment_record(&responses[1]))
+    );
+
+    signals.raise("release");
+    assert!(
+        wait_until(
+            || runtime.storage.success_reports().len() == 2,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    let process_ids = runtime.successful_process_ids();
+    assert_eq!(process_ids[0], process_ids[1]);
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    assert_eq!(runtime.scheduler.max_open_requests(), 1);
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn crash_and_timeout_do_not_disturb_other_executors() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+
+    let signals = SignalDir::new();
+    let mut runtime = RunningRuntime::start(NAMES.len(), SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    let mut responses = runtime
+        .run_blocked_tasks(SESSION_ID, &signals, &["survivor"], "release")
+        .await;
+
+    responses.push(runtime.push_task(SESSION_ID, 2, execution_context("always_panic", vec![])));
+    let mut timed_out_context =
+        execution_context("signal_and_wait", signals.task_inputs("slow", &["never"]));
+    timed_out_context.timeout_policy.hard_timeout_ms = 200;
+    responses.push(runtime.push_task(SESSION_ID, 3, timed_out_context));
+    assert!(
+        wait_until(
+            || runtime.storage.failure_reports().len() == 2,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    for report in runtime.storage.failure_reports() {
+        let expected = match report.task_instance_id {
+            2 => "executor crashed",
+            3 => "hard timeout",
+            id => panic!("unexpected failure of task instance {id}: {report:?}"),
+        };
+        assert!(report.error_message.contains(expected), "{report:?}");
+    }
+    assert!(runtime.storage.success_reports().is_empty());
+
+    signals.raise("release");
+    assert!(
+        wait_until(
+            || runtime.storage.success_reports().len() == 1,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    let survivor_process_id = runtime.successful_process_ids()[0];
+
+    // The pool is back at full capacity, and still uses the executor that was not replaced.
+    for (task_instance_id, name) in (4..).zip(NAMES) {
+        responses.push(runtime.push_task(
+            SESSION_ID,
+            task_instance_id,
+            execution_context("signal_and_wait", signals.task_inputs(name, &NAMES)),
+        ));
+    }
+    assert!(
+        wait_until(
+            || runtime.storage.success_reports().len() == 1 + NAMES.len(),
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert!(runtime.successful_process_ids()[1..].contains(&survivor_process_id));
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn shutdown_under_load_acknowledges_each_consumed_assignment_once() -> anyhow::Result<()> {
+    const CURRENT_SESSION: SessionId = 5;
+    const STALE_SESSION: SessionId = 4;
+    const NUM_EXECUTORS: usize = 8;
+    const NUM_ROUNDS: usize = 200;
+    const NUM_ITERATIONS: usize = 10;
+
+    for iteration in 1..=NUM_ITERATIONS {
+        let mut runtime =
+            RunningRuntime::start(NUM_EXECUTORS, CURRENT_SESSION, HEARTBEAT_INTERVAL).await?;
+        let mut current_assignments = Vec::new();
+        for _ in 0..NUM_ROUNDS {
+            current_assignments.push(runtime.push_task(
+                CURRENT_SESSION,
+                1,
+                execution_context("fibonacci", single_input(&10_u64)),
+            ));
+            runtime
+                .scheduler
+                .push(Ok(assignment_with_session(STALE_SESSION)));
+            let rejected = assignment_with_session(CURRENT_SESSION);
+            runtime
+                .storage
+                .push_register_response(Err(StorageResponseError::CacheStale(
+                    "test drop".to_owned(),
+                )));
+            runtime.scheduler.push(Ok(rejected));
+            current_assignments.push(rejected);
+        }
+
+        // Each iteration shuts down at a different point of the load.
+        let num_reports = iteration * NUM_ROUNDS / (NUM_ITERATIONS + 1);
+        assert!(
+            wait_until(
+                || runtime.storage.success_reports().len() >= num_reports,
+                BOUNDED_WAIT
+            )
+            .await
+        );
+        runtime.shutdown_handle.shut_down_gracefully();
+        runtime.join().await?;
+
+        let acknowledgements = runtime.scheduler.acknowledgements();
+        let distinct: HashSet<_> = acknowledgements.iter().copied().collect();
+        assert_eq!(acknowledgements.len(), distinct.len());
+        // An assignment stays unacknowledged only if the shutdown interrupts it between the
+        // scheduler's response and its registration.
+        let registered_job_ids: HashSet<_> = runtime
+            .storage
+            .register_calls()
+            .iter()
+            .map(|call| call.job_id)
+            .collect();
+        let unregistered: HashSet<_> = current_assignments
+            .iter()
+            .filter(|response| !registered_job_ids.contains(&response.task_assignment.job_id))
+            .map(assignment_record)
+            .collect();
+        let outstanding = runtime.scheduler.outstanding();
+        assert!(
+            outstanding
+                .iter()
+                .all(|record| unregistered.contains(record)),
+            "consumed assignments were not acknowledged: {outstanding:?}"
+        );
+        assert!(runtime.scheduler.max_open_requests() <= NUM_EXECUTORS);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn graceful_shutdown_finishes_and_reports_every_running_task() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+
+    let signals = SignalDir::new();
+    let mut runtime = RunningRuntime::start(NAMES.len(), SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    let responses = runtime
+        .run_blocked_tasks(SESSION_ID, &signals, &NAMES, "release")
+        .await;
+    let num_polls = runtime.scheduler.call_count();
+    runtime.storage.set_success_report_delay(TIGHT_WAIT);
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.push_task(SESSION_ID, 4, execution_context("always_fail", vec![]));
+    runtime.assert_draining(&responses).await;
+
+    signals.raise("release");
+    runtime.join().await?;
+    assert!(!runtime.shutdown_handle.is_fatal());
+    assert_eq!(runtime.scheduler.call_count(), num_polls);
+    assert_eq!(runtime.storage.success_reports().len(), NAMES.len());
+    assert!(runtime.storage.failure_reports().is_empty());
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn shutdown_during_register_leaves_the_scheduler_before_the_running_tasks_finish()
+-> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NAMES: [&str; 2] = ["a", "b"];
+
+    let signals = SignalDir::new();
+    let mut runtime =
+        RunningRuntime::start(NAMES.len() + 1, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    let responses = runtime
+        .run_blocked_tasks(SESSION_ID, &signals, &NAMES, "release")
+        .await;
+
+    runtime.storage.block_register();
+    let interrupted = assignment_with_session(SESSION_ID);
+    runtime.scheduler.push(Ok(interrupted));
+    assert!(
+        wait_until(
+            || runtime.storage.register_calls().len() > NAMES.len(),
+            BOUNDED_WAIT
+        )
+        .await
+    );
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.assert_draining(&responses).await;
+    assert_eq!(
+        runtime.scheduler.outstanding(),
+        &[assignment_record(&interrupted)]
+    );
+
+    signals.raise("release");
+    runtime.join().await?;
+    assert_eq!(runtime.storage.success_reports().len(), NAMES.len());
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_heartbeat_without_an_answer_keeps_neither_the_executors_nor_the_shutdown()
+-> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_EXECUTORS: usize = 24;
+
+    let mut runtime =
+        RunningRuntime::start(NUM_EXECUTORS, SESSION_ID, SLOW_HEARTBEAT_INTERVAL).await?;
+    assert!(runtime.liveness.wait_for_heartbeats(1, BOUNDED_WAIT).await);
+    runtime.liveness.set_heartbeat_delay(10 * BOUNDED_WAIT);
+    runtime.storage.synchronize_registers(NUM_EXECUTORS);
+
+    let mut responses = Vec::new();
+    for _ in 0..NUM_EXECUTORS {
+        runtime
+            .storage
+            .push_register_response(Err(StorageResponseError::StaleSession(
+                "test drop".to_owned(),
+            )));
+        let response = assignment_with_session(SESSION_ID);
+        responses.push(response);
+        runtime.scheduler.push(Ok(response));
+    }
+    assert!(
+        wait_until(
+            || runtime.storage.register_calls().len() == NUM_EXECUTORS
+                && runtime.scheduler.open_requests() == NUM_EXECUTORS,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert_eq!(runtime.liveness.heartbeat_count(), 2);
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn scheduler_heartbeat_reports_the_number_of_executors() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NUM_EXECUTORS: usize = 4;
+
+    let mut runtime = RunningRuntime::start(NUM_EXECUTORS, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    assert!(
+        wait_until(
+            || runtime.scheduler.heartbeat_num_executors().is_some(),
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert_eq!(
+        runtime.scheduler.heartbeat_num_executors(),
+        NonZeroUsize::new(NUM_EXECUTORS)
+    );
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn heartbeat_in_flight_at_shutdown_does_not_register_the_em_again() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+
+    let mut runtime = RunningRuntime::start(1, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    runtime
+        .scheduler
+        .set_heartbeat_delay(HEARTBEAT_INTERVAL / 2);
+    let num_heartbeats = runtime.scheduler.heartbeat_count();
+    assert!(
+        wait_until(
+            || runtime.scheduler.heartbeat_count() > num_heartbeats + 1,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    assert!(runtime.scheduler.is_em_registered());
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    assert!(!runtime.scheduler.is_em_registered());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn fatal_error_in_one_main_loop_stops_the_runtime_after_the_running_tasks()
+-> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NAMES: [&str; 2] = ["a", "b"];
+
+    let signals = SignalDir::new();
+    let mut runtime =
+        RunningRuntime::start(NAMES.len() + 1, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    let responses = runtime
+        .run_blocked_tasks(SESSION_ID, &signals, &NAMES, "release")
+        .await;
+
+    let rejected = assignment_with_session(SESSION_ID);
+    runtime
+        .storage
+        .push_register_response(Err(StorageResponseError::Server("boom".to_owned())));
+    runtime.scheduler.push(Ok(rejected));
+    tokio::time::timeout(BOUNDED_WAIT, runtime.shutdown_handle.cancelled())
+        .await
+        .context("the fatal error did not cancel the runtime")?;
+    runtime.assert_draining(&responses).await;
+
+    signals.raise("release");
+    let result = runtime.join().await;
+    assert!(
+        matches!(
+            &result,
+            Err(RuntimeError::StorageResponse(StorageResponseError::Server(message)))
+                if message == "boom"
+        ),
+        "got {result:?}"
+    );
+    assert_eq!(runtime.storage.success_reports().len(), NAMES.len());
+    runtime.assert_acknowledged_exactly_once(&responses);
+    assert_eq!(
+        runtime.scheduler.outstanding(),
+        &[assignment_record(&rejected)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn panic_in_one_main_loop_stops_the_runtime_fatally() -> anyhow::Result<()> {
+    const SESSION_ID: SessionId = 5;
+    const NAMES: [&str; 2] = ["a", "b"];
+
+    let signals = SignalDir::new();
+    let mut runtime =
+        RunningRuntime::start(NAMES.len() + 1, SESSION_ID, HEARTBEAT_INTERVAL).await?;
+    let responses = runtime
+        .run_blocked_tasks(SESSION_ID, &signals, &NAMES, "release")
+        .await;
+
+    // The mock storage panics when it is asked for a registration response it doesn't have.
+    let interrupted = assignment_with_session(SESSION_ID);
+    runtime.scheduler.push(Ok(interrupted));
+    tokio::time::timeout(BOUNDED_WAIT, runtime.shutdown_handle.cancelled())
+        .await
+        .context("the panic did not cancel the runtime")?;
+    assert!(runtime.shutdown_handle.is_fatal());
+    runtime.assert_draining(&responses).await;
+
+    signals.raise("release");
+    runtime.join().await?;
+    assert_eq!(runtime.storage.success_reports().len(), NAMES.len());
+    runtime.assert_acknowledged_exactly_once(&responses);
+    assert_eq!(
+        runtime.scheduler.outstanding(),
+        &[assignment_record(&interrupted)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn stale_session_seen_by_every_main_loop_drops_assignments_and_refreshes()
+-> anyhow::Result<()> {
+    const STALE_SESSION: SessionId = 5;
+    const CURRENT_SESSION: SessionId = 10;
+    const NUM_EXECUTORS: usize = 4;
+
+    let mut runtime =
+        RunningRuntime::start(NUM_EXECUTORS, STALE_SESSION, SLOW_HEARTBEAT_INTERVAL).await?;
+    assert!(runtime.liveness.wait_for_heartbeats(1, BOUNDED_WAIT).await);
+    let num_heartbeats = runtime.liveness.heartbeat_count();
+    runtime.storage.synchronize_registers(NUM_EXECUTORS);
+
+    let mut responses = Vec::new();
+    for _ in 0..NUM_EXECUTORS {
+        runtime
+            .storage
+            .push_register_response(Err(StorageResponseError::StaleSession(format!(
+                "storage now at {CURRENT_SESSION}"
+            ))));
+    }
+    runtime
+        .liveness
+        .set_default_heartbeat_session(CURRENT_SESSION);
+    for _ in 0..NUM_EXECUTORS {
+        let response = assignment_with_session(STALE_SESSION);
+        responses.push(response);
+        runtime.scheduler.push(Ok(response));
+    }
+    assert!(
+        wait_until(
+            || runtime.scheduler.open_requests() == NUM_EXECUTORS
+                && runtime.storage.register_calls().len() == NUM_EXECUTORS,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    runtime.assert_acknowledged_exactly_once(&responses);
+    // The next periodic heartbeat is several seconds away, so this one comes from a refresh.
+    assert!(
+        runtime
+            .liveness
+            .wait_for_heartbeats(num_heartbeats + 1, TIGHT_WAIT)
+            .await
+    );
+    assert!(!runtime.shutdown_handle.is_cancelled());
+
+    // Every main loop keeps serving the new session.
+    for task_instance_id in 1..=u64::try_from(NUM_EXECUTORS)? {
+        responses.push(runtime.push_task(
+            CURRENT_SESSION,
+            task_instance_id,
+            execution_context("fibonacci", single_input(&10_u64)),
+        ));
+    }
+    assert!(
+        wait_until(
+            || runtime.storage.success_reports().len() == NUM_EXECUTORS,
+            BOUNDED_WAIT
+        )
+        .await
+    );
+
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    assert!(runtime.storage.failure_reports().is_empty());
+    runtime.assert_acknowledged_exactly_once(&responses);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn session_change_drops_the_outcomes_of_every_running_task() -> anyhow::Result<()> {
+    const INITIAL_SESSION: SessionId = 5;
+    const LATEST_SESSION: SessionId = 10;
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+
+    let signals = SignalDir::new();
+    let mut runtime =
+        RunningRuntime::start(NAMES.len(), INITIAL_SESSION, HEARTBEAT_INTERVAL).await?;
+    let responses = runtime
+        .run_blocked_tasks(INITIAL_SESSION, &signals, &NAMES, "release")
+        .await;
+
+    // The second heartbeat after the change starts only once the first one's session is applied.
+    let num_heartbeats = runtime.liveness.heartbeat_count();
+    runtime
+        .liveness
+        .set_default_heartbeat_session(LATEST_SESSION);
+    assert!(
+        runtime
+            .liveness
+            .wait_for_heartbeats(num_heartbeats + 3, BOUNDED_WAIT)
+            .await
+    );
+
+    signals.raise("release");
+    assert!(
+        wait_until(
+            || runtime.scheduler.open_requests() == NAMES.len(),
+            BOUNDED_WAIT
+        )
+        .await
+    );
+    runtime.shutdown_handle.shut_down_gracefully();
+    runtime.join().await?;
+    assert!(runtime.storage.success_reports().is_empty());
+    assert!(runtime.storage.failure_reports().is_empty());
+    runtime.assert_acknowledged_exactly_once(&responses);
     Ok(())
 }

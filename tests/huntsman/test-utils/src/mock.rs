@@ -6,12 +6,14 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -40,6 +42,7 @@ use spider_execution_manager::client::StorageClient;
 use spider_execution_manager::client::StorageResponseError;
 use spider_execution_manager::client::TaskHold;
 use spider_execution_manager::client::TaskHoldRevoker;
+use tokio::sync::Barrier;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -70,7 +73,15 @@ impl MockScheduler {
                 call_count: AtomicU64::new(0),
                 resource_group_ids: Mutex::new(Vec::new()),
                 outstanding: DashSet::new(),
+                acknowledgements: Mutex::new(Vec::new()),
+                em_ids: DashSet::new(),
+                num_executors: DashSet::new(),
+                open_requests: AtomicUsize::new(0),
+                max_open_requests: AtomicUsize::new(0),
                 heartbeat_count: AtomicU64::new(0),
+                heartbeat_num_executors: Mutex::new(None),
+                heartbeat_delay: Mutex::new(Duration::ZERO),
+                em_registered: AtomicBool::new(false),
             }),
         }
     }
@@ -94,7 +105,8 @@ impl MockScheduler {
 
     /// # Returns
     ///
-    /// The progress that the last call carried.
+    /// What all calls so far tell about the requests, and the assignments that the last call
+    /// carried.
     #[must_use]
     pub fn progress(&self) -> RequestProgress {
         lock(&self.inner.progress).clone()
@@ -102,7 +114,7 @@ impl MockScheduler {
 
     /// # Returns
     ///
-    /// The number of ended requests according to the last call.
+    /// The number of ended requests according to all calls so far.
     ///
     /// # Panics
     ///
@@ -128,11 +140,12 @@ impl MockScheduler {
         }
     }
 
-    fn record_progress(&self, progress: RequestProgress) {
-        for record in &progress.prev_assignments {
-            self.inner.outstanding.remove(record);
-        }
-        *lock(&self.inner.progress) = progress;
+    /// # Returns
+    ///
+    /// The distinct numbers of executors passed to `next_task`, `next_task_ahead` and `heartbeat`.
+    #[must_use]
+    pub fn num_executors(&self) -> Vec<NonZeroUsize> {
+        self.inner.num_executors.iter().map(|num| *num).collect()
     }
 
     /// # Returns
@@ -141,6 +154,11 @@ impl MockScheduler {
     #[must_use]
     pub fn ahead_call_count(&self) -> u64 {
         self.inner.ahead_call_count.load(Ordering::Relaxed)
+    }
+
+    /// Makes every subsequent `heartbeat` call take `delay` to register the execution manager.
+    pub fn set_heartbeat_delay(&self, delay: Duration) {
+        *lock(&self.inner.heartbeat_delay) = delay;
     }
 
     /// # Returns
@@ -172,10 +190,60 @@ impl MockScheduler {
 
     /// # Returns
     ///
+    /// The record of every acknowledged assignment, in order of arrival and without repeated ones:
+    /// an acknowledgement is sent until a call that carries it is answered.
+    #[must_use]
+    pub fn acknowledgements(&self) -> Vec<TaskAssignmentRecord> {
+        lock(&self.inner.acknowledgements).clone()
+    }
+
+    /// # Returns
+    ///
+    /// The distinct execution manager IDs passed to any call.
+    #[must_use]
+    pub fn em_ids(&self) -> Vec<ExecutionManagerId> {
+        self.inner.em_ids.iter().map(|id| *id).collect()
+    }
+
+    /// # Returns
+    ///
+    /// The number of `next_task` calls that are blocked waiting on the response queue.
+    #[must_use]
+    pub fn open_requests(&self) -> usize {
+        self.inner.open_requests.load(Ordering::SeqCst)
+    }
+
+    /// # Returns
+    ///
+    /// The largest number of `next_task` calls that were open at the same time.
+    #[must_use]
+    pub fn max_open_requests(&self) -> usize {
+        self.inner.max_open_requests.load(Ordering::SeqCst)
+    }
+
+    /// # Returns
+    ///
     /// The number of `heartbeat` calls observed.
     #[must_use]
     pub fn heartbeat_count(&self) -> u64 {
         self.inner.heartbeat_count.load(Ordering::Relaxed)
+    }
+
+    /// # Returns
+    ///
+    /// The number of executors passed to the latest `heartbeat`, or `None` if there was none.
+    #[must_use]
+    pub fn heartbeat_num_executors(&self) -> Option<NonZeroUsize> {
+        *lock(&self.inner.heartbeat_num_executors)
+    }
+
+    /// # Returns
+    ///
+    /// Whether the execution manager is registered: a heartbeat registers it, and a shutdown
+    /// removes it.
+    #[must_use]
+    pub fn is_em_registered(&self) -> bool {
+        self.inner.em_registered.load(Ordering::SeqCst)
     }
 }
 
@@ -189,12 +257,15 @@ impl Default for MockScheduler {
 impl SchedulerClient for MockScheduler {
     async fn next_task(
         &self,
-        _em_id: ExecutionManagerId,
+        em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
         _wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError> {
-        self.record_progress(progress);
+        let _open_request = OpenRequest::new(self.inner.clone());
+        self.inner.em_ids.insert(em_id);
+        self.inner.record_progress(progress, num_executors);
         lock(&self.inner.resource_group_ids).push(resource_group_id);
         self.inner.call_count.fetch_add(1, Ordering::Relaxed);
         loop {
@@ -217,11 +288,13 @@ impl SchedulerClient for MockScheduler {
 
     async fn next_task_ahead(
         &self,
-        _em_id: ExecutionManagerId,
+        em_id: ExecutionManagerId,
         _resource_group_id: Option<ResourceGroupId>,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError> {
-        self.record_progress(progress);
+        self.inner.em_ids.insert(em_id);
+        self.inner.record_progress(progress, num_executors);
         self.inner.ahead_call_count.fetch_add(1, Ordering::Relaxed);
         self.answer().await;
         let response = lock(&self.inner.ahead_responses).pop_front();
@@ -236,24 +309,32 @@ impl SchedulerClient for MockScheduler {
 
     async fn heartbeat(
         &self,
-        _em_id: ExecutionManagerId,
+        em_id: ExecutionManagerId,
+        num_executors: NonZeroUsize,
         progress: RequestProgress,
     ) -> Result<(), SchedulerError> {
+        self.inner.em_ids.insert(em_id);
         self.inner.heartbeat_count.fetch_add(1, Ordering::Relaxed);
         self.answer().await;
-        self.record_progress(progress);
+        *lock(&self.inner.heartbeat_num_executors) = Some(num_executors);
+        let delay = *lock(&self.inner.heartbeat_delay);
+        tokio::time::sleep(delay).await;
+        self.inner.record_progress(progress, num_executors);
+        self.inner.em_registered.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     async fn shutdown(
         &self,
-        _em_id: ExecutionManagerId,
+        em_id: ExecutionManagerId,
         prev_assignments: Vec<TaskAssignmentRecord>,
     ) {
+        self.inner.em_ids.insert(em_id);
         self.answer().await;
         for record in prev_assignments {
-            self.inner.outstanding.remove(&record);
+            self.inner.acknowledge(record);
         }
+        self.inner.em_registered.store(false, Ordering::SeqCst);
     }
 }
 
@@ -329,6 +410,8 @@ impl MockStorage {
                 failure_reports: Mutex::new(Vec::new()),
                 notify: Notify::new(),
                 block_register: AtomicBool::new(false),
+                register_barrier: Mutex::new(None),
+                success_report_delay: Mutex::new(Duration::ZERO),
                 num_blocked_holds: AtomicU64::new(0),
                 block_hold: AtomicBool::new(false),
             }),
@@ -371,6 +454,17 @@ impl MockStorage {
     #[must_use]
     pub fn num_blocked_holds(&self) -> u64 {
         self.inner.num_blocked_holds.load(Ordering::Relaxed)
+    }
+
+    /// Makes every subsequent `register_task_instance` call return only once `num_calls` calls are
+    /// in flight, so that their callers see the responses at the same time.
+    pub fn synchronize_registers(&self, num_calls: usize) {
+        *lock(&self.inner.register_barrier) = Some(Arc::new(Barrier::new(num_calls)));
+    }
+
+    /// Makes every subsequent `report_task_success` call take `delay` to reach the storage.
+    pub fn set_success_report_delay(&self, delay: Duration) {
+        *lock(&self.inner.success_report_delay) = delay;
     }
 
     /// Queues `response` for the next `report_task_success` call.
@@ -456,6 +550,10 @@ impl StorageClient for MockStorage {
             // Park until this future is dropped (e.g. the runtime observes cancellation).
             std::future::pending::<()>().await;
         }
+        let register_barrier = lock(&self.inner.register_barrier).clone();
+        if let Some(barrier) = register_barrier {
+            barrier.wait().await;
+        }
         let response = lock(&self.inner.register_responses).pop_front();
         response.expect("mock storage exhausted register responses")
     }
@@ -495,6 +593,8 @@ impl StorageClient for MockStorage {
         session_id: SessionId,
         outcome: TaskSuccessOutcome,
     ) -> Result<(), StorageResponseError> {
+        let delay = *lock(&self.inner.success_report_delay);
+        tokio::time::sleep(delay).await;
         let (
             serialized_outputs,
             children,
@@ -590,6 +690,7 @@ impl MockLiveness {
                 default_session: AtomicU64::new(initial_session),
                 register_calls: Mutex::new(Vec::new()),
                 heartbeat_count: AtomicU64::new(0),
+                heartbeat_delay: Mutex::new(Duration::ZERO),
                 heartbeat_notify: Notify::new(),
             }),
         }
@@ -607,6 +708,11 @@ impl MockLiveness {
     /// Updates the fallback session id returned by `heartbeat` when the response queue is empty.
     pub fn set_default_heartbeat_session(&self, session: SessionId) {
         self.inner.default_session.store(session, Ordering::Relaxed);
+    }
+
+    /// Makes every subsequent `heartbeat` call take `delay` to return.
+    pub fn set_heartbeat_delay(&self, delay: Duration) {
+        *lock(&self.inner.heartbeat_delay) = delay;
     }
 
     /// Queues `response` for the next `heartbeat` call (takes priority over the default session).
@@ -694,6 +800,8 @@ impl LivenessClient for MockLiveness {
     ) -> Result<SessionId, LivenessResponseError> {
         self.inner.heartbeat_count.fetch_add(1, Ordering::Relaxed);
         self.inner.heartbeat_notify.notify_waiters();
+        let delay = *lock(&self.inner.heartbeat_delay);
+        tokio::time::sleep(delay).await;
         let queued = lock(&self.inner.heartbeat_responses).pop_front();
         queued.unwrap_or_else(|| Ok(self.inner.default_session.load(Ordering::Relaxed)))
     }
@@ -716,7 +824,64 @@ struct SchedulerInner {
     /// `prev_assignments` acknowledgement. An empty set on exit means the runtime reported every
     /// assignment it was given as consumed.
     outstanding: DashSet<TaskAssignmentRecord>,
+    acknowledgements: Mutex<Vec<TaskAssignmentRecord>>,
+    em_ids: DashSet<ExecutionManagerId>,
+    num_executors: DashSet<NonZeroUsize>,
+    open_requests: AtomicUsize,
+    max_open_requests: AtomicUsize,
     heartbeat_count: AtomicU64,
+    heartbeat_num_executors: Mutex<Option<NonZeroUsize>>,
+    heartbeat_delay: Mutex<Duration>,
+    em_registered: AtomicBool,
+}
+
+impl SchedulerInner {
+    /// Records one acknowledgement and checks its assignment off.
+    fn acknowledge(&self, record: TaskAssignmentRecord) {
+        self.outstanding.remove(&record);
+        let mut acknowledgements = lock(&self.acknowledgements);
+        if !acknowledgements.contains(&record) {
+            acknowledgements.push(record);
+        }
+    }
+
+    /// Records the progress that one call carries.
+    fn record_progress(&self, progress: RequestProgress, num_executors: NonZeroUsize) {
+        for record in &progress.prev_assignments {
+            self.acknowledge(*record);
+        }
+        let mut last_progress = lock(&self.progress);
+        last_progress.requests.update(&progress.requests);
+        last_progress.prev_assignments = progress.prev_assignments;
+        drop(last_progress);
+        self.num_executors.insert(num_executors);
+    }
+}
+
+/// Counts one `next_task` call as open until dropped.
+struct OpenRequest {
+    scheduler: Arc<SchedulerInner>,
+}
+
+impl OpenRequest {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A guard that counts a new open call.
+    fn new(scheduler: Arc<SchedulerInner>) -> Self {
+        let open_requests = scheduler.open_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        scheduler
+            .max_open_requests
+            .fetch_max(open_requests, Ordering::SeqCst);
+        Self { scheduler }
+    }
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        self.scheduler.open_requests.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Shared state behind [`MockStorage`].
@@ -735,6 +900,8 @@ struct StorageInner {
     block_register: AtomicBool,
     num_blocked_holds: AtomicU64,
     block_hold: AtomicBool,
+    register_barrier: Mutex<Option<Arc<Barrier>>>,
+    success_report_delay: Mutex<Duration>,
 }
 
 /// Shared state behind [`MockLiveness`].
@@ -746,6 +913,7 @@ struct LivenessInner {
     default_session: AtomicU64,
     register_calls: Mutex<Vec<(IpAddr, Option<ExternalResourceGroupCredentials>)>>,
     heartbeat_count: AtomicU64,
+    heartbeat_delay: Mutex<Duration>,
     heartbeat_notify: Notify,
 }
 

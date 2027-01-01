@@ -26,7 +26,8 @@ pub struct Config {
     /// Task executor configuration.
     pub task_executor: TaskExecutorConfig,
 
-    /// The number of connections each gRPC client pool eagerly establishes.
+    /// The number of connections each gRPC client pool eagerly establishes. The pools for tasks
+    /// have at least one connection per executor. See [`Self::task_connection_pool_size`].
     ///
     /// Must be greater than zero.
     pub connection_pool_size: NonZeroUsize,
@@ -45,6 +46,16 @@ pub struct Config {
 }
 
 impl Config {
+    /// # Returns
+    ///
+    /// The number of connections to the scheduler, and of those to storage that requests and
+    /// reports of tasks go through.
+    #[must_use]
+    pub fn task_connection_pool_size(&self) -> NonZeroUsize {
+        self.connection_pool_size
+            .max(self.task_executor.num_executors)
+    }
+
     /// Builds the [`RuntimeConfig`] consumed by the runtime from this configuration.
     ///
     /// External resource group credentials are read from the environment when the corresponding
@@ -73,6 +84,7 @@ impl Config {
                 self.liveness.scheduler_heartbeat_interval_sec.get(),
             ),
             scheduler_poll_wait_ms: self.scheduler_poll_wait_ms,
+            num_executors: self.task_executor.num_executors,
             next_task_max_wait: if self.is_control_only {
                 Duration::ZERO
             } else {
@@ -114,6 +126,13 @@ pub struct TaskExecutorConfig {
     #[serde(default = "default_max_log_line_bytes")]
     pub max_log_line_bytes: NonZeroUsize,
 
+    /// The number of `spider-task-executor` processes the process pool keeps running, which is the
+    /// number of tasks the execution manager runs concurrently.
+    ///
+    /// Must be greater than zero.
+    #[serde(default = "default_num_executors")]
+    pub num_executors: NonZeroUsize,
+
     /// Names of environment variables forwarded from the execution manager's process into each
     /// spawned `spider-task-executor`. Their values are read from this process's environment at
     /// spawn time.
@@ -143,4 +162,11 @@ const DEFAULT_MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 /// Panics if [`DEFAULT_MAX_LOG_LINE_BYTES`] is zero.
 const fn default_max_log_line_bytes() -> NonZeroUsize {
     NonZeroUsize::new(DEFAULT_MAX_LOG_LINE_BYTES).expect("default max log line bytes is non-zero")
+}
+
+/// # Returns
+///
+/// The default value of [`TaskExecutorConfig::num_executors`].
+const fn default_num_executors() -> NonZeroUsize {
+    NonZeroUsize::MIN
 }
