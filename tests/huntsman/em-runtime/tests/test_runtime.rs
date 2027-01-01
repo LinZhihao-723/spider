@@ -746,7 +746,7 @@ async fn success_outcome_reports_outputs() -> anyhow::Result<()> {
     assert_eq!(decode_single_output::<u64>(outputs), 55);
     assert_eq!(
         report.children,
-        [] as [spider_core::job::submission::CompressedJobSubmission; 0]
+        [] as [spider_core::job::submission::ChildJobSubmission; 0]
     );
     assert!(storage.failure_reports().is_empty());
 
@@ -782,7 +782,7 @@ async fn commit_success_reports_no_outputs_or_children() -> anyhow::Result<()> {
     assert!(reports[0].serialized_outputs.is_none());
     assert_eq!(
         reports[0].children,
-        [] as [spider_core::job::submission::CompressedJobSubmission; 0]
+        [] as [spider_core::job::submission::ChildJobSubmission; 0]
     );
     assert!(storage.failure_reports().is_empty());
     shutdown_handle.shut_down_gracefully();
@@ -873,7 +873,7 @@ async fn reports_children_only_after_successful_execution() -> anyhow::Result<()
     assert_eq!(decode_single_output::<u64>(outputs), CHILD_COUNT);
     assert_eq!(u64::try_from(success.children.len())?, CHILD_COUNT);
     for (index, child) in (0..CHILD_COUNT).zip(&success.children) {
-        let graph = TaskGraph::from_zstd_compressed_json(&child.compressed_serialized_task_graph)?;
+        let graph = TaskGraph::from_zstd_compressed_json(&child.job.compressed_serialized_task_graph)?;
         assert_eq!(graph.get_num_tasks(), 1);
         let task = graph
             .get_task(0)
@@ -881,8 +881,9 @@ async fn reports_children_only_after_successful_execution() -> anyhow::Result<()
         assert_eq!(task.get_tdl_context().package, PACKAGE_NAME);
         assert_eq!(task.get_tdl_context().task_func, "fibonacci");
 
-        let inputs =
-            TaskGraphInput::from_zstd_compressed_bytes(&child.compressed_serialized_job_inputs)?;
+        let inputs = TaskGraphInput::from_zstd_compressed_bytes(
+            &child.job.compressed_serialized_job_inputs,
+        )?;
         let mut expected_inputs = TaskGraphInputBuilder::new();
         expected_inputs.append_task_input(&index)?;
         assert_eq!(inputs, expected_inputs.build());

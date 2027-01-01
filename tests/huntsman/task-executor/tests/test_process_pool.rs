@@ -335,7 +335,7 @@ async fn response_larger_than_eight_mib_preserves_outputs() -> anyhow::Result<()
     );
     assert_eq!(
         children,
-        [] as [spider_core::job::submission::CompressedJobSubmission; 0]
+        [] as [spider_core::job::submission::ChildJobSubmission; 0]
     );
     Ok(())
 }

@@ -47,6 +47,7 @@ use crate::inbound_queue::CleanupTaskMarker;
 use crate::inbound_queue::CommitTaskMarker;
 use crate::inbound_queue::InboundQueueSender;
 use crate::inbound_queue::InboundQueueSenderHandle;
+use crate::job_submission::ChildJobSubmission;
 use crate::job_submission::compress_job_inputs;
 use crate::job_submission::compress_task_graph;
 use crate::job_submission::create_validated_submission;
@@ -582,6 +583,7 @@ async fn cancel_job_enqueues_cleanup_task_of_recovered_commit_ready_job() -> any
                     &create_test_serialized_outputs(),
                 )?),
                 aggregator_state: None,
+                continuation_id: None,
             },
             None,
             0,
@@ -705,6 +707,75 @@ async fn get_job_outputs_returns_outputs_from_cache_when_jcb_present() -> anyhow
 
     let actual = service.get_job_outputs(job_id).await?;
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_result_of_a_job_comes_from_its_last_continuation_cached_or_not() -> anyhow::Result<()> {
+    let service = create_test_service();
+    let (compressed_serialized_task_graph, compressed_serialized_task_graph_input) =
+        create_test_job_submission();
+    let root_id = service
+        .register_job(
+            ResourceGroupId::random(),
+            compressed_serialized_task_graph,
+            compressed_serialized_task_graph_input,
+        )
+        .await?;
+    service.start_job(root_id).await?;
+
+    let mut job_ids = vec![root_id];
+    for (number, has_continuation) in [(1, true), (2, true), (3, false)] {
+        let result = service.get_job_outputs(root_id).await;
+        assert!(
+            matches!(
+                result,
+                Err(StorageServerError::Cache(CacheError::StaleState(
+                    StaleStateError::JobNotSucceeded(_)
+                )))
+            ),
+            "the outputs of a job whose continuation runs gave {result:?}"
+        );
+        let job_id = job_ids[job_ids.len() - 1];
+        let context = service
+            .create_task_instance(
+                TEST_SESSION_ID,
+                job_id,
+                TaskId::Index(0),
+                ExecutionManagerId::random(),
+            )
+            .await?;
+        let continuation = has_continuation.then(|| ChildJobSubmission {
+            is_continuation: true,
+            ..create_test_child_submission(0)
+        });
+        service
+            .succeed_task_instance(
+                TEST_SESSION_ID,
+                job_id,
+                context.task_instance_id,
+                0,
+                TaskOutputsSerializer::from_tuple(&(number,))?,
+                continuation.into_iter().collect(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .await?;
+        job_ids.extend(service.get_child_job_ids(job_id).await?);
+    }
+    assert_eq!(job_ids.len(), 3);
+    let expected = TaskOutputsSerializer::deserialize(&TaskOutputsSerializer::from_tuple(&(3,))?)?;
+
+    // The jobs leave the cache one by one, in any order.
+    for removed_job_id in [None, Some(job_ids[2]), Some(job_ids[1]), Some(root_id)] {
+        if let Some(job_id) = removed_job_id {
+            service.inner.job_cache.remove(job_id).await;
+        }
+        let what = format!("after the removal of {removed_job_id:?}");
+        assert_eq!(service.get_job_outputs(root_id).await?, expected, "{what}");
+        let progress = service.wait_job(root_id, Duration::ZERO).await?;
+        assert_eq!(progress.outputs.as_ref(), Some(&expected), "{what}");
+    }
     Ok(())
 }
 

@@ -6,6 +6,7 @@
 
 use std::marker::PhantomData;
 
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::task::TaskContext as CoreTaskContext;
 use spider_core::types::io::TaskInputsSerializer;
@@ -29,7 +30,8 @@ pub type ExecutionResult = std::result::Result<Vec<u8>, Vec<u8>>;
 /// aggregator maps.
 ///
 /// The serialized form consists of two or three consecutive wire frames. The first contains the
-/// task outputs. The second contains a graph payload followed by an inputs payload for each child.
+/// task outputs. The second contains, for each child, a graph payload, an inputs payload and a
+/// payload of one byte, which is 1 if the child is the job's continuation and 0 otherwise.
 /// The third exists only if the task updated aggregators or added maps to them. It contains the
 /// serialized [`AggregatorUpdates`](spider_core::task::AggregatorUpdates), which are empty if there
 /// are none, and, only if there are any, the serialized
@@ -37,7 +39,7 @@ pub type ExecutionResult = std::result::Result<Vec<u8>, Vec<u8>>;
 #[derive(Debug)]
 pub struct ExecutionSuccessOutcome {
     outputs: Vec<u8>,
-    children: Vec<CompressedJobSubmission>,
+    children: Vec<ChildJobSubmission>,
 
     /// Empty if there are none.
     serialized_aggregator_updates: Vec<u8>,
@@ -58,7 +60,7 @@ impl ExecutionSuccessOutcome {
     /// ## Returned directly
     ///
     /// * [`ExecutionSuccessDecodeError`] if bytes follow the third frame, if the third frame
-    ///   doesn't have one or two payloads, or if a child payload is missing its pair, with a
+    ///   doesn't have one or two payloads, or if a child doesn't have its three payloads, with a
     ///   [`WireError::InvalidFormat`] as its cause.
     ///
     /// ## Forwarded from calls
@@ -93,19 +95,33 @@ impl ExecutionSuccessOutcome {
             }
             (updates.to_vec(), maps.to_vec())
         };
-        let (children, unpaired) = child_payloads.as_chunks::<2>();
-        if !unpaired.is_empty() {
+        let (children, incomplete) = child_payloads.as_chunks::<3>();
+        if !incomplete.is_empty() {
             return Err(to_decode_error(WireError::InvalidFormat(
-                "child submission is missing its inputs payload",
+                "child submission must have three payloads",
             )));
         }
         let children = children
             .iter()
-            .map(|[graph, inputs]| CompressedJobSubmission {
-                compressed_serialized_task_graph: graph.to_vec(),
-                compressed_serialized_job_inputs: inputs.to_vec(),
+            .map(|[graph, inputs, is_continuation]| {
+                let is_continuation = match is_continuation {
+                    [0] => false,
+                    [1] => true,
+                    _ => {
+                        return Err(to_decode_error(WireError::InvalidFormat(
+                            "child submission must say whether it is a continuation",
+                        )));
+                    }
+                };
+                Ok(ChildJobSubmission {
+                    job: CompressedJobSubmission {
+                        compressed_serialized_task_graph: graph.to_vec(),
+                        compressed_serialized_job_inputs: inputs.to_vec(),
+                    },
+                    is_continuation,
+                })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         bytes.truncate(outputs_len);
         let outcome = Self {
             outputs: bytes,
@@ -122,7 +138,7 @@ impl ExecutionSuccessOutcome {
     }
 
     #[must_use]
-    pub fn children(&self) -> &[CompressedJobSubmission] {
+    pub fn children(&self) -> &[ChildJobSubmission] {
         &self.children
     }
 
@@ -157,7 +173,7 @@ impl ExecutionSuccessOutcome {
     /// * The serialized [`AggregatorMaps`](spider_core::task::AggregatorMaps), which are empty if
     ///   there are none.
     #[must_use]
-    pub fn into_parts(self) -> (Vec<u8>, Vec<CompressedJobSubmission>, Vec<u8>, Vec<u8>) {
+    pub fn into_parts(self) -> (Vec<u8>, Vec<ChildJobSubmission>, Vec<u8>, Vec<u8>) {
         (
             self.outputs,
             self.children,
@@ -181,8 +197,9 @@ impl ExecutionSuccessOutcome {
     fn into_wire(self) -> Result<Vec<u8>, WireError> {
         let mut builder = WireFrameBuilder::with_prefix(self.outputs);
         for child in self.children {
-            builder.append_payload(&child.compressed_serialized_task_graph)?;
-            builder.append_payload(&child.compressed_serialized_job_inputs)?;
+            builder.append_payload(&child.job.compressed_serialized_task_graph)?;
+            builder.append_payload(&child.job.compressed_serialized_job_inputs)?;
+            builder.append_payload(&[u8::from(child.is_continuation)])?;
         }
         let has_maps = !self.serialized_aggregator_maps.is_empty();
         if has_maps || !self.serialized_aggregator_updates.is_empty() {
@@ -658,7 +675,7 @@ mod tests {
             ),
             (
                 builder.release(),
-                "child submission is missing its inputs payload",
+                "child submission must have three payloads",
             ),
             (
                 empty_updates_frame,
@@ -791,6 +808,52 @@ mod tests {
                 .with(|ctx| ctx.borrow_mut().take())
                 .expect("task must retain its context");
             assert_submissions_closed(&retained);
+        }
+        Ok(())
+    }
+    #[test]
+    fn child_submissions_keep_their_payloads_and_whether_they_are_the_continuation()
+    -> anyhow::Result<()> {
+        let children: Vec<ChildJobSubmission> = [(1, false), (2, true)]
+            .map(|(byte, is_continuation)| ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![byte],
+                    compressed_serialized_job_inputs: vec![byte; 2],
+                },
+                is_continuation,
+            })
+            .to_vec();
+        let bytes = ExecutionSuccessOutcome {
+            outputs: TaskOutputsSerializer::from_tuple(&(1_i32,))?,
+            children: children.clone(),
+            serialized_aggregator_updates: Vec::new(),
+            serialized_aggregator_maps: Vec::new(),
+        }
+        .into_wire()?;
+        assert_eq!(
+            ExecutionSuccessOutcome::from_wire(bytes)?.children(),
+            children
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_child_submissions_are_rejected() -> anyhow::Result<()> {
+        for payloads in [
+            &[&[1_u8][..], &[2]][..],
+            &[&[1], &[2], &[]],
+            &[&[1], &[2], &[2]],
+            &[&[1], &[2], &[0, 0]],
+        ] {
+            let mut builder =
+                WireFrameBuilder::with_prefix(TaskOutputsSerializer::from_tuple(&(1_i32,))?);
+            for payload in payloads {
+                builder.append_payload(payload)?;
+            }
+            assert!(
+                ExecutionSuccessOutcome::from_wire(builder.release()).is_err(),
+                "{payloads:?} should be rejected"
+            );
         }
         Ok(())
     }

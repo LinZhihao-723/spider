@@ -430,6 +430,7 @@ const fn invalid_argument(message: String) -> UnpackError {
 #[cfg(test)]
 mod tests {
     use prost::Message;
+    use spider_core::job::submission::ChildJobSubmission;
     use spider_core::job::submission::CompressedJobSubmission;
     use tonic::Status;
 
@@ -445,7 +446,7 @@ mod tests {
     fn success_request(
         task_id: TaskId,
         serialized_outputs: Vec<u8>,
-        children: Vec<storage::CompressedJobSubmission>,
+        children: Vec<storage::ChildJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
         serialized_aggregator_maps: Vec<u8>,
     ) -> ReportTaskSuccessRequest {
@@ -487,13 +488,19 @@ mod tests {
     #[test]
     fn regular_success_unpacks_payloads_and_identifiers() -> Result<(), Status> {
         let children = vec![
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![1, 2],
-                compressed_serialized_job_inputs: vec![3],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![1, 2],
+                    compressed_serialized_job_inputs: vec![3],
+                },
+                is_continuation: false,
             },
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![4],
-                compressed_serialized_job_inputs: vec![5, 6],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![4],
+                    compressed_serialized_job_inputs: vec![5, 6],
+                },
+                is_continuation: true,
             },
         ];
         for (outputs, children, updates, maps) in [
@@ -597,9 +604,10 @@ mod tests {
 
     #[test]
     fn finalizing_success_rejects_payloads() {
-        let child = storage::CompressedJobSubmission {
+        let child = storage::ChildJobSubmission {
             compressed_serialized_task_graph: vec![1],
             compressed_serialized_task_graph_input: vec![2],
+            is_continuation: false,
         };
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
             for (outputs, children, updates, maps) in [

@@ -388,29 +388,43 @@ impl ExternalJobOrchestration for MariaDbStorageConnector {
 
     async fn get_outputs(&self, job_id: JobId) -> Result<Vec<TaskOutput>, DbError> {
         const QUERY: &str = formatcp!(
-            "SELECT `state`, `serialized_job_outputs` FROM `{table}` WHERE `id` = ?;",
+            "SELECT `state`, `continuation_id`, IF(`continuation_id` IS NULL, \
+             `serialized_job_outputs`, NULL) FROM `{table}` WHERE `id` = ?;",
             table = JOBS_TABLE_NAME,
         );
 
-        let Some((state, serialized_outputs)) =
-            sqlx::query_as::<_, (JobState, Option<Vec<u8>>)>(QUERY)
-                .bind(job_id)
-                .fetch_optional(&self.pool)
-                .await?
-        else {
-            return Err(DbError::JobNotFound(job_id));
-        };
+        let mut result_job_id = job_id;
+        let serialized_outputs = loop {
+            let Some((state, continuation_id, serialized_outputs)) =
+                sqlx::query_as::<_, (JobState, Option<JobId>, Option<Vec<u8>>)>(QUERY)
+                    .bind(result_job_id)
+                    .fetch_optional(&self.pool)
+                    .await?
+            else {
+                return Err(DbError::JobNotFound(job_id));
+            };
 
-        if state != JobState::Succeeded {
-            return Err(DbError::UnexpectedJobState {
-                current: state,
-                expected: ExpectedStates(vec![JobState::Succeeded]),
-            });
-        }
+            if state != JobState::Succeeded {
+                return Err(DbError::UnexpectedJobState {
+                    current: state,
+                    expected: ExpectedStates(vec![JobState::Succeeded]),
+                });
+            }
+            let Some(continuation_id) = continuation_id else {
+                break serialized_outputs;
+            };
+            if continuation_id.get() <= result_job_id.get() {
+                return Err(DbError::CorruptedDbState(format!(
+                    "job `{result_job_id}` has the continuation `{continuation_id}`, whose ID is \
+                     not above its own"
+                )));
+            }
+            result_job_id = continuation_id;
+        };
 
         let outputs_bytes = serialized_outputs.ok_or_else(|| {
             DbError::CorruptedDbState(format!(
-                "job `{job_id}` succeeded but has no serialized outputs"
+                "job `{result_job_id}` succeeded but has no serialized outputs"
             ))
         })?;
         let outputs = SerializedTaskOutputs::deserialize_from_raw(&outputs_bytes)
@@ -665,9 +679,9 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
             "SELECT `job`.`id` FROM `{table}` `job` LEFT JOIN `{table}` `root` ON `root`.`id` = \
              `job`.`root_id` WHERE `job`.`state` IN \
              ('{succeeded_state}','{failed_state}','{cancelled_state}') AND `job`.`ended_at` < \
-             NOW() - INTERVAL ? SECOND AND (`root`.`id` IS NULL OR `root`.`state` IN \
-             ('{succeeded_state}','{failed_state}','{cancelled_state}')) LIMIT \
-             {DELETE_BATCH_SIZE};",
+             NOW() - INTERVAL ? SECOND AND (`root`.`id` IS NULL OR (`root`.`state` IN \
+             ('{succeeded_state}','{failed_state}','{cancelled_state}') AND `root`.`ended_at` < \
+             NOW() - INTERVAL ? SECOND)) LIMIT {DELETE_BATCH_SIZE};",
             table = JOBS_TABLE_NAME,
             succeeded_state = JobState::Succeeded.as_str(),
             failed_state = JobState::Failed.as_str(),
@@ -687,6 +701,7 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
 
             loop {
                 let candidate_ids: Vec<JobId> = sqlx::query_scalar(SELECT_CANDIDATES_QUERY)
+                    .bind(expire_after_sec)
                     .bind(expire_after_sec)
                     .fetch_all(&mut *tx)
                     .await?;
@@ -744,8 +759,8 @@ impl InternalJobOrchestration for MariaDbStorageConnector {
         const SELECT_QUERY: &str = formatcp!(
             "SELECT `id`, `resource_group_id`, `state`, `compressed_serialized_task_graph`, \
              `compressed_serialized_job_inputs`, `payload`, `serialized_job_outputs`, \
-             `serialized_aggregator_state`, `parent_id`, `root_id`, `depth` FROM `{table}` WHERE \
-             `state` IN \
+             `serialized_aggregator_state`, `parent_id`, `root_id`, `depth`, `continuation_id` \
+             FROM `{table}` WHERE `state` IN \
              ('{ready_state}','{running_state}','{blocking_on_children_state}','\
              {commit_ready_state}','{cleanup_ready_state}');",
             table = JOBS_TABLE_NAME,
@@ -1133,6 +1148,7 @@ struct RecoverableJobRowProjection {
     parent_id: Option<JobId>,
     root_id: Option<JobId>,
     depth: DepthColumn,
+    continuation_id: Option<JobId>,
 }
 
 impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
@@ -1205,6 +1221,7 @@ impl TryFrom<RecoverableJobRowProjection> for RecoverableJobContext {
             StoredJobResults {
                 outputs,
                 aggregator_state,
+                continuation_id: row.continuation_id,
             },
             lineage,
             u32::from(row.depth),
@@ -1312,6 +1329,7 @@ mod tests {
             parent_id: Some(JobId::from(2)),
             root_id: Some(JobId::from(1)),
             depth: 2,
+            continuation_id: None,
         }
     }
 

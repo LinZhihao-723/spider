@@ -94,7 +94,7 @@ fn submit(
 ) -> JoinHandle<Result<SubmittedJob, StorageServerError>> {
     tokio::spawn(env.submit_compressed_attempt(
         env.resource_group_id,
-        MapJob::new(NUM_TASKS, AGGREGATORS).child(),
+        MapJob::new(NUM_TASKS, AGGREGATORS).child().job,
         token,
         first_attempt,
     ))
@@ -329,7 +329,7 @@ async fn a_job_ends_only_after_it_is_stored() -> anyhow::Result<()> {
         );
         let submission = tokio::spawn(env.submit_compressed_attempt(
             env.resource_group_id,
-            MapJob::new(1, aggregators).child(),
+            MapJob::new(1, aggregators).child().job,
             SubmissionToken::generate(),
             true,
         ));

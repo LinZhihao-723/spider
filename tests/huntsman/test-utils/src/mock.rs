@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dashmap::DashSet;
-use spider_core::job::submission::CompressedJobSubmission;
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::job::submission::TaskSuccessOutcome;
 use spider_core::task::TaskIndex;
 use spider_core::types::id::ExecutionManagerId;
@@ -220,7 +220,7 @@ pub struct SuccessReport {
     pub em_id: ExecutionManagerId,
     pub session_id: SessionId,
     pub serialized_outputs: Option<Vec<u8>>,
-    pub children: Vec<CompressedJobSubmission>,
+    pub children: Vec<ChildJobSubmission>,
     pub serialized_aggregator_updates: Vec<u8>,
     pub serialized_aggregator_maps: Vec<u8>,
 }

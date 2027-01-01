@@ -370,8 +370,8 @@ impl SpiderClient {
     ///
     /// # Returns
     ///
-    /// The job's state, with its outputs if it has succeeded, or its error message if it has
-    /// failed, on success.
+    /// The job's state, with its outputs (see [`Self::get_job_outputs`]) if it has succeeded, or its
+    /// error message if it has failed, on success.
     ///
     /// # Errors
     ///

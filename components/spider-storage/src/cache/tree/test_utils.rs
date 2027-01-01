@@ -29,6 +29,7 @@ pub(super) const ROOT_ROW: RecoveredRow = RecoveredRow {
     state: JobState::BlockingOnChildren,
     has_commit: false,
     has_cleanup: false,
+    continuation_id: None,
 };
 
 /// The only output of a job whose regular tasks are done in [`registration`].
@@ -153,6 +154,7 @@ impl RecoveredRow {
             StoredJobResults {
                 outputs: Some(Vec::new()),
                 aggregator_state: None,
+                continuation_id: self.continuation_id,
             },
             self.lineage,
             0,

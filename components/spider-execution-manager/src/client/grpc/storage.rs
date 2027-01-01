@@ -310,6 +310,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use spider_core::job::submission::ChildJobSubmission;
     use spider_core::job::submission::CompressedJobSubmission;
     use spider_proto_rust::storage::TaskInstanceManagementService;
     use spider_proto_rust::storage::TaskInstanceManagementServiceServer;
@@ -386,13 +387,19 @@ mod tests {
         );
         let client = GrpcStorageClient::connect(endpoint, NonZeroUsize::MIN).await?;
         let children = vec![
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![0xff; 3 * 1024 * 1024],
-                compressed_serialized_job_inputs: vec![0, 0xfe],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![0xff; 3 * 1024 * 1024],
+                    compressed_serialized_job_inputs: vec![0, 0xfe],
+                },
+                is_continuation: false,
             },
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![0xfe; 2 * 1024 * 1024],
-                compressed_serialized_job_inputs: vec![0xfd, 0],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![0xfe; 2 * 1024 * 1024],
+                    compressed_serialized_job_inputs: vec![0xfd, 0],
+                },
+                is_continuation: true,
             },
         ];
         let outputs = vec![0, 0xff, 7];

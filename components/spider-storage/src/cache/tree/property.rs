@@ -35,6 +35,7 @@ struct GeneratedRow {
     state: JobState,
     has_commit: bool,
     has_cleanup: bool,
+    continuation_id: Option<JobId>,
 }
 
 impl GeneratedRow {
@@ -43,13 +44,14 @@ impl GeneratedRow {
     /// # Returns
     ///
     /// A row in `state` under the parent of `lineage` if it is a child, that can be loaded (see
-    /// [`Self::make_loadable`]), with a random commit task and cleanup task.
+    /// [`Self::make_loadable`]), with a random commit task and cleanup task and no continuation.
     fn new(lineage: Option<JobLineage>, state: JobState, rng: &mut StdRng) -> Self {
         let mut row = Self {
             lineage,
             state,
             has_commit: rng.random_bool(0.4),
             has_cleanup: rng.random_bool(0.4),
+            continuation_id: None,
         };
         row.make_loadable();
         row
@@ -140,7 +142,8 @@ fn generate_tree(rng: &mut StdRng) -> BTreeMap<u64, GeneratedRow> {
 }
 
 /// Adds children under the generated job `parent_id` at `depth`, consistently with its state, and
-/// their subtrees, numbering every new job after the last one.
+/// their subtrees, numbering every new job after the last one. An only child is often the
+/// continuation.
 ///
 /// # Panics
 ///
@@ -186,8 +189,14 @@ fn add_generated_children(
     if is_blocking && states.iter().all(|state| *state == JobState::Succeeded) {
         states[0] = JobState::Running;
     }
+    let has_continuation = states.len() == 1 && rng.random_bool(0.7);
     for state in states {
         let id = u64::try_from(rows.len()).expect("`usize` always fits in `u64`") + 1;
+        if has_continuation {
+            rows.get_mut(&parent_id)
+                .expect("the parent should exist")
+                .continuation_id = Some(JobId::from(id));
+        }
         let lineage = JobLineage {
             parent_id: JobId::from(parent_id),
             root_id: JobId::from(ROOT_ID),
@@ -197,8 +206,8 @@ fn add_generated_children(
     }
 }
 
-/// Injects up to [`MAX_CORRUPTIONS`] random corruptions into `rows`: a random state, parent, root
-/// or cleanup task, or an absent parent and root. Every corrupted row can still be loaded (see
+/// Injects up to [`MAX_CORRUPTIONS`] random corruptions into `rows`: a random state, parent, root,
+/// cleanup task or continuation, or an absent parent and root. Every corrupted row can still be loaded (see
 /// [`GeneratedRow::make_loadable`]).
 ///
 /// # Returns
@@ -226,13 +235,18 @@ fn corrupt(rows: &mut BTreeMap<u64, GeneratedRow>, rng: &mut StdRng) -> usize {
     for _ in 0..num_corruptions {
         let id = rng.random_range(1..=num_rows);
         let row = rows.get_mut(&id).expect("a corrupted row should exist");
-        match (rng.random_range(0..12), &mut row.lineage) {
+        match (rng.random_range(0..13), &mut row.lineage) {
             (0, Some(lineage)) => lineage.parent_id = JobId::from(rng.random_range(1..=num_rows)),
             (1, Some(lineage)) => {
                 lineage.root_id = JobId::from(rng.random_range(1..=num_rows + 1));
             }
             (2, _) => row.has_cleanup = !row.has_cleanup,
             (3, lineage @ Some(_)) => *lineage = None,
+            (4, _) => {
+                row.continuation_id = rng
+                    .random_bool(0.8)
+                    .then(|| JobId::from(rng.random_range(1..=num_rows + 1)));
+            }
             _ => row.state = *ALL_STATES.choose(rng).expect("there are states"),
         }
         row.make_loadable();
@@ -255,6 +269,7 @@ fn load_trees(rows: &BTreeMap<u64, GeneratedRow>) -> Vec<LoadedTree> {
                 state: row.state,
                 has_commit: row.has_commit,
                 has_cleanup: row.has_cleanup,
+                continuation_id: row.continuation_id,
             };
             let child_states = rows
                 .values()
@@ -320,6 +335,8 @@ fn write_tree_failure(
 /// * A job blocks on its children with a failed, cancelled or cleanup-ready child.
 /// * A job is commit-ready with a child that has not succeeded.
 /// * A ready or running job has a child row.
+/// * A ready or running job has a continuation.
+/// * The continuation of a job that blocks on its children is not the job's only active child.
 /// * A non-terminal job's non-terminal parent or root is in another tree.
 fn assert_rows_consistent_after_failures(rows: &BTreeMap<u64, GeneratedRow>) {
     for tree in load_trees(rows) {
@@ -358,6 +375,29 @@ fn assert_rows_consistent_after_failures(rows: &BTreeMap<u64, GeneratedRow>) {
         }
         if row.state.is_terminal() {
             continue;
+        }
+        match (row.state, row.continuation_id) {
+            (JobState::Ready | JobState::Running, Some(continuation_id)) => panic!(
+                "the {} job {id} has the continuation {continuation_id} after the failures: \
+                 {rows:?}",
+                row.state
+            ),
+            (JobState::BlockingOnChildren, Some(continuation_id)) => {
+                let active_child_ids: Vec<u64> = rows
+                    .iter()
+                    .filter(|(_, child)| {
+                        child.parent_id() == Some(*id) && child.state != JobState::Succeeded
+                    })
+                    .map(|(child_id, _)| *child_id)
+                    .collect();
+                assert_eq!(
+                    active_child_ids,
+                    [continuation_id.get()],
+                    "the active children of the job {id} with the continuation {continuation_id} \
+                     after the failures: {rows:?}"
+                );
+            }
+            _ => {}
         }
         for linked_id in row
             .lineage

@@ -214,10 +214,12 @@ pub enum TreeEventOutcome {
 /// The reply to an event.
 pub type TreeEventReply = Result<TreeEventOutcome, CacheError>;
 
-/// The number of child jobs and the total size of their compressed submission.
+/// The number of child jobs, how many of them are continuations, and the total size of their
+/// compressed submission.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChildJobUsage {
     pub count: usize,
+    pub num_continuations: usize,
     pub size: u64,
 }
 
@@ -229,6 +231,10 @@ impl ChildJobUsage {
     pub fn of(children: &[PreparedChild]) -> Self {
         Self {
             count: children.len(),
+            num_continuations: children
+                .iter()
+                .filter(|child| child.is_continuation())
+                .count(),
             size: children.iter().fold(0, |size, child| {
                 size.saturating_add(child.submission().size())
             }),
@@ -255,6 +261,9 @@ impl Add for ChildJobUsage {
     fn add(self, other: Self) -> Self {
         Self {
             count: self.count.saturating_add(other.count),
+            num_continuations: self
+                .num_continuations
+                .saturating_add(other.num_continuations),
             size: self.size.saturating_add(other.size),
         }
     }
@@ -405,6 +414,7 @@ mod tests {
             usage,
             ChildJobUsage {
                 count: 2,
+                num_continuations: 0,
                 size: children[0].submission().size() + children[1].submission().size(),
             }
         );
@@ -415,12 +425,18 @@ mod tests {
     fn child_job_usage_addition_saturates_at_the_numeric_bounds() {
         let usage = ChildJobUsage {
             count: usize::MAX,
+            num_continuations: 0,
             size: u64::MAX,
-        } + ChildJobUsage { count: 1, size: 1 };
+        } + ChildJobUsage {
+            count: 1,
+            num_continuations: 0,
+            size: 1,
+        };
         assert_eq!(
             usage,
             ChildJobUsage {
                 count: usize::MAX,
+                num_continuations: 0,
                 size: u64::MAX,
             }
         );

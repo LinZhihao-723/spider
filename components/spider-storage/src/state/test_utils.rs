@@ -74,6 +74,7 @@ use crate::db::StartedRootCreation;
 use crate::db::SubmissionLookup;
 use crate::db::TreeTransition;
 use crate::inbound_queue::InboundQueueSender;
+use crate::job_submission::ChildJobSubmission;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedCompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
@@ -240,6 +241,9 @@ pub struct MockDbConnector {
 
     /// The parent of every inserted child job.
     pub parents: Arc<DashMap<JobId, JobId>>,
+
+    /// The continuation of every job that has one.
+    pub continuations: Arc<DashMap<JobId, JobId>>,
 
     /// The root of every inserted child job's tree.
     pub roots: Arc<DashMap<JobId, JobId>>,
@@ -581,8 +585,12 @@ impl ExternalJobOrchestration for MockDbConnector {
 
     async fn get_outputs(&self, job_id: JobId) -> Result<Vec<TaskOutput>, DbError> {
         self.start_job_read(MockDbCall::GetOutputs).await;
+        let mut result_job_id = job_id;
+        while let Some(continuation_id) = self.continuations.get(&result_job_id) {
+            result_job_id = *continuation_id;
+        }
         self.outputs
-            .get(&job_id)
+            .get(&result_job_id)
             .map(|v| v.clone())
             .ok_or(DbError::JobNotFound(job_id))
     }
@@ -771,6 +779,9 @@ impl InternalJobOrchestration for MockDbConnector {
         for (insertion, id) in transition.child_insertions.iter().zip(child_ids) {
             self.insert_job(id, JobState::Running)?;
             self.parents.insert(id, insertion.parent_id);
+            if insertion.is_continuation {
+                self.continuations.insert(insertion.parent_id, id);
+            }
             self.roots.insert(id, insertion.root_id);
             self.child_owner_ids.insert(id, insertion.resource_group_id);
         }
@@ -1106,6 +1117,7 @@ impl Default for MockDbConnector {
             outputs: Arc::new(DashMap::new()),
             aggregator_states: Arc::new(DashMap::new()),
             parents: Arc::new(DashMap::new()),
+            continuations: Arc::new(DashMap::new()),
             roots: Arc::new(DashMap::new()),
             child_owner_ids: Arc::new(DashMap::new()),
             submissions: Arc::new(DashMap::new()),
@@ -1275,7 +1287,7 @@ pub fn create_test_task_graph_input_with_num_inputs(num_inputs: usize) -> TaskGr
 /// Panics if the report is over a limit of one report.
 pub fn create_test_checked_success_report(
     task_outputs: Vec<TaskOutput>,
-    children: Vec<CompressedJobSubmission>,
+    children: Vec<ChildJobSubmission>,
 ) -> CheckedSuccessReport {
     CheckedSuccessReport::create(task_outputs, children, Vec::new(), Vec::new(), u64::MAX)
         .expect("the report should be within the limits of one report")
@@ -1289,7 +1301,7 @@ pub fn create_test_checked_success_report(
 /// # Panics
 ///
 /// Panics if the input serialization or the compression fails.
-pub fn create_test_child_submission(input_byte: u8) -> CompressedJobSubmission {
+pub fn create_test_child_submission(input_byte: u8) -> ChildJobSubmission {
     let mut builder = TaskGraphInputBuilder::new();
     builder
         .append_task_input(&[input_byte; 4])
@@ -1298,6 +1310,7 @@ pub fn create_test_child_submission(input_byte: u8) -> CompressedJobSubmission {
         compressed_serialized_task_graph: compress_task_graph(&create_test_task_graph()),
         compressed_serialized_job_inputs: compress_job_inputs(&builder.build()),
     }
+    .into()
 }
 
 /// # Returns
@@ -1310,7 +1323,7 @@ pub fn create_test_child_submission(input_byte: u8) -> CompressedJobSubmission {
 /// Panics if the compression fails.
 pub fn create_test_child_submission_with_independent_tasks(
     num_tasks: usize,
-) -> CompressedJobSubmission {
+) -> ChildJobSubmission {
     CompressedJobSubmission {
         compressed_serialized_task_graph: compress_task_graph(
             &create_test_task_graph_with_independent_tasks(num_tasks),
@@ -1319,6 +1332,7 @@ pub fn create_test_child_submission_with_independent_tasks(
             &create_test_task_graph_input_with_num_inputs(num_tasks),
         ),
     }
+    .into()
 }
 
 /// # Returns
@@ -1336,10 +1350,15 @@ pub async fn create_test_prepared_child(input_byte: u8) -> PreparedChild {
 ///
 /// Panics if the submission is invalid, or if the child preparation fails.
 pub async fn create_test_prepared_child_from_submission(
-    submission: CompressedJobSubmission,
+    submission: impl Into<ChildJobSubmission>,
 ) -> PreparedChild {
+    let ChildJobSubmission {
+        job,
+        is_continuation,
+    } = submission.into();
     PreparedChild::create(
-        ValidatedJobSubmission::create(submission).expect("the child's submission should be valid"),
+        ValidatedJobSubmission::create(job).expect("the child's submission should be valid"),
+        is_continuation,
     )
     .await
     .expect("child preparation should succeed")
@@ -1392,7 +1411,7 @@ pub async fn create_test_prepared_children(num_children: u8) -> Vec<PreparedChil
 ///
 /// The submissions of [`create_test_child_submission`] for the input bytes from `0` to
 /// `num_children - 1`, in order.
-pub fn create_test_child_submissions(num_children: u8) -> Vec<CompressedJobSubmission> {
+pub fn create_test_child_submissions(num_children: u8) -> Vec<ChildJobSubmission> {
     (0..num_children)
         .map(create_test_child_submission)
         .collect()

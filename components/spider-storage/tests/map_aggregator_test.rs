@@ -43,6 +43,7 @@ use spider_storage::db::DbError;
 use spider_storage::db::InternalJobOrchestration;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::grpc::GrpcServiceState;
+use spider_storage::job_submission::ChildJobSubmission;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::limits::MAX_REPORT_OUTPUTS_SIZE;
 use spider_storage::state::MapAggregatorConfig;
@@ -145,7 +146,7 @@ impl MapJob {
         (graph, inputs.build())
     }
 
-    pub fn child(&self) -> CompressedJobSubmission {
+    pub fn child(&self) -> ChildJobSubmission {
         let (graph, inputs) = self.build();
         CompressedJobSubmission {
             compressed_serialized_task_graph: compress_task_graph(&graph)
@@ -153,6 +154,7 @@ impl MapJob {
             compressed_serialized_job_inputs: compress_job_inputs(&inputs)
                 .expect("input compression should succeed"),
         }
+        .into()
     }
 }
 
@@ -161,7 +163,7 @@ impl MapJob {
 pub struct Report {
     pub maps: Vec<u8>,
     pub updates: Vec<u8>,
-    pub children: Vec<CompressedJobSubmission>,
+    pub children: Vec<ChildJobSubmission>,
     pub output: Vec<u8>,
 }
 

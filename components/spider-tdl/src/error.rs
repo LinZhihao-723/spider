@@ -46,6 +46,9 @@ pub enum TdlError {
 
     #[error("invalid aggregator map: {0}")]
     InvalidAggregatorMap(#[from] AggregatorMapError),
+
+    #[error("the task has already submitted a continuation of its job")]
+    ContinuationAlreadySubmitted,
 }
 
 /// Failure to decode a successful task result.
@@ -87,6 +90,7 @@ mod tests {
                 count_limit: 1024,
                 size_limit: 16 * 1024 * 1024,
             },
+            TdlError::ContinuationAlreadySubmitted,
             TdlError::UnknownAggregator {
                 aggregator: AggregatorId::new(3),
                 num_aggregators: 3,

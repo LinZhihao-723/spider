@@ -37,6 +37,7 @@ use spider_storage::cache::job::Visibility;
 use spider_storage::db::DbError;
 use spider_storage::db::MariaDbStorageConnector;
 use spider_storage::inbound_queue::InboundQueueSenderHandle;
+use spider_storage::job_submission::ChildJobSubmission;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::state::JobCacheGcConfig;
 use spider_storage::state::JobCreationConfig;
@@ -617,7 +618,7 @@ impl TestEnv {
         task_index: TaskIndex,
         task_instance_id: TaskInstanceId,
         value: &[u8],
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> impl Future<Output = JobResult> + Send + use<> {
         let service = self.service.clone();
         let serialized_outputs = serialized_output(value);
@@ -1382,6 +1383,8 @@ impl TestEnv {
     /// * Every cached job is committed, and has a row in its cached state.
     /// * Every non-terminal row is cached.
     /// * Every child row's ID is above its parent's.
+    /// * Every cached job has its row's continuation.
+    /// * The continuation of a [`JobState::BlockingOnChildren`] row is its only active child.
     /// * Every [`JobState::BlockingOnChildren`] row has an active child, and each of its children
     ///   is active or [`JobState::Succeeded`]. An active job is one in [`JobState::Running`],
     ///   [`JobState::BlockingOnChildren`] or [`JobState::CommitReady`].
@@ -1392,12 +1395,18 @@ impl TestEnv {
     /// Panics if the row query fails or an assertion fails.
     pub async fn audit(&self) {
         let rows: Vec<AuditRow> =
-            sqlx::query_as::<_, AuditRow>("SELECT `id`, `parent_id`, `state` FROM `jobs`;")
+            sqlx::query_as::<_, AuditRow>(
+                "SELECT `id`, `parent_id`, `state`, `continuation_id` FROM `jobs`;",
+            )
                 .fetch_all(&self.pool)
                 .await
                 .expect("the audit's row query should succeed");
         let row_states: HashMap<JobId, JobState> =
             rows.iter().map(|row| (row.id, row.state)).collect();
+        let continuation_ids: HashMap<JobId, Option<JobId>> = rows
+            .iter()
+            .map(|row| (row.id, row.continuation_id))
+            .collect();
         let mut cached_job_ids = HashSet::new();
         for jcb in self.service.cached_jobs().await {
             let job_id = jcb.id();
@@ -1412,8 +1421,14 @@ impl TestEnv {
                 Some(jcb.state().await),
                 "audit: the cached job {job_id} should have a row in its cached state"
             );
+            assert_eq!(
+                jcb.continuation_id(),
+                continuation_ids.get(&job_id).copied().flatten(),
+                "audit: the continuation of the cached job {job_id}"
+            );
         }
         let mut child_states: HashMap<JobId, Vec<JobState>> = HashMap::new();
+        let mut active_child_ids: HashMap<JobId, Vec<JobId>> = HashMap::new();
         for row in &rows {
             assert!(
                 row.state.is_terminal() || cached_job_ids.contains(&row.id),
@@ -1428,6 +1443,9 @@ impl TestEnv {
                     row.id
                 );
                 child_states.entry(parent_id).or_default().push(row.state);
+                if !row.state.is_terminal() {
+                    active_child_ids.entry(parent_id).or_default().push(row.id);
+                }
             }
         }
         let is_active = |state: JobState| {
@@ -1450,6 +1468,15 @@ impl TestEnv {
                  succeeded children, has {states:?}",
                 row.id
             );
+            if let Some(continuation_id) = row.continuation_id {
+                assert_eq!(
+                    active_child_ids.get(&row.id).map(Vec::as_slice),
+                    Some(&[continuation_id][..]),
+                    "audit: the continuation of the blocking job {} should be its only active \
+                     child",
+                    row.id
+                );
+            }
         }
         assert!(
             !self.is_fatal(),
@@ -1767,7 +1794,7 @@ impl JobShape {
     ///
     /// Panics if the job fails to compress.
     #[must_use]
-    pub fn child(&self) -> CompressedJobSubmission {
+    pub fn child(&self) -> ChildJobSubmission {
         let (graph, inputs) = self.build();
         CompressedJobSubmission {
             compressed_serialized_task_graph: compress_task_graph(&graph)
@@ -1775,6 +1802,7 @@ impl JobShape {
             compressed_serialized_job_inputs: compress_job_inputs(&inputs)
                 .expect("input compression should succeed"),
         }
+        .into()
     }
 
     /// # Returns
@@ -2270,6 +2298,7 @@ struct AuditRow {
     id: JobId,
     parent_id: Option<JobId>,
     state: JobState,
+    continuation_id: Option<JobId>,
 }
 
 /// The state of a job's row, whether the row has an end time, and whether the job is a root.

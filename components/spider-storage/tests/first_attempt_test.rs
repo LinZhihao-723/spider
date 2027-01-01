@@ -198,7 +198,7 @@ async fn a_fenced_off_first_attempt_publishes_its_job_writes_nothing_and_shuts_d
     assert_eq!(env.num_job_rows().await, 0);
     assert_eq!(env.submission_token_rows(token).await, Vec::new());
 
-    let submission = JobShape::ONE_TASK.child();
+    let submission = JobShape::ONE_TASK.child().job;
     let created = newer
         .get_service_state()
         .submit_job(

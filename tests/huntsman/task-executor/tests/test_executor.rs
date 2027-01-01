@@ -72,7 +72,7 @@ async fn fibonacci_returns_correct_value() {
         } => {
             assert_eq!(
                 children,
-                [] as [spider_core::job::submission::CompressedJobSubmission; 0]
+                [] as [spider_core::job::submission::ChildJobSubmission; 0]
             );
             let got: u64 = decode_single_output(&outputs);
             // Fib(10) = 55
@@ -251,7 +251,7 @@ async fn response_larger_than_eight_mib_preserves_outputs() {
     );
     assert_eq!(
         children,
-        [] as [spider_core::job::submission::CompressedJobSubmission; 0]
+        [] as [spider_core::job::submission::ChildJobSubmission; 0]
     );
     handle.shutdown_clean().await;
 }
@@ -368,7 +368,7 @@ async fn child_submissions_preserve_storage_encoding_and_submission_order() -> a
         assert_eq!(u64::try_from(children.len())?, count);
         for (index, child) in children.iter().enumerate() {
             let graph =
-                TaskGraph::from_zstd_compressed_json(&child.compressed_serialized_task_graph)?;
+                TaskGraph::from_zstd_compressed_json(&child.job.compressed_serialized_task_graph)?;
             assert_eq!(graph.get_num_tasks(), 1);
             assert_eq!(
                 graph
@@ -379,7 +379,7 @@ async fn child_submissions_preserve_storage_encoding_and_submission_order() -> a
                 "fibonacci"
             );
             let inputs = TaskGraphInput::from_zstd_compressed_bytes(
-                &child.compressed_serialized_job_inputs,
+                &child.job.compressed_serialized_job_inputs,
             )?;
             let inputs = inputs.into_positional_inputs(|bytes| bytes);
             assert_eq!(inputs, vec![rmp_serde::to_vec(&u64::try_from(index)?)?]);

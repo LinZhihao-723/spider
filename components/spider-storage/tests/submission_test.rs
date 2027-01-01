@@ -503,7 +503,7 @@ async fn a_newer_process_kills_the_creation_of_a_submission_paused_before_its_in
             "{what}: the newer process should not know the killed creation's job, got \
              {newer_state:?}"
         );
-        let submission = JobShape::ONE_TASK.child();
+        let submission = JobShape::ONE_TASK.child().job;
         let retried = newer_service
             .submit_job(
                 env.resource_group_id,

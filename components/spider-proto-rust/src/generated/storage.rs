@@ -288,11 +288,14 @@ pub struct TimeoutPolicy {
     pub hard_timeout_ms: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CompressedJobSubmission {
+pub struct ChildJobSubmission {
     #[prost(bytes = "vec", tag = "1")]
     pub compressed_serialized_task_graph: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "2")]
     pub compressed_serialized_task_graph_input: ::prost::alloc::vec::Vec<u8>,
+    /// Whether the child is the continuation of the job that submits it. A job has at most one.
+    #[prost(bool, tag = "3")]
+    pub is_continuation: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReportTaskSuccessRequest {
@@ -309,7 +312,7 @@ pub struct ReportTaskSuccessRequest {
     #[prost(bytes = "vec", tag = "6")]
     pub serialized_outputs: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, repeated, tag = "7")]
-    pub children: ::prost::alloc::vec::Vec<CompressedJobSubmission>,
+    pub children: ::prost::alloc::vec::Vec<ChildJobSubmission>,
     /// The values that a regular task sets for aggregators while it runs. It is empty if there are
     /// none.
     #[prost(bytes = "vec", tag = "8")]

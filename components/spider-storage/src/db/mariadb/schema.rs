@@ -84,20 +84,21 @@ pub(super) async fn create_tables(pool: &MySqlPool) -> Result<(), DbError> {
 /// * [`sqlx::RawSql::execute`]'s errors, as [`DbError`].
 pub(super) async fn add_missing_columns(pool: &MySqlPool) -> Result<(), DbError> {
     const MAX_ATTEMPTS: usize = 5;
-    const COUNT_AGGREGATOR_STATE_QUERY: &str = formatcp!(
+    const COUNT_LATER_COLUMNS_QUERY: &str = formatcp!(
         "SELECT COUNT(*) FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND \
-         `TABLE_NAME` = '{JOBS_TABLE_NAME}' AND `COLUMN_NAME` = 'serialized_aggregator_state';"
+         `TABLE_NAME` = '{JOBS_TABLE_NAME}' AND `COLUMN_NAME` IN ('serialized_aggregator_state', \
+         'continuation_id');"
     );
 
-    let num_columns: i64 = sqlx::query_scalar(COUNT_AGGREGATOR_STATE_QUERY)
+    let num_columns: i64 = sqlx::query_scalar(COUNT_LATER_COLUMNS_QUERY)
         .fetch_one(pool)
         .await?;
-    if num_columns != 0 {
+    if num_columns == 2 {
         return Ok(());
     }
     let mut attempt = 1;
     loop {
-        match sqlx::raw_sql(ADD_AGGREGATOR_STATE_QUERY)
+        match sqlx::raw_sql(ADD_LATER_COLUMNS_QUERY)
             .execute(pool)
             .await
         {
@@ -136,10 +137,11 @@ const ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY: &str = formatcp!(
      `job_submission_token` (`submission_token`), ALGORITHM=NOCOPY, LOCK=NONE;"
 );
 
-/// The statement that adds the column for the state of a job's aggregators to the jobs table.
-const ADD_AGGREGATOR_STATE_QUERY: &str = formatcp!(
+/// The statement that adds the columns for the state of a job's aggregators and for its continuation
+/// to the jobs table.
+const ADD_LATER_COLUMNS_QUERY: &str = formatcp!(
     "ALTER TABLE `{JOBS_TABLE_NAME}` WAIT 5 ADD COLUMN IF NOT EXISTS `serialized_aggregator_state` \
-     LONGBLOB;"
+     LONGBLOB, ADD COLUMN IF NOT EXISTS `continuation_id` BIGINT UNSIGNED DEFAULT NULL;"
 );
 
 const _: () = assert!(
@@ -184,6 +186,7 @@ CREATE TABLE IF NOT EXISTS `{JOBS_TABLE_NAME}` (
   `depth` SMALLINT UNSIGNED NOT NULL DEFAULT 0,
   `payload` LONGBLOB NULL DEFAULT NULL,
   `submission_token` BINARY({token_len}) NULL DEFAULT NULL,
+  `continuation_id` BIGINT UNSIGNED DEFAULT NULL,
   PRIMARY KEY (`id`),
   INDEX `job_state` (`state`),
   INDEX `job_parent` (`parent_id`),
@@ -375,7 +378,7 @@ mod tests {
     use spider_core::job::JobState;
     use sqlx::MySqlPool;
 
-    use super::ADD_AGGREGATOR_STATE_QUERY;
+    use super::ADD_LATER_COLUMNS_QUERY;
     use super::ADD_JOBS_COLUMNS_QUERY;
     use super::ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY;
     use super::upgrade_jobs_table;
@@ -473,10 +476,18 @@ CREATE TABLE `resource_groups` (
             [
                 ADD_JOBS_COLUMNS_QUERY,
                 ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY,
-                ADD_AGGREGATOR_STATE_QUERY
+                ADD_LATER_COLUMNS_QUERY
             ]
         );
         assert_upgraded(&raw_pool).await?;
+        let num_later_columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = \
+             DATABASE() AND `TABLE_NAME` = 'jobs' AND `COLUMN_NAME` IN \
+             ('serialized_aggregator_state', 'continuation_id')",
+        )
+        .fetch_one(&raw_pool)
+        .await?;
+        assert_eq!(num_later_columns, 2);
         assert_eq!(jobs_tablespace(&root_pool, &config).await?, space_before);
         assert_eq!(earlier_rows(&raw_pool).await?, rows_before);
         let num_unset: i64 = sqlx::query_scalar(
@@ -546,7 +557,7 @@ CREATE TABLE `resource_groups` (
             alters_since(&proxy, start),
             [
                 ADD_JOBS_SUBMISSION_TOKEN_INDEX_QUERY,
-                ADD_AGGREGATOR_STATE_QUERY
+                ADD_LATER_COLUMNS_QUERY
             ]
         );
         assert_upgraded(&raw_pool).await?;

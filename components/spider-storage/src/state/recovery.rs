@@ -867,6 +867,7 @@ mod tests {
             StoredJobResults {
                 outputs: Some(Vec::new()),
                 aggregator_state,
+                continuation_id: None,
             },
             lineage,
             u32::from(lineage.is_some()),

@@ -1,6 +1,6 @@
 //! Test-only construction of task contexts, available with the `test-utils` feature.
 
-use spider_core::job::submission::CompressedJobSubmission;
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorMap;
 use spider_core::task::AggregatorUpdateValue;
@@ -242,7 +242,7 @@ impl ChildJobSubmissionHandle {
     ///
     /// The child job submissions in submission order.
     #[must_use]
-    pub fn take(self) -> Vec<CompressedJobSubmission> {
+    pub fn take(self) -> Vec<ChildJobSubmission> {
         self.submission_receiver.take().0
     }
 }
@@ -350,7 +350,7 @@ mod tests {
         {
             assert_eq!(
                 TaskGraphInput::from_zstd_compressed_bytes(
-                    &compressed_job_submission.compressed_serialized_job_inputs
+                    &compressed_job_submission.job.compressed_serialized_job_inputs
                 )?,
                 task_graph_input
             );

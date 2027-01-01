@@ -11,7 +11,7 @@ use crate::cache::error::InternalError;
 use crate::cache::error::ReportRejection;
 use crate::cache::task::PreparedChild;
 use crate::cache::tree::ChildJobUsage;
-use crate::job_submission::CompressedJobSubmission;
+use crate::job_submission::ChildJobSubmission;
 use crate::job_submission::JobSubmissionError;
 use crate::job_submission::ValidatedJobSubmission;
 use crate::limits::MAX_AGGREGATOR_MAPS_SIZE;
@@ -58,7 +58,7 @@ impl CheckedSuccessReport {
     /// Panics if an output's length doesn't fit in `u64`.
     pub fn create(
         task_outputs: Vec<TaskOutput>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
         serialized_aggregator_maps: Vec<u8>,
         max_child_size: u64,
@@ -90,7 +90,7 @@ impl CheckedSuccessReport {
                 limit: max_child_size,
             });
         }
-        let children_size: u64 = children.iter().map(CompressedJobSubmission::size).sum();
+        let children_size: u64 = children.iter().map(ChildJobSubmission::size).sum();
         if children_size > MAX_TASK_CHILDREN_SIZE {
             return Err(ReportRejection::ChildrenTooLarge {
                 size: children_size,
@@ -102,6 +102,10 @@ impl CheckedSuccessReport {
             reported_children: ReportedChildren {
                 usage: ChildJobUsage {
                     count: children.len(),
+                    num_continuations: children
+                        .iter()
+                        .filter(|child| child.is_continuation)
+                        .count(),
                     size: children_size,
                 },
                 children,
@@ -133,7 +137,7 @@ impl CheckedSuccessReport {
 
 /// The children that a [`CheckedSuccessReport`] submits, still compressed, with their usage.
 pub(super) struct ReportedChildren {
-    children: Vec<CompressedJobSubmission>,
+    children: Vec<ChildJobSubmission>,
     usage: ChildJobUsage,
 }
 
@@ -150,7 +154,8 @@ impl ReportedChildren {
     ///
     /// # Returns
     ///
-    /// The validated submissions of the children, in report order, on success.
+    /// The validated submission of each child, and whether the child is the continuation, in report
+    /// order, on success.
     ///
     /// # Errors
     ///
@@ -162,13 +167,14 @@ impl ReportedChildren {
     fn decode(
         self,
         max_decompressed_size: u64,
-    ) -> Result<Vec<ValidatedJobSubmission>, ReportRejection> {
+    ) -> Result<Vec<(ValidatedJobSubmission, bool)>, ReportRejection> {
         self.children
             .into_iter()
             .enumerate()
             .map(|(index, child)| {
-                ValidatedJobSubmission::create_bounded(child, max_decompressed_size).map_err(
-                    |source| match source {
+                ValidatedJobSubmission::create_bounded(child.job, max_decompressed_size)
+                    .map(|submission| (submission, child.is_continuation))
+                    .map_err(|source| match source {
                         JobSubmissionError::DecompressedTooLarge { .. } => {
                             ReportRejection::ChildDecompressedTooLarge {
                                 index,
@@ -176,8 +182,7 @@ impl ReportedChildren {
                             }
                         }
                         source => ReportRejection::InvalidChild { index, source },
-                    },
-                )
+                    })
             })
             .collect()
     }
@@ -240,7 +245,7 @@ impl ChildJobQuota {
     /// Panics if the children are over a child limit, or if a child is invalid.
     pub(super) async fn prepare_test_children(
         &self,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> Option<PreparedChildren<'_>> {
         if children.is_empty() {
             return None;
@@ -278,8 +283,8 @@ pub(super) struct ChildJobQuotaGuard<'quota> {
 }
 
 impl<'quota> ChildJobQuotaGuard<'quota> {
-    /// Checks `reported_children` against the job's per-job child limits, then decodes and builds
-    /// every child.
+    /// Checks `reported_children` against the job's per-job child limits and its at most one
+    /// continuation, then decodes and builds every child.
     ///
     /// # Returns
     ///
@@ -291,6 +296,10 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
     ///
     /// * [`ReportRejection::JobChildrenTooLarge`], as [`CacheError::ReportRejected`], if the
     ///   children of the job's succeeded tasks leave no room for `reported_children`.
+    /// * [`ReportRejection::SecondContinuation`], as [`CacheError::ReportRejected`], if the job
+    ///   would have more than one continuation.
+    /// * [`ReportRejection::ContinuationWithSiblings`], as [`CacheError::ReportRejected`], if the
+    ///   job would have a continuation and other children.
     /// * [`tokio::task::JoinError`] if the blocking task that decodes the children fails, mapped
     ///   into [`CacheError::ServiceStopping`] if the runtime shuts down before the children are
     ///   decoded, and into [`InternalError::ChildDecodingPanicked`] if decoding the children
@@ -314,17 +323,26 @@ impl<'quota> ChildJobQuotaGuard<'quota> {
             }
             .into());
         }
+        if usage.num_continuations > 1 {
+            return Err(ReportRejection::SecondContinuation.into());
+        }
+        if usage.num_continuations == 1 && usage.count > 1 {
+            return Err(ReportRejection::ContinuationWithSiblings.into());
+        }
         let validated_submissions = tokio::task::spawn_blocking(move || {
             reported_children.decode(MAX_CHILD_JOB_DECOMPRESSED_SIZE)
         })
         .await
         .map_err(decoding_join_error_to_cache_error)??;
         let mut children = Vec::with_capacity(validated_submissions.len());
-        for validated_submission in validated_submissions {
+        for (validated_submission, is_continuation) in validated_submissions {
             // Building a child is CPU-bound and its awaits complete immediately, so without this
             // yield, a report of many children would hold its runtime worker until all are built.
             tokio::task::yield_now().await;
-            let prepared_child_future = Box::pin(PreparedChild::create(validated_submission));
+            let prepared_child_future = Box::pin(PreparedChild::create(
+                validated_submission,
+                is_continuation,
+            ));
             children.push(prepared_child_future.await?);
         }
         Ok(PreparedChildren {
@@ -410,6 +428,7 @@ mod tests {
     use spider_core::types::io::TaskGraphInputBuilder;
 
     use super::*;
+    use crate::job_submission::CompressedJobSubmission;
     use crate::job_submission::compress_job_inputs;
     use crate::job_submission::compress_task_graph;
     use crate::state::test_utils::create_test_child_submission;
@@ -443,9 +462,12 @@ mod tests {
             output_sizes.iter().copied().map(bytes).collect(),
             child_sizes
                 .iter()
-                .map(|size| CompressedJobSubmission {
-                    compressed_serialized_task_graph: bytes(*size),
-                    compressed_serialized_job_inputs: Vec::new(),
+                .map(|size| {
+                    CompressedJobSubmission {
+                        compressed_serialized_task_graph: bytes(*size),
+                        compressed_serialized_job_inputs: Vec::new(),
+                    }
+                    .into()
                 })
                 .collect(),
             Vec::new(),
@@ -481,6 +503,7 @@ mod tests {
                 reported_children.usage,
                 ChildJobUsage {
                     count: child_sizes.len(),
+                    num_continuations: 0,
                     size: child_sizes.iter().sum(),
                 }
             );
@@ -488,7 +511,7 @@ mod tests {
                 reported_children
                     .children
                     .iter()
-                    .map(CompressedJobSubmission::size)
+                    .map(ChildJobSubmission::size)
                     .collect::<Vec<_>>(),
                 child_sizes
             );
@@ -541,7 +564,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics if the report is over a limit of one report.
-    fn reported_children(children: Vec<CompressedJobSubmission>) -> ReportedChildren {
+    fn reported_children(children: Vec<ChildJobSubmission>) -> ReportedChildren {
         let (_, reported_children, ..) =
             CheckedSuccessReport::create(
                 Vec::new(),
@@ -591,13 +614,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_with_wrong_aggregator_ids_is_reported_by_its_index() -> anyhow::Result<()> {
-        let invalid_child = CompressedJobSubmission {
-            compressed_serialized_task_graph: compress_task_graph(&create_test_child_task_graph(
-                1,
-                &[],
-            )),
-            ..create_test_child_submission(0)
-        };
+        let mut invalid_child = create_test_child_submission(0);
+        invalid_child.job.compressed_serialized_task_graph =
+            compress_task_graph(&create_test_child_task_graph(1, &[]));
         let quota = ChildJobQuota::default();
         let result = quota
             .lock()
@@ -618,6 +637,57 @@ mod tests {
             ),
             "unexpected result {result:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_continuation_is_the_only_child_over_all_reports_of_its_job() -> anyhow::Result<()> {
+        let child = || create_test_child_submission(0);
+        let continuation = || ChildJobSubmission {
+            is_continuation: true,
+            ..child()
+        };
+        for (applied, reported, is_second) in [
+            (None, vec![continuation(), continuation()], true),
+            (Some(continuation()), vec![continuation()], true),
+            (None, vec![child(), continuation()], false),
+            (Some(child()), vec![continuation()], false),
+            (Some(continuation()), vec![child()], false),
+        ] {
+            let what = format!("{applied:?}, then {reported:?}");
+            let quota = ChildJobQuota::default();
+            if let Some(applied) = applied {
+                let prepared = quota
+                    .lock()
+                    .await
+                    .prepare_children(reported_children(vec![applied.clone()]))
+                    .await?;
+                assert_eq!(
+                    prepared.apply()[0].is_continuation(),
+                    applied.is_continuation
+                );
+            }
+            let usage = quota.applied_usage();
+            let result = quota
+                .lock()
+                .await
+                .prepare_children(reported_children(reported))
+                .await
+                .map(drop);
+            assert!(
+                match &result {
+                    Err(CacheError::ReportRejected(ReportRejection::SecondContinuation)) => {
+                        is_second
+                    }
+                    Err(CacheError::ReportRejected(
+                        ReportRejection::ContinuationWithSiblings,
+                    )) => !is_second,
+                    _ => false,
+                },
+                "{what}: {result:?}"
+            );
+            assert_eq!(quota.applied_usage(), usage);
+        }
         Ok(())
     }
 
@@ -659,7 +729,8 @@ mod tests {
                 CompressedJobSubmission {
                     compressed_serialized_task_graph: vec![0],
                     compressed_serialized_job_inputs: Vec::new(),
-                },
+                }
+                .into(),
             ]))
             .await
             .map(drop);
@@ -687,6 +758,7 @@ mod tests {
             quota.applied_usage(),
             ChildJobUsage {
                 count: 2,
+                num_continuations: 0,
                 size: 2 * child_size,
             }
         );
@@ -720,9 +792,11 @@ mod tests {
             ChildJobUsage {
                 count: MAX_CHILDREN_PER_JOB - 1,
                 size: 0,
+                num_continuations: 0,
             },
             ChildJobUsage {
                 count: 0,
+                num_continuations: 0,
                 size: MAX_JOB_CHILDREN_SIZE - child_size,
             },
         ] {
@@ -738,6 +812,7 @@ mod tests {
             let over_limits = applied_usage
                 + ChildJobUsage {
                     count: 2,
+                    num_continuations: 0,
                     size: 2 * child_size,
                 };
             assert!(
@@ -768,6 +843,7 @@ mod tests {
                 applied_usage
                     + ChildJobUsage {
                         count: 1,
+                        num_continuations: 0,
                         size: child_size,
                     }
             );
@@ -789,7 +865,7 @@ mod tests {
     /// * Appending the task input fails.
     /// * The decompression fails.
     /// * The task graph and job inputs don't decompress to `decompressed_size` bytes.
-    fn child_decompressing_to(decompressed_size: u64) -> CompressedJobSubmission {
+    fn child_decompressing_to(decompressed_size: u64) -> ChildJobSubmission {
         let decoded_size = |compressed: &[u8]| {
             u64::try_from(
                 decode_zstd_bytes(compressed)
@@ -830,6 +906,7 @@ mod tests {
             compressed_serialized_task_graph,
             compressed_serialized_job_inputs,
         }
+        .into()
     }
 
     #[test]
@@ -889,7 +966,8 @@ mod tests {
                 CompressedJobSubmission {
                     compressed_serialized_task_graph,
                     compressed_serialized_job_inputs: Vec::new(),
-                },
+                }
+                .into(),
             ]))
             .await
             .map(drop);
@@ -910,6 +988,7 @@ mod tests {
             quota.applied_usage(),
             ChildJobUsage {
                 count: 1,
+                num_continuations: 0,
                 size: child_size,
             }
         );

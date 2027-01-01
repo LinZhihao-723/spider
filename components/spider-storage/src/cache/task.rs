@@ -345,13 +345,15 @@ pub struct PreparedChild {
     aggregators: Vec<AggregatorDescriptor>,
     connected_aggregators: BTreeSet<AggregatorId>,
     num_tasks: usize,
+    is_continuation: bool,
     submission: Arc<ValidatedCompressedJobSubmission>,
 }
 
 impl PreparedChild {
     /// Factory function.
     ///
-    /// Builds the child's task graph from `validated_submission`.
+    /// Builds the child's task graph from `validated_submission`. The child is the continuation of
+    /// its parent if `is_continuation`.
     ///
     /// # Returns
     ///
@@ -364,6 +366,7 @@ impl PreparedChild {
     /// * [`TaskGraph::from_parts`]'s errors.
     pub async fn create(
         validated_submission: ValidatedJobSubmission,
+        is_continuation: bool,
     ) -> Result<Self, InternalError> {
         let num_tasks = validated_submission.task_graph().get_num_tasks();
         let (submitted_task_graph, task_graph_input, submission) =
@@ -383,8 +386,17 @@ impl PreparedChild {
             aggregators,
             connected_aggregators,
             num_tasks,
+            is_continuation,
             submission: Arc::new(submission),
         })
+    }
+
+    /// # Returns
+    ///
+    /// Whether the child is the continuation of its parent.
+    #[must_use]
+    pub const fn is_continuation(&self) -> bool {
+        self.is_continuation
     }
 
     /// # Returns
@@ -1422,7 +1434,7 @@ mod tests {
 
     use super::*;
     use crate::cache::child_job_quota::ChildJobQuota;
-    use crate::job_submission::CompressedJobSubmission;
+    use crate::job_submission::ChildJobSubmission;
     use crate::job_submission::create_validated_submission;
     use crate::state::test_utils::create_test_child_submission;
 
@@ -1462,7 +1474,7 @@ mod tests {
         tcb: &SharedTaskControlBlock,
         id: TaskInstanceId,
         task_outputs: Vec<TaskOutput>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> Result<Vec<TaskIndex>, CacheError> {
         let shutdown_handle = ShutdownHandle::new();
         let child_job_quota = ChildJobQuota::default();
@@ -2771,7 +2783,7 @@ mod tests {
             .collect();
         assert_eq!(
             taken_inputs,
-            vec![create_test_child_submission(1).compressed_serialized_job_inputs]
+            vec![create_test_child_submission(1).job.compressed_serialized_job_inputs]
         );
         Ok(())
     }
@@ -2814,7 +2826,7 @@ mod tests {
         let expected_inputs: Vec<_> = [0, 10, 20, 21]
             .into_iter()
             .map(|input_byte| {
-                create_test_child_submission(input_byte).compressed_serialized_job_inputs
+                create_test_child_submission(input_byte).job.compressed_serialized_job_inputs
             })
             .collect();
         assert_eq!(taken_inputs, expected_inputs);

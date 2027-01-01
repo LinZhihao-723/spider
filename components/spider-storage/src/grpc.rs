@@ -1485,6 +1485,7 @@ mod tests {
     use crate::db::JobIdReservationError;
     use crate::inbound_queue::InboundQueueSender;
     use crate::inbound_queue::create_inbound_queue;
+    use crate::job_submission::ChildJobSubmission;
     use crate::job_submission::CompressedJobSubmission;
     use crate::job_submission::compress_job_inputs;
     use crate::job_submission::compress_task_graph;
@@ -1616,11 +1617,12 @@ mod tests {
                 execution_manager_id: em_id.get(),
                 session_id: 0,
                 serialized_outputs: outputs,
-                children: vec![storage::CompressedJobSubmission {
+                children: vec![storage::ChildJobSubmission {
                     compressed_serialized_task_graph: compress_task_graph(&graph),
                     compressed_serialized_task_graph_input: compress_job_inputs(
                         &create_test_task_graph_input(),
                     ),
+                    is_continuation: false,
                 }],
                 serialized_aggregator_updates: AggregatorUpdates::default().to_bytes(),
                 serialized_aggregator_maps: Vec::new(),
@@ -1979,14 +1981,14 @@ mod tests {
             &grpc,
             root_id,
             TaskOutputsSerializer::from_tuple(&(1,))?,
-            vec![CompressedJobSubmission {
+            vec![ChildJobSubmission::from(CompressedJobSubmission {
                 compressed_serialized_task_graph: compress_task_graph(
                     &create_test_child_task_graph(1, &[SUM, SUM]),
                 ),
                 compressed_serialized_job_inputs: compress_job_inputs(
                     &create_test_task_graph_input(),
                 ),
-            }],
+            })],
         )
         .await?;
         let [child_id] = child_job_ids(&grpc, root_id).await?[..] else {
@@ -2151,7 +2153,7 @@ mod tests {
         grpc: &TestGrpcServiceState,
         job_id: JobId,
         serialized_outputs: Vec<u8>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> Result<(), StorageServerError> {
         let instance = grpc
             .inner

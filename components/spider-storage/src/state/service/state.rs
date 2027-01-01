@@ -55,6 +55,7 @@ use crate::inbound_queue::InboundBatch;
 use crate::inbound_queue::InboundQueueEntry;
 use crate::inbound_queue::InboundQueueReceiverHandle;
 use crate::inbound_queue::InboundQueueSender;
+use crate::job_submission::ChildJobSubmission;
 use crate::job_submission::CompressedJobSubmission;
 use crate::job_submission::ValidatedJobSubmission;
 use crate::partial_mutation::PartialMutationGuard;
@@ -595,13 +596,13 @@ impl<
         }
     }
 
-    /// Gets the outputs of a root job.
+    /// Gets the result of a root job: its outputs, or the result of its continuation if it has one.
     ///
     /// A provisional job is answered as absent (see [`Self::look_up_for_client`]).
     ///
     /// # Returns
     ///
-    /// The outputs of the job on success.
+    /// The result of the job on success.
     ///
     /// # Errors
     ///
@@ -612,7 +613,7 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::look_up_for_client`]'s errors.
-    /// * [`SharedJobControlBlock::get_outputs`]'s errors, if the job is in the cache.
+    /// * [`Self::cached_job_result`]'s errors, if the job is in the cache.
     /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
     /// * [`ExternalJobOrchestration::get_outputs`]'s errors, if the job is not in the cache (DB
     ///   fallback).
@@ -629,7 +630,7 @@ impl<
                 if !jcb.is_root() {
                     return Err(not_a_root_job(job_id));
                 }
-                Ok(jcb.get_outputs().await?)
+                self.cached_job_result(jcb).await
             }
             ClientLookup::Uncached(outputs) => Ok(outputs),
         }
@@ -766,7 +767,8 @@ impl<
     ///
     /// # Returns
     ///
-    /// The state of the job, with its outputs or its error message if it has ended, on success.
+    /// The state of the job, with its result (see [`Self::get_job_outputs`]) or its error message if
+    /// it has ended, on success.
     ///
     /// # Errors
     ///
@@ -778,7 +780,7 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::look_up_for_client`]'s errors, with [`Self::uncached_root_state`] as its read.
-    /// * [`SharedJobControlBlock::get_outputs`]'s errors, if the job is in the cache.
+    /// * [`Self::cached_job_result`]'s errors, if the job is in the cache.
     /// * [`Self::uncached_root_state`]'s errors, if the job is not in the cache (DB fallback).
     /// * [`ExternalJobOrchestration::get_outputs`]'s errors, if the job is not in the cache (DB
     ///   fallback).
@@ -810,7 +812,7 @@ impl<
         };
         let outputs = match &lookup {
             _ if state != JobState::Succeeded => None,
-            ClientLookup::Cached(jcb) => Some(jcb.get_outputs().await?),
+            ClientLookup::Cached(jcb) => Some(self.cached_job_result(jcb.clone()).await?),
             ClientLookup::Uncached(_) => Some(self.inner.db.get_outputs(job_id).await?),
         };
         let error = if state == JobState::Failed {
@@ -949,7 +951,7 @@ impl<
         task_instance_id: TaskInstanceId,
         task_index: TaskIndex,
         serialized_outputs: Vec<u8>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
         serialized_aggregator_maps: Vec<u8>,
     ) -> Result<JobState, StorageServerError> {
@@ -1628,6 +1630,35 @@ impl<
             return Err(not_a_root_job(job_id));
         }
         Ok(state)
+    }
+
+    /// Gets the result of `jcb`, a cached job: its outputs, or those of the last job in its chain of
+    /// continuations. The rest of the chain is read from the database from the first job on that has
+    /// left the cache.
+    ///
+    /// # Returns
+    ///
+    /// The result of the job on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SharedJobControlBlock::ensure_succeeded`]'s errors, if the job has a continuation.
+    /// * [`SharedJobControlBlock::get_outputs`]'s errors.
+    /// * [`ExternalJobOrchestration::get_outputs`]'s errors.
+    async fn cached_job_result(
+        &self,
+        mut jcb: SharedJobControlBlock<InboundQueueSenderType, TaskInstancePoolConnectorType>,
+    ) -> Result<Vec<TaskOutput>, StorageServerError> {
+        while let Some(continuation_id) = jcb.continuation_id() {
+            jcb.ensure_succeeded().await?;
+            let Some(continuation) = self.inner.job_cache.get(continuation_id).await else {
+                return Ok(self.inner.db.get_outputs(continuation_id).await?);
+            };
+            jcb = continuation;
+        }
+        Ok(jcb.get_outputs().await?)
     }
 
     /// Looks a job up for a client job request, which must treat a provisional job as absent:

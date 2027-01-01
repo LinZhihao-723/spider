@@ -211,6 +211,7 @@ async fn a_job_id_handed_out_twice_is_corruption_and_writes_nothing() -> anyhow:
                     root_id: parent_id,
                     depth: 1,
                     resource_group_id,
+                    is_continuation: false,
                     compressed_job_submission: Arc::new(compressed_job_submission),
                 }],
             },
@@ -264,7 +265,7 @@ async fn a_locked_job_id_counter_fails_only_the_allocations_that_need_a_new_rang
     assert_eq!(filler_children.len(), num_filler_children);
     let parent_id = env.start_root(&JobShape::ONE_TASK).await;
 
-    let submission = JobShape::ONE_TASK.child();
+    let submission = JobShape::ONE_TASK.child().job;
     let result = env
         .service
         .register_job(

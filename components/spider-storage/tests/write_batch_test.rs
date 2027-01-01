@@ -171,6 +171,7 @@ impl Fixture {
                         root_id: parent_id,
                         depth: 1,
                         resource_group_id: self.resource_group_id,
+                        is_continuation: false,
                         compressed_job_submission: Arc::new(submission),
                     }],
                 },

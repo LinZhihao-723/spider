@@ -214,10 +214,21 @@ impl LoadedTree {
     ///   [`JobState::Failed`] or [`JobState::Cancelled`] child row.
     /// * [`Violation::CommitReadyJobWithUnsucceededChild`] if a [`JobState::CommitReady`] job has a
     ///   child row that is not [`JobState::Succeeded`].
+    /// * [`Violation::MissingContinuation`] if a [`JobState::CommitReady`] job has a continuation,
+    ///   but no child row.
     /// * [`Violation::RootDisagreesWithParentChain`] if a job is misplaced (see [`Self::group`]).
     fn check_jobs(&self) -> Result<(), Violation> {
         for job in &self.jobs {
             let job_id = job.context.id();
+            if let Some(continuation_id) = job.context.continuation_id()
+                && job.context.state().job_state() == JobState::CommitReady
+                && job.child_rows == ChildRows::Empty
+            {
+                return Err(Violation::MissingContinuation {
+                    job_id,
+                    continuation_id,
+                });
+            }
             match (job.context.state().job_state(), job.child_rows) {
                 (
                     JobState::Ready | JobState::Running,
@@ -356,6 +367,7 @@ pub(super) struct RecoveredRow {
     pub(super) state: JobState,
     pub(super) has_commit: bool,
     pub(super) has_cleanup: bool,
+    pub(super) continuation_id: Option<JobId>,
 }
 
 impl From<&RecoverableJobContext> for RecoveredRow {
@@ -367,6 +379,7 @@ impl From<&RecoverableJobContext> for RecoveredRow {
             state: context.state().job_state(),
             has_commit: task_graph.get_commit_task_descriptor().is_some(),
             has_cleanup: task_graph.get_cleanup_task_descriptor().is_some(),
+            continuation_id: context.continuation_id(),
         }
     }
 }
@@ -589,6 +602,60 @@ mod tests {
         ] {
             assert_eq!(failure_updates_of_one_tree(rows), None, "{description}");
         }
+    }
+
+    #[test]
+    fn a_tree_whose_continuation_is_missing_fails_as_a_whole() {
+        let root = |state, continuation_id| RecoveredRow {
+            state,
+            has_commit: true,
+            continuation_id: Some(JobId::from(continuation_id)),
+            ..ROOT_ROW
+        };
+        for (description, rows) in [
+            (
+                "a blocking root with a running continuation",
+                vec![
+                    (root(JobState::BlockingOnChildren, 2), vec![JobState::Running]),
+                    (row(2, 1, JobState::Running), Vec::new()),
+                ],
+            ),
+            (
+                "a commit-ready root whose continuation has succeeded",
+                vec![(root(JobState::CommitReady, 2), vec![JobState::Succeeded])],
+            ),
+        ] {
+            assert_eq!(failure_updates_of_one_tree(rows), None, "{description}");
+        }
+        assert_tree_failures([
+            (
+                "a blocking root whose continuation is not its child",
+                vec![
+                    (root(JobState::BlockingOnChildren, 3), vec![JobState::Running]),
+                    (row(2, 1, JobState::Running), Vec::new()),
+                ],
+                tree_failure(
+                    "I1: the continuation 3 of the job 1 is not one of its children",
+                    &[(1, JobState::BlockingOnChildren), (2, JobState::Running)],
+                ),
+            ),
+            (
+                "a commit-ready root with a continuation and no child row",
+                vec![(root(JobState::CommitReady, 2), Vec::new())],
+                tree_failure(
+                    "I1: the continuation 2 of the job 1 is not one of its children",
+                    &[(1, JobState::CommitReady)],
+                ),
+            ),
+            (
+                "a running root with a continuation",
+                vec![(root(JobState::Running, 2), Vec::new())],
+                tree_failure(
+                    "I1: the job 1 has a continuation without having registered children",
+                    &[(1, JobState::Running)],
+                ),
+            ),
+        ]);
     }
 
     #[test]

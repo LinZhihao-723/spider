@@ -46,6 +46,9 @@ pub struct RecoverableJobContext {
 
     /// The job's depth in its tree, 0 for a root.
     depth: u32,
+
+    /// The child whose result is the job's, if any.
+    continuation_id: Option<JobId>,
 }
 
 impl RecoverableJobContext {
@@ -79,6 +82,7 @@ impl RecoverableJobContext {
         let StoredJobResults {
             outputs,
             aggregator_state,
+            continuation_id,
         } = stored_results;
         let corrupted = |what: &str| DbError::CorruptedDbState(format!("job `{id}` {what}"));
         let task_graph = submission.task_graph();
@@ -128,6 +132,7 @@ impl RecoverableJobContext {
             submission,
             lineage,
             depth,
+            continuation_id,
         })
     }
 
@@ -153,6 +158,7 @@ impl RecoverableJobContext {
             submission: self.submission,
             lineage: self.lineage,
             depth: self.depth,
+            continuation_id: self.continuation_id,
         }
     }
 
@@ -164,6 +170,11 @@ impl RecoverableJobContext {
     #[must_use]
     pub(crate) const fn lineage(&self) -> Option<JobLineage> {
         self.lineage
+    }
+
+    #[must_use]
+    pub(crate) const fn continuation_id(&self) -> Option<JobId> {
+        self.continuation_id
     }
 
     /// # Returns
@@ -193,6 +204,9 @@ pub struct RecoverableJobParts {
 
     /// The job's depth in its tree, 0 for a root.
     pub depth: u32,
+
+    /// The child whose result is the job's, if any.
+    pub continuation_id: Option<JobId>,
 }
 
 /// The results that the row of a recoverable job stores.
@@ -200,6 +214,9 @@ pub struct RecoverableJobParts {
 pub struct StoredJobResults {
     pub outputs: Option<Vec<TaskOutput>>,
     pub aggregator_state: Option<JobAggregatorState>,
+
+    /// The child whose result is the job's, if any.
+    pub continuation_id: Option<JobId>,
 }
 
 /// The state of a recoverable job, with the data that the state needs.
@@ -325,6 +342,10 @@ pub struct ChildJobInsertion {
     pub root_id: JobId,
     pub depth: u32,
     pub resource_group_id: ResourceGroupId,
+
+    /// Whether the child is the continuation of its parent, whose row names it.
+    pub is_continuation: bool,
+
     pub compressed_job_submission: Arc<ValidatedCompressedJobSubmission>,
 }
 
@@ -345,6 +366,7 @@ impl std::fmt::Debug for ChildJobInsertion {
             .field("root_id", &self.root_id)
             .field("depth", &self.depth)
             .field("resource_group_id", &self.resource_group_id)
+            .field("is_continuation", &self.is_continuation)
             .field(
                 "compressed_serialized_task_graph_size",
                 &self
@@ -603,13 +625,15 @@ pub trait ExternalJobOrchestration {
     ///
     /// # Returns
     ///
-    /// The outputs of the job on success.
+    /// The outputs of the job on success. If the job has a continuation, the outputs of the last
+    /// job in its chain of continuations.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`DbError::JobNotFound`] if the `job_id` does not exist.
+    /// * [`DbError::JobNotFound`] if the `job_id` does not exist, or if a job in its chain of
+    ///   continuations doesn't, because the tree is deleted at the same time.
     /// * [`DbError::UnexpectedJobState`] if the job is not in [`JobState::Succeeded`] state.
     /// * [`DbError::CorruptedDbState`] if the data in the DB is corrupted.
     /// * [`DbError::ValueDeserializationFailure`] if the job outputs deserialization fails.
@@ -1045,7 +1069,8 @@ pub trait InternalJobOrchestration: JobIdRangeReservation {
     ) -> Result<(), DbError>;
 
     /// Deletes all expired terminated jobs, except those whose tree's root exists and isn't
-    /// terminated: recovering the tree needs their rows. The pairs of their maps are deleted later.
+    /// terminated and expired too: recovering the tree needs their rows, and the root's result can
+    /// be that of a job below it. The pairs of their maps are deleted later.
     ///
     /// # Parameters
     ///
@@ -1498,6 +1523,7 @@ mod tests {
                 StoredJobResults {
                     outputs: Some(outputs()),
                     aggregator_state: None,
+                    continuation_id: None,
                 },
                 None,
                 0,
@@ -1562,6 +1588,7 @@ mod tests {
                 StoredJobResults {
                     outputs,
                     aggregator_state: None,
+                    continuation_id: None,
                 },
                 None,
                 0,
@@ -1600,6 +1627,7 @@ mod tests {
                     StoredJobResults {
                         outputs: Some(outputs()),
                         aggregator_state,
+                        continuation_id: None,
                     },
                     None,
                     0,

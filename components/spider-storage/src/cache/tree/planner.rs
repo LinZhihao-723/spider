@@ -403,6 +403,9 @@ impl EventPlan {
     /// * [`InternalError::ChildrenOverJobLimits`] if the event is a
     ///   [`TreeEventKind::RegularTasksDone`] whose children exceed the limits of one job (see
     ///   [`ChildJobUsage::is_within_job_limits`]), and the job's state accepts it.
+    /// * [`InternalError::ContinuationNotAlone`] if the event is a
+    ///   [`TreeEventKind::RegularTasksDone`] with a continuation beside other children, and the
+    ///   job's state accepts it.
     ///
     /// ## Forwarded from calls
     ///
@@ -439,6 +442,9 @@ impl EventPlan {
                         count: children.count,
                         size: children.size,
                     });
+                }
+                if children.num_continuations > 0 && children.count > 1 {
+                    return Err(InternalError::ContinuationNotAlone(job_id));
                 }
                 Self::register_children(job_id, outputs.clone(), children)
             }
@@ -873,6 +879,7 @@ mod tests {
                 has_commit: false,
                 has_cleanup: false,
                 num_active_children: 0,
+                continuation_id: None,
             },
             vec![
                 vec![0; first_output_size],
@@ -921,6 +928,7 @@ mod tests {
     fn a_child_set_counts_toward_the_round_payload() {
         let children = ChildJobUsage {
             count: 1,
+            num_continuations: 0,
             size: MAX_ROUND_PAYLOAD,
         };
         let mut plan = Plan::default();
@@ -936,7 +944,11 @@ mod tests {
 
     #[test]
     fn every_child_set_of_a_round_is_planned_in_order_within_the_payload_budget() {
-        let children = ChildJobUsage { count: 1, size: 1 };
+        let children = ChildJobUsage {
+            count: 1,
+            num_continuations: 0,
+            size: 1,
+        };
         let mut plan = Plan::default();
         plan.merge(completion(2, 1));
         plan.merge(registration(3, children));
@@ -972,6 +984,7 @@ mod tests {
                 5,
                 ChildJobUsage {
                     count: 1,
+                    num_continuations: 0,
                     size: MAX_ROUND_PAYLOAD,
                 }
             )),

@@ -19,6 +19,7 @@ use spider_storage::cache::error::ReportRejection;
 use spider_storage::cache::error::StaleStateError;
 use spider_storage::db::DbError;
 use spider_storage::grpc::GrpcServiceState;
+use spider_storage::job_submission::ChildJobSubmission;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::limits::MAX_CHILDREN_PER_JOB;
 use spider_storage::limits::MAX_DEPTH;
@@ -185,7 +186,7 @@ impl TestEnv {
     async fn pause_a_report_holding_the_quota_lock(
         &self,
         execution_policy: ExecutionPolicy,
-        holder_children: Vec<CompressedJobSubmission>,
+        holder_children: Vec<ChildJobSubmission>,
     ) -> QuotaLockHolder {
         let job_id = self.start_independent_job(2, execution_policy, false).await;
         let holder_task_instance_id = self.create_instance(job_id, TaskId::Index(0)).await;
@@ -230,7 +231,7 @@ async fn a_report_with_children_blocks_its_job_and_inserts_them_once() -> anyhow
     let children: Vec<_> = (1..=3).map(chain_child).collect();
     let task_graphs: Vec<_> = children
         .iter()
-        .map(|child| child.compressed_serialized_task_graph.clone())
+        .map(|child| child.job.compressed_serialized_task_graph.clone())
         .collect();
 
     let task_id = TaskId::Index(0);
@@ -430,7 +431,7 @@ async fn sibling_tasks_register_the_union_of_their_children_in_task_order() -> a
             .collect::<Vec<_>>(),
         child_shapes
             .iter()
-            .map(|shape| shape.child().compressed_serialized_task_graph)
+            .map(|shape| shape.child().job.compressed_serialized_task_graph)
             .collect::<Vec<_>>()
     );
     let child_ids: Vec<JobId> = rows.iter().map(|row| row.id).collect();
@@ -462,7 +463,7 @@ async fn sibling_tasks_register_the_union_of_their_children_in_task_order() -> a
 async fn a_report_over_a_limit_fails_its_task() -> anyhow::Result<()> {
     struct Case {
         output_size: usize,
-        children: fn() -> Vec<CompressedJobSubmission>,
+        children: fn() -> Vec<ChildJobSubmission>,
         error_prefix: String,
     }
 
@@ -577,7 +578,7 @@ async fn children_over_the_job_limits_across_reports_fail_the_task_before_decodi
     let stored_children: Vec<_> = iter::repeat_with(|| large_child(2 * MIB)).take(2).collect();
     let stored_bytes: u64 = stored_children
         .iter()
-        .map(CompressedJobSubmission::size)
+        .map(ChildJobSubmission::size)
         .sum();
     assert_eq!(
         env.task_success(
@@ -596,7 +597,7 @@ async fn children_over_the_job_limits_across_reports_fail_the_task_before_decodi
         .collect();
     let undecodable_bytes: u64 = undecodable_children
         .iter()
-        .map(CompressedJobSubmission::size)
+        .map(ChildJobSubmission::size)
         .sum();
     assert_eq!(
         env.task_success(
@@ -916,7 +917,7 @@ async fn a_queued_report_fails_its_task_if_the_earlier_reports_children_leave_no
     let total_size = holder_children
         .iter()
         .chain(&queued_children)
-        .map(CompressedJobSubmission::size)
+        .map(ChildJobSubmission::size)
         .sum::<u64>();
     let holder = env
         .pause_a_report_holding_the_quota_lock(ExecutionPolicy::default(), holder_children)
@@ -1136,7 +1137,7 @@ async fn a_duplicate_report_with_children_stores_nothing() -> anyhow::Result<()>
     };
     assert_eq!(
         *compressed_serialized_task_graph,
-        child_shape.child().compressed_serialized_task_graph
+        child_shape.child().job.compressed_serialized_task_graph
     );
     env.drain_ready_tasks(&[(child_id, &child_shape)]).await;
     assert_eq!(
@@ -1235,7 +1236,7 @@ async fn external_job_rpcs_reject_a_child_except_for_its_state_and_error() -> an
 /// # Panics
 ///
 /// Panics if the job fails to compress.
-fn chain_child(num_tasks: usize) -> CompressedJobSubmission {
+fn chain_child(num_tasks: usize) -> ChildJobSubmission {
     let (graph, inputs) = build_chain_task_graph(num_tasks, ExecutionPolicy::default());
     CompressedJobSubmission {
         compressed_serialized_task_graph: compress_task_graph(&graph)
@@ -1243,6 +1244,7 @@ fn chain_child(num_tasks: usize) -> CompressedJobSubmission {
         compressed_serialized_job_inputs: compress_job_inputs(&inputs)
             .expect("input compression should succeed"),
     }
+    .into()
 }
 
 /// Asserts that the spawned success report `report` isn't answered within half a second, while it
@@ -1263,7 +1265,7 @@ async fn assert_waiting(report: &mut JoinHandle<JobResult>, what: &str) {
 /// # Returns
 ///
 /// `num_children` copies of [`chain_child`] of `num_tasks` tasks.
-fn chain_children(num_tasks: usize, num_children: usize) -> Vec<CompressedJobSubmission> {
+fn chain_children(num_tasks: usize, num_children: usize) -> Vec<ChildJobSubmission> {
     vec![chain_child(num_tasks); num_children]
 }
 
@@ -1279,10 +1281,10 @@ fn child_task_graphs(rows: Vec<ChildRow>) -> Vec<Vec<u8>> {
 /// # Returns
 ///
 /// The compressed serialized task graphs of `children`, in order.
-fn child_task_graphs_of(children: &[CompressedJobSubmission]) -> Vec<&[u8]> {
+fn child_task_graphs_of(children: &[ChildJobSubmission]) -> Vec<&[u8]> {
     children
         .iter()
-        .map(|child| child.compressed_serialized_task_graph.as_slice())
+        .map(|child| child.job.compressed_serialized_task_graph.as_slice())
         .collect()
 }
 
@@ -1293,7 +1295,7 @@ fn child_task_graphs_of(children: &[CompressedJobSubmission]) -> Vec<&[u8]> {
 /// # Panics
 ///
 /// Panics if the job fails to build or to compress.
-fn large_child(input_size: usize) -> CompressedJobSubmission {
+fn large_child(input_size: usize) -> ChildJobSubmission {
     let (graph, _) = build_chain_task_graph(1, ExecutionPolicy::default());
     let mut inputs = TaskGraphInputBuilder::new();
     inputs
@@ -1305,16 +1307,18 @@ fn large_child(input_size: usize) -> CompressedJobSubmission {
         compressed_serialized_job_inputs: compress_job_inputs(&inputs.build())
             .expect("input compression should succeed"),
     }
+    .into()
 }
 
 /// # Returns
 ///
 /// A child job of `size` bytes that fails to decode.
-fn undecodable_child(size: usize) -> CompressedJobSubmission {
+fn undecodable_child(size: usize) -> ChildJobSubmission {
     CompressedJobSubmission {
         compressed_serialized_task_graph: vec![0u8; size],
         compressed_serialized_job_inputs: Vec::new(),
     }
+    .into()
 }
 
 /// # Returns

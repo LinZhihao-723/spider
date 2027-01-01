@@ -11,7 +11,7 @@ use bincode::Options;
 use bytes::Bytes;
 use futures_util::SinkExt;
 use futures_util::StreamExt;
-use spider_core::job::submission::CompressedJobSubmission;
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::task::TaskContext;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
@@ -78,7 +78,7 @@ pub enum Outcome {
     /// `elapsed_us` is the in-FFI duration measured by the executor.
     Success {
         outputs: Vec<u8>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
         aggregator_updates: Vec<u8>,
         aggregator_maps: Vec<u8>,
         elapsed_us: u64,
@@ -557,6 +557,7 @@ async fn forward_executor_logs<ReaderType: AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use spider_core::job::submission::CompressedJobSubmission;
     use spider_core::task::TdlContext;
     use spider_core::task::TimeoutPolicy;
     use spider_core::types::io::SerializedTaskOutputs;
@@ -631,13 +632,19 @@ mod tests {
     fn decode_response_preserves_payloads_and_elapsed_time() -> anyhow::Result<()> {
         let outputs = vec![0, 255, 128, 7];
         let children = vec![
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![0, 255, 10],
-                compressed_serialized_job_inputs: vec![128, 3],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![0, 255, 10],
+                    compressed_serialized_job_inputs: vec![128, 3],
+                },
+                is_continuation: false,
             },
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![4, 0],
-                compressed_serialized_job_inputs: vec![255, 5, 6],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![4, 0],
+                    compressed_serialized_job_inputs: vec![255, 5, 6],
+                },
+                is_continuation: true,
             },
         ];
         for (children, aggregator_updates, aggregator_maps) in [

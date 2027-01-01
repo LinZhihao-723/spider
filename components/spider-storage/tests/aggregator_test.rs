@@ -40,6 +40,7 @@ use spider_storage::cache::error::StaleStateError;
 use spider_storage::db::DbError;
 use spider_storage::db::InternalJobOrchestration;
 use spider_storage::db::MariaDbStorageConnector;
+use spider_storage::job_submission::ChildJobSubmission;
 use spider_storage::job_submission::CompressedJobSubmission;
 use spider_storage::limits::MAX_DEPTH;
 use spider_storage::state::StorageServerError;
@@ -215,7 +216,7 @@ impl AggregatorJob {
     /// # Panics
     ///
     /// Panics if the job fails to compress.
-    fn child(&self) -> CompressedJobSubmission {
+    fn child(&self) -> ChildJobSubmission {
         let (graph, inputs) = self.build();
         CompressedJobSubmission {
             compressed_serialized_task_graph: compress_task_graph(&graph)
@@ -223,6 +224,7 @@ impl AggregatorJob {
             compressed_serialized_job_inputs: compress_job_inputs(&inputs)
                 .expect("input compression should succeed"),
         }
+        .into()
     }
 }
 
@@ -333,7 +335,7 @@ impl TestEnv {
         task_index: TaskIndex,
         task_instance_id: TaskInstanceId,
         contributions: &[ContributionType],
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> JobResult {
         self.report_updates(
             (job_id, task_index, task_instance_id),
@@ -358,7 +360,7 @@ impl TestEnv {
         (job_id, task_index, task_instance_id): (JobId, TaskIndex, TaskInstanceId),
         contributions: &[ContributionType],
         serialized_updates: Vec<u8>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> JobResult {
         self.service
             .succeed_task_instance(
@@ -389,7 +391,7 @@ impl TestEnv {
         job_id: JobId,
         task_index: TaskIndex,
         updates: &[(u32, AggregatorUpdateValue)],
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> JobState {
         let (task_instance_id, _) = self.create_reading_instance(job_id, task_index).await;
         self.report_updates::<i64>(
@@ -444,7 +446,7 @@ impl TestEnv {
         &self,
         job_id: JobId,
         contributions: &[i64],
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
     ) -> Vec<JobId> {
         let num_children = children.len();
         let (task_instance_id, _) = self.create_reading_instance(job_id, 0).await;
@@ -1477,7 +1479,7 @@ async fn ranges_are_accepted_only_as_a_whole() -> anyhow::Result<()> {
 #[ignore = "requires MariaDB"]
 async fn a_root_that_does_not_start_at_0_is_rejected_before_it_is_stored() -> anyhow::Result<()> {
     let env = TestEnv::start().await;
-    let submission = AggregatorJob::child_of(1, 1, &[]).child();
+    let submission = AggregatorJob::child_of(1, 1, &[]).child().job;
     let result = env
         .service
         .register_job(

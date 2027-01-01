@@ -1,5 +1,6 @@
 use spider_core::compression::decode_bounded_zstd_bytes;
 use spider_core::compression::{self};
+pub use spider_core::job::submission::ChildJobSubmission;
 pub use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorOperation;

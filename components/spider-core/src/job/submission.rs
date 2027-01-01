@@ -59,6 +59,38 @@ impl CompressedJobSubmission {
     }
 }
 
+/// The submission of a child of a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildJobSubmission {
+    pub job: CompressedJobSubmission,
+
+    /// Whether the child is the continuation of the job, whose result becomes the job's. A job has
+    /// at most one.
+    pub is_continuation: bool,
+}
+
+impl ChildJobSubmission {
+    /// # Returns
+    ///
+    /// The total size of the child's compressed serialized task graph and job inputs.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.job.size()
+    }
+}
+
+impl From<CompressedJobSubmission> for ChildJobSubmission {
+    /// # Returns
+    ///
+    /// The submission of `job` as a child that isn't the continuation.
+    fn from(job: CompressedJobSubmission) -> Self {
+        Self {
+            job,
+            is_continuation: false,
+        }
+    }
+}
+
 /// A commit or cleanup task reported what only regular tasks can report.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidFinalizingOutcome {
@@ -80,7 +112,7 @@ pub enum TaskSuccessOutcome {
     /// are none, and its serialized [`AggregatorMaps`](crate::task::AggregatorMaps), which are too.
     Regular {
         serialized_outputs: Vec<u8>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
         serialized_aggregator_maps: Vec<u8>,
     },
@@ -108,7 +140,7 @@ impl TaskSuccessOutcome {
     pub fn new(
         task_id: TaskId,
         serialized_outputs: Vec<u8>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
         serialized_aggregator_updates: Vec<u8>,
         serialized_aggregator_maps: Vec<u8>,
     ) -> Result<Self, InvalidFinalizingOutcome> {
@@ -141,6 +173,7 @@ const _: () = assert!(
 
 #[cfg(test)]
 mod tests {
+    use super::ChildJobSubmission;
     use super::CompressedJobSubmission;
     use super::InvalidFinalizingOutcome;
     use super::TaskSuccessOutcome;
@@ -149,13 +182,19 @@ mod tests {
     #[test]
     fn regular_outcome_preserves_its_payloads() -> anyhow::Result<()> {
         let children = vec![
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![1],
-                compressed_serialized_job_inputs: vec![2],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![1],
+                    compressed_serialized_job_inputs: vec![2],
+                },
+                is_continuation: false,
             },
-            CompressedJobSubmission {
-                compressed_serialized_task_graph: vec![3],
-                compressed_serialized_job_inputs: vec![4],
+            ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![3],
+                    compressed_serialized_job_inputs: vec![4],
+                },
+                is_continuation: true,
             },
         ];
         assert_eq!(
@@ -202,9 +241,12 @@ mod tests {
                 TaskSuccessOutcome::new(
                     task_id,
                     Vec::new(),
-                    vec![CompressedJobSubmission {
-                        compressed_serialized_task_graph: vec![1],
-                        compressed_serialized_job_inputs: vec![2],
+                    vec![ChildJobSubmission {
+                        job: CompressedJobSubmission {
+                            compressed_serialized_task_graph: vec![1],
+                            compressed_serialized_job_inputs: vec![2],
+                        },
+                        is_continuation: false,
                     }],
                     Vec::new(),
                     Vec::new(),

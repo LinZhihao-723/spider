@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -221,6 +222,7 @@ impl<
                 depth: parent.child_depth(),
                 is_committed: AtomicBool::new(visibility == Visibility::Committed),
                 child_job_quota: ChildJobQuota::default(),
+                continuation_id: OnceLock::new(),
                 maps: JobMaps::create(id, num_tasks, &aggregators, &parent_jcb.tree, visibility),
                 aggregators,
                 hooks: parent_jcb.hooks.clone(),
@@ -272,6 +274,7 @@ impl<
             submission,
             lineage,
             depth,
+            continuation_id,
         } = recoverable_job_context.into_parts();
         let state = recoverable_state.job_state();
         let aggregators = if state == JobState::CleanupReady {
@@ -340,6 +343,7 @@ impl<
                 depth,
                 is_committed: AtomicBool::new(true),
                 child_job_quota: ChildJobQuota::default(),
+                continuation_id: continuation_id.map_or_else(OnceLock::new, OnceLock::from),
                 maps: JobMaps::create(
                     id,
                     num_incomplete_tasks,
@@ -444,6 +448,29 @@ impl<
 
     /// # Returns
     ///
+    /// The ID of the child whose result is the job's, or [`None`] if the job's own outputs are its
+    /// result.
+    #[must_use]
+    pub fn continuation_id(&self) -> Option<JobId> {
+        self.inner.continuation_id.get().copied()
+    }
+
+    /// Makes the job's child `continuation_id` its continuation.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::ContinuationNotAlone`] if the job already has a continuation.
+    pub(crate) fn set_continuation(&self, continuation_id: JobId) -> Result<(), InternalError> {
+        self.inner
+            .continuation_id
+            .set(continuation_id)
+            .map_err(|_| InternalError::ContinuationNotAlone(self.inner.id))
+    }
+
+    /// # Returns
+    ///
     /// Whether the job is a root, i.e., has no parent.
     #[must_use]
     pub fn is_root(&self) -> bool {
@@ -493,7 +520,8 @@ impl<
         self.inner.tree.notify_map_cleaner(self.inner.id);
     }
 
-    /// Gets the outputs of the job from the in-memory task graph.
+    /// Gets the job's own outputs, which aren't its result if it has a continuation, from the
+    /// in-memory task graph.
     ///
     /// # Returns
     ///
@@ -511,6 +539,18 @@ impl<
         let outputs = job.task_graph.read_output_payloads().await?;
         drop(job);
         Ok(outputs)
+    }
+
+    /// Checks that the job has succeeded.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`JobExecutionStateHandle::read_succeeded`]'s errors.
+    pub(crate) async fn ensure_succeeded(&self) -> Result<(), CacheError> {
+        drop(self.inner.job_execution_state.read_succeeded().await?);
+        Ok(())
     }
 
     /// Gets the values of the aggregators that the job defines.
@@ -1088,8 +1128,8 @@ impl<
 
     /// # Returns
     ///
-    /// The job as a node of its tree, without an active child: its state, its parent and whether it
-    /// has a commit task and a cleanup task.
+    /// The job as a node of its tree, without an active child: its state, its parent, its
+    /// continuation and whether it has a commit task and a cleanup task.
     pub(crate) async fn tree_node(&self) -> TreeNode {
         let job = self.inner.job_execution_state.read().await;
         let node = TreeNode {
@@ -1098,6 +1138,7 @@ impl<
             has_commit: job.task_graph.has_commit_task(),
             has_cleanup: job.task_graph.has_cleanup_task(),
             num_active_children: 0,
+            continuation_id: self.continuation_id(),
         };
         drop(job);
         node
@@ -1221,6 +1262,7 @@ impl<
                 depth: 0,
                 is_committed: AtomicBool::new(false),
                 child_job_quota: ChildJobQuota::default(),
+                continuation_id: OnceLock::new(),
                 maps: JobMaps::create(id, num_tasks, &aggregators, &tree, visibility),
                 aggregators,
                 hooks,
@@ -1757,6 +1799,11 @@ struct JobControlBlock<
     depth: u32,
     is_committed: AtomicBool,
     child_job_quota: ChildJobQuota,
+
+    /// The child whose result is the job's. Set when the job's children join its tree, if one of
+    /// them is the continuation.
+    continuation_id: OnceLock<JobId>,
+
     aggregators: JobAggregators,
     maps: Option<JobMaps>,
     hooks: TestHooks,
@@ -2284,6 +2331,7 @@ mod tests {
             jcb.inner.child_job_quota.applied_usage(),
             ChildJobUsage {
                 count: 1,
+                num_continuations: 0,
                 size: create_test_child_submission(0).size(),
             }
         );
@@ -2512,6 +2560,7 @@ mod tests {
             jcb.inner.child_job_quota.applied_usage(),
             ChildJobUsage {
                 count: 1,
+                num_continuations: 0,
                 size: create_test_child_submission(2).size(),
             }
         );
@@ -2605,6 +2654,7 @@ mod tests {
             jcb.inner.child_job_quota.applied_usage(),
             ChildJobUsage {
                 count: 1,
+                num_continuations: 0,
                 size: create_test_child_submission(1).size(),
             }
         );
@@ -2804,6 +2854,7 @@ mod tests {
             StoredJobResults {
                 outputs: Some(outputs.clone()),
                 aggregator_state: None,
+                continuation_id: None,
             },
             Some(JobLineage {
                 parent_id: PARENT_ID,
@@ -2833,6 +2884,7 @@ mod tests {
                 has_commit: true,
                 has_cleanup: true,
                 num_active_children: 0,
+                continuation_id: None,
             }
         );
         let execution_state = jcb.inner.job_execution_state.read().await;

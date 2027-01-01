@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::job::submission::CompressedJobSubmission;
 use spider_core::job::submission::MAX_CHILDREN_PER_JOB;
 use spider_core::job::submission::MAX_TASK_CHILDREN_SIZE;
@@ -122,7 +123,37 @@ impl TaskContext {
             ));
         }
         self.submission_sender
-            .send_child_job(task_graph, task_graph_input)
+            .send_child_job(task_graph, task_graph_input, false)
+    }
+
+    /// Creates the submission of this job's continuation, to be processed if this task succeeds.
+    /// The continuation is a child job that does the rest of this job's work: its result becomes
+    /// this job's result in place of this job's outputs. A job has at most one, over all of its
+    /// tasks, and it counts toward the limits of child jobs.
+    ///
+    /// The continuation must be the job's only child.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`TdlError::InvalidTaskContext`] if this is a commit or cleanup task.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskSubmissionSender::send_child_job`]'s errors.
+    pub fn create_continuation_submission(
+        &self,
+        task_graph: &TaskGraph,
+        task_graph_input: &TaskGraphInput,
+    ) -> Result<(), TdlError> {
+        if !matches!(self.task_id(), TaskId::Index(_)) {
+            return Err(TdlError::InvalidTaskContext(
+                "termination tasks cannot submit child jobs".to_owned(),
+            ));
+        }
+        self.submission_sender
+            .send_child_job(task_graph, task_graph_input, true)
     }
 
     /// Sets the value that this task contributes to `aggregator` if it succeeds. It replaces the
@@ -294,7 +325,7 @@ impl TaskSubmissionReceiver {
     /// * The aggregator updates.
     /// * The aggregator maps.
     #[must_use]
-    pub(crate) fn take(self) -> (Vec<CompressedJobSubmission>, AggregatorUpdates, AggregatorMaps) {
+    pub(crate) fn take(self) -> (Vec<ChildJobSubmission>, AggregatorUpdates, AggregatorMaps) {
         match self.close() {
             TaskSubmissions::Collecting {
                 children,
@@ -378,7 +409,7 @@ impl Drop for TaskSubmissionReceiver {
 #[derive(Debug)]
 enum TaskSubmissions {
     Collecting {
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
         compressed_size: u64,
         aggregator_updates: AggregatorUpdates,
         aggregator_maps: AggregatorMaps,
@@ -393,13 +424,15 @@ struct TaskSubmissionSender {
 }
 
 impl TaskSubmissionSender {
-    /// Compresses and appends a child job submission.
+    /// Compresses and appends a child job submission, which is the job's continuation if
+    /// `is_continuation`.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
     /// * [`TdlError::InvalidTaskContext`] if the receiver has closed.
+    /// * [`TdlError::ContinuationAlreadySubmitted`] if this is a second continuation.
     /// * [`TdlError::ChildJobSubmissionLimitExceeded`] if the submission would exceed the child
     ///   count or compressed size limit.
     ///
@@ -416,14 +449,18 @@ impl TaskSubmissionSender {
         &self,
         task_graph: &TaskGraph,
         task_graph_input: &TaskGraphInput,
+        is_continuation: bool,
     ) -> Result<(), TdlError> {
-        let submission = CompressedJobSubmission {
-            compressed_serialized_task_graph: task_graph
-                .to_zstd_compressed_json()
-                .map_err(|e| TdlError::SerializationError(e.to_string()))?,
-            compressed_serialized_job_inputs: task_graph_input
-                .to_zstd_compressed_bytes()
-                .map_err(|e| TdlError::SerializationError(e.to_string()))?,
+        let submission = ChildJobSubmission {
+            job: CompressedJobSubmission {
+                compressed_serialized_task_graph: task_graph
+                    .to_zstd_compressed_json()
+                    .map_err(|e| TdlError::SerializationError(e.to_string()))?,
+                compressed_serialized_job_inputs: task_graph_input
+                    .to_zstd_compressed_bytes()
+                    .map_err(|e| TdlError::SerializationError(e.to_string()))?,
+            },
+            is_continuation,
         };
         let mut submissions = self
             .submissions
@@ -439,6 +476,9 @@ impl TaskSubmissionSender {
                 "child job submissions are closed".to_owned(),
             ));
         };
+        if is_continuation && children.iter().any(|child| child.is_continuation) {
+            return Err(TdlError::ContinuationAlreadySubmitted);
+        }
         let next_size = compressed_size.saturating_add(submission.size());
         if children.len() >= MAX_CHILDREN_PER_JOB || next_size > MAX_TASK_CHILDREN_SIZE {
             return Err(TdlError::ChildJobSubmissionLimitExceeded {
@@ -875,16 +915,40 @@ mod tests {
         assert_eq!(children.len(), expected_inputs.len());
         for (child, expected_input) in children.iter().zip(expected_inputs) {
             assert_eq!(
-                TaskGraph::from_zstd_compressed_json(&child.compressed_serialized_task_graph)?,
+                TaskGraph::from_zstd_compressed_json(&child.job.compressed_serialized_task_graph)?,
                 graph
             );
             assert_eq!(
                 TaskGraphInput::from_zstd_compressed_bytes(
-                    &child.compressed_serialized_job_inputs
+                    &child.job.compressed_serialized_job_inputs
                 )?,
                 expected_input
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_has_at_most_one_continuation() -> anyhow::Result<()> {
+        let (ctx, receiver) = create_context(TaskId::Index(0));
+        let graph = create_child_graph();
+        let mut builder = TaskGraphInputBuilder::new();
+        builder.append_task_input(&11i32)?;
+        let input = builder.build();
+        ctx.create_child_job_submission(&graph, &input)?;
+        ctx.create_continuation_submission(&graph, &input)?;
+        assert_eq!(
+            ctx.clone().create_continuation_submission(&graph, &input),
+            Err(TdlError::ContinuationAlreadySubmitted)
+        );
+        ctx.create_child_job_submission(&graph, &input)?;
+        let continuations: Vec<bool> = receiver
+            .take()
+            .0
+            .iter()
+            .map(|child| child.is_continuation)
+            .collect();
+        assert_eq!(continuations, [false, true, false]);
         Ok(())
     }
 
@@ -970,12 +1034,17 @@ mod tests {
         let input = builder.build();
         for task_id in [TaskId::Commit, TaskId::Cleanup] {
             let (ctx, receiver) = create_context(task_id);
-            assert_eq!(
+            for result in [
                 ctx.create_child_job_submission(&graph, &input),
-                Err(TdlError::InvalidTaskContext(
-                    "termination tasks cannot submit child jobs".to_owned()
-                ))
-            );
+                ctx.create_continuation_submission(&graph, &input),
+            ] {
+                assert_eq!(
+                    result,
+                    Err(TdlError::InvalidTaskContext(
+                        "termination tasks cannot submit child jobs".to_owned()
+                    ))
+                );
+            }
             assert_eq!(receiver.take().0, Vec::new());
         }
         Ok(())

@@ -1,25 +1,30 @@
 //! Helpers for converting Spider job values to protobuf fields.
 
 use spider_core::job::JobState;
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::job::submission::CompressedJobSubmission;
 
 use crate::error::Error;
 use crate::storage;
 
-impl From<CompressedJobSubmission> for storage::CompressedJobSubmission {
-    fn from(submission: CompressedJobSubmission) -> Self {
+impl From<ChildJobSubmission> for storage::ChildJobSubmission {
+    fn from(submission: ChildJobSubmission) -> Self {
         Self {
-            compressed_serialized_task_graph: submission.compressed_serialized_task_graph,
-            compressed_serialized_task_graph_input: submission.compressed_serialized_job_inputs,
+            compressed_serialized_task_graph: submission.job.compressed_serialized_task_graph,
+            compressed_serialized_task_graph_input: submission.job.compressed_serialized_job_inputs,
+            is_continuation: submission.is_continuation,
         }
     }
 }
 
-impl From<storage::CompressedJobSubmission> for CompressedJobSubmission {
-    fn from(submission: storage::CompressedJobSubmission) -> Self {
+impl From<storage::ChildJobSubmission> for ChildJobSubmission {
+    fn from(submission: storage::ChildJobSubmission) -> Self {
         Self {
-            compressed_serialized_task_graph: submission.compressed_serialized_task_graph,
-            compressed_serialized_job_inputs: submission.compressed_serialized_task_graph_input,
+            job: CompressedJobSubmission {
+                compressed_serialized_task_graph: submission.compressed_serialized_task_graph,
+                compressed_serialized_job_inputs: submission.compressed_serialized_task_graph_input,
+            },
+            is_continuation: submission.is_continuation,
         }
     }
 }
@@ -60,6 +65,7 @@ impl TryFrom<storage::JobState> for JobState {
 #[cfg(test)]
 mod tests {
     use spider_core::job::JobState;
+    use spider_core::job::submission::ChildJobSubmission;
     use spider_core::job::submission::CompressedJobSubmission;
 
     use crate::error::Error;
@@ -67,24 +73,27 @@ mod tests {
     use crate::storage::JobState as ProtocolJobState;
 
     #[test]
-    fn compressed_job_submission_preserves_graph_and_inputs() {
-        let submission = CompressedJobSubmission {
-            compressed_serialized_task_graph: vec![1, 2, 3],
-            compressed_serialized_job_inputs: vec![4, 5],
-        };
-        let protocol_submission = storage::CompressedJobSubmission::from(submission.clone());
-        assert_eq!(
-            protocol_submission.compressed_serialized_task_graph,
-            submission.compressed_serialized_task_graph
-        );
-        assert_eq!(
-            protocol_submission.compressed_serialized_task_graph_input,
-            submission.compressed_serialized_job_inputs
-        );
-        assert_eq!(
-            CompressedJobSubmission::from(protocol_submission),
-            submission
-        );
+    fn child_job_submission_round_trips() {
+        for is_continuation in [false, true] {
+            let submission = ChildJobSubmission {
+                job: CompressedJobSubmission {
+                    compressed_serialized_task_graph: vec![1, 2, 3],
+                    compressed_serialized_job_inputs: vec![4, 5],
+                },
+                is_continuation,
+            };
+            let protocol_submission = storage::ChildJobSubmission::from(submission.clone());
+            assert_eq!(
+                protocol_submission.compressed_serialized_task_graph,
+                submission.job.compressed_serialized_task_graph
+            );
+            assert_eq!(
+                protocol_submission.compressed_serialized_task_graph_input,
+                submission.job.compressed_serialized_job_inputs
+            );
+            assert_eq!(protocol_submission.is_continuation, is_continuation);
+            assert_eq!(ChildJobSubmission::from(protocol_submission), submission);
+        }
     }
 
     #[test]

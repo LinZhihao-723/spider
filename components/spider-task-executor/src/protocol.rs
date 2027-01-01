@@ -10,7 +10,7 @@
 
 use serde::Deserialize;
 use serde::Serialize;
-use spider_core::job::submission::CompressedJobSubmission;
+use spider_core::job::submission::ChildJobSubmission;
 use spider_core::task::TdlContext;
 
 /// The maximum size of a length-delimited executor protocol frame.
@@ -51,7 +51,7 @@ pub enum ExecutorOutcome {
     /// [`spider_core::task::AggregatorMaps`]. The last two are empty if there are none.
     Success {
         outputs: Vec<u8>,
-        children: Vec<CompressedJobSubmission>,
+        children: Vec<ChildJobSubmission>,
         aggregator_updates: Vec<u8>,
         #[serde(with = "serde_bytes")]
         aggregator_maps: Vec<u8>,

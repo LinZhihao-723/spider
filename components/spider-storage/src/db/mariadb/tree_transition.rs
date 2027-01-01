@@ -94,7 +94,8 @@ impl PreparedTreeTransition {
         Ok(Self { write })
     }
 
-    /// Binds the child job rows of the transition to `child_ids`, in order. Unless the transition
+    /// Binds the child job rows of the transition to `child_ids`, in order, and the updates of their
+    /// parents to the IDs of their continuations. Unless the transition
     /// writes one row in one autocommit statement, plans the round trips of its write by the
     /// payload transport that prepared it (see [`plan_transaction_write`]) within the batch budget
     /// of the payload limit that prepared it (see [`batch_budget`]), from the lengths of its
@@ -110,6 +111,7 @@ impl PreparedTreeTransition {
     ///
     /// * [`ensure_no_child_ids`]'s errors.
     /// * [`bind_child_ids`]'s errors.
+    /// * [`bind_continuation_ids`]'s errors.
     pub(super) fn bind_child_ids(
         self,
         child_ids: &[JobId],
@@ -120,18 +122,22 @@ impl PreparedTreeTransition {
                 BoundWrite::SingleRowUpdate(statement)
             }
             PreparedWrite::Transaction {
-                updates,
+                mut updates,
                 insert_chunks,
                 map_updates,
                 budget,
                 payload_transport,
-            } => BoundWrite::Transaction(plan_transaction_write(
-                updates,
-                bind_child_ids(insert_chunks, child_ids)?,
-                map_updates,
-                budget,
-                payload_transport,
-            )),
+            } => {
+                let insert_chunks = bind_child_ids(insert_chunks, child_ids)?;
+                bind_continuation_ids(&mut updates, &insert_chunks)?;
+                BoundWrite::Transaction(plan_transaction_write(
+                    updates,
+                    insert_chunks,
+                    map_updates,
+                    budget,
+                    payload_transport,
+                ))
+            }
         };
         Ok(BoundTreeTransition { write })
     }
@@ -383,6 +389,7 @@ pub(super) fn guarded_update_text(
             job_id: *job_id,
             serialized_outputs: outputs.map(<[u8]>::to_vec),
             serialized_aggregator_state: None,
+            continuation_id: None,
         })
         .collect();
     UpdateStatement {
@@ -439,6 +446,13 @@ const AGGREGATOR_STATE_COLUMN: &str = "`serialized_aggregator_state`";
 /// The end of the assignment to [`AGGREGATOR_STATE_COLUMN`], which keeps the aggregator state of the
 /// rows that get none.
 const AGGREGATOR_STATE_CASE_END: &str = formatcp!(" ELSE {AGGREGATOR_STATE_COLUMN} END");
+
+/// The start of the assignment of a job state update that names the continuations of its rows.
+const CONTINUATION_CASE_START: &str = ", `continuation_id` = CASE `id`";
+
+/// The end of the assignment of [`CONTINUATION_CASE_START`], which leaves the rows that get no
+/// continuation as they are.
+const CONTINUATION_CASE_END: &str = " ELSE `continuation_id` END";
 
 /// The assignment of a job state update that sets the end time of a job that becomes terminal.
 const ENDED_AT_ASSIGNMENT: &str = ", `ended_at` = CURRENT_TIMESTAMP";
@@ -521,6 +535,7 @@ impl UpdateStatement {
                 serialized_aggregator_state: update
                     .aggregator_state
                     .map(|aggregator_state| aggregator_state.to_bytes()),
+                continuation_id: None,
             };
             let max_row_size = max_row_payload - error_size;
             if row.payload_size() > max_row_size {
@@ -569,6 +584,17 @@ impl UpdateStatement {
             AGGREGATOR_STATE_CASE_END,
             |row| row.serialized_aggregator_state.as_deref(),
         );
+        if self.has_continuation() {
+            query_builder.push(CONTINUATION_CASE_START);
+            for (job_id, continuation_id) in self.continuations() {
+                query_builder
+                    .push(" WHEN ")
+                    .push_bind(job_id)
+                    .push(" THEN ")
+                    .push_bind(continuation_id);
+            }
+            query_builder.push(CONTINUATION_CASE_END);
+        }
         if let Some(error_message) = &self.error_message {
             query_builder
                 .push(", `error_message` = ")
@@ -672,6 +698,17 @@ impl UpdateStatement {
             AGGREGATOR_STATE_CASE_END,
             |row| row.serialized_aggregator_state.as_deref(),
         );
+        if self.has_continuation() {
+            text = text.sql(CONTINUATION_CASE_START);
+            for (job_id, continuation_id) in self.continuations() {
+                text = text
+                    .sql(" WHEN ")
+                    .id(job_id)
+                    .sql(" THEN ")
+                    .id(continuation_id);
+            }
+            text = text.sql(CONTINUATION_CASE_END);
+        }
         if self.to.is_terminal() {
             text = text.sql(ENDED_AT_ASSIGNMENT);
         }
@@ -712,6 +749,22 @@ impl UpdateStatement {
             text = text.sql(case_end);
         }
         text
+    }
+
+    /// # Returns
+    ///
+    /// Whether the statement names the continuation of any of its rows.
+    fn has_continuation(&self) -> bool {
+        self.continuations().next().is_some()
+    }
+
+    /// # Returns
+    ///
+    /// The ID of each row that gets a continuation, and the continuation's ID.
+    fn continuations(&self) -> impl Iterator<Item = (JobId, JobId)> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.continuation_id.map(|id| (row.job_id, id)))
     }
 
     /// # Returns
@@ -758,6 +811,10 @@ struct UpdateRow {
     job_id: JobId,
     serialized_outputs: Option<Vec<u8>>,
     serialized_aggregator_state: Option<Vec<u8>>,
+
+    /// The child that the row names as the job's continuation, known once the child rows are bound
+    /// to their IDs.
+    continuation_id: Option<JobId>,
 }
 
 impl UpdateRow {
@@ -1506,6 +1563,37 @@ fn bind_child_ids(
         .collect())
 }
 
+/// Makes the update of each parent of a continuation in `insert_chunks` name the continuation.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`DbError::CorruptedDbState`] if `updates` doesn't update the parent of a continuation.
+fn bind_continuation_ids(
+    updates: &mut [UpdateStatement],
+    insert_chunks: &[Vec<ChildJobRow>],
+) -> Result<(), DbError> {
+    for child in insert_chunks
+        .iter()
+        .flatten()
+        .filter(|child| child.insertion.is_continuation)
+    {
+        let parent_id = child.insertion.parent_id;
+        updates
+            .iter_mut()
+            .flat_map(|statement| &mut statement.rows)
+            .find(|row| row.job_id == parent_id)
+            .ok_or_else(|| {
+                DbError::CorruptedDbState(format!(
+                    "job `{parent_id}` gets a continuation without an update"
+                ))
+            })?
+            .continuation_id = Some(child.id);
+    }
+    Ok(())
+}
+
 /// Builds the multi-row child job `INSERT` of `chunk`, which inserts each row under its ID in
 /// [`JobState::Running`].
 ///
@@ -2112,6 +2200,7 @@ mod tests {
                             root_id: JobId::from(1),
                             depth,
                             resource_group_id: ResourceGroupId::from(5),
+                            is_continuation: false,
                             compressed_job_submission: Arc::clone(submission),
                         })
                         .collect(),
@@ -2579,6 +2668,7 @@ mod tests {
                 root_id: JobId::from(1),
                 depth: 1,
                 resource_group_id: ResourceGroupId::random(),
+                is_continuation: false,
                 compressed_job_submission: Arc::clone(child.submission()),
             })
             .collect();
@@ -2629,6 +2719,7 @@ mod tests {
                     serialized_outputs: Some(outputs[(index + row_index) % outputs.len()].clone()),
                     serialized_aggregator_state: (row_index % 2 == 1)
                         .then(|| sum_states(row_index).to_bytes()),
+                    continuation_id: (row_index % 3 == 1).then(|| ids[(row_index + 2) % ids.len()]),
                 })
                 .collect();
             let statement = UpdateStatement {
@@ -2678,6 +2769,7 @@ mod tests {
                         root_id: ids[index + 1],
                         depth: 1,
                         resource_group_id: ResourceGroupId::from(ids[index + 2].get()),
+                        is_continuation: false,
                         compressed_job_submission: Arc::clone(submission),
                     },
                 })
@@ -2841,6 +2933,7 @@ mod tests {
                     root_id: JobId::from(1),
                     depth: 1,
                     resource_group_id: ResourceGroupId::from(5),
+                    is_continuation: false,
                     compressed_job_submission: Arc::clone(&submission),
                 })
                 .collect(),
@@ -2921,6 +3014,7 @@ mod tests {
                 root_id: JobId::from(1),
                 depth: 1,
                 resource_group_id: ResourceGroupId::from(5),
+                is_continuation: false,
                 compressed_job_submission: Arc::clone(child.submission()),
             }],
         };
@@ -2940,6 +3034,67 @@ mod tests {
             let write = bound_transaction_write(&storage, transition, &child_ids)?;
             assert_eq!(write_shape(&write), expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_registration_names_the_continuation_in_the_update_of_its_parent()
+    -> anyhow::Result<()> {
+        let storage = unconnected_connector(u64::MAX, u64::MAX);
+        let child = create_test_prepared_child(0).await;
+        let insertion = |parent_id, is_continuation| ChildJobInsertion {
+            parent_id: JobId::from(parent_id),
+            root_id: JobId::from(1),
+            depth: 1,
+            resource_group_id: ResourceGroupId::from(5),
+            is_continuation,
+            compressed_job_submission: Arc::clone(child.submission()),
+        };
+        let registering = |job_id| JobStateUpdate {
+            outputs: Some(Vec::new()),
+            ..update(job_id, JobState::Running, JobState::BlockingOnChildren)
+        };
+        let child_ids = [10, 11, 12].map(JobId::from);
+
+        let write = bound_transaction_write(
+            &storage,
+            TreeTransition {
+                updates: vec![registering(1), registering(2), registering(3)],
+                child_insertions: vec![insertion(1, true), insertion(2, false), insertion(3, true)],
+            },
+            &child_ids,
+        )?;
+        let [WriteStep::UpdateBatch(batch)] = write.steps.as_slice() else {
+            panic!("the updates should be one batch");
+        };
+        let [statement] = batch.statements.as_slice() else {
+            panic!("the updates should be one statement");
+        };
+        let text = statement.to_text_statement().expect("the update should have a text");
+        assert!(
+            text.as_str().contains(
+                ", `continuation_id` = CASE `id` WHEN 1 THEN 10 WHEN 3 THEN 12 ELSE \
+                 `continuation_id` END WHERE "
+            ),
+            "{}",
+            text.as_str()
+        );
+
+        let result = bound_transaction_write(
+            &storage,
+            TreeTransition {
+                updates: vec![registering(1)],
+                child_insertions: vec![insertion(2, true)],
+            },
+            &child_ids[..1],
+        );
+        assert!(
+            result.is_err_and(|error| matches!(
+                error.downcast_ref(),
+                Some(DbError::CorruptedDbState(_))
+            )),
+            "a continuation without its parent's update should be rejected"
+        );
         Ok(())
     }
 
@@ -3064,6 +3219,7 @@ mod tests {
             root_id: JobId::from(1),
             depth: 1,
             resource_group_id: ResourceGroupId::from(5),
+            is_continuation: false,
             compressed_job_submission: Arc::clone(child.submission()),
         };
         let many_ids = |from: JobState, to: JobState| {
@@ -3163,6 +3319,7 @@ mod tests {
             root_id: JobId::from(1),
             depth: 1,
             resource_group_id: ResourceGroupId::from(5),
+            is_continuation: false,
             compressed_job_submission: Arc::clone(child.submission()),
         };
 
@@ -3448,6 +3605,7 @@ mod tests {
                         root_id: parent_id,
                         depth: 1,
                         resource_group_id,
+                        is_continuation: false,
                         compressed_job_submission: Arc::clone(oversized.submission()),
                     }],
                 },
@@ -3513,6 +3671,7 @@ mod tests {
                     root_id: JobId::from(1),
                     depth: 1,
                     resource_group_id: ResourceGroupId::from(5),
+                    is_continuation: false,
                     compressed_job_submission: Arc::clone(submission),
                 },
             })
@@ -3839,6 +3998,7 @@ mod tests {
             job_id,
             serialized_outputs: None,
             serialized_aggregator_state: None,
+            continuation_id: None,
         }
     }
 
@@ -3865,6 +4025,7 @@ mod tests {
                     root_id,
                     depth: u32::from(depth),
                     resource_group_id,
+                    is_continuation: false,
                     compressed_job_submission: Arc::clone(submission),
                 },
             })
@@ -3944,6 +4105,11 @@ mod tests {
                 row.serialized_aggregator_state
                     .iter()
                     .flat_map(|state| arm(row.job_id, state))
+            }))
+            .chain(rows.iter().flat_map(|row| {
+                row.continuation_id
+                    .iter()
+                    .flat_map(|id| [row.job_id, *id].map(|id| id.get().to_string()))
             }))
             .chain(rows.iter().map(|row| row.job_id.get().to_string()))
             .chain(std::iter::once(quoted(statement.from)));

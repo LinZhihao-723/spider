@@ -578,6 +578,7 @@ impl<
                     root_id,
                     depth,
                     resource_group_id,
+                    is_continuation: child.is_continuation(),
                     compressed_job_submission: Arc::clone(child.submission()),
                 })
             })
@@ -631,7 +632,11 @@ impl<
             let parent = self.jcb(parent_id);
             let mut children = Vec::with_capacity(child_set_ids.len());
             let mut nodes = Vec::with_capacity(child_set_ids.len());
+            let mut continuation_id = None;
             for (&child_id, prepared_child) in child_set_ids.iter().zip(prepared_children) {
+                if prepared_child.is_continuation() {
+                    continuation_id = Some(child_id);
+                }
                 let jcb = SharedJobControlBlock::from_prepared_child(
                     child_id,
                     parent,
@@ -656,6 +661,7 @@ impl<
                 parent_id,
                 children,
                 nodes,
+                continuation_id,
             });
         }
         Ok(child_sets)
@@ -710,7 +716,8 @@ impl<
     }
 
     /// Inserts the built children of `child_sets`, which the round has written to the database,
-    /// into the structure, under their parents, and adds their control blocks to the committer.
+    /// into the structure, under their parents, tells each parent its continuation, and adds the
+    /// children's control blocks to the committer.
     ///
     /// # Returns
     ///
@@ -721,6 +728,7 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`TreeStructure::insert_children`]'s errors.
+    /// * [`SharedJobControlBlock::set_continuation`]'s errors.
     fn insert_registered_children_into_tree(
         &mut self,
         child_sets: Vec<RegisteredChildSet<InboundQueueSenderType, TaskInstancePoolConnectorType>>,
@@ -733,9 +741,14 @@ impl<
             parent_id,
             children,
             nodes,
+            continuation_id,
         } in child_sets
         {
-            self.structure.insert_children(parent_id, nodes)?;
+            self.structure
+                .insert_children(parent_id, nodes, continuation_id)?;
+            if let Some(continuation_id) = continuation_id {
+                self.jcb(parent_id).set_continuation(continuation_id)?;
+            }
             self.jcbs.extend(
                 children
                     .iter()
@@ -893,6 +906,9 @@ struct RegisteredChildSet<
     parent_id: JobId,
     children: Vec<RegisteredChild<InboundQueueSenderType, TaskInstancePoolConnectorType>>,
     nodes: Vec<(JobId, TreeNode)>,
+
+    /// The child that is the parent's continuation, if any.
+    continuation_id: Option<JobId>,
 }
 
 /// The state change of one job that a round applies after its write.
