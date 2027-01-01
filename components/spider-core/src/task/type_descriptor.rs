@@ -163,6 +163,19 @@ pub enum DataTypeDescriptor {
     /// * An input from an [`Ave`](crate::task::AggregatorOperation::Ave) aggregator of integers is
     ///   NaN once 2^32 - 1 or more integers have been applied.
     Aggregator(AggregatorId),
+
+    /// The stage result: an input of a task of a job's continuation that holds the results of the
+    /// continuation's siblings, in the order of the tasks that submitted them, and within a task in
+    /// the order of its submissions. A job's result is its outputs, or the result of its
+    /// continuation if it has one.
+    ///
+    /// In a task function, it is a `List<ResultType>`, where `ResultType` is a list of the outputs
+    /// of one sibling, or a struct with one field per output. So all siblings must have a result
+    /// of the same type.
+    ///
+    /// Together, the results must fit into the inputs of one task. Otherwise, the job that the
+    /// continuation belongs to fails.
+    StageResult,
 }
 
 impl DataTypeDescriptor {

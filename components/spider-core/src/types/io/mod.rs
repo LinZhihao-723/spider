@@ -33,6 +33,65 @@ pub enum TaskInput {
 /// Represents an output of a task.
 pub type TaskOutput = Vec<u8>;
 
+/// Serializes `results`, the outputs of each sibling of a continuation, into the payload of a task
+/// input that is the stage result (see
+/// [`DataTypeDescriptor::StageResult`](crate::task::DataTypeDescriptor::StageResult)).
+///
+/// # Returns
+///
+/// The payload, at most [`STAGE_RESULT_OVERHEAD`] bytes larger than the sum of the results' sizes
+/// (see [`stage_result_size_of`]).
+///
+/// # Panics
+///
+/// Never: the results are in memory, so their size fits in `usize`.
+#[must_use]
+pub fn serialize_stage_result(results: &[Vec<TaskOutput>]) -> Vec<u8> {
+    let size: u64 = results.iter().map(|outputs| stage_result_size_of(outputs)).sum();
+    let mut payload = Vec::with_capacity(
+        usize::try_from(STAGE_RESULT_OVERHEAD + size).expect("the results are in memory"),
+    );
+    append_array_header(&mut payload, results.len());
+    for outputs in results {
+        append_array_header(&mut payload, outputs.len());
+        for output in outputs {
+            payload.extend_from_slice(output);
+        }
+    }
+    payload
+}
+
+/// # Returns
+///
+/// The most bytes that a job with the result `outputs` adds to a stage result.
+#[must_use]
+pub fn stage_result_size_of(outputs: &[TaskOutput]) -> u64 {
+    STAGE_RESULT_OVERHEAD + outputs.iter().map(|output| output.len() as u64).sum::<u64>()
+}
+
+/// The most bytes of a `MessagePack` array's header.
+pub const STAGE_RESULT_OVERHEAD: u64 = 5;
+
+/// Appends the `MessagePack` header of an array of `len` elements to `payload`.
+///
+/// # Panics
+///
+/// Panics if `len` doesn't fit in a `MessagePack` array.
+fn append_array_header(payload: &mut Vec<u8>, len: usize) {
+    match u16::try_from(len) {
+        Ok(len @ 0..16) => payload.push(0x90 | u8::try_from(len).expect("it is below 16")),
+        Ok(len) => {
+            payload.push(0xdc);
+            payload.extend_from_slice(&len.to_be_bytes());
+        }
+        Err(_) => {
+            payload.push(0xdd);
+            let len = u32::try_from(len).expect("a `MessagePack` array has at most 2^32 elements");
+            payload.extend_from_slice(&len.to_be_bytes());
+        }
+    }
+}
+
 /// Errors produced while (de)serializing or (un)packing [`SerializedTaskOutputs`].
 #[derive(Debug, thiserror::Error)]
 pub enum TaskOutputsError {
@@ -1060,5 +1119,35 @@ mod tests {
         let err =
             SerializedTaskOutputs::from_raw(&[]).expect_err("expected empty buffer to be rejected");
         assert!(matches!(err, TaskOutputsError::Empty));
+    }
+
+    #[test]
+    fn a_stage_result_decodes_into_a_list_of_the_siblings_results() -> anyhow::Result<()> {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Groups {
+            num_rows: u64,
+            files: Vec<String>,
+        }
+
+        for num_siblings in [0_u64, 1, 15, 16, 1_023, 65_536] {
+            let results: Vec<Vec<TaskOutput>> = (0..num_siblings)
+                .map(|number| vec![encode(&number), encode(&vec![format!("file-{number}")])])
+                .collect();
+            let payload = serialize_stage_result(&results);
+            let size: u64 = results.iter().map(|outputs| stage_result_size_of(outputs)).sum();
+            assert!(payload.len() as u64 <= STAGE_RESULT_OVERHEAD + size);
+            let decoded: Vec<Groups> = rmp_serde::from_slice(&payload)?;
+            let expected: Vec<Groups> = (0..num_siblings)
+                .map(|number| Groups {
+                    num_rows: number,
+                    files: vec![format!("file-{number}")],
+                })
+                .collect();
+            assert_eq!(decoded, expected);
+        }
+        let results = vec![(0..20).map(|number| encode(&number)).collect(), Vec::new()];
+        let decoded: Vec<Vec<i64>> = rmp_serde::from_slice(&serialize_stage_result(&results))?;
+        assert_eq!(decoded, [(0..20).collect(), Vec::new()]);
+        Ok(())
     }
 }

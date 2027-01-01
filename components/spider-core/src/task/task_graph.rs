@@ -196,8 +196,10 @@ impl Default for ExecutionPolicy {
 /// * TDL context (including package name and task function name).
 /// * Execution policy (e.g., retry and concurrency settings).
 /// * Task inputs and outputs, represented as data-flow dependencies (positionally).
+/// * Whether the input after those is the stage result.
 /// * Aggregators connected to the positions after those inputs and outputs.
 /// * Parent and child tasks, connected by data-flow or control-flow dependencies.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     idx: TaskIndex,
@@ -210,6 +212,7 @@ pub struct Task {
     has_dataflow_children: bool,
     input_dep_indices: Vec<DataflowDependencyIndex>,
     output_dep_indices: Vec<DataflowDependencyIndex>,
+    reads_stage_result: bool,
     aggregator_connections: Arc<AggregatorConnections>,
 }
 
@@ -231,7 +234,8 @@ impl Task {
 
     /// # Returns
     ///
-    /// Whether all inputs of this task are job inputs, apart from those connected to aggregators.
+    /// Whether all inputs of this task are job inputs, apart from the stage result and those
+    /// connected to aggregators.
     /// Such a task is considered an input task.
     #[must_use]
     pub const fn is_input_task(&self) -> bool {
@@ -274,6 +278,14 @@ impl Task {
     #[must_use]
     pub const fn get_output_dep_indices(&self) -> &[DataflowDependencyIndex] {
         self.output_dep_indices.as_slice()
+    }
+
+    /// # Returns
+    ///
+    /// Whether the input after those of [`Self::get_input_dep_indices`] is the stage result.
+    #[must_use]
+    pub const fn reads_stage_result(&self) -> bool {
+        self.reads_stage_result
     }
 
     /// # Returns
@@ -457,7 +469,8 @@ pub struct TaskDescriptor {
     /// The data types of the task's positional inputs, in order.
     ///
     /// The inputs connected to aggregators must come last, in ascending order of the
-    /// [`AggregatorId`]s, without duplicates.
+    /// [`AggregatorId`]s, without duplicates. The stage result, if the task reads it, must come
+    /// right before them.
     pub inputs: Vec<DataTypeDescriptor>,
 
     /// The data types of the task's positional outputs, in order.
@@ -467,7 +480,8 @@ pub struct TaskDescriptor {
     /// tasks' inputs.
     pub outputs: Vec<DataTypeDescriptor>,
 
-    /// The source of each positional input that isn't connected to an aggregator.
+    /// The source of each positional input that is neither the stage result nor connected to an
+    /// aggregator.
     ///
     /// * `Some(sources)`: Each input comes from a specific task output in the graph. The vector
     ///   length must match the number of these inputs.
@@ -767,6 +781,7 @@ impl TaskGraph {
     ///
     /// * [`ExecutionPolicy::validate`]'s errors.
     /// * [`Self::validate_and_split_off_aggregator_connections`]'s errors.
+    /// * [`split_off_stage_result`]'s errors.
     /// * [`Self::validate_and_retrieve_input_dep_indices`]'s errors.
     /// * [`Self::validate_and_compute_parent_indices`]'s errors.
     ///
@@ -789,6 +804,7 @@ impl TaskGraph {
 
         let aggregator_connections =
             self.validate_and_split_off_aggregator_connections(&mut inputs, &mut outputs)?;
+        let reads_stage_result = split_off_stage_result(&mut inputs, &outputs)?;
 
         let has_only_job_inputs = input_sources.is_none();
         let sourced_input_dep_indices = input_sources
@@ -854,9 +870,27 @@ impl TaskGraph {
             has_dataflow_children: false,
             input_dep_indices,
             output_dep_indices,
+            reads_stage_result,
             aggregator_connections,
         });
         Ok(task_idx)
+    }
+
+    /// # Returns
+    ///
+    /// The type of an input that is the stage result (see [`DataTypeDescriptor::StageResult`]). A
+    /// graph with such an input can only be that of a continuation.
+    #[must_use]
+    pub const fn stage_result(&self) -> DataTypeDescriptor {
+        DataTypeDescriptor::StageResult
+    }
+
+    /// # Returns
+    ///
+    /// Whether a task of the graph reads the stage result.
+    #[must_use]
+    pub fn reads_stage_result(&self) -> bool {
+        self.tasks.iter().any(Task::reads_stage_result)
     }
 
     /// # Returns
@@ -923,8 +957,8 @@ impl TaskGraph {
     /// # Returns
     ///
     /// * [`Some(&DataflowDependency)`] if the task and input position are valid.
-    /// * [`None`] if the task index or input position is out of bounds, or the input is connected
-    ///   to an aggregator.
+    /// * [`None`] if the task index or input position is out of bounds, or the input is the stage
+    ///   result or connected to an aggregator.
     #[must_use]
     pub fn get_task_input(&self, index: TaskInputOutputIndex) -> Option<&DataflowDependency> {
         let input_dep_idx = self
@@ -1284,6 +1318,10 @@ impl TaskGraph {
                         .clone()
                 })
                 .chain(
+                    task.reads_stage_result()
+                        .then_some(DataTypeDescriptor::StageResult),
+                )
+                .chain(
                     task.get_aggregator_connections()
                         .get_inputs()
                         .iter()
@@ -1465,6 +1503,34 @@ enum SerializableTaskGraphField {
     Tasks,
     CommitTask,
     CleanupTask,
+}
+
+/// Removes the stage result from the end of `inputs`, the inputs of a task that aren't connected to
+/// aggregators. `outputs` are the task's outputs that aren't connected to aggregators.
+///
+/// # Returns
+///
+/// Whether the task reads the stage result, on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Error::InvalidStageResult`] if the stage result is among the remaining inputs or the
+///   outputs.
+fn split_off_stage_result(
+    inputs: &mut Vec<DataTypeDescriptor>,
+    outputs: &[DataTypeDescriptor],
+) -> Result<bool, Error> {
+    let reads_stage_result = inputs.pop_if(|input| is_stage_result(input)).is_some();
+    if inputs.iter().chain(outputs).any(is_stage_result) {
+        return Err(Error::InvalidStageResult);
+    }
+    Ok(reads_stage_result)
+}
+
+const fn is_stage_result(type_descriptor: &DataTypeDescriptor) -> bool {
+    matches!(type_descriptor, DataTypeDescriptor::StageResult)
 }
 
 /// # Returns
@@ -3895,5 +3961,58 @@ mod tests {
             Err(Error::InvalidTimeoutPolicy(_)) => (),
             _ => panic!("expected InvalidTimeoutPolicy error, got: {result:?}"),
         }
+    }
+
+    #[test]
+    fn a_task_reads_the_stage_result_between_its_values_and_its_aggregators() -> anyhow::Result<()>
+    {
+        let int = || DataTypeDescriptor::Value(ValueTypeDescriptor::int64());
+        let mut graph = TaskGraph::default();
+        let aggregator = DataTypeDescriptor::Aggregator(graph.insert_aggregator(
+            AggregatorDescriptor {
+                operation: AggregatorOperation::Sum,
+                value_type: AggregatorValueType::Int64,
+            },
+        )?);
+        let stage = graph.stage_result();
+        let task = |inputs: Vec<_>, outputs: Vec<_>, input_sources| TaskDescriptor {
+            tdl_context: TdlContext {
+                package: "package".to_owned(),
+                task_func: "task".to_owned(),
+            },
+            execution_policy: None,
+            inputs,
+            outputs,
+            input_sources,
+            wait_for: Vec::new(),
+        };
+        graph.insert_task(task(vec![int()], vec![int()], None))?;
+        assert!(!graph.reads_stage_result());
+
+        for (inputs, outputs) in [
+            (vec![stage.clone(), int()], vec![int()]),
+            (vec![stage.clone(), stage.clone()], vec![int()]),
+            (vec![int()], vec![stage.clone()]),
+        ] {
+            let result = graph.insert_task(task(inputs, outputs, None));
+            assert!(matches!(result, Err(Error::InvalidStageResult)), "{result:?}");
+        }
+        let result = graph.insert_task(task(vec![aggregator.clone(), stage.clone()], vec![], None));
+        assert!(matches!(result, Err(Error::InvalidAggregatorConnection(_))), "{result:?}");
+
+        graph.insert_task(task(vec![stage.clone()], vec![int()], None))?;
+        let source = TaskInputOutputIndex { task_idx: 0, position: 0 };
+        graph.insert_task(task(
+            vec![int(), stage, aggregator],
+            vec![int()],
+            Some(vec![source]),
+        ))?;
+        assert_eq!(graph.get_task_graph_input_indices().len(), 1);
+        let copy = TaskGraph::from_json(&graph.to_json()?)?;
+        assert_eq!(copy, graph);
+        assert!(copy.reads_stage_result());
+        let reads: Vec<bool> = copy.tasks.iter().map(Task::reads_stage_result).collect();
+        assert_eq!(reads, [false, true, true]);
+        Ok(())
     }
 }

@@ -65,6 +65,9 @@ pub enum Error {
 
     #[error("invalid aggregator connection: {0}")]
     InvalidAggregatorConnection(String),
+
+    #[error("the stage result must be the input after the task's values, and is no output")]
+    InvalidStageResult,
 }
 
 /// Enum for all possible states of a task.
