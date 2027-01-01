@@ -438,6 +438,7 @@ async fn run_with_a_real_execution_manager(
             heartbeat_interval: Duration::from_secs(1),
             scheduler_heartbeat_interval: Duration::from_secs(1),
             scheduler_poll_wait_ms: 1000,
+            next_task_max_wait: Duration::from_millis(50),
             executor_binary_path: task_executor_bin(),
             package_dir: tdl_package_dir(),
             max_log_line_bytes: NonZeroUsize::MIN.saturating_add(64 * 1024),

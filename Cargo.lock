@@ -484,6 +484,7 @@ dependencies = [
  "spider-core",
  "spider-execution-manager",
  "spider-tdl",
+ "spider-utils",
  "test-utils",
  "tokio",
 ]

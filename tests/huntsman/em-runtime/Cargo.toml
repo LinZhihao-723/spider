@@ -12,10 +12,15 @@ path = "src/lib.rs"
 name = "runtime"
 path = "tests/test_runtime.rs"
 
+[[test]]
+name = "ahead"
+path = "tests/test_ahead.rs"
+
 [dev-dependencies]
 anyhow = { workspace = true }
 spider-core = { workspace = true }
 spider-execution-manager = { workspace = true }
 spider-tdl = { workspace = true }
+spider-utils = { workspace = true }
 test-utils = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

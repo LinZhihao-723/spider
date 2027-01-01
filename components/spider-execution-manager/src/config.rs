@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_proto_rust::storage::MAX_TASK_HOLD;
 use spider_utils::config::EndpointConfig;
 
 use crate::runtime::RuntimeConfig;
@@ -33,6 +34,9 @@ pub struct Config {
     /// How long, in milliseconds, the scheduler is asked to block each polling request before
     /// returning an empty response on task dispatching.
     pub scheduler_poll_wait_ms: u64,
+
+    #[serde(default = "default_next_task_max_wait_ms")]
+    pub next_task_max_wait_ms: u64,
 }
 
 impl Config {
@@ -64,6 +68,8 @@ impl Config {
                 self.liveness.scheduler_heartbeat_interval_sec.get(),
             ),
             scheduler_poll_wait_ms: self.scheduler_poll_wait_ms,
+            next_task_max_wait: Duration::from_millis(self.next_task_max_wait_ms)
+                .min(MAX_TASK_HOLD),
             executor_binary_path: self.task_executor.bin_path.clone(),
             package_dir: self.task_executor.package_dir.clone(),
             max_log_line_bytes: self.task_executor.max_log_line_bytes,
@@ -105,6 +111,16 @@ pub struct TaskExecutorConfig {
     /// spawn time.
     #[serde(default)]
     pub inherited_env: Vec<String>,
+}
+
+/// Default value of [`Config::next_task_max_wait_ms`].
+const DEFAULT_NEXT_TASK_MAX_WAIT_MS: u64 = 50;
+
+/// # Returns
+///
+/// The default value of [`Config::next_task_max_wait_ms`].
+const fn default_next_task_max_wait_ms() -> u64 {
+    DEFAULT_NEXT_TASK_MAX_WAIT_MS
 }
 
 /// Default value of [`TaskExecutorConfig::max_log_line_bytes`].

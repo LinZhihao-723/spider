@@ -1,11 +1,12 @@
 //! Runtime — the execution manager's main loop.
 
-use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use spider_core::job::submission::TaskSuccessOutcome;
 use spider_core::session::SessionTracker;
@@ -17,7 +18,6 @@ use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
-use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_utils::grpc::retry::backoff;
 use spider_utils::shutdown::ShutdownGuard;
 use spider_utils::shutdown::ShutdownHandle;
@@ -26,6 +26,12 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::ahead::AheadFetch;
+use crate::ahead::AheadFetcher;
+use crate::ahead::AheadPlanner;
+use crate::ahead::ConsumedAssignments;
+use crate::ahead::HeldTask;
+use crate::ahead::admit_session;
 use crate::client::LivenessClient;
 use crate::client::LivenessResponseError;
 use crate::client::SchedulerClient;
@@ -57,6 +63,8 @@ pub struct RuntimeConfig {
     /// [`SchedulerClient::next_task`] long poll before returning `NoTask`. Passed verbatim to the
     /// scheduler gRPC as `wait_time_ms`.
     pub scheduler_poll_wait_ms: u64,
+
+    pub next_task_max_wait: Duration,
 
     /// Absolute path to the `spider-task-executor` binary the process pool spawns.
     pub executor_binary_path: PathBuf,
@@ -112,7 +120,8 @@ pub struct Runtime<
     scheduler_heartbeat_join: JoinHandle<()>,
     log_join: JoinHandle<()>,
     scheduler_poll_wait_ms: u64,
-    prev_assignments: VecDeque<TaskAssignmentRecord>,
+    consumed_assignments: ConsumedAssignments,
+    ahead_planner: AheadPlanner,
 
     /// Its only permit belongs to the report with aggregator maps that has no answer yet.
     map_report_slot: Arc<Semaphore>,
@@ -234,7 +243,8 @@ impl<
             scheduler_heartbeat_join,
             log_join,
             scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
-            prev_assignments: VecDeque::new(),
+            consumed_assignments: ConsumedAssignments::default(),
+            ahead_planner: AheadPlanner::new(config.next_task_max_wait),
             map_report_slot: Arc::new(Semaphore::new(1)),
             shutdown_handle: shutdown_handle.clone(),
             _shutdown_guard: shutdown_handle.drop_guard(),
@@ -325,15 +335,15 @@ impl<
             join_scheduler_heartbeat,
             join_log_actor,
             self.scheduler_client
-                .shutdown(self.em_id, self.prev_assignments.into())
+                .shutdown(self.em_id, self.consumed_assignments.take_all())
         );
 
         result
     }
 
-    /// Iterates the main loop. Each iteration pulls a task assignment from the scheduler and runs
-    /// it through the local pipeline. Returns when the runtime is cancelled or a fatal error
-    /// occurs.
+    /// Iterates the main loop. Each iteration takes the task that was fetched during the last one, or
+    /// else pulls a task assignment from the scheduler, and runs it through the local pipeline.
+    /// Returns when the runtime is cancelled or a fatal error occurs.
     ///
     /// # Returns
     ///
@@ -343,61 +353,24 @@ impl<
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`Self::register_task_instance`]'s errors.
+    /// * [`Self::fetch_task`]'s errors.
+    /// * [`finish_ahead`]'s errors.
     /// * [`ProcessPool::execute`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
     ///
     /// # Panics
     ///
     /// Never: [`Self::map_report_slot`] is never closed.
     async fn main_loop(&mut self) -> Result<(), RuntimeError> {
+        let mut held: Option<HeldTask> = None;
         loop {
-            let response = tokio::select! {
-                biased;
-                () = self.shutdown_handle.cancelled() => return Ok(()),
-                result = self.scheduler_client.next_task(
-                    self.em_id,
-                    self.resource_group_id,
-                    self.prev_assignments.pop_front(),
-                    self.scheduler_poll_wait_ms,
-                ) => {
-                    match result {
-                        Ok(response) => response,
-                        Err(e) => {
-                            tracing::warn!(err = ? e, "Scheduler returned an error. Retrying.");
-                            continue;
-                        }
-                    }
-                }
+            if self.shutdown_handle.is_cancelled() {
+                return Ok(());
+            }
+            let task = match held.take().and_then(HeldTask::start) {
+                Some(task) => Some(task),
+                None => self.fetch_task().await?,
             };
-
-            tracing::info!(
-                bundle_session = response.task_assignment.session_id,
-                job_id = ? response.task_assignment.job_id,
-                task_id = ? response.task_assignment.task_id,
-                "Received a new task assignment from the scheduler."
-            );
-
-            let current_session = self.session_tracker.current();
-            if response.task_assignment.session_id < current_session {
-                tracing::warn!(
-                    bundle_session = response.task_assignment.session_id,
-                    current_session,
-                    job_id = ? response.task_assignment.job_id,
-                    task_id = ? response.task_assignment.task_id,
-                    "Dropping stale task assignment from the scheduler."
-                );
-                self.mark_consume(&response);
-                continue;
-            }
-            if response.task_assignment.session_id > current_session {
-                tracing::info!(
-                    new_session = response.task_assignment.session_id,
-                    "Observed a newer session via the scheduler. Refreshing liveness."
-                );
-                self.liveness_handle.refresh().await;
-            }
-
-            let Some(execution_context) = self.register_task_instance(response).await? else {
+            let Some((response, execution_context)) = task else {
                 continue;
             };
             let task_instance_id = execution_context.task_instance_id;
@@ -410,18 +383,40 @@ impl<
                 resource_group_id: response.task_assignment.resource_group_id,
                 ctx: execution_context,
             };
-            let outcome = self
-                .process_pool
-                .execute(request, hard_timeout)
-                .await
-                .inspect_err(|err| {
-                    tracing::error!(
-                        err = ? err,
-                        job_id = ? response.task_assignment.job_id,
-                        task_id = ? response.task_assignment.task_id,
-                        "Process pool failed to dispatch task. Bailing out."
-                    );
-                })?;
+            let started_at = Instant::now();
+            let job_id = response.task_assignment.job_id;
+            let mut fetch = self
+                .ahead_planner
+                .plan(job_id)
+                .map(|plan| self.create_ahead_fetcher().spawn(plan));
+            let mut ahead = Ok(None);
+            let mut execution = pin!(self.process_pool.execute(request, hard_timeout));
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    outcome = &mut execution => break outcome,
+                    result = async { fetch.as_mut().expect("a fetch").finished().await },
+                        if fetch.is_some() =>
+                    {
+                        fetch = None;
+                        ahead = result;
+                    }
+                    () = async { held_task(&ahead).expect("a held task").hold.ended().await },
+                        if held_task(&ahead).is_some() =>
+                    {
+                        ahead = Ok(None);
+                    }
+                }
+            };
+            self.ahead_planner.record(job_id, started_at.elapsed());
+            let outcome = outcome.inspect_err(|err| {
+                tracing::error!(
+                    err = ? err,
+                    job_id = ? response.task_assignment.job_id,
+                    task_id = ? response.task_assignment.task_id,
+                    "Process pool failed to dispatch task. Bailing out."
+                );
+            })?;
 
             let current_session = self.session_tracker.current();
             if response.task_assignment.session_id < current_session {
@@ -432,6 +427,7 @@ impl<
                     task_id = ? response.task_assignment.task_id,
                     "Dropping stale task assignment's outcome."
                 );
+                held = finish_ahead(fetch, ahead).await?;
                 continue;
             }
 
@@ -470,7 +466,60 @@ impl<
                 self.shutdown_handle.clone(),
                 map_report_permit,
             ));
+            held = finish_ahead(fetch, ahead).await?;
         }
+    }
+
+    fn create_ahead_fetcher(&self) -> AheadFetcher<SchedulerClientType, StorageClientType> {
+        AheadFetcher {
+            em_id: self.em_id,
+            resource_group_id: self.resource_group_id,
+            scheduler_client: self.scheduler_client.clone(),
+            storage_client: self.storage_client.clone(),
+            session_tracker: self.session_tracker.clone(),
+            liveness_handle: self.liveness_handle.clone(),
+            consumed_assignments: self.consumed_assignments.clone(),
+            shutdown_handle: self.shutdown_handle.clone(),
+        }
+    }
+
+    async fn fetch_task(
+        &mut self,
+    ) -> Result<Option<(SchedulerResponse, ExecutionContext)>, RuntimeError> {
+        let response = tokio::select! {
+            biased;
+            () = self.shutdown_handle.cancelled() => return Ok(None),
+            result = self.scheduler_client.next_task(
+                self.em_id,
+                self.resource_group_id,
+                self.consumed_assignments.pop(),
+                self.scheduler_poll_wait_ms,
+            ) => {
+                match result {
+                    Ok(response) => response,
+                    Err(e) => {
+                        tracing::warn!(err = ? e, "Scheduler returned an error. Retrying.");
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+
+        tracing::info!(
+            bundle_session = response.task_assignment.session_id,
+            job_id = ? response.task_assignment.job_id,
+            task_id = ? response.task_assignment.task_id,
+            "Received a new task assignment from the scheduler."
+        );
+
+        if !admit_session(&response, &self.session_tracker, &self.liveness_handle).await {
+            self.consumed_assignments.push(&response);
+            return Ok(None);
+        }
+        Ok(self
+            .register_task_instance(response)
+            .await?
+            .map(|execution_context| (response, execution_context)))
     }
 
     /// Registers a task instance with storage.
@@ -529,7 +578,7 @@ impl<
 
         match register_result {
             Ok(execution_context) => {
-                self.mark_consume(&response);
+                self.consumed_assignments.push(&response);
                 Ok(Some(execution_context))
             }
             Err(err) => match &err {
@@ -542,7 +591,7 @@ impl<
                         "Storage rejected task registration as stale. Dropping the assignment."
                     );
                     self.liveness_handle.refresh().await;
-                    self.mark_consume(&response);
+                    self.consumed_assignments.push(&response);
                     Ok(None)
                 }
                 StorageResponseError::CacheStale(_) if num_repeats == 0 => {
@@ -552,7 +601,7 @@ impl<
                         task_id = ? response.task_assignment.task_id,
                         "Storage rejected task registration. Dropping the assignment."
                     );
-                    self.mark_consume(&response);
+                    self.consumed_assignments.push(&response);
                     Ok(None)
                 }
                 _ => {
@@ -567,19 +616,24 @@ impl<
             },
         }
     }
+}
 
-    /// Records `response`'s assignment as consumed, queueing it to be acknowledged to the scheduler
-    /// on the next [`SchedulerClient::next_task`] poll, or at shutdown if the loop exits first.
-    fn mark_consume(&mut self, response: &SchedulerResponse) {
-        self.prev_assignments.push_back(TaskAssignmentRecord::new(
-            response.task_assignment.id,
-            response.scheduler_id,
-        ));
+fn held_task(ahead: &Result<Option<HeldTask>, StorageResponseError>) -> Option<&HeldTask> {
+    ahead.as_ref().ok().and_then(Option::as_ref)
+}
+
+async fn finish_ahead(
+    fetch: Option<AheadFetch>,
+    ahead: Result<Option<HeldTask>, StorageResponseError>,
+) -> Result<Option<HeldTask>, StorageResponseError> {
+    match fetch {
+        Some(fetch) => fetch.finish().await,
+        None => ahead,
     }
 }
 
 /// The longest delay before a request without an answer from storage is repeated.
-const MAX_BACKOFF: Duration = Duration::from_secs(1);
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Identifies a single task-instance attempt that an outcome report belongs to.
 #[derive(Debug, Clone, Copy)]

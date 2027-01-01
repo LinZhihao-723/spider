@@ -63,6 +63,7 @@ spiderConfig:
       scheduler_heartbeat_interval_sec: 1
       storage_heartbeat_interval_sec: 1
     log_level: "INFO"
+    next_task_max_wait_ms: 50
     scheduler_poll_wait_ms: 1000
     task_executor:
       bin_path: "/usr/local/bin/spider-task-executor"

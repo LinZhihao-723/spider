@@ -9,6 +9,7 @@ data:
     connection_pool_size: {{ .Values.spiderConfig.execution_manager.connection_pool_size }}
     liveness:
       {{- toYaml .Values.spiderConfig.execution_manager.liveness | nindent 6 }}
+    next_task_max_wait_ms: {{ .Values.spiderConfig.execution_manager.next_task_max_wait_ms }}
     scheduler:
       host: {{ include "spider.componentFullname" (dict "root" . "component" "scheduler") | quote }}
       port: {{ .Values.spiderConfig.scheduler.port }}

@@ -7,6 +7,7 @@ configs:
           ${SPIDER_WORKER_LIVENESS_SCHEDULER_HEARTBEAT_INTERVAL_SEC:-1}
         storage_heartbeat_interval_sec:
           ${SPIDER_WORKER_LIVENESS_STORAGE_HEARTBEAT_INTERVAL_SEC:-1}
+      next_task_max_wait_ms: ${SPIDER_WORKER_NEXT_TASK_MAX_WAIT_MS:-50}
       scheduler:
         host: "spider-scheduler"
         port: ${SPIDER_SCHEDULER_PORT:-50052}

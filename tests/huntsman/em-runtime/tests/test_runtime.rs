@@ -135,6 +135,7 @@ fn runtime_config(heartbeat_interval: Duration) -> RuntimeConfig {
         heartbeat_interval,
         scheduler_heartbeat_interval: heartbeat_interval,
         scheduler_poll_wait_ms: SCHEDULER_POLL_WAIT_MS,
+        next_task_max_wait: Duration::ZERO,
         executor_binary_path: task_executor_bin(),
         package_dir: tdl_package_dir(),
         max_log_line_bytes: NonZeroUsize::new(MAX_LOG_LINE_BYTES).expect("non-zero line cap"),

@@ -2808,6 +2808,7 @@ async fn maps_and_numbers_of_real_tasks_count_once_over_a_bad_connection() -> an
                 heartbeat_interval: Duration::from_secs(1),
                 scheduler_heartbeat_interval: Duration::from_secs(1),
                 scheduler_poll_wait_ms: 1000,
+                next_task_max_wait: Duration::from_millis(50),
                 executor_binary_path: task_executor_bin(),
                 package_dir: tdl_package_dir(),
                 max_log_line_bytes: NonZeroUsize::MIN.saturating_add(64 * 1024),

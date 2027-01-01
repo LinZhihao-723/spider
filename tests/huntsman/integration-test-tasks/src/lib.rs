@@ -210,6 +210,13 @@ mod task_decl {
         Ok(items)
     }
 
+    /// Sleeps for `millis` milliseconds, then returns it.
+    #[task(name = "sleep_for")]
+    pub fn sleep_for(_ctx: TaskContext, millis: int64) -> Result<int64, TdlError> {
+        sleep(Duration::from_millis(millis.unsigned_abs()));
+        Ok(millis)
+    }
+
     /// Commit task that reads the job's task-graph outputs and asserts that the `i64` values they
     /// carry sum to zero.
     #[task(name = "assert_outputs_sum_zero")]
@@ -610,6 +617,7 @@ spider_tdl::register_tdl_package! {
         task_decl::create_children_then_fail,
         task_decl::create_children_then_panic,
         task_decl::sleep_and_echo,
+        task_decl::sleep_for,
         task_decl::assert_outputs_sum_zero,
         task_decl::echo_nullable,
         task_decl::report_largest_values,
