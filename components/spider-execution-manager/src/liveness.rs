@@ -138,7 +138,12 @@ impl<LivenessClientType: LivenessClient + Clone> LivenessActor<LivenessClientTyp
     /// (driven by [`LivenessCommand::Refresh`]) postpones the next scheduled tick, so the actor
     /// never sends two heartbeats closer together than `heartbeat_interval`.
     async fn send_heartbeat(&mut self) {
-        match self.client.heartbeat(self.em_id).await {
+        let result = tokio::select! {
+            biased;
+            () = self.shutdown_handle.cancelled() => return,
+            result = self.client.heartbeat(self.em_id) => result,
+        };
+        match result {
             Ok(session_id) => {
                 let previous = self.session_tracker.current();
                 if previous != session_id {

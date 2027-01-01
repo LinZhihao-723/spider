@@ -13,6 +13,8 @@ use std::time::Duration;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::SchedulerId;
+use spider_core::types::id::TaskAssignmentId;
+use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 
 use crate::dispatch_queue::SharedDispatchQueueHandle;
@@ -57,19 +59,19 @@ impl SchedulerServiceState {
 
     /// Hands the next task assignment to an execution manager.
     ///
-    /// If `prev_assignment` is supplied, the service acknowledges it as consumed by completing it
-    /// in the registry on a best-effort, fire-and-forget basis: the completion is spawned as a
-    /// background task, so it may land after this call returns, and any failure is logged rather
-    /// than propagated. The service then drains the next assignment for `rg_id` from the dispatch
-    /// queue, waiting up to `wait_time` for one to arrive, and records the assignment against the
-    /// execution manager in the registry before returning it. When `rg_id` is not given, it may
-    /// drain an assignment from any resource group that has assignments available.
+    /// The service first takes over `progress`: it completes the consumed assignments in the
+    /// registry, and reschedules those that never reached the execution manager. It then drains the
+    /// next assignment for `rg_id` from the dispatch queue, waiting up to `wait_time` for one to
+    /// arrive, and records the assignment against the execution manager in the registry before
+    /// returning it. When `rg_id` is not given, it may drain an assignment from any resource group
+    /// that has assignments available.
     ///
     /// # Returns
     ///
     /// * The task assignment handed to the execution manager on success, whose `session_id` carries
     ///   the storage session.
-    /// * `None` if no assignment becomes available within `wait_time`.
+    /// * `None` if no assignment becomes available within `wait_time`, or if the execution manager
+    ///   no longer waits for the answer.
     ///
     /// # Errors
     ///
@@ -81,22 +83,12 @@ impl SchedulerServiceState {
         em_id: ExecutionManagerId,
         rg_id: Option<ResourceGroupId>,
         wait_time: Duration,
-        prev_assignment: Option<TaskAssignmentRecord>,
+        progress: RequestProgress,
         is_ahead: bool,
     ) -> Result<Option<TaskAssignment>, SchedulerServiceError> {
-        if let Some(prev) = prev_assignment {
-            // The previous assignment is handled in a fire-and-forget task. Errors are ignored but
-            // logged for observability purposes.
-            tokio::spawn(Self::complete_task_assignment(
-                self.scheduler_id(),
-                self.inner.registry.clone(),
-                em_id,
-                prev,
-            ));
-        }
         let registry = &self.inner.registry;
+        self.update_progress(em_id, &progress).await;
         if !registry.fleet_tracker().touch(em_id, rg_id) {
-            registry.update_heartbeat(em_id).await;
             registry.fleet_tracker().track(em_id, rg_id);
         }
         let queue = &self.inner.dispatch_queue_handle;
@@ -124,13 +116,15 @@ impl SchedulerServiceState {
                     assignment_task_id = % assignment.task_id,
                     "Task dispatched to execution manager."
                 );
-                registry.assign(em_id, assignment).await;
-                Ok(Some(assignment))
+                let request = progress.num_ended_requests.saturating_add(1);
+                let is_assigned = registry.assign(em_id, request, assignment).await;
+                Ok(is_assigned.then_some(assignment))
             }
         }
     }
 
-    /// Refreshes the liveness of an execution manager that runs `num_executors` executors.
+    /// Refreshes the liveness of an execution manager that runs `num_executors` executors, and takes
+    /// over `progress` as [`Self::next_task`] does.
     ///
     /// Registers the execution manager if this is its first heartbeat.
     ///
@@ -142,13 +136,14 @@ impl SchedulerServiceState {
         &self,
         em_id: ExecutionManagerId,
         num_executors: usize,
+        progress: RequestProgress,
     ) -> Result<(), SchedulerServiceError> {
         tracing::debug!(
             scheduler_id = % self.scheduler_id(),
             em_id = % em_id,
             "Execution manager heartbeat received."
         );
-        self.inner.registry.update_heartbeat(em_id).await;
+        self.update_progress(em_id, &progress).await;
         self.inner
             .registry
             .fleet_tracker()
@@ -187,6 +182,20 @@ impl SchedulerServiceState {
             "Execution manager shutdown complete."
         );
         Ok(())
+    }
+
+    /// Forwards `progress` to the registry without the assignments of other schedulers.
+    async fn update_progress(&self, em_id: ExecutionManagerId, progress: &RequestProgress) {
+        let completed: Vec<TaskAssignmentId> = progress
+            .prev_assignments
+            .iter()
+            .filter(|record| record.from == self.scheduler_id())
+            .map(|record| record.id)
+            .collect();
+        self.inner
+            .registry
+            .update_progress(em_id, progress.num_ended_requests, &completed)
+            .await;
     }
 
     /// Marks a task assignment as completed in the registry.
@@ -246,6 +255,7 @@ mod tests {
     use spider_core::types::id::SessionId;
     use spider_core::types::id::TaskAssignmentId;
     use spider_core::types::id::TaskId;
+    use spider_core::types::scheduler::RequestProgress;
     use spider_core::types::scheduler::TaskAssignmentRecord;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::{self};
@@ -413,7 +423,7 @@ mod tests {
                 ExecutionManagerId::from(EM_ID),
                 None,
                 Duration::from_millis(1),
-                None,
+                RequestProgress::default(),
                 false,
             )
             .await?;
@@ -435,7 +445,7 @@ mod tests {
                 ExecutionManagerId::from(EM_ID),
                 Some(ResourceGroupId::from(1)),
                 Duration::from_millis(1),
-                None,
+                RequestProgress::default(),
                 false,
             )
             .await;
@@ -460,7 +470,13 @@ mod tests {
         assert_eq!(service.scheduler_id(), SchedulerId::from(SCHEDULER_ID));
 
         let assignment = service
-            .next_task(em_id, None, Duration::from_millis(1), None, false)
+            .next_task(
+                em_id,
+                None,
+                Duration::from_millis(1),
+                RequestProgress::default(),
+                false,
+            )
             .await?
             .expect("an assignment should be dequeued");
         assert_eq!(assignment.session_id, SESSION_ID);
@@ -484,7 +500,13 @@ mod tests {
         let em_id = ExecutionManagerId::from(EM_ID);
         for (is_ahead, is_assigned) in [(true, false), (false, true)] {
             let assignment = service
-                .next_task(em_id, None, Duration::ZERO, None, is_ahead)
+                .next_task(
+                    em_id,
+                    None,
+                    Duration::ZERO,
+                    RequestProgress::default(),
+                    is_ahead,
+                )
                 .await?;
             assert_eq!(assignment.is_some(), is_assigned);
         }
@@ -496,7 +518,9 @@ mod tests {
         let (service, mut reschedule_queue_receiver, _cancellation_token) = build_service(0);
         let em_id = ExecutionManagerId::from(EM_ID);
 
-        service.heartbeat(em_id, 1).await?;
+        service
+            .heartbeat(em_id, 1, RequestProgress::default())
+            .await?;
 
         // `mark_as_dead` only succeeds for a registered execution manager, so a clean shutdown
         // confirms the heartbeat registered it.
@@ -513,9 +537,17 @@ mod tests {
         let pinned_em_id = ExecutionManagerId::from(EM_ID);
         let general_em_id = ExecutionManagerId::from(EM_ID + 1);
 
-        service.heartbeat(general_em_id, 4).await?;
         service
-            .next_task(pinned_em_id, Some(RG_ID), Duration::ZERO, None, false)
+            .heartbeat(general_em_id, 4, RequestProgress::default())
+            .await?;
+        service
+            .next_task(
+                pinned_em_id,
+                Some(RG_ID),
+                Duration::ZERO,
+                RequestProgress::default(),
+                false,
+            )
             .await?;
         assert_eq!(
             fleet_tracker.snapshot(),
@@ -544,15 +576,33 @@ mod tests {
         let em_id = ExecutionManagerId::from(EM_ID);
 
         let assignment_a = service
-            .next_task(em_id, None, Duration::from_millis(1), None, false)
+            .next_task(
+                em_id,
+                None,
+                Duration::from_millis(1),
+                RequestProgress::default(),
+                false,
+            )
             .await?
             .expect("the first assignment should be dequeued");
         let assignment_b = service
-            .next_task(em_id, None, Duration::from_millis(1), None, false)
+            .next_task(
+                em_id,
+                None,
+                Duration::from_millis(1),
+                RequestProgress::default(),
+                false,
+            )
             .await?
             .expect("the second assignment should be dequeued");
         let assignment_c = service
-            .next_task(em_id, None, Duration::from_millis(1), None, false)
+            .next_task(
+                em_id,
+                None,
+                Duration::from_millis(1),
+                RequestProgress::default(),
+                false,
+            )
             .await?
             .expect("the third assignment should be dequeued");
 
@@ -569,6 +619,43 @@ mod tests {
             .expect("the outstanding assignment should be rescheduled before the timeout")
             .expect("the reschedule queue should remain open");
         assert_eq!(rescheduled.id, assignment_c.id);
+        assert!(reschedule_queue_receiver.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_never_arrived_is_given_out_again() -> anyhow::Result<()> {
+        let (service, mut reschedule_queue_receiver, _cancellation_token) = build_service(4);
+        let em_id = ExecutionManagerId::from(EM_ID);
+        let mut ended = RequestProgress::default();
+        let next = async |is_ahead: bool, progress: &RequestProgress| {
+            service
+                .next_task(em_id, None, Duration::ZERO, progress.clone(), is_ahead)
+                .await
+                .map(|assignment| assignment.map(|assignment| assignment.id))
+        };
+
+        let consumed = next(false, &ended).await?.expect("a task");
+        ended.num_ended_requests = 1;
+        ended.prev_assignments = vec![
+            record(consumed),
+            TaskAssignmentRecord::new(consumed, SchedulerId::from(SCHEDULER_ID + 1)),
+        ];
+        let lost = next(false, &ended).await?.expect("a task");
+        assert!(reschedule_queue_receiver.try_recv().is_err());
+
+        // The next request or heartbeat, whichever comes first, tells that the answer was lost.
+        ended.num_ended_requests = 2;
+        let lost_too = next(false, &ended).await?.expect("a task");
+        assert_eq!(reschedule_queue_receiver.try_recv()?.id, lost);
+        ended.num_ended_requests = 3;
+        service.heartbeat(em_id, 1, ended.clone()).await?;
+        assert_eq!(reschedule_queue_receiver.try_recv()?.id, lost_too);
+
+        // This request is from before the heartbeat.
+        ended.num_ended_requests = 2;
+        assert_eq!(next(false, &ended).await?, None);
+        assert!(reschedule_queue_receiver.try_recv().is_ok());
         assert!(reschedule_queue_receiver.try_recv().is_err());
         Ok(())
     }

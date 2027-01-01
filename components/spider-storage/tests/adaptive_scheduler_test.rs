@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use std::time::Instant;
@@ -14,6 +15,7 @@ use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::JobId;
 use spider_core::types::id::SchedulerId;
 use spider_core::types::id::TaskId;
+use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignment;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_proto_rust::storage::InboundQueueServiceServer;
@@ -52,7 +54,7 @@ struct Scheduler {
     runtime: spider_scheduler::Runtime,
     service: SchedulerServiceState,
     execution_manager_id: ExecutionManagerId,
-    previous: Option<TaskAssignmentRecord>,
+    progress: RequestProgress,
 }
 
 impl Scheduler {
@@ -73,7 +75,7 @@ impl Scheduler {
             runtime,
             service,
             execution_manager_id: env.execution_manager_id,
-            previous: None,
+            progress: RequestProgress::default(),
         })
     }
 
@@ -84,15 +86,27 @@ impl Scheduler {
                 self.execution_manager_id,
                 None,
                 wait,
-                self.previous.take(),
+                self.progress.clone(),
                 false,
             )
             .await?;
-        self.previous = assignment.map(|assignment| TaskAssignmentRecord {
-            id: assignment.id,
-            from: self.service.scheduler_id(),
-        });
+        self.progress.num_ended_requests += 1;
+        self.progress.prev_assignments = assignment
+            .map(|assignment| TaskAssignmentRecord {
+                id: assignment.id,
+                from: self.service.scheduler_id(),
+            })
+            .into_iter()
+            .collect();
         Ok(assignment)
+    }
+
+    /// Asks for a task and loses the answer.
+    async fn lose_next(&mut self) -> anyhow::Result<()> {
+        let consumed = self.progress.prev_assignments.clone();
+        self.next(TIMEOUT).await?.expect("a task should be left");
+        self.progress.prev_assignments = consumed;
+        Ok(())
     }
 
     async fn assert_quiet(&mut self, what: &str) -> anyhow::Result<()> {
@@ -172,6 +186,41 @@ fn times(pairs: Pairs, factor: i64) -> Pairs {
         .into_iter()
         .map(|(key, value)| (key, factor * value))
         .collect()
+}
+
+/// The only execution manager stays alive and goes on, but every second answer never reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires MariaDB"]
+async fn tasks_whose_answers_are_lost_are_assigned_again() -> anyhow::Result<()> {
+    const NUM_TASKS: usize = 50;
+
+    for is_told_by_heartbeat in [false, true] {
+        let env = TestEnv::start().await;
+        let (port, _server) = serve(&env, 0).await?;
+        let mut scheduler = Scheduler::start(&env, port).await?;
+        let job_id = env.start_map_job(&MapJob::new(NUM_TASKS, &[MAP])).await;
+        let mut task_ids = HashSet::new();
+        while task_ids.len() < NUM_TASKS {
+            scheduler.lose_next().await?;
+            if is_told_by_heartbeat {
+                let progress = scheduler.progress.clone();
+                scheduler
+                    .service
+                    .heartbeat(scheduler.execution_manager_id, 1, progress)
+                    .await?;
+            }
+            let assignment = scheduler
+                .next(TIMEOUT)
+                .await?
+                .expect("a lost task should be assigned again");
+            assert!(task_ids.insert(assignment.task_id), "{assignment:?}");
+            run_task(&env, &assignment, Report::of_range(0, 0, 5)).await;
+        }
+        env.wait_for_job_state(job_id, JobState::Succeeded).await;
+        scheduler.assert_quiet("no task is left").await?;
+        env.finish().await;
+    }
+    Ok(())
 }
 
 /// A job ends badly after some of its rows are stored and while most of its tasks wait in the

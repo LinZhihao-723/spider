@@ -16,6 +16,7 @@ use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
+use crate::client::grpc::keep_alive;
 use crate::client::liveness::LivenessClient;
 use crate::client::liveness::LivenessResponseError;
 use crate::client::liveness::RegistrationResponse;
@@ -27,7 +28,8 @@ pub struct GrpcLivenessClient {
 }
 
 impl GrpcLivenessClient {
-    /// Connects a pool of `pool_size` connections to the liveness gRPC endpoint.
+    /// Connects a pool of `pool_size` connections to the liveness gRPC endpoint. A connection whose
+    /// peer stops responding is closed, which fails its open calls.
     ///
     /// # Returns
     ///
@@ -44,7 +46,7 @@ impl GrpcLivenessClient {
         pool_size: NonZeroUsize,
     ) -> Result<Self, LivenessResponseError> {
         let connection_pool = ConnectionPool::connect(
-            endpoint,
+            keep_alive(endpoint),
             pool_size,
             ExecutionManagerLivenessServiceClient::new,
         )

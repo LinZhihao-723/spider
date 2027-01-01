@@ -18,6 +18,7 @@ pub use liveness::LivenessResponseError;
 pub use liveness::RegistrationResponse;
 pub use scheduler::SchedulerClient;
 pub use scheduler::SchedulerError;
+pub use spider_core::types::scheduler::RequestProgress;
 pub use spider_core::types::scheduler::SchedulerResponse;
 pub use storage::StorageClient;
 pub use storage::StorageResponseError;

@@ -29,7 +29,6 @@ use tokio::time::timeout;
 use crate::ahead::AheadFetch;
 use crate::ahead::AheadFetcher;
 use crate::ahead::AheadPlanner;
-use crate::ahead::ConsumedAssignments;
 use crate::ahead::HeldTask;
 use crate::ahead::admit_session;
 use crate::client::LivenessClient;
@@ -39,6 +38,7 @@ use crate::client::SchedulerResponse;
 use crate::client::StorageClient;
 use crate::client::StorageResponseError;
 use crate::executor_log_collection::{self};
+use crate::ledger::RequestLedger;
 use crate::liveness::LivenessHandle;
 use crate::liveness::{self};
 use crate::process_pool::ExecuteRequest;
@@ -120,7 +120,7 @@ pub struct Runtime<
     scheduler_heartbeat_join: JoinHandle<()>,
     log_join: JoinHandle<()>,
     scheduler_poll_wait_ms: u64,
-    consumed_assignments: ConsumedAssignments,
+    request_ledger: RequestLedger,
     ahead_planner: AheadPlanner,
 
     /// Its only permit belongs to the report with aggregator maps that has no answer yet.
@@ -205,7 +205,9 @@ impl<
             config.heartbeat_interval,
         );
 
+        let request_ledger = RequestLedger::default();
         let scheduler_heartbeat_client = scheduler_client.clone();
+        let scheduler_heartbeat_ledger = request_ledger.clone();
         let scheduler_heartbeat_interval = config.scheduler_heartbeat_interval;
         let scheduler_heartbeat_shutdown_handle = shutdown_handle.clone();
         let scheduler_heartbeat_join = tokio::spawn(async move {
@@ -217,14 +219,22 @@ impl<
                         break;
                     }
                     _ = interval.tick() => {
-                        if let Err(e) = scheduler_heartbeat_client.heartbeat(em_id).await {
-                            tracing::warn!(
+                        let progress = scheduler_heartbeat_ledger.progress();
+                        let result = tokio::select! {
+                            biased;
+                            () = scheduler_heartbeat_shutdown_handle.cancelled() => continue,
+                            result = scheduler_heartbeat_client
+                                .heartbeat(em_id, progress.clone()) => result,
+                        };
+                        match result {
+                            Ok(()) => scheduler_heartbeat_ledger.acknowledge(&progress),
+                            // Will continue to try on the next tick (if the runtime is not
+                            // cancelled).
+                            Err(e) => tracing::warn!(
                                 em_id = ? em_id,
                                 error = ? e,
                                 "Failed to heartbeat to scheduler."
-                            );
-                            // Will continue to try on the next tick (if the runtime is not
-                            // cancelled).
+                            ),
                         }
                     }
                 }
@@ -243,7 +253,7 @@ impl<
             scheduler_heartbeat_join,
             log_join,
             scheduler_poll_wait_ms: config.scheduler_poll_wait_ms,
-            consumed_assignments: ConsumedAssignments::default(),
+            request_ledger,
             ahead_planner: AheadPlanner::new(config.next_task_max_wait),
             map_report_slot: Arc::new(Semaphore::new(1)),
             shutdown_handle: shutdown_handle.clone(),
@@ -330,12 +340,26 @@ impl<
             }
         };
 
+        let notify_scheduler = async {
+            // Upper bound on how long the shutdown path waits for a silent scheduler, which
+            // notices the missing heartbeats by itself.
+            const SCHEDULER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+            let prev_assignments = self.request_ledger.progress().prev_assignments;
+            let notification = self.scheduler_client.shutdown(self.em_id, prev_assignments);
+            if timeout(SCHEDULER_SHUTDOWN_TIMEOUT, notification)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Scheduler gave no answer to the shutdown notification.");
+            }
+        };
+
         tokio::join!(
             join_liveness_actor,
             join_scheduler_heartbeat,
             join_log_actor,
-            self.scheduler_client
-                .shutdown(self.em_id, self.consumed_assignments.take_all())
+            notify_scheduler
         );
 
         result
@@ -478,7 +502,7 @@ impl<
             storage_client: self.storage_client.clone(),
             session_tracker: self.session_tracker.clone(),
             liveness_handle: self.liveness_handle.clone(),
-            consumed_assignments: self.consumed_assignments.clone(),
+            request_ledger: self.request_ledger.clone(),
             shutdown_handle: self.shutdown_handle.clone(),
         }
     }
@@ -486,19 +510,24 @@ impl<
     async fn fetch_task(
         &mut self,
     ) -> Result<Option<(SchedulerResponse, ExecutionContext)>, RuntimeError> {
+        let progress = self.request_ledger.progress();
         let response = tokio::select! {
             biased;
             () = self.shutdown_handle.cancelled() => return Ok(None),
             result = self.scheduler_client.next_task(
                 self.em_id,
                 self.resource_group_id,
-                self.consumed_assignments.pop(),
+                progress.clone(),
                 self.scheduler_poll_wait_ms,
             ) => {
                 match result {
-                    Ok(response) => response,
+                    Ok(response) => {
+                        self.request_ledger.acknowledge(&progress);
+                        response
+                    }
                     Err(e) => {
                         tracing::warn!(err = ? e, "Scheduler returned an error. Retrying.");
+                        self.request_ledger.end_request(None);
                         return Ok(None);
                     }
                 }
@@ -513,7 +542,7 @@ impl<
         );
 
         if !admit_session(&response, &self.session_tracker, &self.liveness_handle).await {
-            self.consumed_assignments.push(&response);
+            self.request_ledger.end_request(Some(&response));
             return Ok(None);
         }
         Ok(self
@@ -578,7 +607,7 @@ impl<
 
         match register_result {
             Ok(execution_context) => {
-                self.consumed_assignments.push(&response);
+                self.request_ledger.end_request(Some(&response));
                 Ok(Some(execution_context))
             }
             Err(err) => match &err {
@@ -591,7 +620,7 @@ impl<
                         "Storage rejected task registration as stale. Dropping the assignment."
                     );
                     self.liveness_handle.refresh().await;
-                    self.consumed_assignments.push(&response);
+                    self.request_ledger.end_request(Some(&response));
                     Ok(None)
                 }
                 StorageResponseError::CacheStale(_) if num_repeats == 0 => {
@@ -601,7 +630,7 @@ impl<
                         task_id = ? response.task_assignment.task_id,
                         "Storage rejected task registration. Dropping the assignment."
                     );
-                    self.consumed_assignments.push(&response);
+                    self.request_ledger.end_request(Some(&response));
                     Ok(None)
                 }
                 _ => {

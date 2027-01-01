@@ -15,6 +15,7 @@ use spider_core::types::id::TaskId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::io::TaskInputsSerializer;
 use spider_core::types::scheduler::TaskAssignment;
+use spider_execution_manager::client::SchedulerError;
 use spider_execution_manager::client::SchedulerResponse;
 use spider_execution_manager::client::StorageResponseError;
 use spider_execution_manager::runtime::Runtime;
@@ -276,5 +277,77 @@ async fn nothing_is_fetched_ahead_in_jobs_of_long_tasks_or_if_it_is_off() -> any
         assert_eq!(env.scheduler.ahead_call_count(), num_ahead_calls);
         env.stop().await?;
     }
+    Ok(())
+}
+
+/// The execution manager can't know whether a lost answer had a task. So it tells the scheduler
+/// which requests have ended, and which assignments it got.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn lost_answers_of_the_scheduler_are_told_to_it() -> anyhow::Result<()> {
+    let job_id = JobId::random();
+    let lost = || SchedulerError::Transport("connection reset".to_owned());
+    let env = Env::start(MAX_WAIT, 2_500, 10_000, Vec::new(), job_id).await?;
+    env.scheduler.push_ahead_error(lost());
+
+    // The task takes long, so only a heartbeat can tell it.
+    let start = Instant::now();
+    wait_until("a heartbeat tells of both requests", || {
+        env.scheduler.progress().num_ended_requests == 2
+    })
+    .await;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(env.scheduler.outstanding(), &[]);
+    assert_eq!(env.scheduler.call_count(), 1);
+
+    env.scheduler.push(Err(lost()));
+    env.wait_for_idle_calls(3).await;
+    assert_eq!(env.scheduler.progress().num_ended_requests, 3);
+    env.stop().await
+}
+
+/// A request hasn't ended before its task is registered, however long that takes.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_task_that_is_being_registered_is_not_reported_as_lost() -> anyhow::Result<()> {
+    let env = Env::start(MAX_WAIT, 1, 5_000, Vec::new(), JobId::random()).await?;
+    env.wait_for_idle_calls(2).await;
+    let num_ended_requests = env.scheduler.progress().num_ended_requests;
+    env.storage.block_register();
+    env.scheduler.push(Ok(assign(JobId::random())));
+    let num_heartbeats = env.scheduler.heartbeat_count();
+    wait_until("two heartbeats", || {
+        env.scheduler.heartbeat_count() >= num_heartbeats + 2
+    })
+    .await;
+    assert_eq!(
+        env.scheduler.progress().num_ended_requests,
+        num_ended_requests
+    );
+    assert_eq!(env.scheduler.outstanding().len(), 1);
+    env.shutdown_handle.shut_down_gracefully();
+    env.join_handle.await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_silent_scheduler_does_not_keep_an_execution_manager() -> anyhow::Result<()> {
+    let env = Env::start(MAX_WAIT, 1, 5_000, Vec::new(), JobId::random()).await?;
+    env.wait_for_idle_calls(2).await;
+    env.scheduler.fall_silent();
+    let (num_heartbeats, num_ahead_calls) = (
+        env.scheduler.heartbeat_count(),
+        env.scheduler.ahead_call_count(),
+    );
+    env.scheduler.push(Ok(assign(JobId::random())));
+    env.storage.push_register_response(Ok(sleep_for(1, 5_000)));
+    wait_until("a heartbeat and a request without an answer", || {
+        env.scheduler.heartbeat_count() > num_heartbeats
+            && env.scheduler.ahead_call_count() > num_ahead_calls
+    })
+    .await;
+    env.shutdown_handle.shut_down_gracefully();
+    tokio::time::timeout(TIMEOUT, env.join_handle).await???;
     Ok(())
 }

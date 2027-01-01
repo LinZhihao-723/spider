@@ -12,10 +12,11 @@ service SchedulerService {
 
 message NextTaskRequest {
   uint64 execution_manager_id = 1;
-  TaskAssignmentRecord prev_assignment = 2;
+  repeated TaskAssignmentRecord prev_assignments = 2;
   uint64 wait_time_ms = 3;
   optional uint64 resource_group_id = 4;
   bool is_ahead = 5;
+  uint64 num_ended_requests = 6;
 }
 
 message NextTaskResponse {
@@ -33,6 +34,8 @@ message TaskAssignmentRecord {
 message HeartbeatRequest {
   uint64 execution_manager_id = 1;
   optional uint32 num_executors = 2;
+  repeated TaskAssignmentRecord prev_assignments = 3;
+  uint64 num_ended_requests = 4;
 }
 
 message ShutdownRequest {

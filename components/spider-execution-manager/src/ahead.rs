@@ -1,7 +1,3 @@
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 use std::time::Duration;
 
 use spider_core::session::SessionTracker;
@@ -10,7 +6,6 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::ExecutionContext;
-use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_utils::grpc::retry::backoff;
 use spider_utils::shutdown::ShutdownHandle;
 use tokio::task::JoinHandle;
@@ -21,34 +16,9 @@ use crate::client::SchedulerResponse;
 use crate::client::StorageClient;
 use crate::client::StorageResponseError;
 use crate::client::TaskHold;
+use crate::ledger::RequestLedger;
 use crate::liveness::LivenessHandle;
 use crate::runtime::MAX_BACKOFF;
-
-#[derive(Clone, Default)]
-pub struct ConsumedAssignments {
-    records: Arc<Mutex<VecDeque<TaskAssignmentRecord>>>,
-}
-
-impl ConsumedAssignments {
-    pub fn push(&self, response: &SchedulerResponse) {
-        self.lock().push_back(TaskAssignmentRecord::new(
-            response.task_assignment.id,
-            response.scheduler_id,
-        ));
-    }
-
-    pub fn pop(&self) -> Option<TaskAssignmentRecord> {
-        self.lock().pop_front()
-    }
-
-    pub fn take_all(&self) -> Vec<TaskAssignmentRecord> {
-        self.lock().drain(..).collect()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<TaskAssignmentRecord>> {
-        self.records.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
 
 pub struct HeldTask {
     pub response: SchedulerResponse,
@@ -117,7 +87,7 @@ pub struct AheadFetcher<SchedulerClientType, StorageClientType> {
     pub storage_client: StorageClientType,
     pub session_tracker: SessionTracker,
     pub liveness_handle: LivenessHandle,
-    pub consumed_assignments: ConsumedAssignments,
+    pub request_ledger: RequestLedger,
     pub shutdown_handle: ShutdownHandle,
 }
 
@@ -144,24 +114,32 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
                 () = tokio::time::sleep(plan.delay) => {}
             }
         }
-        let response = match self
-            .scheduler_client
-            .next_task_ahead(
+        let progress = self.request_ledger.progress();
+        let result = tokio::select! {
+            biased;
+            () = self.shutdown_handle.cancelled() => return Ok(None),
+            result = self.scheduler_client.next_task_ahead(
                 self.em_id,
                 self.resource_group_id,
-                self.consumed_assignments.pop(),
-            )
-            .await
-        {
-            Ok(Some(response)) => response,
-            Ok(None) => return Ok(None),
+                progress.clone(),
+            ) => result,
+        };
+        let response = match result {
+            Ok(response) => {
+                self.request_ledger.acknowledge(&progress);
+                response
+            }
             Err(error) => {
                 tracing::warn!(err = ? error, "Scheduler gave no task ahead.");
-                return Ok(None);
+                None
             }
         };
+        let Some(response) = response else {
+            self.request_ledger.end_request(None);
+            return Ok(None);
+        };
         if !admit_session(&response, &self.session_tracker, &self.liveness_handle).await {
-            self.consumed_assignments.push(&response);
+            self.request_ledger.end_request(Some(&response));
             return Ok(None);
         }
         self.hold(response, plan.max_wait).await
@@ -193,7 +171,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             };
             match result {
                 Ok((execution_context, hold)) => {
-                    self.consumed_assignments.push(&response);
+                    self.request_ledger.end_request(Some(&response));
                     return Ok(Some(HeldTask {
                         response,
                         execution_context,
@@ -229,7 +207,7 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
             task_id = ? assignment.task_id,
             "Storage rejected a task hold. Dropping the assignment."
         );
-        self.consumed_assignments.push(&response);
+        self.request_ledger.end_request(Some(&response));
         Ok(None)
     }
 }

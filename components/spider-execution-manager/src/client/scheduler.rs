@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::SchedulerResponse;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 
@@ -38,8 +39,7 @@ pub trait SchedulerClient: Send + Sync {
     /// * `em_id` - The identity of the calling execution manager.
     /// * `resource_group_id` - The resource group ID the execution manager is pinned to, or `None`
     ///   if the execution manager is not dedicated to any resource group.
-    /// * `prev_assignment` - The last task assignment produced by the scheduler that is
-    ///   successfully consumed by the execution manager.
+    /// * `progress` - What the execution manager has done with the scheduler's answers so far.
     /// * `wait_time_ms` - The maximum duration, in milliseconds, the scheduler may block this call
     ///   waiting for a task assignment before returning `NoTask`.
     ///
@@ -59,7 +59,7 @@ pub trait SchedulerClient: Send + Sync {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
-        prev_assignment: Option<TaskAssignmentRecord>,
+        progress: RequestProgress,
         wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError>;
 
@@ -67,7 +67,7 @@ pub trait SchedulerClient: Send + Sync {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
-        prev_assignment: Option<TaskAssignmentRecord>,
+        progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError>;
 
     /// Sends a heartbeat to the scheduler to refresh the liveness of the current execution manager.
@@ -75,6 +75,7 @@ pub trait SchedulerClient: Send + Sync {
     /// # Parameters
     ///
     /// * `em_id` - The identity of the calling execution manager.
+    /// * `progress` - What the execution manager has done with the scheduler's answers so far.
     ///
     /// # Errors
     ///
@@ -82,7 +83,11 @@ pub trait SchedulerClient: Send + Sync {
     ///
     /// * [`SchedulerError::Transport`] if the connection was lost or the request timed out.
     /// * [`SchedulerError::Server`] if the scheduler returned an error response.
-    async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerError>;
+    async fn heartbeat(
+        &self,
+        em_id: ExecutionManagerId,
+        progress: RequestProgress,
+    ) -> Result<(), SchedulerError>;
 
     /// Signals the scheduler that the current execution manager is shutting down.
     ///

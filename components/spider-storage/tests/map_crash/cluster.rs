@@ -1,5 +1,5 @@
 //! A real scheduler and real execution managers with real task executors, whose connections to the
-//! storage service lead through a proxy that breaks them.
+//! storage service and to the scheduler lead through proxies that break them.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -53,6 +53,10 @@ pub struct Cluster {
 
     /// The storage service answers, and then the connection breaks before the answer passes.
     pub answer_lost: u64,
+
+    /// The scheduler assigns a task, and then the connection breaks before the answer passes. This
+    /// is for each assignment, not for each report.
+    pub assignment_lost: u64,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +66,7 @@ pub struct Counts {
     pub killed_before_answer: AtomicU64,
     pub broken: AtomicU64,
     pub answer_lost: AtomicU64,
+    pub assignments_lost: AtomicU64,
 
     /// Execution managers that ended by themselves, for example as they lost the storage service.
     pub ended: AtomicU64,
@@ -155,6 +160,7 @@ impl Cluster {
         for life in 0.. {
             let _ = links.wait_for(Option::is_some).await;
             let listener = TcpListener::bind((HOST, 0)).await.unwrap();
+            let scheduler_listener = TcpListener::bind((HOST, 0)).await.unwrap();
             let killed = Arc::new(Notify::new());
             let proxy = Proxy {
                 cluster: self,
@@ -170,7 +176,10 @@ impl Cluster {
                     "scheduler_heartbeat_interval_sec": 1,
                     "storage_heartbeat_interval_sec": 1,
                 },
-                "scheduler": {"host": HOST, "port": scheduler_port},
+                "scheduler": {
+                    "host": HOST,
+                    "port": scheduler_listener.local_addr().unwrap().port(),
+                },
                 "scheduler_poll_wait_ms": 200,
                 "storage": {"host": HOST, "port": listener.local_addr().unwrap().port()},
                 "task_executor": {
@@ -179,6 +188,13 @@ impl Cluster {
                 },
             });
             let mut proxy = JoinSet::from_iter([proxy.run(listener)]);
+            proxy.spawn(pass_to_scheduler(
+                scheduler_listener,
+                scheduler_port,
+                self.assignment_lost,
+                Random(mix(number << 32 ^ life ^ 1 << 63)),
+                counts.clone(),
+            ));
             let (mut child, log) =
                 spawn("spider-execution-manager", &dir, &format!("{number}-{life}"), &config);
             tokio::select! {
@@ -191,6 +207,60 @@ impl Cluster {
             }
             proxy.shutdown().await;
         }
+    }
+}
+
+/// The way of one execution manager to the scheduler, which loses `lost` percent of the assignments
+/// together with their connection.
+async fn pass_to_scheduler(
+    listener: TcpListener,
+    port: u16,
+    lost: u64,
+    mut random: Random,
+    counts: Arc<Counts>,
+) {
+    const DATA: u8 = 0;
+
+    /// An answer with a task is longer than this, all others are shorter.
+    const MIN_ASSIGNMENT: usize = 10;
+
+    let mut set = JoinSet::new();
+    while let Ok((client, _)) = listener.accept().await {
+        let (mut random, counts) = (Random(random.next()), counts.clone());
+        set.spawn(async move {
+            let Ok(server) = TcpStream::connect((HOST, port)).await else {
+                return;
+            };
+            let _ = (client.set_nodelay(true), server.set_nodelay(true));
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            let answers = async {
+                loop {
+                    let mut header = [0; 9];
+                    if from_server.read_exact(&mut header).await.is_err() {
+                        return;
+                    }
+                    let size = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                    let mut payload = vec![0; size];
+                    if from_server.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    if header[3] == DATA && size > MIN_ASSIGNMENT && random.below(100) < lost {
+                        counts.assignments_lost.fetch_add(1, SeqCst);
+                        return;
+                    }
+                    if to_client.write_all(&header).await.is_err()
+                        || to_client.write_all(&payload).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+                () = answers => {}
+            }
+        });
     }
 }
 
@@ -497,6 +567,7 @@ async fn execution_managers_are_killed_with_a_report_on_its_way() {
         killed_before_answer: 15,
         broken: 0,
         answer_lost: 0,
+        assignment_lost: 0,
     };
     run_all("managers", cluster, false).await;
 }
@@ -510,6 +581,7 @@ async fn connections_break_before_the_answer() {
         killed_before_answer: 0,
         broken: 15,
         answer_lost: 30,
+        assignment_lost: 0,
     };
     run_all("answers", cluster, false).await;
 }
@@ -523,6 +595,21 @@ async fn everything_is_killed_at_once() {
         killed_before_answer: 5,
         broken: 5,
         answer_lost: 10,
+        assignment_lost: 10,
     };
     run_all("everything", cluster, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires a MariaDB of its own, the binaries and `integration-test-tasks`"]
+async fn connections_to_the_scheduler_break_with_a_task_on_its_way() {
+    let cluster = Cluster {
+        num_managers: 4,
+        killed: 0,
+        killed_before_answer: 0,
+        broken: 0,
+        answer_lost: 0,
+        assignment_lost: 20,
+    };
+    run_all("assignments", cluster, false).await;
 }

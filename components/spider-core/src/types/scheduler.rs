@@ -51,6 +51,17 @@ impl TaskAssignmentRecord {
     }
 }
 
+/// What an execution manager has done with the scheduler's answers so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestProgress {
+    /// The number of requests for tasks whose answers the execution manager has dealt with or given
+    /// up on. At most one more is under way.
+    pub num_ended_requests: u64,
+
+    /// The assignments the execution manager has consumed, which may have been reported before.
+    pub prev_assignments: Vec<TaskAssignmentRecord>,
+}
+
 /// A task assignment handed to the execution manager by the scheduler.
 ///
 /// The execution manager pins `task_assignment.session_id` on every subsequent storage call for the

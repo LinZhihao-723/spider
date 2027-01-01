@@ -28,6 +28,7 @@ use spider_core::types::id::TaskId;
 use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
+use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_execution_manager::client::LivenessClient;
 use spider_execution_manager::client::LivenessResponseError;
@@ -64,6 +65,8 @@ impl MockScheduler {
                 notify: Notify::new(),
                 ahead_responses: Mutex::new(VecDeque::new()),
                 ahead_call_count: AtomicU64::new(0),
+                progress: Mutex::new(RequestProgress::default()),
+                is_silent: AtomicBool::new(false),
                 call_count: AtomicU64::new(0),
                 resource_group_ids: Mutex::new(Vec::new()),
                 outstanding: DashSet::new(),
@@ -81,7 +84,38 @@ impl MockScheduler {
     /// Queues `response` for the next [`SchedulerClient::next_task_ahead`] call, which is answered
     /// with no task if there is none.
     pub fn push_ahead(&self, response: SchedulerResponse) {
-        lock(&self.inner.ahead_responses).push_back(response);
+        lock(&self.inner.ahead_responses).push_back(Ok(response));
+    }
+
+    /// Queues `error` for the next [`SchedulerClient::next_task_ahead`] call.
+    pub fn push_ahead_error(&self, error: SchedulerError) {
+        lock(&self.inner.ahead_responses).push_back(Err(error));
+    }
+
+    /// # Returns
+    ///
+    /// The progress that the last call carried.
+    #[must_use]
+    pub fn progress(&self) -> RequestProgress {
+        lock(&self.inner.progress).clone()
+    }
+
+    /// From now on, answers no heartbeat, shutdown notification or request for a task ahead.
+    pub fn fall_silent(&self) {
+        self.inner.is_silent.store(true, Ordering::Relaxed);
+    }
+
+    async fn answer(&self) {
+        if self.inner.is_silent.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn record_progress(&self, progress: RequestProgress) {
+        for record in &progress.prev_assignments {
+            self.inner.outstanding.remove(record);
+        }
+        *lock(&self.inner.progress) = progress;
     }
 
     /// # Returns
@@ -112,7 +146,7 @@ impl MockScheduler {
     /// # Returns
     ///
     /// A snapshot of the assignment records that have been handed out but not yet checked off by a
-    /// `prev_assignment` acknowledgement. An empty snapshot means the runtime has reported every
+    /// `prev_assignments` acknowledgement. An empty snapshot means the runtime has reported every
     /// assignment it was given as consumed.
     #[must_use]
     pub fn outstanding(&self) -> Vec<TaskAssignmentRecord> {
@@ -140,12 +174,10 @@ impl SchedulerClient for MockScheduler {
         &self,
         _em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
-        prev_assignment: Option<TaskAssignmentRecord>,
+        progress: RequestProgress,
         _wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError> {
-        if let Some(record) = prev_assignment {
-            self.inner.outstanding.remove(&record);
-        }
+        self.record_progress(progress);
         lock(&self.inner.resource_group_ids).push(resource_group_id);
         self.inner.call_count.fetch_add(1, Ordering::Relaxed);
         loop {
@@ -170,24 +202,29 @@ impl SchedulerClient for MockScheduler {
         &self,
         _em_id: ExecutionManagerId,
         _resource_group_id: Option<ResourceGroupId>,
-        prev_assignment: Option<TaskAssignmentRecord>,
+        progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError> {
-        if let Some(record) = prev_assignment {
-            self.inner.outstanding.remove(&record);
-        }
+        self.record_progress(progress);
         self.inner.ahead_call_count.fetch_add(1, Ordering::Relaxed);
+        self.answer().await;
         let response = lock(&self.inner.ahead_responses).pop_front();
-        if let Some(assignment) = &response {
+        if let Some(Ok(assignment)) = &response {
             self.inner.outstanding.insert(TaskAssignmentRecord::new(
                 assignment.task_assignment.id,
                 assignment.scheduler_id,
             ));
         }
-        Ok(response)
+        response.transpose()
     }
 
-    async fn heartbeat(&self, _em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
+    async fn heartbeat(
+        &self,
+        _em_id: ExecutionManagerId,
+        progress: RequestProgress,
+    ) -> Result<(), SchedulerError> {
         self.inner.heartbeat_count.fetch_add(1, Ordering::Relaxed);
+        self.answer().await;
+        self.record_progress(progress);
         Ok(())
     }
 
@@ -196,6 +233,7 @@ impl SchedulerClient for MockScheduler {
         _em_id: ExecutionManagerId,
         prev_assignments: Vec<TaskAssignmentRecord>,
     ) {
+        self.answer().await;
         for record in prev_assignments {
             self.inner.outstanding.remove(&record);
         }
@@ -631,13 +669,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Shared state behind [`MockScheduler`].
 struct SchedulerInner {
     responses: Mutex<VecDeque<Result<SchedulerResponse, SchedulerError>>>,
-    ahead_responses: Mutex<VecDeque<SchedulerResponse>>,
+    ahead_responses: Mutex<VecDeque<Result<SchedulerResponse, SchedulerError>>>,
     ahead_call_count: AtomicU64,
+    progress: Mutex<RequestProgress>,
+    is_silent: AtomicBool,
     notify: Notify,
     call_count: AtomicU64,
     resource_group_ids: Mutex<Vec<Option<ResourceGroupId>>>,
     /// Records of the assignments handed out by `next_task` that are not yet checked off by a
-    /// `prev_assignment` acknowledgement. An empty set on exit means the runtime reported every
+    /// `prev_assignments` acknowledgement. An empty set on exit means the runtime reported every
     /// assignment it was given as consumed.
     outstanding: DashSet<TaskAssignmentRecord>,
     heartbeat_count: AtomicU64,

@@ -29,6 +29,7 @@ use spider_core::types::id::SchedulerId;
 use spider_core::types::id::TaskAssignmentId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::TaskGraphInputBuilder;
+use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignment;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_execution_manager::client::GrpcLivenessClient;
@@ -67,7 +68,7 @@ impl SchedulerClient for ServiceScheduler {
         &self,
         _em_id: ExecutionManagerId,
         _resource_group_id: Option<ResourceGroupId>,
-        _prev_assignment: Option<TaskAssignmentRecord>,
+        _progress: RequestProgress,
         _wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError> {
         const POLL_TIME: Duration = Duration::from_millis(20);
@@ -87,6 +88,14 @@ impl SchedulerClient for ServiceScheduler {
             } else {
                 Vec::new()
             };
+            let cleanups = if commits.is_empty() {
+                self.service
+                    .poll_cleanup_ready_tasks(1, Duration::ZERO)
+                    .await
+                    .map_err(|error| to_error(&error))?
+            } else {
+                Vec::new()
+            };
             let next_task = tasks
                 .first()
                 .map(|entry| {
@@ -100,6 +109,11 @@ impl SchedulerClient for ServiceScheduler {
                     commits
                         .first()
                         .map(|entry| (entry.resource_group_id, entry.job_id, TaskId::Commit))
+                })
+                .or_else(|| {
+                    cleanups
+                        .first()
+                        .map(|entry| (entry.resource_group_id, entry.job_id, TaskId::Cleanup))
                 });
             if let Some((resource_group_id, job_id, task_id)) = next_task {
                 return Ok(SchedulerResponse {
@@ -120,7 +134,7 @@ impl SchedulerClient for ServiceScheduler {
         &self,
         _em_id: ExecutionManagerId,
         _resource_group_id: Option<ResourceGroupId>,
-        _prev_assignment: Option<TaskAssignmentRecord>,
+        _progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError> {
         let tasks = self
             .service
@@ -139,7 +153,11 @@ impl SchedulerClient for ServiceScheduler {
         }))
     }
 
-    async fn heartbeat(&self, _em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
+    async fn heartbeat(
+        &self,
+        _em_id: ExecutionManagerId,
+        _progress: RequestProgress,
+    ) -> Result<(), SchedulerError> {
         Ok(())
     }
 
@@ -338,8 +356,14 @@ async fn maps_of_real_tasks_reach_the_final_pairs() -> anyhow::Result<()> {
     };
 
     let (graph, inputs) = build(&[
-        add_maps(vec![(maps[0], vec![("a", 1), ("b", 0), ("a", 5)])], "success")?,
-        add_maps(vec![(maps[0], vec![("a", 10)]), (maps[1], vec![("x", 7)])], "success")?,
+        add_maps(
+            vec![(maps[0], vec![("a", 1), ("b", 0), ("a", 5)])],
+            "success",
+        )?,
+        add_maps(
+            vec![(maps[0], vec![("a", 10)]), (maps[1], vec![("x", 7)])],
+            "success",
+        )?,
         add_maps(Vec::new(), "success")?,
         add_generated_map(0, 1)?,
         add_generated_map(NUM_KEYS / 2, 2)?,

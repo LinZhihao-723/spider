@@ -28,6 +28,8 @@ use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
+use crate::client::grpc::KEEP_ALIVE_INTERVAL;
+use crate::client::grpc::KEEP_ALIVE_TIMEOUT;
 use crate::client::storage::StorageClient;
 use crate::client::storage::StorageResponseError;
 use crate::client::storage::TaskHold;
@@ -258,10 +260,6 @@ impl StorageClient for GrpcStorageClient {
         Ok(())
     }
 }
-
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
-
-const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Maps a task-instance management gRPC [`Status`] to a [`StorageResponseError`].
 ///

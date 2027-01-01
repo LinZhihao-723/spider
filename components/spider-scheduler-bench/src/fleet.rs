@@ -67,13 +67,15 @@ impl ManualEm {
     }
 
     pub async fn call(&self, wait: Duration) -> Call {
-        let prev_assignment = self.finished.lock().expect("finished tasks poisoned").pop();
+        let prev_assignments =
+            std::mem::take(&mut *self.finished.lock().expect("finished tasks poisoned"));
         let request = scheduler::NextTaskRequest {
             execution_manager_id: self.id,
-            prev_assignment,
+            prev_assignments,
             wait_time_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
             resource_group_id: self.pinned_rg,
             is_ahead: false,
+            num_ended_requests: 0,
         };
         let mut client = self.client.clone();
         let requested_at = Instant::now();
@@ -342,10 +344,11 @@ impl ExecutionManager {
                 .client
                 .next_task(scheduler::NextTaskRequest {
                     execution_manager_id: self.id,
-                    prev_assignment: prev_assignment.take(),
+                    prev_assignments: prev_assignment.take().into_iter().collect(),
                     wait_time_ms: POLL_WAIT_MS,
                     resource_group_id: self.pinned_rg,
                     is_ahead: false,
+                    num_ended_requests: 0,
                 })
                 .await;
             let received_at = Instant::now();
@@ -417,6 +420,8 @@ async fn send_heartbeats(execution_manager_id: u64, mut client: Client) {
             .heartbeat(scheduler::HeartbeatRequest {
                 execution_manager_id,
                 num_executors: None,
+                prev_assignments: Vec::new(),
+                num_ended_requests: 0,
             })
             .await;
     }

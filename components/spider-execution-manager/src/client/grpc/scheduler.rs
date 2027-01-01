@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use async_trait::async_trait;
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 use spider_proto_rust::scheduler::SchedulerServiceClient;
 use spider_proto_rust::scheduler::{self};
@@ -17,6 +18,7 @@ use tonic::transport::Endpoint;
 use crate::client::SchedulerClient;
 use crate::client::SchedulerError;
 use crate::client::SchedulerResponse;
+use crate::client::grpc::keep_alive;
 
 /// gRPC-backed [`SchedulerClient`] implementation.
 #[derive(Debug, Clone)]
@@ -25,7 +27,8 @@ pub struct GrpcSchedulerClient {
 }
 
 impl GrpcSchedulerClient {
-    /// Connects a pool of `pool_size` connections to the scheduler gRPC endpoint.
+    /// Connects a pool of `pool_size` connections to the scheduler gRPC endpoint. A connection whose
+    /// peer stops responding is closed, which fails its open calls.
     ///
     /// # Returns
     ///
@@ -42,7 +45,7 @@ impl GrpcSchedulerClient {
         pool_size: NonZeroUsize,
     ) -> Result<Self, SchedulerError> {
         let connection_pool =
-            ConnectionPool::connect(endpoint, pool_size, SchedulerServiceClient::new)
+            ConnectionPool::connect(keep_alive(endpoint), pool_size, SchedulerServiceClient::new)
                 .await
                 .map_err(to_transport_error)?;
 
@@ -56,21 +59,27 @@ impl SchedulerClient for GrpcSchedulerClient {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
-        mut prev_assignment: Option<TaskAssignmentRecord>,
+        progress: RequestProgress,
         wait_time_ms: u64,
     ) -> Result<SchedulerResponse, SchedulerError> {
-        // Completing an assignment removes it from the scheduler's registry, so `prev_assignment`
-        // must be sent at most once; every later poll iteration sends `None`.
+        let RequestProgress {
+            num_ended_requests,
+            prev_assignments,
+        } = progress;
+        let mut prev_assignments: Vec<_> = prev_assignments.into_iter().map(Into::into).collect();
+        // A poll without a task hasn't ended the request, so all polls have the same number. A lost
+        // answer ends it.
         loop {
             let response = self
                 .connection_pool
                 .get_client()
                 .next_task(scheduler::NextTaskRequest {
                     execution_manager_id: em_id.get(),
-                    prev_assignment: prev_assignment.take().map(Into::into),
+                    prev_assignments: std::mem::take(&mut prev_assignments),
                     wait_time_ms,
                     resource_group_id: resource_group_id.map(|id| id.get()),
                     is_ahead: false,
+                    num_ended_requests,
                 })
                 .await
                 .map_err(|status| status_to_error(&status))?
@@ -88,16 +97,21 @@ impl SchedulerClient for GrpcSchedulerClient {
         &self,
         em_id: ExecutionManagerId,
         resource_group_id: Option<ResourceGroupId>,
-        prev_assignment: Option<TaskAssignmentRecord>,
+        progress: RequestProgress,
     ) -> Result<Option<SchedulerResponse>, SchedulerError> {
         self.connection_pool
             .get_client()
             .next_task(scheduler::NextTaskRequest {
                 execution_manager_id: em_id.get(),
-                prev_assignment: prev_assignment.map(Into::into),
+                prev_assignments: progress
+                    .prev_assignments
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
                 wait_time_ms: 0,
                 resource_group_id: resource_group_id.map(|id| id.get()),
                 is_ahead: true,
+                num_ended_requests: progress.num_ended_requests,
             })
             .await
             .map_err(|status| status_to_error(&status))?
@@ -106,12 +120,22 @@ impl SchedulerClient for GrpcSchedulerClient {
             .map_err(to_protocol_error)
     }
 
-    async fn heartbeat(&self, em_id: ExecutionManagerId) -> Result<(), SchedulerError> {
+    async fn heartbeat(
+        &self,
+        em_id: ExecutionManagerId,
+        progress: RequestProgress,
+    ) -> Result<(), SchedulerError> {
         self.connection_pool
             .get_client()
             .heartbeat(scheduler::HeartbeatRequest {
                 execution_manager_id: em_id.get(),
                 num_executors: None,
+                prev_assignments: progress
+                    .prev_assignments
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                num_ended_requests: progress.num_ended_requests,
             })
             .await
             .map_err(|status| status_to_error(&status))?;

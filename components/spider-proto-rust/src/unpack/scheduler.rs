@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use spider_core::types::id::ExecutionManagerId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::scheduler::RequestProgress;
 use spider_core::types::scheduler::TaskAssignmentRecord;
 
 use crate::scheduler::HeartbeatRequest;
@@ -25,8 +26,8 @@ pub struct NextTaskRequestPayload {
     /// The maximum duration to wait for an assignment.
     pub wait_time: Duration,
 
-    /// The previously consumed assignment record, if any.
-    pub prev_assignment: Option<TaskAssignmentRecord>,
+    /// What the execution manager has done with the answers to its requests so far.
+    pub progress: RequestProgress,
 
     pub is_ahead: bool,
 }
@@ -40,18 +41,38 @@ impl RequestUnpack for NextTaskRequest {
             em_id: ExecutionManagerId::from(self.execution_manager_id),
             rg_id: self.resource_group_id.map(ResourceGroupId::from),
             wait_time: Duration::from_millis(self.wait_time_ms),
-            prev_assignment: self.prev_assignment.map(ProtoTaskAssignmentRecord::into),
+            progress: RequestProgress {
+                num_ended_requests: self.num_ended_requests,
+                prev_assignments: self
+                    .prev_assignments
+                    .into_iter()
+                    .map(ProtoTaskAssignmentRecord::into)
+                    .collect(),
+            },
             is_ahead: self.is_ahead,
         })
     }
 }
 
-/// Unpacks [`HeartbeatRequest`] into an [`ExecutionManagerId`].
+/// Unpacks [`HeartbeatRequest`] into a tuple containing:
+///
+/// * The execution manager ID.
+/// * What the execution manager has done with the answers to its requests so far.
 impl RequestUnpack for HeartbeatRequest {
-    type Unpacked = ExecutionManagerId;
+    type Unpacked = (ExecutionManagerId, RequestProgress);
 
     fn unpack(self) -> Result<Self::Unpacked, UnpackError> {
-        Ok(ExecutionManagerId::from(self.execution_manager_id))
+        Ok((
+            ExecutionManagerId::from(self.execution_manager_id),
+            RequestProgress {
+                num_ended_requests: self.num_ended_requests,
+                prev_assignments: self
+                    .prev_assignments
+                    .into_iter()
+                    .map(ProtoTaskAssignmentRecord::into)
+                    .collect(),
+            },
+        ))
     }
 }
 
@@ -88,21 +109,25 @@ mod tests {
         const RESOURCE_GROUP_ID: u64 = 11;
         let request = NextTaskRequest {
             execution_manager_id: EM_ID,
-            prev_assignment: Some(ProtoTaskAssignmentRecord { id: 5, from: 9 }),
+            prev_assignments: vec![ProtoTaskAssignmentRecord { id: 5, from: 9 }],
             wait_time_ms: WAIT_TIME_MS,
             resource_group_id: Some(RESOURCE_GROUP_ID),
             is_ahead: true,
+            num_ended_requests: 4,
         };
 
         let payload = request.unpack().expect("the request should unpack");
 
         assert_eq!(payload.em_id, ExecutionManagerId::from(EM_ID));
         assert_eq!(
-            payload.prev_assignment,
-            Some(TaskAssignmentRecord::new(
-                TaskAssignmentId::from(5),
-                SchedulerId::from(9)
-            ))
+            payload.progress,
+            RequestProgress {
+                num_ended_requests: 4,
+                prev_assignments: vec![TaskAssignmentRecord::new(
+                    TaskAssignmentId::from(5),
+                    SchedulerId::from(9)
+                )],
+            }
         );
         assert_eq!(
             payload.rg_id,
@@ -116,16 +141,17 @@ mod tests {
     fn next_task_request_unpacks_absent_resource_group() {
         let request = NextTaskRequest {
             execution_manager_id: EM_ID,
-            prev_assignment: None,
+            prev_assignments: Vec::new(),
             wait_time_ms: WAIT_TIME_MS,
             resource_group_id: None,
             is_ahead: false,
+            num_ended_requests: 0,
         };
 
         let payload = request.unpack().expect("the request should unpack");
 
         assert_eq!(payload.em_id, ExecutionManagerId::from(EM_ID));
-        assert_eq!(payload.prev_assignment, None);
+        assert_eq!(payload.progress, RequestProgress::default());
         assert_eq!(payload.rg_id, None);
         assert!(!payload.is_ahead);
         assert_eq!(payload.wait_time, Duration::from_millis(WAIT_TIME_MS));
