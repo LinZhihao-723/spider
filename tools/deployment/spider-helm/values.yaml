@@ -115,6 +115,9 @@ spiderConfig:
       - name: "general"
         replicas: 4
         resource_group: null
+        # Set to take only control tasks. These are short, so such a pool can be added to one that
+        # uses all cores.
+        # is_control_only: true
         # Container resources for this pool's execution manager; overrides `resources.worker`.
         # resources:
         #   requests: {cpu: "1", memory: "2Gi"}
