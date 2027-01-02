@@ -1,8 +1,10 @@
 //! The storage service as a process of its own, on a database of its own.
 
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
@@ -120,15 +122,30 @@ pub struct Server {
     pub start: Instant,
 }
 
+/// Every process that runs tests takes a block of ports of its own, so that tests which run side by
+/// side never send reports to each other's services.
+///
 /// # Returns
 ///
 /// A free port outside of the range that connections take theirs from.
 pub fn free_port() -> u16 {
+    const FIRST_PORT: u16 = 10_000;
+    const NUM_BLOCKS: u16 = 55;
+    const BLOCK_SIZE: u16 = 400;
+    static BLOCK: OnceLock<TcpListener> = OnceLock::new();
     static NEXT: AtomicU16 = AtomicU16::new(0);
+
+    let block = BLOCK.get_or_init(|| {
+        let first = (std::process::id() % u32::from(NUM_BLOCKS)) as u16;
+        (first..first + NUM_BLOCKS)
+            .map(|number| number % NUM_BLOCKS)
+            .find_map(|number| TcpListener::bind((HOST, FIRST_PORT + number * BLOCK_SIZE)).ok())
+            .expect("a block of ports should be free")
+    });
+    let base = block.local_addr().unwrap().port() + 1;
     loop {
-        let base = 10_000 + (std::process::id() % 180) as u16 * 100;
-        let port = base + NEXT.fetch_add(1, SeqCst) % 2000;
-        if std::net::TcpListener::bind((HOST, port)).is_ok() {
+        let port = base + NEXT.fetch_add(1, SeqCst) % (BLOCK_SIZE - 1);
+        if TcpListener::bind((HOST, port)).is_ok() {
             return port;
         }
     }
