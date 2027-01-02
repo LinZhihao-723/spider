@@ -57,6 +57,7 @@ fn record_hold(planner: &Mutex<AheadPlanner>, has_started: bool) {
 pub struct AheadPlan {
     pub delay: Duration,
     pub max_wait: Duration,
+    pub num_tasks_per_executor: usize,
 }
 
 pub struct AheadPlanner {
@@ -89,6 +90,10 @@ impl AheadPlanner {
         self.num_skips = self.last_num_skips;
     }
 
+    pub const fn is_skipping(&self) -> bool {
+        self.num_skips > 0
+    }
+
     pub fn plan(&mut self, job_id: JobId) -> Option<AheadPlan> {
         if self.max_wait.is_zero() {
             return None;
@@ -107,6 +112,7 @@ impl AheadPlanner {
                 .then(|| AheadPlan {
                     delay: duration.saturating_sub(MIN_MARGIN.max(duration / 4)),
                     max_wait: duration.max(MIN_WAIT).min(self.max_wait),
+                    num_tasks_per_executor: if duration <= MIN_MARGIN { 2 } else { 1 },
                 }),
             other_job => {
                 let max_wait = (self.max_wait / 5).max(MIN_WAIT).min(self.max_wait);
@@ -115,6 +121,7 @@ impl AheadPlanner {
                     .then_some(AheadPlan {
                         delay: Duration::ZERO,
                         max_wait,
+                        num_tasks_per_executor: 1,
                     })
             }
         }
@@ -128,6 +135,7 @@ const MIN_WAIT: Duration = Duration::from_millis(10);
 const MAX_NUM_SKIPS: u32 = 16;
 
 pub struct AheadFetcher<SchedulerClientType, StorageClientType> {
+    pub job_id: JobId,
     pub em_id: ExecutionManagerId,
     pub resource_group_id: Option<ResourceGroupId>,
     pub num_executors: NonZeroUsize,
@@ -146,41 +154,56 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
 {
     pub fn spawn(self, plan: AheadPlan, tracker: &TaskTracker) -> DropGuard {
         let is_late = CancellationToken::new();
-        tracker.spawn(self.run(plan, is_late.clone()));
+        tracker.spawn(self.run(plan, is_late.clone(), tracker.clone()));
         is_late.drop_guard()
     }
 
-    async fn run(self, plan: AheadPlan, is_late: CancellationToken) {
+    async fn run(self, plan: AheadPlan, is_late: CancellationToken, tracker: TaskTracker) {
+        let max_num_tasks = plan
+            .num_tasks_per_executor
+            .saturating_mul(self.num_executors.get());
         let begin = async {
             if !plan.delay.is_zero() {
                 tokio::time::sleep(plan.delay).await;
             }
-            self.shelf.begin_fetch().await
+            self.shelf.begin_fetch(max_num_tasks).await
         };
-        let guard = tokio::select! {
+        let mut next_guard = tokio::select! {
             biased;
             () = is_late.cancelled() => return,
             () = self.shutdown_handle.cancelled() => return,
             guard = begin => guard,
         };
-        let held = match self.fetch(plan.max_wait).await {
-            Ok(Some(held)) => held,
-            result => {
-                guard.end(result.map(|_| ()));
+        while let Some(guard) = next_guard {
+            let held = match self.fetch(plan.max_wait).await {
+                Ok(Some(held)) => held,
+                result => {
+                    guard.end(result.map(|_| ()));
+                    return;
+                }
+            };
+            let is_same_job = held.response.task_assignment.job_id == self.job_id;
+            let hold_ended = held.hold.ended();
+            if let Some(place) = guard.put(held) {
+                tracker.spawn(give_back_at_end(
+                    self.shelf.clone(),
+                    place,
+                    hold_ended,
+                    self.shutdown_handle.clone(),
+                ));
+            }
+            if !is_same_job || self.has_late_holds() {
                 return;
             }
-        };
-        let hold_ended = held.hold.ended();
-        let Some(place) = guard.put(held) else {
-            return;
-        };
-        tokio::select! {
-            () = self.shutdown_handle.cancelled() => {}
-            () = hold_ended => {}
+            next_guard = self.shelf.try_begin_fetch(max_num_tasks);
         }
-        if let Some(held) = self.shelf.remove(place) {
-            held.give_back();
-        }
+    }
+
+    fn has_late_holds(&self) -> bool {
+        self.planner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_skipping()
     }
 
     async fn fetch(&self, max_wait: Duration) -> Result<Option<HeldTask>, StorageResponseError> {
@@ -285,6 +308,21 @@ impl<SchedulerClientType: SchedulerClient + 'static, StorageClientType: StorageC
     }
 }
 
+async fn give_back_at_end(
+    shelf: TaskShelf,
+    place: u64,
+    hold_ended: impl Future<Output = ()> + Send,
+    shutdown_handle: ShutdownHandle,
+) {
+    tokio::select! {
+        () = shutdown_handle.cancelled() => {}
+        () = hold_ended => {}
+    }
+    if let Some(held) = shelf.remove(place) {
+        held.give_back();
+    }
+}
+
 pub fn admit_session(
     response: &SchedulerResponse,
     session_tracker: &SessionTracker,
@@ -343,11 +381,28 @@ mod tests {
     }
 
     #[test]
+    fn two_tasks_per_executor_are_fetched_if_the_last_one_was_short() {
+        let job_id = JobId::from(1);
+        let mut planner = AheadPlanner::new(ms(50));
+        for (last_task, expected) in [(ms(0), 2), (ms(3), 2), (ms(4), 1), (ms(50), 1)] {
+            planner.record(job_id, last_task);
+            let plan = planner.plan(job_id).expect("the task should be fetched");
+            assert_eq!(plan.num_tasks_per_executor, expected, "{last_task:?}");
+        }
+        planner.record(job_id, ms(1));
+        let plan = planner
+            .plan(JobId::from(2))
+            .expect("the task should be fetched");
+        assert_eq!(plan.num_tasks_per_executor, 1);
+    }
+
+    #[test]
     fn a_job_without_a_known_task_waits_for_a_short_time() {
         let mut planner = AheadPlanner::new(ms(200));
         let unknown = Some(AheadPlan {
             delay: Duration::ZERO,
             max_wait: ms(40),
+            num_tasks_per_executor: 1,
         });
         assert_eq!(planner.plan(JobId::from(1)), unknown);
         planner.record(JobId::from(1), Duration::from_secs(10));

@@ -571,6 +571,7 @@ impl<
     ) -> Option<DropGuard> {
         let plan = lock(ahead_planner).plan(job_id)?;
         let fetcher = AheadFetcher {
+            job_id,
             em_id: self.em_id,
             resource_group_id: self.resource_group_id,
             num_executors: self.process_pool.get_num_executors(),

@@ -412,6 +412,7 @@ impl MockStorage {
                 block_register: AtomicBool::new(false),
                 register_barrier: Mutex::new(None),
                 success_report_delay: Mutex::new(Duration::ZERO),
+                hold_response_delay: Mutex::new(Duration::ZERO),
                 num_blocked_holds: AtomicU64::new(0),
                 block_hold: AtomicBool::new(false),
             }),
@@ -465,6 +466,11 @@ impl MockStorage {
     /// Makes every subsequent `report_task_success` call take `delay` to reach the storage.
     pub fn set_success_report_delay(&self, delay: Duration) {
         *lock(&self.inner.success_report_delay) = delay;
+    }
+
+    /// Makes the response to every subsequent `hold_task_instance` call take `delay` to arrive.
+    pub fn set_hold_response_delay(&self, delay: Duration) {
+        *lock(&self.inner.hold_response_delay) = delay;
     }
 
     /// Queues `response` for the next `report_task_success` call.
@@ -581,6 +587,10 @@ impl StorageClient for MockStorage {
             revoker,
             start,
         });
+        let delay = *lock(&self.inner.hold_response_delay);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         Ok((execution_context, hold))
     }
 
@@ -902,6 +912,7 @@ struct StorageInner {
     block_hold: AtomicBool,
     register_barrier: Mutex<Option<Arc<Barrier>>>,
     success_report_delay: Mutex<Duration>,
+    hold_response_delay: Mutex<Duration>,
 }
 
 /// Shared state behind [`MockLiveness`].

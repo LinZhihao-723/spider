@@ -44,20 +44,44 @@ impl TaskShelf {
     }
 
     /// Waits until no executor of the execution manager is polling the scheduler.
-    pub async fn begin_fetch(&self) -> FetchGuard {
+    ///
+    /// # Returns
+    ///
+    /// `None` if `max_num_tasks` tasks that no executor waits for are held or being fetched.
+    pub async fn begin_fetch(&self, max_num_tasks: usize) -> Option<FetchGuard> {
         loop {
             let polls_ended = self.inner.polls_ended.notified();
             {
                 let mut state = self.lock();
                 if state.num_polls == 0 {
-                    state.num_fetches += 1;
-                    return FetchGuard {
-                        shelf: Some(self.clone()),
-                    };
+                    return self.add_fetch(&mut state, max_num_tasks);
                 }
             }
             polls_ended.await;
         }
+    }
+
+    /// # Returns
+    ///
+    /// `None` if an executor is polling the scheduler, or if `max_num_tasks` tasks that no executor
+    /// waits for are held or being fetched.
+    pub fn try_begin_fetch(&self, max_num_tasks: usize) -> Option<FetchGuard> {
+        let mut state = self.lock();
+        if state.num_polls > 0 {
+            return None;
+        }
+        self.add_fetch(&mut state, max_num_tasks)
+    }
+
+    fn add_fetch(&self, state: &mut TaskShelfState, max_num_tasks: usize) -> Option<FetchGuard> {
+        let num_tasks = (state.held.len() + state.num_fetches).saturating_sub(state.waiters.len());
+        if num_tasks >= max_num_tasks {
+            return None;
+        }
+        state.num_fetches += 1;
+        Some(FetchGuard {
+            shelf: Some(self.clone()),
+        })
     }
 
     pub fn remove(&self, place: u64) -> Option<HeldTask> {
@@ -173,4 +197,48 @@ struct TaskShelfState {
     waiters: VecDeque<oneshot::Sender<Result<NextTask, StorageResponseError>>>,
 
     error: Option<StorageResponseError>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_more_tasks_are_fetched_than_allowed() {
+        let shelf = TaskShelf::default();
+        let guards = [shelf.try_begin_fetch(2), shelf.try_begin_fetch(2)];
+        assert!(guards.iter().all(Option::is_some));
+        assert!(shelf.try_begin_fetch(2).is_none());
+        assert!(shelf.begin_fetch(2).await.is_none());
+        assert!(shelf.try_begin_fetch(3).is_some());
+        drop(guards);
+        assert!(shelf.try_begin_fetch(1).is_some());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_fetched_while_an_executor_polls() {
+        let shelf = TaskShelf::default();
+        let Ok(NextTask::Poll(poll)) = shelf.next().await else {
+            panic!("there should be nothing to wait for");
+        };
+        assert!(shelf.try_begin_fetch(1).is_none());
+        drop(poll);
+        assert!(shelf.try_begin_fetch(1).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_task_that_an_executor_waits_for_does_not_count() {
+        let shelf = TaskShelf::default();
+        let guard = shelf.try_begin_fetch(1).expect("nothing is held");
+        let waiter = tokio::spawn({
+            let shelf = shelf.clone();
+            async move { shelf.next().await.is_ok() }
+        });
+        while shelf.lock().waiters.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(shelf.try_begin_fetch(1).is_some());
+        drop(guard);
+        assert!(waiter.await.expect("the waiter should not panic"));
+    }
 }
