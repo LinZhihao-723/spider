@@ -135,7 +135,9 @@ impl AheadPlanner {
                 .then(|| AheadPlan {
                     delay: duration.saturating_sub(MIN_MARGIN.max(duration / 4)),
                     max_wait: duration.max(MIN_WAIT).min(self.max_wait),
-                    num_tasks_per_executor: if duration <= MIN_MARGIN { 2 } else { 1 },
+                    num_tasks_per_executor: num_tasks_within(MIN_MARGIN, duration)
+                        .saturating_add(1)
+                        .min(MAX_NUM_TASKS_PER_EXECUTOR),
                 }),
             other_job => {
                 let max_wait = (self.max_wait / 5).max(MIN_WAIT).min(self.max_wait);
@@ -153,6 +155,8 @@ impl AheadPlanner {
 
 const MIN_MARGIN: Duration = Duration::from_millis(3);
 
+const MAX_NUM_TASKS_PER_EXECUTOR: usize = 4;
+
 const MIN_WAIT: Duration = Duration::from_millis(10);
 
 const MAX_NUM_SKIPS: u32 = 16;
@@ -160,6 +164,10 @@ const MAX_NUM_SKIPS: u32 = 16;
 const MAX_BRIEF_DURATION: Duration = Duration::from_millis(2);
 
 const MIN_NUM_BRIEF_TASKS: u32 = 4;
+
+fn num_tasks_within(time: Duration, task_duration: Duration) -> usize {
+    usize::try_from(time.as_micros() / task_duration.as_micros().max(1)).unwrap_or(usize::MAX)
+}
 
 pub struct AheadFetcher<SchedulerClientType, StorageClientType> {
     pub job_id: JobId,
@@ -408,10 +416,17 @@ mod tests {
     }
 
     #[test]
-    fn two_tasks_per_executor_are_fetched_if_the_last_one_was_short() {
+    fn more_tasks_per_executor_are_fetched_the_shorter_the_last_one_was() {
         let job_id = JobId::from(1);
         let mut planner = AheadPlanner::new(ms(50));
-        for (last_task, expected) in [(ms(0), 2), (ms(3), 2), (ms(4), 1), (ms(50), 1)] {
+        for (last_task, expected) in [
+            (ms(0), 4),
+            (ms(1), 4),
+            (ms(2), 2),
+            (ms(3), 2),
+            (ms(4), 1),
+            (ms(50), 1),
+        ] {
             planner.record(job_id, last_task);
             let plan = planner.plan(job_id).expect("the task should be fetched");
             assert_eq!(plan.num_tasks_per_executor, expected, "{last_task:?}");

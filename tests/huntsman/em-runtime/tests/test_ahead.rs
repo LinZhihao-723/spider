@@ -492,8 +492,9 @@ async fn at_most_one_task_waits_for_each_executor() -> anyhow::Result<()> {
 /// Nothing is fetched ahead for the short tasks, as the scheduler has nothing for them.
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
-async fn two_tasks_wait_for_an_executor_whose_last_task_was_short() -> anyhow::Result<()> {
+async fn four_tasks_wait_for_an_executor_whose_last_task_was_very_short() -> anyhow::Result<()> {
     const NUM_SHORT_TASKS: u64 = 5;
+    const NUM_HELD_TASKS: u64 = 4;
 
     let job_id = JobId::random();
     let env = Env::start_pool(1, MAX_WAIT).await?;
@@ -503,17 +504,23 @@ async fn two_tasks_wait_for_an_executor_whose_last_task_was_short() -> anyhow::R
         env.wait_for_idle_calls(num_tasks + 1).await;
     }
     let num_fetches = env.scheduler.ahead_call_count();
-    for _ in 0..3 {
+    for _ in 0..=NUM_HELD_TASKS {
         env.scheduler.push_ahead(assign(job_id));
         env.push_hold_responses(vec![Ok(())]);
     }
     env.push_task(job_id, 300, 5_000);
-    let held = [env.held_call().await, env.held_call().await];
+    let mut held = Vec::new();
+    for _ in 0..NUM_HELD_TASKS {
+        held.push(env.held_call().await);
+    }
     for held in held {
         assert!(held.start.await.is_err(), "the task should be given back");
     }
     assert!(env.storage.pop_held_call().is_none());
-    assert_eq!(env.scheduler.ahead_call_count(), num_fetches + 2);
+    assert_eq!(
+        env.scheduler.ahead_call_count(),
+        num_fetches + NUM_HELD_TASKS
+    );
     assert_eq!(
         env.storage.success_reports().len(),
         usize::try_from(NUM_SHORT_TASKS)?
