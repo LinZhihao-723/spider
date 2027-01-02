@@ -216,13 +216,7 @@ async fn create_keys(
     .map(<[u8]>::to_vec)
     .collect();
     for size in [500, 967, 968, 969, 998, 999, 1000, 1001, 5000] {
-        for (fill, last) in [
-            (b'x', b'a'),
-            (b'x', b'b'),
-            (0, 0),
-            (0xff, 0xff),
-            (b'\'', b'\\'),
-        ] {
+        for (fill, last) in [(b'x', b'a'), (b'x', b'b'), (0, 0), (0xff, 0xff), (b'\'', b'\\')] {
             let mut key = vec![fill; size - 1];
             key.push(last);
             originals.push(key);
@@ -739,8 +733,7 @@ impl Context {
         let start = Instant::now();
         loop {
             let state = self.env.service.get_job_state(job_id).await?;
-            if state.is_terminal()
-                || matches!(state, JobState::CommitReady | JobState::CleanupReady)
+            if state.is_terminal() || matches!(state, JobState::CommitReady | JobState::CleanupReady)
             {
                 return Ok(state);
             }
@@ -783,15 +776,13 @@ impl Context {
                 match context.run_task(job_id, task_index, task, random).await {
                     Err(status) if is_doomed && status.code() == Code::FailedPrecondition => {}
                     result => result.unwrap_or_else(|status| {
-                        panic!(
-                            "job {job_id}, task {task_index}, {:?}: {status:?}",
-                            task.script
-                        )
+                        panic!("job {job_id}, task {task_index}, {:?}: {status:?}", task.script)
                     }),
                 }
             })
         };
-        let num_independent_tasks = plan.tasks.len() - usize::from(plan.job.is_last_task_dependent);
+        let num_independent_tasks =
+            plan.tasks.len() - usize::from(plan.job.is_last_task_dependent);
         let handles: Vec<_> = (0..num_independent_tasks).map(spawn_task).collect();
         for handle in handles {
             tokio::time::timeout(TIMEOUT, handle).await??;
@@ -889,13 +880,7 @@ impl Context {
         let mut after_key = None;
         loop {
             let page = self
-                .read(
-                    job_id,
-                    aggregator,
-                    AggregatorPairOrder::Key,
-                    page_limit,
-                    after_key,
-                )
+                .read(job_id, aggregator, AggregatorPairOrder::Key, page_limit, after_key)
                 .await?;
             assert_eq!(page.num_keys, expected_len, "{what}");
             if let Some(limit) = page_limit {
@@ -927,10 +912,7 @@ impl Context {
                 .map(|pair| (pair.key, pair.value))
                 .collect();
             let limit = by_value.len().min(usize::try_from(limit)?);
-            assert!(
-                pairs == by_value[..limit],
-                "{what}: the largest {limit} differ"
-            );
+            assert!(pairs == by_value[..limit], "{what}: the largest {limit} differ");
         }
 
         for (order, expected) in [("`k`", &by_key), ("SUM(`n`) DESC, `k`", &by_value)] {
@@ -965,10 +947,7 @@ impl Context {
         use storage::AggregatorPairOrder::ValueDesc;
 
         let what = format!("job {job_id}, aggregator {aggregator}, {result:?}");
-        let request = |order: storage::AggregatorPairOrder,
-                       limit,
-                       after_key: Option<&[u8]>,
-                       with_num_keys| {
+        let request = |order: storage::AggregatorPairOrder, limit, after_key: Option<&[u8]>, with_num_keys| {
             storage::JobAggregatorMapRequest {
                 job_id: job_id.get(),
                 aggregator_id: aggregator,
@@ -982,14 +961,8 @@ impl Context {
             MapResult::AllPairs => panic!("{what} has all pairs"),
             MapResult::KeyCount => (
                 [
-                    (
-                        request(Key, Some(0), None, true),
-                        Some(expected.len() as u64),
-                    ),
-                    (
-                        request(ValueDesc, Some(0), None, true),
-                        Some(expected.len() as u64),
-                    ),
+                    (request(Key, Some(0), None, true), Some(expected.len() as u64)),
+                    (request(ValueDesc, Some(0), None, true), Some(expected.len() as u64)),
                     (request(Key, Some(0), None, false), None),
                 ]
                 .map(|(request, num_keys)| {
@@ -1050,25 +1023,15 @@ impl Context {
             }
         };
         for (request, answer) in answers {
-            assert!(
-                self.request_map(request.clone()).await? == answer,
-                "{what}: {request:?}"
-            );
+            assert!(self.request_map(request.clone()).await? == answer, "{what}: {request:?}");
         }
         for request in refused {
             let status = self
                 .request_map(request.clone())
                 .await
                 .expect_err("the outcome can't answer this");
-            assert_eq!(
-                status.code(),
-                Code::FailedPrecondition,
-                "{what}: {request:?}"
-            );
-            assert!(
-                status.message().contains("can't answer"),
-                "{what}: {status:?}"
-            );
+            assert_eq!(status.code(), Code::FailedPrecondition, "{what}: {request:?}");
+            assert!(status.message().contains("can't answer"), "{what}: {status:?}");
         }
         let of_map = format!("`job_id` = {job_id} AND `idx` = {position}");
         let sql = format!("SELECT COUNT(*) FROM `final_unique_counts` WHERE {of_map};");
@@ -1076,10 +1039,7 @@ impl Context {
         let sql = format!("SELECT COUNT(*) FROM `unique_counts` WHERE {of_map};");
         let start = Instant::now();
         while self.env.count(&sql).await != 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "{what}: rows are left"
-            );
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}: rows are left");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let sql = format!("SELECT COUNT(*) FROM `aggregators` WHERE {of_map} AND `is_final`;");
@@ -1133,11 +1093,7 @@ impl Context {
         };
         for task_index in 0..NUM_TASKS {
             // Half of the reports are small ones, as large as they can be.
-            let size = if task_index % 2 == 0 {
-                max_maps_size
-            } else {
-                32 << 10
-            };
+            let size = if task_index % 2 == 0 { max_maps_size } else { 32 << 10 };
             let pairs: Vec<_> = (0..((size - 8) / 18) as u64)
                 .map(|key| (key.to_be_bytes().to_vec(), 1))
                 .collect();
@@ -1176,8 +1132,9 @@ fn output() -> Vec<u8> {
 /// Waits until a job that didn't succeed has no pairs for a while, and no final maps.
 async fn wait_until_nothing_is_left(env: &TestEnv, job_id: JobId, what: &str) {
     wait_until_no_rows(env, job_id, what).await;
-    let sql =
-        format!("SELECT COUNT(*) FROM `aggregators` WHERE `job_id` = {job_id} AND `is_final`;");
+    let sql = format!(
+        "SELECT COUNT(*) FROM `aggregators` WHERE `job_id` = {job_id} AND `is_final`;"
+    );
     assert_eq!(env.count(&sql).await, 0, "{what}: a map is final");
 }
 
@@ -1264,10 +1221,7 @@ async fn random_jobs_leave_exactly_the_expected_pairs_and_numbers() -> anyhow::R
         for job in jobs {
             finished_jobs.push(job.await??);
         }
-        println!(
-            "{memory_limit_mib} MiB: all done after {:?}",
-            start.elapsed()
-        );
+        println!("{memory_limit_mib} MiB: all done after {:?}", start.elapsed());
         let checks: Vec<_> = finished_jobs
             .into_iter()
             .map(|(job_id, plan)| {
@@ -1278,10 +1232,7 @@ async fn random_jobs_leave_exactly_the_expected_pairs_and_numbers() -> anyhow::R
         for check in checks {
             check.await??;
         }
-        println!(
-            "{memory_limit_mib} MiB: checked after {:?}",
-            start.elapsed()
-        );
+        println!("{memory_limit_mib} MiB: checked after {:?}", start.elapsed());
         context.check_that_all_memory_is_free().await?;
         context.finish().await;
     }
@@ -1329,18 +1280,9 @@ async fn a_thousand_open_jobs_share_little_memory() -> anyhow::Result<()> {
         for report in reports {
             tokio::time::timeout(TIMEOUT, report).await???;
         }
-        println!(
-            "task {task_index}: all reported after {:?}",
-            start.elapsed()
-        );
+        println!("task {task_index}: all reported after {:?}", start.elapsed());
         if task_index + 1 < NUM_TASKS {
-            assert!(
-                context
-                    .env
-                    .count("SELECT COUNT(*) FROM `unique_counts`;")
-                    .await
-                    > 0
-            );
+            assert!(context.env.count("SELECT COUNT(*) FROM `unique_counts`;").await > 0);
         }
     }
     for job_id in &job_ids {
@@ -1533,22 +1475,12 @@ impl Node {
             }
             maps.push(encode(&raw_maps));
         }
-        let num_children = if depth < 3 {
-            random.random_range(0..4)
-        } else {
-            0
-        };
+        let num_children = if depth < 3 { random.random_range(0..4) } else { 0 };
         let children = (0..num_children)
             .map(|_| Self::random(random, keys, depth + 1, visible, has_outcomes))
             .collect();
         let aggregators: Vec<_> = (0..num_own)
-            .map(|_| {
-                if has_outcomes {
-                    random_result(random)
-                } else {
-                    MAP
-                }
-            })
+            .map(|_| if has_outcomes { random_result(random) } else { MAP })
             .collect();
         Self {
             job: MapJob {
@@ -1626,10 +1558,7 @@ impl Node {
                 }
                 loop {
                     let children = if task_index == 0 {
-                        self.children
-                            .iter()
-                            .map(|child| child.job.child())
-                            .collect()
+                        self.children.iter().map(|child| child.job.child()).collect()
                     } else {
                         Vec::new()
                     };
@@ -1691,7 +1620,8 @@ async fn random_trees_add_to_the_maps_of_all_levels() -> anyhow::Result<()> {
     for seed in 0..2 * NUM_TREES {
         let mut random = StdRng::seed_from_u64(SEED + seed % NUM_TREES);
         let has_outcomes = seed >= NUM_TREES;
-        let mut root = Node::random(&mut random, &context.keys, 0, &mut Vec::new(), has_outcomes);
+        let mut root =
+            Node::random(&mut random, &context.keys, 0, &mut Vec::new(), has_outcomes);
         let is_doomed = seed % 4 == 0;
         if is_doomed {
             root.doom(&mut random);
@@ -1778,10 +1708,7 @@ async fn malformed_maps_are_rejected_and_all_others_count() -> anyhow::Result<()
         vec![0, 0],
         vec![0, 0, 0],
         encode(&base),
-        encode(&[(
-            0,
-            vec![pair(b"a", 1), pair(b"b", 2), pair(b"a", 5), pair(b"a", -6)],
-        )]),
+        encode(&[(0, vec![pair(b"a", 1), pair(b"b", 2), pair(b"a", 5), pair(b"a", -6)])]),
         encode(&[(1, vec![pair(&[1; 1000], 1), pair(&[1; 999], 2)])]),
         encode(&[(1, vec![pair(&[1; 1001], 1)])]),
         encode(&[(1, vec![pair(b"a", i64::MIN)])]),
@@ -1917,11 +1844,7 @@ async fn a_report_counts_completely_or_not_at_all() -> anyhow::Result<()> {
         let status = send(job_id, 0, second, maps.clone(), updates.clone())
             .await
             .expect_err("the task has succeeded already");
-        assert_eq!(
-            status.code(),
-            Code::FailedPrecondition,
-            "{what}: {status:?}"
-        );
+        assert_eq!(status.code(), Code::FailedPrecondition, "{what}: {status:?}");
 
         let third = context.create_instance(job_id, TaskId::Index(1)).await?;
         send(job_id, 1, third, maps, updates).await?;
@@ -1946,12 +1869,7 @@ async fn a_report_counts_completely_or_not_at_all() -> anyhow::Result<()> {
         let expected = Pairs::from([(b"c".to_vec(), i64::MAX)]);
         context.check_map(job_id, 2, &expected, None).await?;
         assert_eq!(
-            context
-                .env
-                .service
-                .get_job_aggregator_values(job_id)
-                .await?[1]
-                .1,
+            context.env.service.get_job_aggregator_values(job_id).await?[1].1,
             AggregatorValue::Int64(6),
             "{what}"
         );
@@ -2051,22 +1969,8 @@ async fn ties_pages_and_invalid_requests() -> anyhow::Result<()> {
     }
 
     for (what, aggregator, order, limit, after_key, code) in [
-        (
-            "no order",
-            0,
-            AggregatorPairOrder::Unspecified,
-            Some(1),
-            None,
-            Code::InvalidArgument,
-        ),
-        (
-            "no limit",
-            0,
-            AggregatorPairOrder::ValueDesc,
-            None,
-            None,
-            Code::InvalidArgument,
-        ),
+        ("no order", 0, AggregatorPairOrder::Unspecified, Some(1), None, Code::InvalidArgument),
+        ("no limit", 0, AggregatorPairOrder::ValueDesc, None, None, Code::InvalidArgument),
         (
             "a large limit",
             0,
@@ -2083,30 +1987,9 @@ async fn ties_pages_and_invalid_requests() -> anyhow::Result<()> {
             Some(Vec::new()),
             Code::InvalidArgument,
         ),
-        (
-            "a number",
-            1,
-            AggregatorPairOrder::Key,
-            None,
-            None,
-            Code::InvalidArgument,
-        ),
-        (
-            "no aggregator",
-            3,
-            AggregatorPairOrder::Key,
-            None,
-            None,
-            Code::InvalidArgument,
-        ),
-        (
-            "no u16",
-            1 << 16,
-            AggregatorPairOrder::Key,
-            None,
-            None,
-            Code::InvalidArgument,
-        ),
+        ("a number", 1, AggregatorPairOrder::Key, None, None, Code::InvalidArgument),
+        ("no aggregator", 3, AggregatorPairOrder::Key, None, None, Code::InvalidArgument),
+        ("no u16", 1 << 16, AggregatorPairOrder::Key, None, None, Code::InvalidArgument),
     ] {
         let status = context
             .read(job_id, aggregator, order, limit, after_key)
@@ -2115,13 +1998,7 @@ async fn ties_pages_and_invalid_requests() -> anyhow::Result<()> {
         assert_eq!(status.code(), code, "{what}: {status:?}");
     }
     let status = context
-        .read(
-            JobId::from(u64::from(u32::MAX)),
-            0,
-            AggregatorPairOrder::Key,
-            None,
-            None,
-        )
+        .read(JobId::from(u64::from(u32::MAX)), 0, AggregatorPairOrder::Key, None, None)
         .await
         .expect_err("the job is unknown");
     assert_eq!(status.code(), Code::NotFound, "{status:?}");
@@ -2537,9 +2414,7 @@ async fn jobs_count_every_task_once_across_random_restarts() -> anyhow::Result<(
             let sql = format!("SELECT COUNT(*) FROM `unique_counts` WHERE `job_id` = {job_id};");
             assert_eq!(env.count(&sql).await, 0, "round {round}, job {job_id}");
             for task_index in 0..*num_tasks {
-                let instance_id = env
-                    .create_instance(*job_id, TaskId::Index(task_index))
-                    .await;
+                let instance_id = env.create_instance(*job_id, TaskId::Index(task_index)).await;
                 let maps = range(task_index as u64 * num_keys / 2, *num_keys);
                 handles.push(tokio::spawn(report(
                     &env.service,
@@ -2656,8 +2531,7 @@ async fn jobs_count_every_task_once_across_random_restarts() -> anyhow::Result<(
 /// The execution manager of a report that waits for memory dies, and the task runs elsewhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MariaDB"]
-async fn a_report_of_a_dead_execution_manager_does_not_count_after_its_wait() -> anyhow::Result<()>
-{
+async fn a_report_of_a_dead_execution_manager_does_not_count_after_its_wait() -> anyhow::Result<()> {
     const LARGE: u64 = 28_000;
 
     let env = Arc::new(
@@ -2723,14 +2597,10 @@ async fn a_report_of_a_dead_execution_manager_does_not_count_after_its_wait() ->
     blocking.await??;
     let result = tokio::time::timeout(Duration::from_secs(10), old_report).await??;
     assert!(
-        matches!(
-            result,
-            Err(StorageServerError::Cache(CacheError::StaleState(_)))
-        ),
+        matches!(result, Err(StorageServerError::Cache(CacheError::StaleState(_)))),
         "{result:?}"
     );
-    env.wait_for_job_state(blocking_id, JobState::Succeeded)
-        .await;
+    env.wait_for_job_state(blocking_id, JobState::Succeeded).await;
     for (job_id, expected) in [(job_id, 2), (blocking_id, i64::try_from(LARGE)?)] {
         let sql = format!(
             "SELECT CAST(SUM(`n`) AS SIGNED) FROM `final_unique_counts` WHERE `job_id` = {job_id};"
@@ -2766,15 +2636,14 @@ type ServiceGrpc = GrpcServiceState<
 
 #[async_trait]
 impl TaskInstanceManagementService for LossyService {
-    type HoldTaskInstanceStream =
-        <ServiceGrpc as TaskInstanceManagementService>::HoldTaskInstanceStream;
-
     async fn register_task_instance(
         &self,
         request: Request<storage::RegisterTaskInstanceRequest>,
     ) -> Result<Response<storage::RegisterTaskInstanceResponse>, Status> {
         self.inner.register_task_instance(request).await
     }
+
+    type HoldTaskInstanceStream = <ServiceGrpc as TaskInstanceManagementService>::HoldTaskInstanceStream;
 
     async fn hold_task_instance(
         &self,
@@ -2883,7 +2752,10 @@ async fn maps_and_numbers_of_real_tasks_count_once_over_a_bad_connection() -> an
             }
         }
         expected_sum += task;
-        insert_task("add_maps_and_updates", vec![bytes(), bytes(), bytes()])?;
+        insert_task(
+            "add_maps_and_updates",
+            vec![bytes(), bytes(), bytes()],
+        )?;
         inputs.append_task_input(&[(ids[0], first), (ids[2], second)])?;
         inputs.append_task_input(&[(ids[1], AggregatorUpdateValue::Int64(task))])?;
         let marker = (task == 17).then(|| marker.to_str().expect("the path should be UTF-8"));

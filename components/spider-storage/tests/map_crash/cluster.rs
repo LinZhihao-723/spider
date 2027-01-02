@@ -200,12 +200,8 @@ impl Cluster {
                 Random(mix(number << 32 ^ life ^ 1 << 63)),
                 counts.clone(),
             ));
-            let (mut child, log) = spawn(
-                "spider-execution-manager",
-                &dir,
-                &format!("{number}-{life}"),
-                &config,
-            );
+            let (mut child, log) =
+                spawn("spider-execution-manager", &dir, &format!("{number}-{life}"), &config);
             tokio::select! {
                 () = killed.notified() => child.kill().await.unwrap(),
                 _ = child.wait() => {
@@ -279,10 +275,7 @@ async fn count_repeats(log: &Path, counts: &Counts) {
     let mut text = Vec::new();
     loop {
         file.read_to_end(&mut text).await.unwrap();
-        let end = text
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |at| at + 1);
+        let end = text.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
         for line in String::from_utf8_lossy(&text[..end]).lines() {
             if line.contains("Repeating it.") {
                 counts.repeated.fetch_add(1, SeqCst);
@@ -519,19 +512,11 @@ fn jobs(seed: u64, num_jobs: u64) -> Vec<JobSpec> {
     let mut random = Random(mix(seed));
     (0..num_jobs)
         .map(|number| {
-            let (num_keys, key_size) =
-                [(300, 60), (2000, 100), (9000, 100)][random.below(3) as usize];
+            let (num_keys, key_size) = [(300, 60), (2000, 100), (9000, 100)][random.below(3) as usize];
             let num_tasks = 2 + random.below(8) as usize;
-            let job = JobSpec::of(
-                seed * 100 + number,
-                num_tasks,
-                &[Shape::Generated(num_keys, key_size)],
-            );
-            if number % 2 == 0 {
-                job
-            } else {
-                job.with_results(|| random_outcome(&mut random))
-            }
+            let job =
+                JobSpec::of(seed * 100 + number, num_tasks, &[Shape::Generated(num_keys, key_size)]);
+            if number % 2 == 0 { job } else { job.with_results(|| random_outcome(&mut random)) }
         })
         .collect()
 }
