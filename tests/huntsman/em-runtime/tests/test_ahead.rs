@@ -535,6 +535,68 @@ async fn a_free_executor_waits_for_the_fetch_of_another_one() -> anyhow::Result<
     Ok(())
 }
 
+/// Only one of the three executors fetches ahead, as the last task of the other two was too long.
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn only_one_of_several_free_executors_waits_for_a_fetch() -> anyhow::Result<()> {
+    const NUM_EXECUTORS: usize = 3;
+    const MAX_WAIT: Duration = Duration::from_millis(100);
+
+    let job_id = JobId::random();
+    let env = Env::start_pool(NUM_EXECUTORS, MAX_WAIT).await?;
+    env.wait_for_idle_calls(3).await;
+    for _ in 0..NUM_EXECUTORS {
+        env.push_task(job_id, 200, 5_000);
+    }
+    env.wait_for_idle_calls(6).await;
+    env.push_task(job_id, 1, 5_000);
+    env.wait_for_idle_calls(7).await;
+    let num_fetches = env.scheduler.ahead_call_count();
+
+    env.scheduler.push_ahead(assign(job_id));
+    let lost = || Err(StorageResponseError::Transport("lost".to_owned()));
+    env.push_hold_responses(vec![lost(), lost(), lost(), lost(), Ok(())]);
+    for _ in 0..NUM_EXECUTORS {
+        env.push_task(job_id, 200, 5_000);
+    }
+    wait_until("the tasks are reported", || {
+        env.storage.success_reports().len() == 7
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(env.storage.pop_held_call().is_none());
+    assert_eq!(env.scheduler.ahead_call_count(), num_fetches + 1);
+    assert_eq!(env.scheduler.open_requests(), NUM_EXECUTORS - 1);
+    env.held_call().await.start.await?;
+    wait_until("the held task is reported", || {
+        env.storage.success_reports().len() == 8
+    })
+    .await;
+    env.wait_for_idle_calls(10).await;
+    assert_eq!(env.scheduler.open_requests(), NUM_EXECUTORS);
+    env.stop().await
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn an_error_of_a_hold_reaches_an_executor_that_waits_for_it() -> anyhow::Result<()> {
+    let holds = vec![
+        Err(StorageResponseError::Transport("lost".to_owned())),
+        Err(StorageResponseError::InvalidInput(
+            "no such task".to_owned(),
+        )),
+    ];
+    let env = Env::start(MAX_WAIT, 1, 5_000, holds, JobId::random()).await?;
+    assert!(matches!(
+        tokio::time::timeout(TIMEOUT, env.join_handle).await??,
+        Err(RuntimeError::StorageResponse(
+            StorageResponseError::InvalidInput(_)
+        ))
+    ));
+    assert_eq!(env.scheduler.call_count(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn an_error_of_a_hold_ends_the_manager_after_all_running_tasks() -> anyhow::Result<()> {

@@ -209,15 +209,16 @@ mod tests {
     }
 
     #[test]
-    fn a_control_only_manager_fetches_nothing_ahead() {
+    fn a_control_only_manager_runs_all_its_executors_and_fetches_nothing_ahead() {
         let task_executor = json!({"bin_path": "/bin", "package_dir": "/lib", "num_executors": 2});
         for is_control_only in [false, true] {
             let config = Config {
                 is_control_only,
                 ..config(1, task_executor.clone())
             };
-            let max_wait = config.runtime_config().next_task_max_wait;
-            assert_eq!(max_wait.is_zero(), is_control_only);
+            let runtime_config = config.runtime_config();
+            assert_eq!(runtime_config.num_executors.get(), 2);
+            assert_eq!(runtime_config.next_task_max_wait.is_zero(), is_control_only);
         }
     }
 }
