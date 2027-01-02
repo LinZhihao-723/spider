@@ -16,11 +16,21 @@ path = "tests/test_runtime.rs"
 name = "ahead"
 path = "tests/test_ahead.rs"
 
+[[test]]
+name = "fleet"
+path = "tests/test_fleet.rs"
+
 [dev-dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
 spider-core = { workspace = true }
 spider-execution-manager = { workspace = true }
+spider-proto-rust = { workspace = true }
+spider-scheduler = { workspace = true }
 spider-tdl = { workspace = true }
 spider-utils = { workspace = true }
 test-utils = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tonic = { workspace = true }

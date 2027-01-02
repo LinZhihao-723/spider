@@ -481,12 +481,18 @@ name = "em-runtime-tests"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "rand 0.9.5",
+ "serde_json",
  "spider-core",
  "spider-execution-manager",
+ "spider-proto-rust",
+ "spider-scheduler",
  "spider-tdl",
  "spider-utils",
  "test-utils",
  "tokio",
+ "tonic",
 ]
 
 [[package]]
