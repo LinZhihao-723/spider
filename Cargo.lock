@@ -2162,8 +2162,6 @@ version = "0.1.0-dev"
 dependencies = [
  "anyhow",
  "bincode",
- "bytes",
- "futures-util",
  "libloading",
  "rmp-serde",
  "serde",
@@ -2171,8 +2169,6 @@ dependencies = [
  "spider-core",
  "spider-tdl",
  "thiserror",
- "tokio",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

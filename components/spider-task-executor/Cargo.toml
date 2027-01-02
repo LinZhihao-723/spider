@@ -14,8 +14,6 @@ path = "src/bin/spider_task_executor.rs"
 [dependencies]
 anyhow = { workspace = true }
 bincode = { workspace = true }
-bytes = { workspace = true }
-futures-util = { workspace = true }
 libloading = { workspace = true }
 rmp-serde = { workspace = true }
 serde_bytes = { workspace = true }
@@ -23,7 +21,5 @@ serde = { workspace = true }
 spider-core = { workspace = true }
 spider-tdl = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

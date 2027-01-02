@@ -16,6 +16,13 @@ use spider_core::task::TdlContext;
 /// The maximum size of a length-delimited executor protocol frame.
 pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 
+/// The maximum size of a request frame, which is the default of
+/// `tokio_util::codec::LengthDelimitedCodec`.
+pub const MAX_REQUEST_FRAME_SIZE: usize = 8 * 1024 * 1024;
+
+/// The size of the big-endian length before each frame.
+pub const FRAME_HEADER_SIZE: usize = 4;
+
 /// Request from the parent process (execution manager) to the executor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
@@ -24,9 +31,11 @@ pub enum Request {
         tdl_context: TdlContext,
 
         /// Serialized task context.
+        #[serde(with = "serde_bytes")]
         raw_ctx: Vec<u8>,
 
         /// Serialized task inputs.
+        #[serde(with = "serde_bytes")]
         raw_inputs: Vec<u8>,
     },
 
@@ -50,8 +59,10 @@ pub enum ExecutorOutcome {
     /// [`spider_core::task::AggregatorUpdates`], and the serialized
     /// [`spider_core::task::AggregatorMaps`]. The last two are empty if there are none.
     Success {
+        #[serde(with = "serde_bytes")]
         outputs: Vec<u8>,
         children: Vec<ChildJobSubmission>,
+        #[serde(with = "serde_bytes")]
         aggregator_updates: Vec<u8>,
         #[serde(with = "serde_bytes")]
         aggregator_maps: Vec<u8>,
