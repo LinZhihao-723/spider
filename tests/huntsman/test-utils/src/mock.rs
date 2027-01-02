@@ -604,7 +604,9 @@ impl StorageClient for MockStorage {
         outcome: TaskSuccessOutcome,
     ) -> Result<(), StorageResponseError> {
         let delay = *lock(&self.inner.success_report_delay);
-        tokio::time::sleep(delay).await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let (
             serialized_outputs,
             children,

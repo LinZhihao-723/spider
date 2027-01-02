@@ -32,5 +32,13 @@ spider-scheduler = { workspace = true }
 spider-tdl = { workspace = true }
 spider-utils = { workspace = true }
 test-utils = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "test-util",
+  "time",
+] }
 tonic = { workspace = true }

@@ -2,6 +2,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use spider_core::task::TaskClass;
@@ -14,6 +15,7 @@ use spider_core::types::id::SessionId;
 use spider_core::types::id::TaskAssignmentId;
 use spider_core::types::id::TaskId;
 use spider_core::types::io::ExecutionContext;
+use spider_core::types::io::TaskInput;
 use spider_core::types::io::TaskInputsSerializer;
 use spider_core::types::scheduler::TaskAssignment;
 use spider_execution_manager::client::SchedulerError;
@@ -28,6 +30,7 @@ use test_utils::MockLiveness;
 use test_utils::MockScheduler;
 use test_utils::MockStorage;
 use test_utils::PACKAGE_NAME;
+use test_utils::SignalDir;
 use test_utils::single_input;
 use test_utils::task_executor_bin;
 use test_utils::tdl_package_dir;
@@ -100,9 +103,25 @@ impl Env {
     }
 
     fn push_task(&self, job_id: JobId, millis: i64, hard_timeout_ms: u64) {
-        self.storage
-            .push_register_response(Ok(sleep_for(millis, hard_timeout_ms)));
+        self.push_context(job_id, sleep_for(millis, hard_timeout_ms));
+    }
+
+    fn push_context(&self, job_id: JobId, context: ExecutionContext) {
+        self.storage.push_register_response(Ok(context));
         self.scheduler.push(Ok(assign(job_id)));
+    }
+
+    fn push_context_ahead(&self, job_id: JobId, context: ExecutionContext) {
+        self.scheduler.push_ahead(assign(job_id));
+        self.storage.push_hold_response(Ok(context));
+    }
+
+    async fn run_tasks_one_by_one(&self, job_id: JobId, num_tasks: u64) {
+        for _ in 0..num_tasks {
+            let num_calls = self.scheduler.call_count();
+            self.push_task(job_id, 0, 5_000);
+            self.wait_for_idle_calls(num_calls + 1).await;
+        }
     }
 
     fn push_hold_responses(&self, holds: Vec<Result<(), StorageResponseError>>) {
@@ -138,12 +157,40 @@ impl Env {
         .await;
     }
 
+    async fn wait_for_successes(&self, num_successes: usize) {
+        wait_until("the tasks are reported", || {
+            self.storage.success_reports().len() == num_successes
+        })
+        .await;
+    }
+
     async fn stop(self) -> anyhow::Result<()> {
         self.shutdown_handle.shut_down_gracefully();
         self.join_handle.await??;
         assert_eq!(self.scheduler.outstanding(), &[]);
         assert!(!self.shutdown_handle.is_fatal());
         Ok(())
+    }
+}
+
+struct StoppedClock {
+    _blocking_task: mpsc::Sender<()>,
+}
+
+impl StoppedClock {
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        tokio::task::spawn_blocking(move || receiver.recv());
+        tokio::time::pause();
+        Self {
+            _blocking_task: sender,
+        }
+    }
+}
+
+impl Drop for StoppedClock {
+    fn drop(&mut self) {
+        tokio::time::resume();
     }
 }
 
@@ -162,8 +209,17 @@ fn assign(job_id: JobId) -> SchedulerResponse {
 }
 
 fn sleep_for(millis: i64, hard_timeout_ms: u64) -> ExecutionContext {
+    task_context("sleep_for", single_input(&millis), hard_timeout_ms)
+}
+
+fn wait_for_signal(signals: &SignalDir, signal: &str) -> ExecutionContext {
+    let inputs = signals.task_inputs(&format!("before {signal}"), &[signal]);
+    task_context("signal_and_wait", inputs, 5_000)
+}
+
+fn task_context(task_func: &str, inputs: Vec<TaskInput>, hard_timeout_ms: u64) -> ExecutionContext {
     let mut serializer = TaskInputsSerializer::new();
-    for input in single_input(&millis) {
+    for input in inputs {
         serializer
             .append(input)
             .expect("input serialization should succeed");
@@ -172,7 +228,7 @@ fn sleep_for(millis: i64, hard_timeout_ms: u64) -> ExecutionContext {
         task_instance_id: 1,
         tdl_context: TdlContext {
             package: PACKAGE_NAME.to_owned(),
-            task_func: "sleep_for".to_owned(),
+            task_func: task_func.to_owned(),
         },
         timeout_policy: TimeoutPolicy {
             soft_timeout_ms: 1_000,
@@ -184,11 +240,17 @@ fn sleep_for(millis: i64, hard_timeout_ms: u64) -> ExecutionContext {
 }
 
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + TIMEOUT;
+    let start = std::time::Instant::now();
     while !condition() {
-        assert!(Instant::now() < deadline, "timeout before {what}");
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(start.elapsed() < TIMEOUT, "timeout before {what}");
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1)))
+            .await
+            .expect("sleeping should not panic");
     }
+}
+
+async fn wait_for_start(mut held: HeldCall) {
+    wait_until("the held task starts", || held.start.try_recv().is_ok()).await;
 }
 
 #[tokio::test]
@@ -497,22 +559,22 @@ async fn four_tasks_wait_for_an_executor_whose_last_task_was_very_short() -> any
     const NUM_HELD_TASKS: u64 = 4;
 
     let job_id = JobId::random();
+    let signals = SignalDir::new();
     let env = Env::start_pool(1, MAX_WAIT).await?;
     env.wait_for_idle_calls(1).await;
-    for num_tasks in 1..=NUM_SHORT_TASKS {
-        env.push_task(job_id, 0, 5_000);
-        env.wait_for_idle_calls(num_tasks + 1).await;
-    }
+    let clock = StoppedClock::new();
+    env.run_tasks_one_by_one(job_id, NUM_SHORT_TASKS).await;
     let num_fetches = env.scheduler.ahead_call_count();
     for _ in 0..=NUM_HELD_TASKS {
         env.scheduler.push_ahead(assign(job_id));
         env.push_hold_responses(vec![Ok(())]);
     }
-    env.push_task(job_id, 300, 5_000);
+    env.push_context(job_id, wait_for_signal(&signals, "end"));
     let mut held = Vec::new();
     for _ in 0..NUM_HELD_TASKS {
         held.push(env.held_call().await);
     }
+    drop(clock);
     for held in held {
         assert!(held.start.await.is_err(), "the task should be given back");
     }
@@ -525,6 +587,7 @@ async fn four_tasks_wait_for_an_executor_whose_last_task_was_very_short() -> any
         env.storage.success_reports().len(),
         usize::try_from(NUM_SHORT_TASKS)?
     );
+    signals.raise("end");
     env.shutdown_handle.shut_down_gracefully();
     env.join_handle.await??;
     Ok(())
@@ -555,32 +618,50 @@ async fn an_executor_asks_the_scheduler_if_held_tasks_arrive_after_their_end() -
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
 async fn a_held_task_starts_behind_the_running_one_after_several_brief_tasks() -> anyhow::Result<()>
 {
-    const NUM_BRIEF_TASKS: usize = 8;
-    const LONG_MS: u64 = 300;
+    const NUM_BRIEF_TASKS: usize = 4;
 
     let job_id = JobId::random();
+    let signals = SignalDir::new();
     let env = Env::start_pool(1, MAX_WAIT).await?;
     env.wait_for_idle_calls(1).await;
-    let long_ms = i64::try_from(LONG_MS)?;
-    for millis in std::iter::repeat_n(0, NUM_BRIEF_TASKS).chain([long_ms, 0]) {
-        env.scheduler.push_ahead(assign(job_id));
-        env.storage.push_hold_response(Ok(sleep_for(millis, 5_000)));
-    }
-    env.push_task(job_id, 0, 5_000);
-    for _ in 0..NUM_BRIEF_TASKS {
-        env.held_call().await.start.await?;
-    }
-    env.held_call().await.start.await?;
-    let long_start = Instant::now();
-    env.held_call().await.start.await?;
-    assert!(long_start.elapsed() < Duration::from_millis(LONG_MS / 2));
-    assert!(env.storage.success_reports().len() <= NUM_BRIEF_TASKS + 1);
-    wait_until("all tasks are reported", || {
-        env.storage.success_reports().len() == NUM_BRIEF_TASKS + 3
-    })
-    .await;
-    assert!(long_start.elapsed() >= Duration::from_millis(LONG_MS / 2));
-    assert_eq!(env.storage.register_calls().len(), 1);
+    let clock = StoppedClock::new();
+    env.run_tasks_one_by_one(job_id, u64::try_from(NUM_BRIEF_TASKS)?)
+        .await;
+    env.push_context_ahead(job_id, wait_for_signal(&signals, "second"));
+    env.push_context_ahead(job_id, sleep_for(0, 5_000));
+    env.push_context(job_id, wait_for_signal(&signals, "first"));
+    let (second, third) = (env.held_call().await, env.held_call().await);
+    signals.raise("first");
+    wait_for_start(second).await;
+    wait_for_start(third).await;
+    env.wait_for_successes(NUM_BRIEF_TASKS + 1).await;
+    signals.raise("second");
+    env.wait_for_successes(NUM_BRIEF_TASKS + 3).await;
+    assert_eq!(env.storage.register_calls().len(), NUM_BRIEF_TASKS + 1);
+    drop(clock);
+    env.stop().await
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn nothing_more_is_fetched_behind_a_task_of_another_job() -> anyhow::Result<()> {
+    let (job_id, other_job_id) = (JobId::random(), JobId::random());
+    let signals = SignalDir::new();
+    let env = Env::start_pool(1, MAX_WAIT).await?;
+    env.wait_for_idle_calls(1).await;
+    let clock = StoppedClock::new();
+    env.run_tasks_one_by_one(job_id, 1).await;
+    let num_fetches = env.scheduler.ahead_call_count();
+    env.push_context_ahead(other_job_id, sleep_for(0, 5_000));
+    env.push_context_ahead(job_id, sleep_for(0, 5_000));
+    env.push_context(job_id, wait_for_signal(&signals, "first"));
+    let held = env.held_call().await;
+    assert_eq!(held.job_id, other_job_id);
+    assert_eq!(env.scheduler.ahead_call_count(), num_fetches + 1);
+    signals.raise("first");
+    wait_for_start(held).await;
+    env.wait_for_successes(4).await;
+    drop(clock);
     env.stop().await
 }
 

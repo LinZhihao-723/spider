@@ -372,6 +372,24 @@ async fn a_request_that_waits_in_a_killed_executor_runs_in_the_next_one() -> any
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn an_executor_that_still_runs_a_request_never_goes_back_to_the_pool() -> anyhow::Result<()> {
+    let signals = SignalDir::new();
+    let pool = build_pool();
+    let mut executor = pool.lease().await?;
+    executor
+        .send(make_request(
+            "signal_and_wait",
+            signals.task_inputs("running", &["end"]),
+        ))
+        .await?;
+    assert!(signals.wait_for("running", NORMAL_TIMEOUT).await);
+    drop(executor);
+    assert!(matches!(pool.lease().await, Err(InternalError::NotRunning)));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
