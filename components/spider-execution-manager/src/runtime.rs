@@ -33,6 +33,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::ahead::AheadFetcher;
 use crate::ahead::AheadPlanner;
+use crate::ahead::HeldTask;
 use crate::ahead::admit_session;
 use crate::client::LivenessClient;
 use crate::client::LivenessResponseError;
@@ -45,6 +46,7 @@ use crate::ledger::RequestLedger;
 use crate::liveness::LivenessHandle;
 use crate::liveness::{self};
 use crate::process_pool::ExecuteRequest;
+use crate::process_pool::ExecutorLease;
 use crate::process_pool::Outcome;
 use crate::process_pool::ProcessPool;
 use crate::process_pool::ProcessPoolConfig;
@@ -450,9 +452,10 @@ impl<
         result
     }
 
-    /// Iterates the main loop of one executor. Each iteration takes a task that was fetched ahead,
-    /// or else pulls a task assignment from the scheduler, and runs it through the local
-    /// pipeline. Returns when the runtime is cancelled or a fatal error occurs.
+    /// Iterates the main loop of one executor. Each iteration takes the task that already waits in
+    /// the executor, or else one that was fetched ahead, or else pulls a task assignment from the
+    /// scheduler, and runs it through the local pipeline. Returns when the runtime is cancelled or
+    /// a fatal error occurs.
     ///
     /// # Returns
     ///
@@ -463,7 +466,9 @@ impl<
     /// ## Forwarded from calls
     ///
     /// * [`Self::next_task`]'s errors.
-    /// * [`ProcessPool::execute`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
+    /// * [`ProcessPool::lease`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
+    /// * [`ExecutorLease::send`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
+    /// * [`ExecutorLease::receive`]'s errors, wrapped in [`RuntimeError::ProcessPool`].
     ///
     /// # Panics
     ///
@@ -476,40 +481,45 @@ impl<
         let map_report_slot = Arc::new(Semaphore::new(1));
 
         let mut num_failed_polls = 0;
+        let mut waiting_task = None;
         loop {
-            if self.shutdown_handle.is_cancelled() {
-                return Ok(());
-            }
-            let Some((response, execution_context)) = self.next_task(&mut num_failed_polls).await?
-            else {
-                continue;
-            };
-            let task_instance_id = execution_context.task_instance_id;
-
-            let hard_timeout =
-                Duration::from_millis(execution_context.timeout_policy.hard_timeout_ms);
-            let request = ExecuteRequest {
-                job_id: response.task_assignment.job_id,
-                task_id: response.task_assignment.task_id,
-                resource_group_id: response.task_assignment.resource_group_id,
-                ctx: execution_context,
-            };
-            let started_at = Instant::now();
-            let fetch = self.fetch_ahead(response.task_assignment.job_id, &ahead_planner);
-            let outcome = self
-                .process_pool
-                .execute(request, hard_timeout)
-                .await
-                .inspect_err(|err| {
-                    tracing::error!(
-                        err = ? err,
-                        job_id = ? response.task_assignment.job_id,
-                        task_id = ? response.task_assignment.task_id,
-                        "Process pool failed to dispatch task. Bailing out."
-                    );
+            let (task, mut executor) = if let Some(waiting_task) = waiting_task.take() {
+                waiting_task
+            } else {
+                if self.shutdown_handle.is_cancelled() {
+                    return Ok(());
+                }
+                let Some(started_task) = self.next_task(&mut num_failed_polls).await? else {
+                    continue;
+                };
+                let mut executor = self.process_pool.lease().await.inspect_err(|err| {
+                    tracing::error!(err = ? err, "Process pool has no executor. Bailing out.");
                 })?;
+                (send_task(&mut executor, started_task).await?, executor)
+            };
+            let SentTask {
+                response,
+                task_instance_id,
+                hard_timeout,
+            } = task;
+            let started_at = Instant::now();
+            let next_task = self.take_brief_task(response.task_assignment.job_id, &ahead_planner);
+            let fetch = self.fetch_ahead(response.task_assignment.job_id, &ahead_planner);
+            let next_task = match next_task {
+                Some(next_task) => Some(send_task(&mut executor, next_task).await?),
+                None => None,
+            };
+            let outcome = executor.receive(hard_timeout).await.inspect_err(|err| {
+                tracing::error!(
+                    err = ? err,
+                    job_id = ? response.task_assignment.job_id,
+                    task_id = ? response.task_assignment.task_id,
+                    "Process pool failed to dispatch task. Bailing out."
+                );
+            })?;
             drop(fetch);
             lock(&ahead_planner).record(response.task_assignment.job_id, started_at.elapsed());
+            waiting_task = next_task.map(|next_task| (next_task, executor));
 
             let current_session = self.session_tracker.current();
             if response.task_assignment.session_id < current_session {
@@ -559,6 +569,22 @@ impl<
                 map_report_permit,
             ));
         }
+    }
+
+    /// # Returns
+    ///
+    /// A held task of the job `job_id` that can wait in the executor while another one runs, or
+    /// [`None`] if there is none, or if the job's tasks aren't short.
+    fn take_brief_task(
+        &self,
+        job_id: JobId,
+        ahead_planner: &Mutex<AheadPlanner>,
+    ) -> Option<(SchedulerResponse, ExecutionContext)> {
+        let has_brief_tasks = lock(ahead_planner).has_brief_tasks(job_id);
+        has_brief_tasks
+            .then(|| self.shelf.take_of_job(job_id))
+            .flatten()
+            .and_then(HeldTask::start)
     }
 
     /// # Returns
@@ -768,6 +794,52 @@ impl<
         self.dispatch_tracker.wait().await;
         self.request_ledger.progress().prev_assignments
     }
+}
+
+/// A task that an executor got.
+struct SentTask {
+    response: SchedulerResponse,
+    task_instance_id: TaskInstanceId,
+    hard_timeout: Duration,
+}
+
+/// Sends a started task to `executor`.
+///
+/// # Returns
+///
+/// What is needed to wait for the task's outcome and to report it on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`ExecutorLease::send`]'s errors.
+async fn send_task(
+    executor: &mut ExecutorLease<'_>,
+    (response, execution_context): (SchedulerResponse, ExecutionContext),
+) -> Result<SentTask, process_pool::InternalError> {
+    let assignment = &response.task_assignment;
+    let task_instance_id = execution_context.task_instance_id;
+    let hard_timeout = Duration::from_millis(execution_context.timeout_policy.hard_timeout_ms);
+    let request = ExecuteRequest {
+        job_id: assignment.job_id,
+        task_id: assignment.task_id,
+        resource_group_id: assignment.resource_group_id,
+        ctx: execution_context,
+    };
+    executor.send(request).await.inspect_err(|err| {
+        tracing::error!(
+            err = ? err,
+            job_id = ? assignment.job_id,
+            task_id = ? assignment.task_id,
+            "Process pool failed to dispatch task. Bailing out."
+        );
+    })?;
+    Ok(SentTask {
+        response,
+        task_instance_id,
+        hard_timeout,
+    })
 }
 
 fn lock(ahead_planner: &Mutex<AheadPlanner>) -> std::sync::MutexGuard<'_, AheadPlanner> {

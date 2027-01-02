@@ -312,6 +312,66 @@ async fn hard_timeout_kills_then_respawns() {
     assert_eq!(decode_single_output::<u64>(&outputs), 13);
 }
 
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn requests_that_wait_in_an_executor_run_in_order() -> anyhow::Result<()> {
+    const NUM_LARGE_REQUESTS: usize = 3;
+    const PAYLOAD_SIZE: usize = 2 * 1024 * 1024;
+
+    let pool = build_pool();
+    let mut executor = pool.lease().await?;
+    let items = |index: usize| -> Vec<String> { vec![index.to_string(), "x".repeat(PAYLOAD_SIZE)] };
+    for index in 0..NUM_LARGE_REQUESTS {
+        executor
+            .send(make_request("sleep_and_echo", single_input(&items(index))))
+            .await?;
+        if index == 0 {
+            continue;
+        }
+        let outcome = executor.receive(NORMAL_TIMEOUT).await?;
+        let Outcome::Success { outputs, .. } = outcome else {
+            panic!("expected Success, got {outcome:?}");
+        };
+        assert!(decode_single_output::<Vec<String>>(&outputs) == items(index - 1));
+    }
+    let outcome = executor.receive(NORMAL_TIMEOUT).await?;
+    let Outcome::Success { outputs, .. } = outcome else {
+        panic!("expected Success, got {outcome:?}");
+    };
+    assert!(decode_single_output::<Vec<String>>(&outputs) == items(NUM_LARGE_REQUESTS - 1));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_request_that_waits_in_a_killed_executor_runs_in_the_next_one() -> anyhow::Result<()> {
+    let pool = build_pool();
+    for (task_func, inputs) in [
+        ("always_panic", Vec::new()),
+        ("fibonacci", single_input(&SLOW_FIB_INDEX)),
+    ] {
+        let mut executor = pool.lease().await?;
+        executor.send(make_request(task_func, inputs)).await?;
+        executor
+            .send(make_request("fibonacci", single_input(&7_u64)))
+            .await?;
+        let outcome = executor.receive(SHORT_TIMEOUT).await?;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::ExecutorCrash { .. } | Outcome::Timeout { .. }
+            ),
+            "got {outcome:?}"
+        );
+        let outcome = executor.receive(NORMAL_TIMEOUT).await?;
+        let Outcome::Success { outputs, .. } = outcome else {
+            panic!("expected Success after respawn, got {outcome:?}");
+        };
+        assert_eq!(decode_single_output::<u64>(&outputs), 13);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]

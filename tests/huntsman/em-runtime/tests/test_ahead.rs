@@ -544,6 +544,39 @@ async fn an_executor_asks_the_scheduler_if_held_tasks_arrive_after_their_end() -
     env.stop().await
 }
 
+#[tokio::test]
+#[ignore = "requires `integration-test-tasks` cdylib and `spider-task-executor` binary"]
+async fn a_held_task_starts_behind_the_running_one_after_several_brief_tasks() -> anyhow::Result<()>
+{
+    const NUM_BRIEF_TASKS: usize = 8;
+    const LONG_MS: u64 = 300;
+
+    let job_id = JobId::random();
+    let env = Env::start_pool(1, MAX_WAIT).await?;
+    env.wait_for_idle_calls(1).await;
+    let long_ms = i64::try_from(LONG_MS)?;
+    for millis in std::iter::repeat_n(0, NUM_BRIEF_TASKS).chain([long_ms, 0]) {
+        env.scheduler.push_ahead(assign(job_id));
+        env.storage.push_hold_response(Ok(sleep_for(millis, 5_000)));
+    }
+    env.push_task(job_id, 0, 5_000);
+    for _ in 0..NUM_BRIEF_TASKS {
+        env.held_call().await.start.await?;
+    }
+    env.held_call().await.start.await?;
+    let long_start = Instant::now();
+    env.held_call().await.start.await?;
+    assert!(long_start.elapsed() < Duration::from_millis(LONG_MS / 2));
+    assert!(env.storage.success_reports().len() <= NUM_BRIEF_TASKS + 1);
+    wait_until("all tasks are reported", || {
+        env.storage.success_reports().len() == NUM_BRIEF_TASKS + 3
+    })
+    .await;
+    assert!(long_start.elapsed() >= Duration::from_millis(LONG_MS / 2));
+    assert_eq!(env.storage.register_calls().len(), 1);
+    env.stop().await
+}
+
 /// A free executor waits for what another one is fetching, as it gets a task or the turn to ask
 /// the scheduler.
 #[tokio::test]

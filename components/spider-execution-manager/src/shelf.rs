@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
+use spider_core::types::id::JobId;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 
@@ -82,6 +83,18 @@ impl TaskShelf {
         Some(FetchGuard {
             shelf: Some(self.clone()),
         })
+    }
+
+    /// # Returns
+    ///
+    /// The oldest task on the shelf if it belongs to the job `job_id`, or [`None`] otherwise.
+    pub fn take_of_job(&self, job_id: JobId) -> Option<HeldTask> {
+        let mut state = self.lock();
+        let (_, held) = state.held.front()?;
+        if held.response.task_assignment.job_id != job_id {
+            return None;
+        }
+        state.held.pop_front().map(|(_, held)| held)
     }
 
     pub fn remove(&self, place: u64) -> Option<HeldTask> {

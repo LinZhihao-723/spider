@@ -63,6 +63,7 @@ pub struct AheadPlan {
 pub struct AheadPlanner {
     max_wait: Duration,
     last_task: Option<(JobId, Duration)>,
+    num_brief_tasks: u32,
     num_skips: u32,
     last_num_skips: u32,
 }
@@ -72,13 +73,35 @@ impl AheadPlanner {
         Self {
             max_wait,
             last_task: None,
+            num_brief_tasks: 0,
             num_skips: 0,
             last_num_skips: 0,
         }
     }
 
-    pub const fn record(&mut self, job_id: JobId, duration: Duration) {
+    pub fn record(&mut self, job_id: JobId, duration: Duration) {
+        if self
+            .last_task
+            .is_none_or(|(last_job_id, _)| last_job_id != job_id)
+            || duration > MAX_BRIEF_DURATION
+        {
+            self.num_brief_tasks = 0;
+        }
+        if duration <= MAX_BRIEF_DURATION {
+            self.num_brief_tasks = self.num_brief_tasks.saturating_add(1);
+        }
         self.last_task = Some((job_id, duration));
+    }
+
+    /// # Returns
+    ///
+    /// Whether the last tasks of the executor belong to the job `job_id` and were so short that
+    /// another one can wait behind the next one.
+    pub fn has_brief_tasks(&self, job_id: JobId) -> bool {
+        self.num_brief_tasks >= MIN_NUM_BRIEF_TASKS
+            && self
+                .last_task
+                .is_some_and(|(last_job_id, _)| last_job_id == job_id)
     }
 
     pub fn record_hold(&mut self, has_started: bool) {
@@ -133,6 +156,10 @@ const MIN_MARGIN: Duration = Duration::from_millis(3);
 const MIN_WAIT: Duration = Duration::from_millis(10);
 
 const MAX_NUM_SKIPS: u32 = 16;
+
+const MAX_BRIEF_DURATION: Duration = Duration::from_millis(2);
+
+const MIN_NUM_BRIEF_TASKS: u32 = 4;
 
 pub struct AheadFetcher<SchedulerClientType, StorageClientType> {
     pub job_id: JobId,
@@ -411,6 +438,30 @@ mod tests {
         planner.record(JobId::from(1), ms(40));
         assert_eq!(planner.plan(JobId::from(2)), unknown);
         assert_eq!(AheadPlanner::new(Duration::ZERO).plan(JobId::from(1)), None);
+    }
+
+    #[test]
+    fn a_task_waits_only_behind_several_brief_ones_of_its_job() {
+        let (job_id, other_job_id) = (JobId::from(1), JobId::from(2));
+        let mut planner = AheadPlanner::new(ms(50));
+        for (task_job_id, duration, expected) in [
+            (job_id, ms(1), false),
+            (job_id, ms(2), false),
+            (job_id, ms(0), false),
+            (job_id, ms(1), true),
+            (job_id, ms(2), true),
+            (job_id, ms(3), false),
+            (job_id, ms(1), false),
+            (job_id, ms(1), false),
+            (job_id, ms(1), false),
+            (job_id, ms(1), true),
+            (other_job_id, ms(1), false),
+            (job_id, ms(1), false),
+        ] {
+            planner.record(task_job_id, duration);
+            assert_eq!(planner.has_brief_tasks(job_id), expected);
+            assert!(!planner.has_brief_tasks(other_job_id));
+        }
     }
 
     #[test]

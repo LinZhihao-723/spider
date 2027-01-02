@@ -1,7 +1,9 @@
 //! Process supervisor for `spider-task-executor` subprocesses.
 
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -11,13 +13,17 @@ use std::time::Duration;
 
 use bincode::Options;
 use bytes::Bytes;
+use bytes::BytesMut;
+use futures_util::Sink;
 use futures_util::SinkExt;
+use futures_util::Stream;
 use futures_util::StreamExt;
 use spider_core::job::submission::ChildJobSubmission;
 use spider_core::task::TaskContext;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::id::TaskId;
+use spider_core::types::id::TaskInstanceId;
 use spider_core::types::io::ExecutionContext;
 use spider_task_executor::protocol::ExecutorOutcome;
 use spider_task_executor::protocol::MAX_FRAME_SIZE;
@@ -30,6 +36,7 @@ use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 use tokio_util::codec::FramedRead;
 use tokio_util::codec::FramedWrite;
 use tokio_util::codec::LengthDelimitedCodec;
@@ -232,14 +239,34 @@ impl ProcessPool {
 
     /// Runs one task on an idle pooled executor.
     ///
-    /// Callers queue while every executor is busy. Once admitted, the request is bincode-framed
-    /// onto the child's stdin and the parent races a deadline against the response frame. On
-    /// timeout, crash, or an invalid response, the process is killed and respawned before the call
-    /// returns; the other executors are not affected.
+    /// Callers queue while every executor is busy.
     ///
     /// # Returns
     ///
     /// Exactly one [`Outcome`] variant describing the dispatch result on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::lease`]'s errors.
+    /// * [`ExecutorLease::send`]'s errors.
+    /// * [`ExecutorLease::receive`]'s errors.
+    pub async fn execute(
+        &self,
+        request: ExecuteRequest,
+        hard_timeout: Duration,
+    ) -> Result<Outcome, InternalError> {
+        let mut executor = self.lease().await?;
+        executor.send(request).await?;
+        executor.receive(hard_timeout).await
+    }
+
+    /// Waits for an idle pooled executor.
+    ///
+    /// # Returns
+    ///
+    /// The executor, which goes back to the pool once dropped.
     ///
     /// # Errors
     ///
@@ -249,63 +276,25 @@ impl ProcessPool {
     ///   meaning a prior respawn failed and the pool is unrecoverable. The pool should be
     ///   discarded.
     ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`build_request`]'s errors.
-    /// * [`Self::spawn_executor`]'s errors.
-    ///
     /// # Panics
     ///
     /// Panics if the semaphore that admits the callers is closed, which never happens.
-    pub async fn execute(
-        &self,
-        request: ExecuteRequest,
-        hard_timeout: Duration,
-    ) -> Result<Outcome, InternalError> {
-        let _permit = self
+    pub async fn lease(&self) -> Result<ExecutorLease<'_>, InternalError> {
+        let permit = self
             .execution_permits
             .acquire()
             .await
             .expect("the execution semaphore should never be closed");
-        let job_id = request.job_id;
-        let task_id = request.task_id;
-        let task_instance_id = request.ctx.task_instance_id;
-        let frame_request = build_request(request)?;
-        let mut handle = self
+        let handle = self
             .lock_idle_executors()
             .pop()
             .ok_or(InternalError::NotRunning)?;
-        tracing::info!(
-            job_id = ? job_id,
-            task_id = ? task_id,
-            task_instance_id = ? task_instance_id,
-            executor_id = handle.executor_id,
-            "Task executor acquired for execution."
-        );
-        let outcome = handle.run(frame_request, hard_timeout).await;
-
-        if matches!(
-            outcome,
-            Outcome::Timeout { .. }
-                | Outcome::ExecutorCrash { .. }
-                | Outcome::InvalidResponse { .. }
-        ) {
-            // Dropping the handle will automatically kill the child process.
-            drop(handle);
-            handle = self.spawn_executor().inspect_err(|err| {
-                tracing::error!(
-                    err = ? err,
-                    "Failed to respawn the executor process after an unsuccessful response."
-                );
-            })?;
-            tracing::info!(
-                executor_id = handle.executor_id,
-                "Executor respawned successfully."
-            );
-        }
-
-        self.lock_idle_executors().push(handle);
-        Ok(outcome)
+        Ok(ExecutorLease {
+            pool: self,
+            handle: Some(handle),
+            sent_requests: VecDeque::new(),
+            _permit: permit,
+        })
     }
 
     /// Spawns the executor binary, allocates the next monotonic executor-id, starts the detached
@@ -392,6 +381,7 @@ impl ProcessPool {
                     .max_frame_length(MAX_FRAME_SIZE)
                     .new_codec(),
             ),
+            has_failed_request: false,
         })
     }
 
@@ -409,17 +399,178 @@ impl ProcessPool {
     }
 }
 
+/// An executor of a [`ProcessPool`] that runs the requests of one caller, in the order in which they
+/// are sent.
+///
+/// # Type Parameters
+///
+/// * `'pool_lifetime` - The lifetime of the pool.
+pub struct ExecutorLease<'pool_lifetime> {
+    pool: &'pool_lifetime ProcessPool,
+
+    /// [`None`] only after a failed respawn.
+    handle: Option<ExecutorHandle>,
+
+    /// The requests without a received response.
+    sent_requests: VecDeque<SentRequest>,
+    _permit: SemaphorePermit<'pool_lifetime>,
+}
+
+impl ExecutorLease<'_> {
+    /// Sends a request to the executor, which runs it after all requests that were sent before.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::NotRunning`] if a respawn of the executor has failed.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`build_request`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`bincode::serialize`] fails to encode the request — the protocol types are
+    /// `derive(Serialize)` and serialize trivially, so an encoding failure indicates programmer
+    /// error rather than a runtime condition.
+    pub async fn send(&mut self, request: ExecuteRequest) -> Result<(), InternalError> {
+        let handle = self.handle.as_mut().ok_or(InternalError::NotRunning)?;
+        let (job_id, task_id) = (request.job_id, request.task_id);
+        let task_instance_id = request.ctx.task_instance_id;
+        let frame = bincode::serialize(&build_request(request)?)
+            .expect("bincode encode Request")
+            .into();
+        let sent_request = SentRequest {
+            job_id,
+            task_id,
+            task_instance_id,
+            frame,
+        };
+        handle
+            .send(&sent_request, !self.sent_requests.is_empty())
+            .await;
+        self.sent_requests.push_back(sent_request);
+        Ok(())
+    }
+
+    /// Waits for the response to the oldest request without one, and races it against a deadline.
+    /// On timeout, crash, or an invalid response, the process is killed and respawned before the
+    /// call returns, and the new process gets the requests that were sent after this one; the other
+    /// executors are not affected.
+    ///
+    /// # Returns
+    ///
+    /// Exactly one [`Outcome`] variant describing the dispatch result on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`InternalError::NotRunning`] if a respawn of the executor has failed.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ProcessPool::spawn_executor`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if every request that was sent already has a response.
+    pub async fn receive(&mut self, hard_timeout: Duration) -> Result<Outcome, InternalError> {
+        let handle = self.handle.as_mut().ok_or(InternalError::NotRunning)?;
+        let request = self
+            .sent_requests
+            .front()
+            .expect("a request should be sent before its response is awaited");
+        tracing::info!(
+            job_id = ? request.job_id,
+            task_id = ? request.task_id,
+            task_instance_id = ? request.task_instance_id,
+            executor_id = handle.executor_id,
+            "Task executor acquired for execution."
+        );
+        let outcome = handle.receive(hard_timeout).await;
+        self.sent_requests.pop_front();
+
+        if matches!(
+            outcome,
+            Outcome::Timeout { .. }
+                | Outcome::ExecutorCrash { .. }
+                | Outcome::InvalidResponse { .. }
+        ) {
+            // Dropping the handle will automatically kill the child process.
+            drop(self.handle.take());
+            let mut handle = self.pool.spawn_executor().inspect_err(|err| {
+                tracing::error!(
+                    err = ? err,
+                    "Failed to respawn the executor process after an unsuccessful response."
+                );
+            })?;
+            tracing::info!(
+                executor_id = handle.executor_id,
+                "Executor respawned successfully."
+            );
+            for (index, request) in self.sent_requests.iter().enumerate() {
+                handle.send(request, index > 0).await;
+            }
+            self.handle = Some(handle);
+        }
+        Ok(outcome)
+    }
+}
+
+impl Drop for ExecutorLease<'_> {
+    fn drop(&mut self) {
+        // An executor that still runs a request is killed when its handle is dropped.
+        if let Some(handle) = self.handle.take()
+            && self.sent_requests.is_empty()
+        {
+            self.pool.lock_idle_executors().push(handle);
+        }
+    }
+}
+
+/// A request that an executor got, as it would be sent again to the executor's successor.
+struct SentRequest {
+    job_id: JobId,
+    task_id: TaskId,
+    task_instance_id: TaskInstanceId,
+    frame: Bytes,
+}
+
 /// One running executor subprocess plus framed handles to its stdin / stdout.
 struct ExecutorHandle {
     executor_id: u64,
     child: Child,
     requests: FramedWrite<ChildStdin, LengthDelimitedCodec>,
     responses: FramedRead<ChildStdout, LengthDelimitedCodec>,
+    has_failed_request: bool,
 }
 
 impl ExecutorHandle {
-    /// Sends `request` and awaits exactly one reply, racing it against `hard_timeout` and against
-    /// stdout EOF (process death).
+    /// Sends `request`.
+    ///
+    /// If the executor `is_busy`, it may not read the request before its next response is read, so
+    /// the rest of the request is written by [`Self::receive`].
+    async fn send(&mut self, request: &SentRequest, is_busy: bool) {
+        let frame = request.frame.clone();
+        let result = if is_busy {
+            self.requests.feed(frame).await
+        } else {
+            self.requests.send(frame).await
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                executor_id = self.executor_id,
+                err = ? err,
+                "Failed to send request to executor."
+            );
+            self.has_failed_request = true;
+        }
+    }
+
+    /// Awaits exactly one reply, racing it against `hard_timeout` and against stdout EOF (process
+    /// death).
     ///
     /// # Returns
     ///
@@ -429,20 +580,8 @@ impl ExecutorHandle {
     /// * [`Outcome::Timeout`] if `hard_timeout` fires.
     /// * [`Outcome::InvalidResponse`] on malformed or oversized responses.
     /// * [`Outcome::ExecutorCrash`] on other write/read failures.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`bincode::serialize`] fails to encode `request` — the protocol types are
-    /// `derive(Serialize)` and serialize trivially, so an encoding failure indicates programmer
-    /// error rather than a runtime condition.
-    async fn run(&mut self, request: Request, hard_timeout: Duration) -> Outcome {
-        let bytes = bincode::serialize(&request).expect("bincode encode Request");
-        if let Err(err) = self.requests.send(Bytes::from(bytes)).await {
-            tracing::warn!(
-                executor_id = self.executor_id,
-                err = ? err,
-                "Failed to send request to executor."
-            );
+    async fn receive(&mut self, hard_timeout: Duration) -> Outcome {
+        if self.has_failed_request {
             return Outcome::ExecutorCrash {
                 exit_status: self.poll_exit_code(),
             };
@@ -450,7 +589,7 @@ impl ExecutorHandle {
 
         tokio::select! {
             biased;
-            frame = self.responses.next() => match frame {
+            frame = self.next_response() => match frame {
                 Some(Ok(bytes)) => Outcome::decode_response(&bytes),
                 Some(Err(err)) => {
                     tracing::error!(
@@ -471,6 +610,21 @@ impl ExecutorHandle {
                 Outcome::Timeout { hard_timeout }
             }
         }
+    }
+
+    /// Waits for the next response, and writes what the executor hasn't read of its requests
+    /// meanwhile.
+    ///
+    /// # Returns
+    ///
+    /// The next item of the stream of responses.
+    async fn next_response(&mut self) -> Option<std::io::Result<BytesMut>> {
+        std::future::poll_fn(|context| {
+            // A broken stdin belongs to a process that is ending, which closes stdout too.
+            let _ = Sink::<Bytes>::poll_flush(Pin::new(&mut self.requests), context);
+            Pin::new(&mut self.responses).poll_next(context)
+        })
+        .await
     }
 
     /// Non-blocking peek at the child's exit status.
