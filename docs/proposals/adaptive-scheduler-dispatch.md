@@ -499,7 +499,7 @@ Without the reserve, 31 to 57% of the pinned calls come back empty with 64 group
 The levels need the number of connected executors, separately for general ones and for each group's pinned ones. The [`FleetTracker`](https://github.com/LinZhihao-723/spider/blob/2c578c45fa80423e7e0382c67c0e01fc9114e3c1/components/spider-scheduler/src/fleet.rs#L69-L71) counts them:
 
 - An EM is added by its first request or heartbeat. It is removed when it shuts down or is declared dead.
-- The heartbeat gets a new optional field, `num_executors`. An EM that does not send it counts as one executor.
+- Heartbeats and requests get a new optional field, `num_executors`. An EM that does not send it counts as one executor.
 - The heartbeat does not name the resource group, so an EM counts as general until its first request.
 - A crashed EM is counted until it is declared dead, after 30 s by default. The queue is only deeper than necessary during that time.
 
@@ -629,7 +629,7 @@ flowchart LR
 | Storage has restarted (new session) | All loops drop old assignments, and the results of all old tasks |
 | The EM dies | **All** of its tasks have to run again, not only one |
 
-**Configuration.** `task_executor.num_executors` in the configuration of the EM, `SPIDER_WORKER_NUM_EXECUTORS` for Docker Compose, and `num_executors` in the values of the Helm chart. `connection_pool_size` should grow with it.
+**Configuration.** `task_executor.num_executors` in the configuration of the EM, `SPIDER_WORKER_NUM_EXECUTORS` for Docker Compose, and `num_executors` in the values of the Helm chart. There is at least one connection per executor to the scheduler and to storage, even if `connection_pool_size` is smaller.
 
 **What to consider when choosing the number:**
 
