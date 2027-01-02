@@ -5,10 +5,14 @@ metadata:
   labels:
     {{- include "spider.labels" . | nindent 4 }}
 data:
-  {{- range $file, $is_control_only := dict "execution-manager" false "control-execution-manager" true }}
-  {{ $file }}.yaml: |
+  {{- range .Values.spiderConfig.worker.pools }}
+  {{- $task_executor := deepCopy $.Values.spiderConfig.execution_manager.task_executor }}
+  {{- with .num_executors }}
+  {{- $_ := set $task_executor "num_executors" . }}
+  {{- end }}
+  execution-manager-{{ .name }}.yaml: |
     connection_pool_size: {{ $.Values.spiderConfig.execution_manager.connection_pool_size }}
-    is_control_only: {{ $is_control_only }}
+    is_control_only: {{ .is_control_only | default false }}
     liveness:
       {{- toYaml $.Values.spiderConfig.execution_manager.liveness | nindent 6 }}
     next_task_max_wait_ms: {{ $.Values.spiderConfig.execution_manager.next_task_max_wait_ms }}
@@ -20,7 +24,7 @@ data:
       host: {{ include "spider.componentFullname" (dict "root" $ "component" "storage") | quote }}
       port: {{ $.Values.spiderConfig.storage.port }}
     task_executor:
-      {{- toYaml $.Values.spiderConfig.execution_manager.task_executor | nindent 6 }}
+      {{- toYaml $task_executor | nindent 6 }}
   {{- end }}
   scheduler.yaml: |
     connection_pool_size: {{ .Values.spiderConfig.scheduler.connection_pool_size }}

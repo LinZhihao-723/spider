@@ -119,6 +119,9 @@ spiderConfig:
         # Set to take only control tasks. These are short, so such a pool can be added to one that
         # uses all cores.
         # is_control_only: true
+        # Number of executors of each execution manager in this pool; overrides
+        # `execution_manager.task_executor.num_executors`.
+        # num_executors: 4
         # Container resources for this pool's execution manager; overrides `resources.worker`.
         # resources:
         #   requests: {cpu: "1", memory: "2Gi"}

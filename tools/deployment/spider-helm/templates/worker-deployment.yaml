@@ -56,7 +56,7 @@ spec:
           volumeMounts:
             - name: "config"
               mountPath: "/etc/spider/execution-manager.yaml"
-              subPath: {{ ternary "control-execution-manager.yaml" "execution-manager.yaml" (.is_control_only | default false) | quote }}
+              subPath: {{ printf "execution-manager-%s.yaml" .name | quote }}
               readOnly: true
             {{- with $.Values.spiderConfig.worker.extra_volume_mounts }}
             {{- tpl (ternary . (toYaml .) (typeIs "string" .)) $ | nindent 12 }}
